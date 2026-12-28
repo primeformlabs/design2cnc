@@ -1226,11 +1226,11 @@ priv fn ray_surface_newton(
     .Ok(out)
 }
 
-/// Computes all ray-face intersections for ray `origin + t * dir` (`t >= -1e-9`) against `brep`,
-/// culling via face AABBs, filtering by `classify_uv_in_face != .Outside`, deduplicating per face,
-/// and sorting ascending by `t`.
-pub fn ray_intersect_faces(
+/// Computes all ray-face intersections using precomputed per-face AABBs `face_bbs` (avoiding
+/// repeated O(nf) face-bbox recomputation during solid classification / booleans).
+pub fn ray_intersect_faces_with_bbs(
     brep: d2cnc_brep_core.validate.ValidatedBrep,
+    face_bbs: [d2cnc_brep_core.geom.BBox3],
     origin: d2cnc_brep_core.geom.Pt3,
     dir: d2cnc_brep_core.geom.Vec3,
     mut fuel: d2cnc_brep_core.error.CancelToken,
@@ -1244,14 +1244,18 @@ pub fn ray_intersect_faces(
     let hits: Vec<RayFaceHit> = []
 
     for fi in 0..nf {
-        fuel.consume(1, "ray_intersect_faces")?
         let .Some(face) = snap.get_face(fi) else { continue }
         let si = face.surf_id.to_u64()
         if si >= snap.surfaces.len() { continue }
-        let fbb = d2cnc_brep_core.measure.compute_face_bbox(snap, fi.to_u32(), false)?
+        let fbb = if fi < face_bbs.len() {
+            face_bbs[fi]
+        } else {
+            d2cnc_brep_core.measure.compute_face_bbox(snap, fi.to_u32(), false)?
+        }
         let .Some((t_enter, t_exit)) = ray_aabb_interval(origin, rd, fbb, 1e-4) else {
             continue
         }
+        fuel.consume(1, "ray_intersect_faces")?
         let surf = snap.surfaces[si]
         let face_cands: Vec<(f64, d2cnc_brep_core.geom.Pt2)> = []
 
@@ -1547,10 +1551,11 @@ priv fn point_near_face_boundary(
 
 /// Drops `p` onto face `face_idx`, using unconstrained analytic inverse for quadrics when
 /// `FaceRow` bounds may be loose, and clamping to domain bounds for NURBS/sweeps.
-priv fn drop_point_on_face(
+priv fn drop_point_on_face_tol(
     snap: d2cnc_brep_core.topo.BrepSnapshot,
     face_idx: u32,
     p: d2cnc_brep_core.geom.Pt3,
+    uv_tol: f64,
     mut fuel: d2cnc_brep_core.error.CancelToken,
 ) -> Result<Option<(d2cnc_brep_core.geom.Pt2, d2cnc_brep_core.geom.Pt3, f64)>, d2cnc_brep_core.error.CadError> {
     let .Some(face) = snap.get_face(face_idx.to_u64()) else {
@@ -1563,7 +1568,7 @@ priv fn drop_point_on_face(
     let surf = snap.surfaces[si]
     // First try unconstrained analytic inverse when available so periodic wrap never misses.
     if d2cnc_brep_core.curves_surfs.inverse_surface_uv(surf, p) is .Ok(uv) {
-        if !(classify_uv_in_face(snap, face_idx, uv, 1e-6) is .Outside) {
+        if !(classify_uv_in_face(snap, face_idx, uv, uv_tol) is .Outside) {
             if d2cnc_brep_core.curves_surfs.eval_surface_point(surf, uv.x, uv.y, snap.curves3.view_of()) is .Ok(pt) {
                 return .Ok(.Some((uv, pt, p.distance(pt))))
             }
@@ -1575,22 +1580,51 @@ priv fn drop_point_on_face(
         face.u_min, face.u_max, face.v_min, face.v_max,
         mut fuel,
     )?
-    if !(classify_uv_in_face(snap, face_idx, uv, 1e-6) is .Outside) {
+    if !(classify_uv_in_face(snap, face_idx, uv, uv_tol) is .Outside) {
         .Ok(.Some((uv, pt, dist)))
     } else {
         .Ok(.None)
     }
 }
 
+priv fn drop_point_on_face(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face_idx: u32,
+    p: d2cnc_brep_core.geom.Pt3,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<Option<(d2cnc_brep_core.geom.Pt2, d2cnc_brep_core.geom.Pt3, f64)>, d2cnc_brep_core.error.CadError> {
+    drop_point_on_face_tol(snap, face_idx, p, 1e-6, mut fuel)
+}
+
 // ---------------------------------------------------------------------------
 // 3D Point-in-Solid Classification (Boundary Priority + 3-Ray Consensus)
 // ---------------------------------------------------------------------------
 
-/// Classifies a 3D point `p` relative to a closed B-Rep solid `brep`.
-/// Prioritizes boundary proximity (`<= tol`), then casts 3 non-coplanar irrational/golden-ratio
-/// rays rejecting grazing or edge-hitting rays and taking majority crossing parity.
-pub fn classify_point_in_solid(
+/// Computes all ray-face intersections for ray `origin + t * dir` (`t >= -1e-9`) against `brep`,
+/// culling via face AABBs, filtering by `classify_uv_in_face != .Outside`, deduplicating per face,
+/// and sorting ascending by `t`.
+pub fn ray_intersect_faces(
     brep: d2cnc_brep_core.validate.ValidatedBrep,
+    origin: d2cnc_brep_core.geom.Pt3,
+    dir: d2cnc_brep_core.geom.Vec3,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<Vec<RayFaceHit>, d2cnc_brep_core.error.CadError> {
+    let snap = brep.snap
+    let nf = snap.face_count()
+    let face_bbs: Vec<d2cnc_brep_core.geom.BBox3> = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        face_bbs.push(d2cnc_brep_core.measure.compute_face_bbox(snap, fi.to_u32(), false)?)
+    }
+    ray_intersect_faces_with_bbs(brep, face_bbs.view_of(), origin, dir, mut fuel)
+}
+
+/// Classifies a 3D point `p` relative to a closed B-Rep solid `brep` using precomputed
+/// solid, face, and edge AABBs (zero repeated O(nf+ne) bbox recomputation!).
+pub fn classify_point_in_solid_with_bbs(
+    brep: d2cnc_brep_core.validate.ValidatedBrep,
+    solid_bb: d2cnc_brep_core.geom.BBox3,
+    face_bbs: [d2cnc_brep_core.geom.BBox3],
+    edge_bbs: [d2cnc_brep_core.geom.BBox3],
     p: d2cnc_brep_core.geom.Pt3,
     tol: f64,
     mut fuel: d2cnc_brep_core.error.CancelToken,
@@ -1601,8 +1635,7 @@ pub fn classify_point_in_solid(
     let eff_tol = if tol.is_finite() && tol >= 0.0 { tol } else { 1e-6 }
     let snap = brep.snap
 
-    let bbox = d2cnc_brep_core.measure.compute_bbox(brep, true)?
-    if point_to_bbox_dist(p, bbox) > eff_tol {
+    if point_to_bbox_dist(p, solid_bb) > eff_tol {
         return .Ok(.Outside)
     }
 
@@ -1619,7 +1652,11 @@ pub fn classify_point_in_solid(
     // 2. Check edge proximity.
     let ne = snap.edge_count()
     for ei in 0..ne {
-        let ebb = d2cnc_brep_core.measure.compute_edge_bbox(snap, ei.to_u32(), false)?
+        let ebb = if ei < edge_bbs.len() {
+            edge_bbs[ei]
+        } else {
+            d2cnc_brep_core.measure.compute_edge_bbox(snap, ei.to_u32(), false)?
+        }
         if point_to_bbox_dist(p, ebb) <= eff_tol {
             if closest_point_on_edge(snap, ei.to_u32(), p) is .Some((_, d)) {
                 if d <= eff_tol {
@@ -1631,11 +1668,16 @@ pub fn classify_point_in_solid(
 
     // 3. Check face interior proximity.
     let nf = snap.face_count()
+    let drop_uv_tol = std.f64.max(1e-6, eff_tol)
     for fi in 0..nf {
-        fuel.consume(1, "classify_point_in_solid_boundary")?
-        let fbb = d2cnc_brep_core.measure.compute_face_bbox(snap, fi.to_u32(), false)?
+        let fbb = if fi < face_bbs.len() {
+            face_bbs[fi]
+        } else {
+            d2cnc_brep_core.measure.compute_face_bbox(snap, fi.to_u32(), false)?
+        }
         if point_to_bbox_dist(p, fbb) <= eff_tol {
-            if drop_point_on_face(snap, fi.to_u32(), p, mut fuel)? is .Some((_, _, d)) {
+            fuel.consume(1, "classify_point_in_solid_boundary")?
+            if drop_point_on_face_tol(snap, fi.to_u32(), p, drop_uv_tol, mut fuel)? is .Some((_, _, d)) {
                 if d <= eff_tol {
                     return .Ok(.OnBoundary)
                 }
@@ -1661,7 +1703,7 @@ pub fn classify_point_in_solid(
             break
         }
         let rd = dirs[di].normalize()?
-        let hits = ray_intersect_faces(brep, p, rd, mut fuel)?
+        let hits = ray_intersect_faces_with_bbs(brep, face_bbs, p, rd, mut fuel)?
         let ambiguous = for h in hits {
             if rd.dot(h.normal).abs() < GRAZE_COS_TOL {
                 break true
@@ -1702,6 +1744,34 @@ pub fn classify_point_in_solid(
     } else {
         .Ok(.Outside)
     }
+}
+
+/// Classifies a 3D point `p` relative to a closed B-Rep solid `brep`.
+/// Prioritizes boundary proximity (`<= tol`), then casts 3 non-coplanar irrational/golden-ratio
+/// rays rejecting grazing or edge-hitting rays and taking majority crossing parity.
+pub fn classify_point_in_solid(
+    brep: d2cnc_brep_core.validate.ValidatedBrep,
+    p: d2cnc_brep_core.geom.Pt3,
+    tol: f64,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<PointClass, d2cnc_brep_core.error.CadError> {
+    let snap = brep.snap
+    let bbox = d2cnc_brep_core.measure.compute_bbox(brep, true)?
+    let eff_tol = if tol.is_finite() && tol >= 0.0 { tol } else { 1e-6 }
+    if point_to_bbox_dist(p, bbox) > eff_tol {
+        return .Ok(.Outside)
+    }
+    let nf = snap.face_count()
+    let face_bbs: Vec<d2cnc_brep_core.geom.BBox3> = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        face_bbs.push(d2cnc_brep_core.measure.compute_face_bbox(snap, fi.to_u32(), false)?)
+    }
+    let ne = snap.edge_count()
+    let edge_bbs: Vec<d2cnc_brep_core.geom.BBox3> = Vec.with_capacity(ne)
+    for ei in 0..ne {
+        edge_bbs.push(d2cnc_brep_core.measure.compute_edge_bbox(snap, ei.to_u32(), false)?)
+    }
+    classify_point_in_solid_with_bbs(brep, bbox, face_bbs.view_of(), edge_bbs.view_of(), p, tol, mut fuel)
 }
 
 // ---------------------------------------------------------------------------

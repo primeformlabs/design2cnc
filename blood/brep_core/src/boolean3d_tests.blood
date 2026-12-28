@@ -1153,3 +1153,101 @@ test "boolean3d_large_radius_arc_profile_then_op2_face_off" {
     let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(s2, 1e-6) else { assert false; return }
     assert approx(mp.volume_mm3, std.f64.PI * 45.0 * 45.0 * 11.0, 1.0)
 }
+
+test "boolean3d_oblique_plane_cuts_cylinder_exact_ellipse" {
+    // Oblique 30-deg plane cutting a Z-axis cylinder must reconstruct an exact `.Ellipse`
+    // curve (zero B-spline polyline fragmentation!) on both the plane and cylinder faces.
+    let cyl = make_cyl_z(0.0, 0.0, 0.0, 15.0, 40.0)
+    let ang: f64 = 0.5235987755982989 // 30 deg
+    let .Ok(f_obl) = d2cnc_brep_core.geom.Frame3.from_origin_z(
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 20.0),
+        d2cnc_brep_core.geom.Vec3.new(ang.sin(), 0.0, ang.cos()),
+    ) else { assert false; return }
+    let .Ok(rect) = d2cnc_brep_core.build.ProfileWire2.rectangle(-30.0, -30.0, 60.0, 60.0) else { assert false; return }
+    let .Ok(raw_cutter) = d2cnc_brep_core.build.make_prism(
+        f_obl, rect, [], f_obl.z_dir.scale(40.0),
+    ) else { assert false; return }
+    let cutter = validate_closed_full(move raw_cutter)
+    let (res, _) = run_bool_and_validate(cyl, cutter, .Cut)
+    assert res.is_manifold_closed
+    let n_ellipse: u64 = 0u64
+    let n_nurbs: u64 = 0u64
+    for ei in 0..res.snap.edge_count() {
+        let .Some(ed) = res.snap.get_edge(ei) else { continue }
+        match res.snap.curves3[ed.curve3_id.to_u64()] {
+            .Ellipse { major_r, minor_r, .. } => {
+                assert approx(minor_r, 15.0, 1e-3)
+                assert approx(major_r, 15.0 / ang.cos(), 1e-3)
+                n_ellipse += 1u64
+            }
+            .Nurbs3 { .. } => { n_nurbs += 1u64 }
+            _ => {}
+        }
+    }
+    assert n_ellipse >= 1u64
+    assert n_nurbs == 0u64
+    assert res.snap.edge_count() <= 10u64
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(res, 1e-5) else { assert false; return }
+    // Symmetric oblique plane through cylinder midpoint z=20 leaves exact half volume.
+    assert approx(mp.volume_mm3, std.f64.PI * 225.0 * 20.0, 0.5)
+}
+
+test "boolean3d_coaxial_rounded_cylinder_overlap_commutative" {
+    // Two coaxial R=51mm cylinders offset by 9e-5mm (typical 4-decimal arc rounding) with a
+    // coplanar step cut: verifies commutative canonical circle selection yields a clean closed solid.
+    let base = make_cyl_z(0.0, 0.0, -10.0, 51.0, 10.0)
+    let f_top = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -4.0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(pad) = d2cnc_brep_core.build.ProfileWire2.rectangle(-65.0, -65.0, 130.0, 130.0) else { assert false; return }
+    let .Ok(isl) = d2cnc_brep_core.build.ProfileWire2.circle(d2cnc_brep_core.geom.Pt2.new(9.0e-5, -2.5e-5), 51.0) else { assert false; return }
+    let .Ok(raw_step) = d2cnc_brep_core.build.make_prism(
+        f_top, pad, [isl], d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 5.0),
+    ) else { assert false; return }
+    let step_cut = validate_closed_full(move raw_step)
+    let (res, _) = run_bool_and_validate(base, step_cut, .Cut)
+    assert res.is_manifold_closed
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(res, 1e-5) else { assert false; return }
+    assert approx(mp.volume_mm3, std.f64.PI * 51.0 * 51.0 * 10.0, 1.0)
+}
+
+test "boolean3d_classify_with_bbs_parity_and_side_bore_overhang" {
+    // Verifies `classify_point_in_solid_with_bbs` parity equivalence and `push_clipped_branch`
+    // exterior overhang on a side-bore cylinder piercing a curved outer cylinder boundary.
+    let body = make_cyl_z(0.0, 0.0, -10.0, 27.0, 10.0)
+    let .Ok(f_side) = d2cnc_brep_core.geom.Frame3.from_origin_z(
+        d2cnc_brep_core.geom.Pt3.new(10.0, 0.0, -5.0),
+        d2cnc_brep_core.geom.Vec3.unit_x(),
+    ) else { assert false; return }
+    let .Ok(raw_bore) = d2cnc_brep_core.build.make_cylinder(f_side, 3.0, 25.0, std.f64.TAU) else { assert false; return }
+    let bore = validate_closed_full(move raw_bore)
+    let (res, _) = run_bool_and_validate(body, bore, .Cut)
+    assert res.is_manifold_closed
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(sbb) = d2cnc_brep_core.measure.compute_bbox(res, true) else { assert false; return }
+    let fbbs: Vec<d2cnc_brep_core.geom.BBox3> = []
+    for fi in 0..res.snap.face_count() {
+        let .Ok(b) = d2cnc_brep_core.measure.compute_face_bbox(res.snap, fi.to_u32(), true) else { assert false; return }
+        fbbs.push(b)
+    }
+    let ebbs: Vec<d2cnc_brep_core.geom.BBox3> = []
+    for ei in 0..res.snap.edge_count() {
+        let .Ok(b) = d2cnc_brep_core.measure.compute_edge_bbox(res.snap, ei.to_u32(), false) else { assert false; return }
+        ebbs.push(b)
+    }
+    let probes: [d2cnc_brep_core.geom.Pt3; 4] = [
+        d2cnc_brep_core.geom.Pt3.new(-10.0, 0.0, -5.0), // inside solid
+        d2cnc_brep_core.geom.Pt3.new(20.0, 0.0, -5.0),  // inside side bore (outside solid)
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0),    // on top boundary
+        d2cnc_brep_core.geom.Pt3.new(40.0, 0.0, -5.0),  // far outside
+    ]
+    for pi in 0..4u64 {
+        let .Ok(c1) = d2cnc_brep_core.query.classify_point_in_solid(res, probes[pi], 1e-4, mut fuel) else { assert false; return }
+        let .Ok(c2) = d2cnc_brep_core.query.classify_point_in_solid_with_bbs(res, sbb, fbbs.view_of(), ebbs.view_of(), probes[pi], 1e-4, mut fuel) else { assert false; return }
+        assert c1 == c2
+    }
+}

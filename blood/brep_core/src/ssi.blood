@@ -920,25 +920,55 @@ priv fn push_clipped_branch(
     pad: f64,
     mut out: Vec<SsiCurve>,
 ) {
-    if raw_pts.len() < 2 { return }
-    let all_in = for p in raw_pts {
-        if !bbox_contains_padded(bb, p, pad) {
-            break false
-        }
-    } else {
-        true
+    let n = raw_pts.len()
+    if n < 2 { return }
+    let in_bb: Vec<bool> = Vec.with_capacity(n)
+    let all_in = true
+    let any_in = false
+    for i in 0..n {
+        let inside = bbox_contains_padded(bb, raw_pts[i], pad)
+        if inside { any_in = true } else { all_in = false }
+        in_bb.push(inside)
     }
+    if !any_in { return }
     if all_in && closed_candidate {
         if fit_nurbs_ssi(raw_pts, true) is .Some(c) {
             out.push(c)
         }
         return
     }
+    // For a closed loop partially inside `bb`, rotate the traversal start to an outside sample
+    // so an in-box arc spanning `raw_pts[0]` is emitted as ONE continuous chain, and keep
+    // 1-sample exterior overhang on both ends so `trim_curve_to_faces` bisects exact boundaries!
+    let pts: Vec<d2cnc_brep_core.geom.Pt3> = []
+    let ins: Vec<bool> = []
+    if closed_candidate && n >= 3 && in_bb[0] {
+        let m = if raw_pts[0].distance(raw_pts[n - 1u64]) <= 1e-9 { n - 1u64 } else { n }
+        let start_out = for i in 0..m {
+            if !in_bb[i] { break i }
+        } else { 0u64 }
+        for k in 0..=m {
+            let idx = (start_out + k) % m
+            pts.push(raw_pts[idx])
+            ins.push(in_bb[idx])
+        }
+    } else {
+        for i in 0..n {
+            pts.push(raw_pts[i])
+            ins.push(in_bb[i])
+        }
+    }
+
+    let len = pts.len()
     let cur: Vec<d2cnc_brep_core.geom.Pt3> = []
-    for p in raw_pts {
-        if bbox_contains_padded(bb, p, pad) {
-            cur.push(p)
+    for i in 0..len {
+        if ins[i] {
+            if cur.is_empty() && i > 0 {
+                cur.push(pts[i - 1u64])
+            }
+            cur.push(pts[i])
         } else if !cur.is_empty() {
+            cur.push(pts[i])
             flush_open_chain(cur.view_of(), mut out)
             cur.clear()
         }
@@ -971,11 +1001,12 @@ pub fn ssi_cylinder_cylinder(
     if cross.norm() <= PARALLEL_SIN_TOL {
         let lp = f1.to_local_point(f2.origin)
         let axis_dist = std.f64.hypot(lp.x, lp.y)
+        let coax_tol = std.f64.max(tol, 1.2e-4)
+        if axis_dist <= coax_tol && (r1 - r2).abs() <= coax_tol {
+            let ov = if a1.dot(a2) > 0.0 { SsiOverlap.CoaxialSame } else { SsiOverlap.CoaxialOpposite }
+            return .Ok(.Overlap(ov))
+        }
         if axis_dist <= tol {
-            if (r1 - r2).abs() <= tol {
-                let ov = if a1.dot(a2) > 0.0 { SsiOverlap.CoaxialSame } else { SsiOverlap.CoaxialOpposite }
-                return .Ok(.Overlap(ov))
-            }
             return .Ok(.Empty)
         }
         if axis_dist > r1 + r2 + tol || axis_dist < (r1 - r2).abs() - tol {
