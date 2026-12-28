@@ -1752,6 +1752,54 @@ pub fn synthesize_analytical_prismatic(
         }
     }
 
+    // 3c. Strict `+Z` entry-clearance monotonicity guard (`#1813` / `#1815`):
+    //     For every Op 1 (`+Z`) outer tier `ti >= 1`, a real vertical endmill cutting from
+    //     `+Z` can NEVER shrink underneath a wider upper tier `ti - 1` (that would crash through
+    //     the roof!). Expand each Op 1 tier downward by unioning with the cumulative `+Z` hull
+    //     `M_{ti-1}`; true bottom-accessible tiers remain in Op 2 (`-Z`).
+    let has_op2_est = cfg.emit_op2_flip && !bot_plane_faces.is_empty()
+    let op1_hull_last = if outer_tiers.len() >= 2 && has_op2_est && !outer_tiers[outer_tiers.len() - 1].poly_pts.is_empty() {
+        outer_tiers.len() - 1
+    } else {
+        outer_tiers.len()
+    }
+    if op1_hull_last >= 2 {
+        let cum_hull: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+        for ti_h in 0..op1_hull_last {
+            if outer_tiers[ti_h].poly_pts.is_empty() {
+                cum_hull = []
+                continue
+            }
+            let cur_list: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [outer_tiers[ti_h].poly_pts.clone()]
+            for ei_h in 0..outer_tiers[ti_h].extra_islands.len() {
+                cur_list.push(outer_tiers[ti_h].extra_islands[ei_h].clone())
+            }
+            if cum_hull.is_empty() {
+                cum_hull = cur_list
+            } else if !pa_polys_cover_all_pts(cur_list.view_of(), cum_hull.view_of(), 0.10) {
+                let merged_h = pa_union_outer_polys(cum_hull.clone(), cur_list.clone())
+                if !merged_h.is_empty()
+                    && pa_polys_cover_all_pts(merged_h.view_of(), cum_hull.view_of(), 0.10)
+                    && pa_polys_cover_all_pts(merged_h.view_of(), cur_list.view_of(), 0.10)
+                {
+                    let nh_extras: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+                    for ei_m in 1..merged_h.len() { nh_extras.push(merged_h[ei_m].clone()) }
+                    outer_tiers[ti_h].poly_pts = merged_h[0].clone()
+                    outer_tiers[ti_h].extra_islands = nh_extras
+                    cum_hull = merged_h
+                } else {
+                    // Fail safe: use the cumulative upper hull so `+Z` NEVER undercuts an overhang!
+                    let fh_extras: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+                    for ei_m in 1..cum_hull.len() { fh_extras.push(cum_hull[ei_m].clone()) }
+                    outer_tiers[ti_h].poly_pts = cum_hull[0].clone()
+                    outer_tiers[ti_h].extra_islands = fh_extras
+                }
+            } else {
+                cum_hull = cur_list
+            }
+        }
+    }
+
     // Mark top/bottom datum faces & outer tier walls covered
     for fi in top_plane_faces { covered[fi.to_u64()] = true }
     for fi in bot_plane_faces { covered[fi.to_u64()] = true }
@@ -3145,21 +3193,66 @@ priv fn pa_tris_block_cylinder(
     let z_lo = z_bot + z_tol
     let z_hi = z_top - z_tol
     if z_hi <= z_lo { return false }
+    let w_mid = 0.5 * (z_lo + z_hi)
     for t in tris {
         let aw = t.a.x * w_dir.x + t.a.y * w_dir.y + t.a.z * w_dir.z
         let bw = t.b.x * w_dir.x + t.b.y * w_dir.y + t.b.z * w_dir.z
         let cw = t.c.x * w_dir.x + t.c.y * w_dir.y + t.c.z * w_dir.z
+        let au = t.a.x * u_dir.x + t.a.y * u_dir.y + t.a.z * u_dir.z
+        let av = t.a.x * v_dir.x + t.a.y * v_dir.y + t.a.z * v_dir.z
+        let bu = t.b.x * u_dir.x + t.b.y * u_dir.y + t.b.z * u_dir.z
+        let bv = t.b.x * v_dir.x + t.b.y * v_dir.y + t.b.z * v_dir.z
+        let cu = t.c.x * u_dir.x + t.c.y * u_dir.y + t.c.z * u_dir.z
+        let cv = t.c.x * v_dir.x + t.c.y * v_dir.y + t.c.z * v_dir.z
         let cen_w = (aw + bw + cw) * (1.0 / 3.0)
-        if cen_w <= z_lo || cen_w >= z_hi { continue }
-        let dua = (t.a.x * u_dir.x + t.a.y * u_dir.y + t.a.z * u_dir.z) - cu_0
-        let dva = (t.a.x * v_dir.x + t.a.y * v_dir.y + t.a.z * v_dir.z) - cv_0
-        if dua * dua + dva * dva < r2_lim { return true }
-        let dub = (t.b.x * u_dir.x + t.b.y * u_dir.y + t.b.z * u_dir.z) - cu_0
-        let dvb = (t.b.x * v_dir.x + t.b.y * v_dir.y + t.b.z * v_dir.z) - cv_0
-        if dub * dub + dvb * dvb < r2_lim { return true }
-        let duc = (t.c.x * u_dir.x + t.c.y * u_dir.y + t.c.z * u_dir.z) - cu_0
-        let dvc = (t.c.x * v_dir.x + t.c.y * v_dir.y + t.c.z * v_dir.z) - cv_0
-        if duc * duc + dvc * dvc < r2_lim { return true }
+        if cen_w > z_lo && cen_w < z_hi {
+            let dua = au - cu_0; let dva = av - cv_0
+            if dua * dua + dva * dva < r2_lim { return true }
+            let dub = bu - cu_0; let dvb = bv - cv_0
+            if dub * dub + dvb * dvb < r2_lim { return true }
+            let duc = cu - cu_0; let dvc = cv - cv_0
+            if duc * duc + dvc * dvc < r2_lim { return true }
+        }
+        // Also catch tall spanning triangles whose centroid sits outside `[z_lo, z_hi]`
+        // by slicing the triangle against the cylinder's mid-plane `w = w_mid` and checking
+        // the exact closest distance of the resulting 2D chord segment to `(cu_0, cv_0)`!
+        // Catches wide flat/conical walls passing through the disk even when all 3 vertices
+        // sit outside `r_lim`, while staying immune to hollow cylinder walls (`chord >= R - 0.02`).
+        let min_w = aw.min(bw).min(cw)
+        let max_w = aw.max(bw).max(cw)
+        if min_w < w_mid && max_w > w_mid {
+            let hx: Vec<f64> = []
+            let hy: Vec<f64> = []
+            if (aw < w_mid && bw > w_mid) || (bw < w_mid && aw > w_mid) {
+                let s = (w_mid - aw) / (bw - aw)
+                hx.push(au + (bu - au) * s)
+                hy.push(av + (bv - av) * s)
+            }
+            if (bw < w_mid && cw > w_mid) || (cw < w_mid && bw > w_mid) {
+                let s = (w_mid - bw) / (cw - bw)
+                hx.push(bu + (cu - bu) * s)
+                hy.push(bv + (cv - bv) * s)
+            }
+            if (cw < w_mid && aw > w_mid) || (aw < w_mid && cw > w_mid) {
+                let s = (w_mid - cw) / (aw - cw)
+                hx.push(cu + (au - cu) * s)
+                hy.push(cv + (av - cv) * s)
+            }
+            if hx.len() >= 2 {
+                let x0 = hx[0]; let y0 = hy[0]
+                let x1 = hx[1]; let y1 = hy[1]
+                let ex = x1 - x0; let ey = y1 - y0
+                let el2 = ex * ex + ey * ey
+                let tt = if el2 > 1e-12 {
+                    (((cu_0 - x0) * ex + (cv_0 - y0) * ey) / el2).max(0.0).min(1.0)
+                } else {
+                    0.0
+                }
+                let du = (x0 + ex * tt) - cu_0
+                let dv = (y0 + ey * tt) - cv_0
+                if du * du + dv * dv < r2_lim { return true }
+            }
+        }
     }
     false
 }
