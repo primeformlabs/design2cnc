@@ -1853,6 +1853,7 @@ priv struct MissedConeCluster {
     s_at_rmax: f64
     ndr_sum: f64
     nda_sum: f64
+    half_angle_rad: f64
     ang_bins: [bool; 36]
     ang_cov: u64
 }
@@ -1903,8 +1904,10 @@ priv fn synthesize_missed_cone_chamfers_dsl(
             .Cone { frame: cff, semi_angle_rad: sa, ref_radius: rr } => (cff, sa, rr),
             _ => { continue }
         }
-        // Only exact 45-deg chamfers / countersinks (PI/4 +/- ~2.6 deg).
-        if (semi_ang.abs() - std.f64.PI * 0.25).abs() > 0.045 { continue }
+        // Support standard 30..60 deg half-angle chamfers / countersinks (60..120 deg included).
+        let half_ang = semi_ang.abs()
+        let half_deg = half_ang * (180.0 / std.f64.PI)
+        if half_deg < 28.0 || half_deg > 62.0 { continue }
 
         let od = cf.origin.sub_pt(frame.origin)
         let o_cnc = d2cnc_brep_core.geom.Pt3.new(
@@ -1955,6 +1958,7 @@ priv fn synthesize_missed_cone_chamfers_dsl(
         let cidx: u64 = clusters.len()
         for ci in 0..clusters.len() {
             if clusters[ci].axis_cnc.dot(ax_cnc).abs() < 0.98 { continue }
+            if (clusters[ci].half_angle_rad - half_ang).abs() > 0.045 { continue }
             let rel = o_cnc.sub_pt(clusters[ci].origin_cnc)
             let d_perp = rel.sub(clusters[ci].axis_cnc.scale(rel.dot(clusters[ci].axis_cnc))).norm()
             if d_perp > 0.05 { continue }
@@ -1979,6 +1983,7 @@ priv fn synthesize_missed_cone_chamfers_dsl(
                 s_at_rmax: 0.0,
                 ndr_sum: 0.0,
                 nda_sum: 0.0,
+                half_angle_rad: half_ang,
                 ang_bins: [false; 36],
                 ang_cov: 0u64,
             })
@@ -2046,12 +2051,24 @@ priv fn synthesize_missed_cone_chamfers_dsl(
         let ndr_sum = cl.ndr_sum
         let nda_sum = cl.nda_sum
         let ang_cov = cl.ang_cov
+        let half_ang = cl.half_angle_rad
+        let half_deg = half_ang * (180.0 / std.f64.PI)
+        let is_45 = (half_deg - 45.0).abs() <= 2.6
         // Require near-complete closed 360-deg ring (300+ deg) so partial cones never
         // sweep full-circle edge_breaks through neighboring walls.
         if ang_cov < 30u64 || !s_min.is_finite() || !r_min.is_finite() { continue }
-        let size = s_max - s_min
-        if size < 0.04 || size > 8.0 { continue }
-        if ((r_max - r_min) - size).abs() > 0.12 { continue }
+        let dz_cone = s_max - s_min
+        let dr_cone = r_max - r_min
+        if dz_cone < 0.04 || dz_cone > 8.0 { continue }
+        if is_45 {
+            if (dr_cone - dz_cone).abs() > 0.12 { continue }
+        } else {
+            // Skip 118-deg drill-tip cones tapering to a center point.
+            if (half_deg - 59.0).abs() < 2.0 && r_min < 0.3 { continue }
+            if (dr_cone - dz_cone * half_ang.tan()).abs() > 0.15 { continue }
+            if dr_cone < 0.04 || dr_cone > 8.0 { continue }
+        }
+        let size = if is_45 { dz_cone } else { dr_cone }
         let is_inside = ndr_sum < 0.0
         // Outward axial normal points toward the open approach side (+z_face in ClearNC edge_break).
         let app_dir = if nda_sum >= 0.0 { ax_cnc } else { ax_cnc.neg() }
@@ -2087,60 +2104,64 @@ priv fn synthesize_missed_cone_chamfers_dsl(
         // Small 0.015mm conservative backoff prevents 0.001..0.015mm tessellation-rounding gouges
         // on edge_break chamfers (leftover <= 0.015mm << 0.050mm exact tol).
         let size = if size >= 0.08 { size - 0.015 } else { size }
+        let dz_clr = if is_45 { size } else { size / half_ang.tan() }
+        let inc_deg = if is_45 { 90.0 } else { 2.0 * half_deg }
         let mouth_pt = mouth_raw
         let side_s = if is_inside { "inside" } else { "outside" }
         // CNC-M15: size <= tool_dia * 0.5 - tip_rad (tip_rad = 0mm).
         let t_dia = std.f64.max(10.0, 2.0 * (size + 0.5))
         let d_tag = (t_dia * 100.0 + 0.5).floor().to_i64()
-        let t_name = "ch_cb_${d_tag}"
+        let inc_tag = (inc_deg + 0.5).floor().to_i64()
+        let t_name = if is_45 { "ch_cb_${d_tag}" } else { "ch_cb_${d_tag}_a${inc_tag}" }
         let shank = std.f64.min(t_dia, 10.0)
         let hd = std.f64.max(t_dia + 2.0, 12.0)
-        let rc = std.f64.max(size + 15.0, 25.0)
+        let rc = std.f64.max(dz_clr + 15.0, 25.0)
         let gl = rc + 50.0
-        let tool_line = "  tool ${t_name} { type: chamfer_mill, dia: ${fmt_cb_fixed(t_dia, 2u32)}mm, angle: 90deg, tip_rad: 0mm, reach: ${fmt_cb_fixed(rc, 2u32)}mm, shank_dia: ${fmt_cb_fixed(shank, 2u32)}mm, holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm, holder_len: 40mm, gauge_len: ${fmt_cb_fixed(gl, 2u32)}mm }\n"
+        let ang_s = if is_45 { "90" } else { fmt_cb_fixed(inc_deg, 1u32) }
+        let tool_line = "  tool ${t_name} { type: chamfer_mill, dia: ${fmt_cb_fixed(t_dia, 2u32)}mm, angle: ${ang_s}deg, tip_rad: 0mm, reach: ${fmt_cb_fixed(rc, 2u32)}mm, shank_dia: ${fmt_cb_fixed(shank, 2u32)}mm, holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm, holder_len: 40mm, gauge_len: ${fmt_cb_fixed(gl, 2u32)}mm }\n"
 
         if app_dir.z > 0.95 {
             let wall_clr_xy = std.f64.min(hx - mouth_pt.x.abs() - r_max, hy - mouth_pt.y.abs() - r_max)
-            let inset_cone_ok = is_five_axis_vise && is_inside && wall_clr_xy >= 2.0 && mouth_pt.z - size >= -sdz + 0.5
-            if mouth_pt.z - size < op1_vz + 0.15 {
+            let inset_cone_ok = is_five_axis_vise && is_inside && wall_clr_xy >= 2.0 && mouth_pt.z - dz_clr >= -sdz + 0.5
+            if mouth_pt.z - dz_clr < op1_vz + 0.15 {
                 if !inset_cone_ok { continue }
-                if mouth_pt.z - size - 0.15 < eff_op1_vz {
-                    eff_op1_vz = std.f64.max(-sdz + 0.5, mouth_pt.z - size - 0.15)
+                if mouth_pt.z - dz_clr - 0.15 < eff_op1_vz {
+                    eff_op1_vz = std.f64.max(-sdz + 0.5, mouth_pt.z - dz_clr - 0.15)
                 }
             }
             emitted += 1u64
             tools_dsl.push(tool_line)
             let cnm = "ch_c_${emitted}"
             contours_dsl.push("contour ${cnm} {\n  circle center: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
-            op1_dsl.push("\n  step \"Compound 45deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    edge_break {\n      tool:    ${t_name}\n      contour: ${cnm}\n      side:    ${side_s}\n      z_face:  ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm\n      size:    ${fmt_cb_fixed(size, 3u32)}mm\n      speed:   8000 rpm\n      feed:    1200 mm/min\n      coolant: flood\n    }\n  }\n")
+            op1_dsl.push("\n  step \"Compound ${inc_tag}deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    edge_break {\n      tool:    ${t_name}\n      contour: ${cnm}\n      side:    ${side_s}\n      z_face:  ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm\n      size:    ${fmt_cb_fixed(size, 3u32)}mm\n      speed:   8000 rpm\n      feed:    1200 mm/min\n      coolant: flood\n    }\n  }\n")
         } else if app_dir.z < -0.95 {
             if has_op2 || can_create_op2 {
                 let z2 = -mouth_pt.z - sdz
                 let wall_clr_xy2 = std.f64.min(hx - mouth_pt.x.abs() - r_max, hy - mouth_pt.y.abs() - r_max)
-                let inset_cone_ok2 = is_five_axis_vise && is_inside && wall_clr_xy2 >= 2.0 && z2 - size >= -sdz + 0.5
-                if z2 - size < op2_vz + 0.15 {
+                let inset_cone_ok2 = is_five_axis_vise && is_inside && wall_clr_xy2 >= 2.0 && z2 - dz_clr >= -sdz + 0.5
+                if z2 - dz_clr < op2_vz + 0.15 {
                     if !inset_cone_ok2 { continue }
-                    if z2 - size - 0.15 < eff_op2_vz {
-                        eff_op2_vz = std.f64.max(-sdz + 0.5, z2 - size - 0.15)
+                    if z2 - dz_clr - 0.15 < eff_op2_vz {
+                        eff_op2_vz = std.f64.max(-sdz + 0.5, z2 - dz_clr - 0.15)
                     }
                 }
                 emitted += 1u64
                 tools_dsl.push(tool_line)
                 let cnm = "ch_c2_${emitted}"
                 contours_dsl.push("contour ${cnm} {\n  circle center: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(-mouth_pt.y, 3u32)}mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
-                op2_dsl.push("\n  step \"Compound Op2 45deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    edge_break {\n      tool:    ${t_name}\n      contour: ${cnm}\n      side:    ${side_s}\n      z_face:  ${fmt_cb_fixed(z2, 3u32)}mm\n      size:    ${fmt_cb_fixed(size, 3u32)}mm\n      speed:   8000 rpm\n      feed:    1200 mm/min\n      coolant: flood\n    }\n  }\n")
+                op2_dsl.push("\n  step \"Compound Op2 ${inc_tag}deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    edge_break {\n      tool:    ${t_name}\n      contour: ${cnm}\n      side:    ${side_s}\n      z_face:  ${fmt_cb_fixed(z2, 3u32)}mm\n      size:    ${fmt_cb_fixed(size, 3u32)}mm\n      speed:   8000 rpm\n      feed:    1200 mm/min\n      coolant: flood\n    }\n  }\n")
             } else if has_mt_sub {
                 emitted += 1u64
                 tools_dsl.push(tool_line)
                 let cnm = "ch_mt2_${emitted}"
                 contours_dsl.push("contour ${cnm} {\n  circle center: (0mm, 0mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
-                op2_dsl.push("\n  step \"Op 2 Sub-Spindle 45deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CH_MT2_${emitted}\" (tilt_b: 180deg, rotate_c: 0deg, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      edge_break {\n        tool:    ${t_name}\n        contour: ${cnm}\n        side:    ${side_s}\n        z_face:  0mm\n        size:    ${fmt_cb_fixed(size, 3u32)}mm\n        speed:   8000 rpm\n        feed:    1200 mm/min\n        coolant: flood\n      }\n    }\n  }\n")
+                op2_dsl.push("\n  step \"Op 2 Sub-Spindle ${inc_tag}deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CH_MT2_${emitted}\" (tilt_b: 180deg, rotate_c: 0deg, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      edge_break {\n        tool:    ${t_name}\n        contour: ${cnm}\n        side:    ${side_s}\n        z_face:  0mm\n        size:    ${fmt_cb_fixed(size, 3u32)}mm\n        speed:   8000 rpm\n        feed:    1200 mm/min\n        coolant: flood\n      }\n    }\n  }\n")
             } else if is_round_bar {
                 emitted += 1u64
                 tools_dsl.push(tool_line)
                 let cnm = "ch_c_${emitted}"
                 contours_dsl.push("contour ${cnm} {\n  circle center: (0mm, 0mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
-                op1_dsl.push("\n  step \"Compound 3+2 45deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CH_WP_${emitted}\" (tilt_b: 180deg, rotate_c: 0deg, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      edge_break {\n        tool:    ${t_name}\n        contour: ${cnm}\n        side:    ${side_s}\n        z_face:  0mm\n        size:    ${fmt_cb_fixed(size, 3u32)}mm\n        speed:   8000 rpm\n        feed:    1200 mm/min\n        coolant: flood\n      }\n    }\n  }\n")
+                op1_dsl.push("\n  step \"Compound 3+2 ${inc_tag}deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CH_WP_${emitted}\" (tilt_b: 180deg, rotate_c: 0deg, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      edge_break {\n        tool:    ${t_name}\n        contour: ${cnm}\n        side:    ${side_s}\n        z_face:  0mm\n        size:    ${fmt_cb_fixed(size, 3u32)}mm\n        speed:   8000 rpm\n        feed:    1200 mm/min\n        coolant: flood\n      }\n    }\n  }\n")
             }
         } else {
             emitted += 1u64
@@ -2155,7 +2176,7 @@ priv fn synthesize_missed_cone_chamfers_dsl(
                 "tilt_a: ${fmt_cb_fixed(a_deg, 3u32)}deg, rotate_c: ${fmt_cb_fixed(c_deg, 3u32)}deg"
             }
             contours_dsl.push("contour ${cnm} {\n  circle center: (0mm, 0mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
-            op1_dsl.push("\n  step \"Compound 3+2 45deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CH_WP_${emitted}\" (${wp_ang_s}, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      edge_break {\n        tool:    ${t_name}\n        contour: ${cnm}\n        side:    ${side_s}\n        z_face:  0mm\n        size:    ${fmt_cb_fixed(size, 3u32)}mm\n        speed:   8000 rpm\n        feed:    1200 mm/min\n        coolant: flood\n      }\n    }\n  }\n")
+            op1_dsl.push("\n  step \"Compound 3+2 ${inc_tag}deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CH_WP_${emitted}\" (${wp_ang_s}, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      edge_break {\n        tool:    ${t_name}\n        contour: ${cnm}\n        side:    ${side_s}\n        z_face:  0mm\n        size:    ${fmt_cb_fixed(size, 3u32)}mm\n        speed:   8000 rpm\n        feed:    1200 mm/min\n        coolant: flood\n      }\n    }\n  }\n")
         }
     }
     (tools_dsl, contours_dsl, op1_dsl, op2_dsl, emitted, eff_op1_vz, eff_op2_vz)
