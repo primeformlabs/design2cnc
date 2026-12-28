@@ -47,7 +47,7 @@ pub struct ResidualSlicerConfig {
     pub max_poly_pts: u64 = 128u64
     pub hole_chord_guard_mm: f64 = 0.018
     pub enable_micro_rest_machining: bool = true
-    pub max_rest_ops_per_slab: u64 = 4u64
+    pub max_rest_ops_per_slab: u64 = 8u64
     pub enable_oblique_planar_faces: bool = true
     pub max_oblique_faces_per_setup: u64 = 48u64
 }
@@ -3380,7 +3380,7 @@ pub fn coalesce_axis_slab_holes(
             } else {
                 cfg.min_tool_dia_mm
             }
-            let hd = pick_standard_end_mill_dia(loop_hydraulic_span(hp), eff_min_dia)
+            let hd = pick_standard_end_mill_dia(rs_loop_min_span(hp), eff_min_dia)
             if hd <= 0.0 { continue }
             let ha = areas[hi]
             let hbb = rs_pt2_bbox(hp)
@@ -3568,18 +3568,23 @@ pub fn extract_concave_corner_rest_windows(
             let sin_a = alpha.sin()
             if sin_a <= 0.05 || sin_a >= 0.992 { continue }
             let cusp = r_rough * (1.0 / sin_a - 1.0)
-            if cusp < 0.40 { continue }
+            if cusp < 0.08 { continue }
             let local_span = std.f64.min(l0, l1)
             let want_dia: f64 = if rough_dia >= 10.0 {
-                if local_span < 4.5 || cusp >= 2.2 * rough_dia { 1.5 }
+                if local_span < 3.0 || cusp >= 1.5 * rough_dia { 1.0 }
+                else if local_span < 6.0 { 1.5 }
                 else if local_span < 10.0 { 3.0 }
                 else { 6.0 }
             } else {
-                if local_span < 4.5 { 1.5 } else { 3.0 }
+                if local_span < 3.0 { 1.0 }
+                else if local_span < 6.0 { 1.5 }
+                else { 3.0 }
             }
-            // Enforce physical `<= 12:1` tool stickout ratio (`reach / dia`).
+            // Enforce physical `<= 12:1` tool stickout ratio (`reach / dia`) and rigid `<= 6:1` preference.
             let rest_dia: f64 = if want_dia * 12.0 >= req_reach {
                 want_dia
+            } else if 1.5 < rough_dia && 1.5 * 12.0 >= req_reach {
+                1.5
             } else if 3.0 < rough_dia && 3.0 * 12.0 >= req_reach {
                 3.0
             } else if 6.0 < rough_dia && 6.0 * 12.0 >= req_reach {
@@ -3638,6 +3643,123 @@ pub fn extract_concave_corner_rest_windows(
     let out: Vec<RestCornerWindow> = Vec.with_capacity(lim)
     for k in 0..lim { out.push(merged[order[k]]) }
     out
+}
+
+/// Computes the maximum Law-1 concave interior corner fillet cusp `R * (1/sin(alpha) - 1)`
+/// inside a CCW `free_hole` pocket boundary (left turns `cross > 0`), skipping smooth circular arcs.
+pub fn rs_hole_max_concave_cusp(pts: [d2cnc_brep_core.geom.Pt2], rough_dia: f64) -> f64 {
+    let n = pts.len()
+    if n < 3u64 || rough_dia <= 0.0 { return 0.0 }
+    let r = 0.5 * rough_dia
+    let max_cusp: f64 = 0.0
+    for i in 0..n {
+        let p_prev = pts[(i + n - 1u64) % n]
+        let p_cur = pts[i]
+        let p_next = pts[(i + 1u64) % n]
+        let ux = p_cur.x - p_prev.x; let uy = p_cur.y - p_prev.y
+        let vx = p_next.x - p_cur.x; let vy = p_next.y - p_cur.y
+        let l0 = std.f64.hypot(ux, uy)
+        let l1 = std.f64.hypot(vx, vy)
+        if l0 <= 0.05 || l1 <= 0.05 { continue }
+        // On a CCW pocket boundary (empty interior LEFT, solid wall RIGHT), a left turn (`cross > 0`)
+        // is an internal concave corner where a circular cutter leaves a Law-1 fillet cusp.
+        let cr = ux * vy - uy * vx
+        if cr <= 1e-6 { continue }
+        let dot_uv = rs_clamp((-(ux * vx + uy * vy)) / (l0 * l1), -1.0, 1.0)
+        let alpha = 0.5 * std.f64.acos(dot_uv)
+        let sin_a = alpha.sin()
+        // Smooth circular polygons (`alpha >= ~82 deg`) have negligible cusp (`< 0.01*R`).
+        if sin_a <= 0.05 || sin_a >= 0.990 { continue }
+        let cusp = r * (1.0 / sin_a - 1.0)
+        if cusp > max_cusp { max_cusp = cusp }
+    }
+    max_cusp
+}
+
+/// Emits a single rigid Law-1 corner-cleanup finish pocket (`L/D <= 6.0` flute, `<= 12:1` reach)
+/// reusing the exact `free_hole` boundary & islands when a sharp internal corner cusp exceeds `0.04mm`.
+priv fn rs_emit_hole_corner_finish(
+    mut steps_out: str,
+    mut tool_names: Vec<str>,
+    mut tool_dias: Vec<f64>,
+    mut tool_flutes: Vec<f64>,
+    mut tool_reaches: Vec<f64>,
+    label: str,
+    hnm: str,
+    h_isl_names: [str],
+    outer: [d2cnc_brep_core.geom.Pt2],
+    rough_dia: f64,
+    z_top: f64,
+    z_bot: f64,
+    req_rc: f64,
+    wp_header: str,
+    cfg: ResidualSlicerConfig,
+) {
+    if !cfg.enable_micro_rest_machining || rough_dia <= 1.1 { return }
+    let depth = z_top - z_bot
+    if depth < 0.08 { return }
+    let cusp = rs_hole_max_concave_cusp(outer, rough_dia)
+    if cusp <= 0.04 { return }
+    let cands: [f64; 6] = [0.5, 0.8, 1.0, 1.5, 2.0, 3.0]
+    let f_dia: f64 = 0.0
+    for cd in cands {
+        if cd < cfg.min_tool_dia_mm { continue }
+        if cd >= rough_dia - 0.15 { continue }
+        // Strict rigid flute `L/D <= 6.0` and overall reach `<= 12:1`.
+        if depth > 6.0 * cd { continue }
+        if req_rc > 12.0 * cd { continue }
+        f_dia = cd
+        break
+    }
+    if f_dia <= 0.0 { return }
+    let ft = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, f_dia, depth + 4.0, req_rc)
+    let (frpm, ffeed) = rs_calc_rpm_feed(f_dia)
+    let fsd = if depth <= 0.5 { depth } else { rs_clamp(std.f64.min(f_dia * 0.55, depth), 0.5, depth) }
+    steps_out.push("\n  step \"${label} Corner Finish (D${rs_fmt_2(f_dia)}mm)\" {\n")
+    if !wp_header.is_empty() {
+        steps_out.push("    ${wp_header} {\n")
+        steps_out.push("      pocket {\n")
+        steps_out.push("        tool:      ${ft}\n")
+        steps_out.push("        boundary:  ${hnm}\n")
+        if !h_isl_names.is_empty() {
+            steps_out.push("        islands:   [")
+            for k in 0..h_isl_names.len() {
+                if k > 0u64 { steps_out.push(", ") }
+                steps_out.push(h_isl_names[k].clone())
+            }
+            steps_out.push("]\n")
+        }
+        steps_out.push("        z_top:     ${rs_fmt_3(z_top)}mm\n")
+        steps_out.push("        z_bottom:  ${rs_fmt_3(z_bot)}mm\n")
+        steps_out.push("        step_down: ${rs_fmt_3(fsd)}mm\n")
+        steps_out.push("        step_over: 45%\n")
+        steps_out.push("        speed:     ${rs_fmt_int(frpm)} rpm\n")
+        steps_out.push("        feed:      ${rs_fmt_int(ffeed)} mm/min\n")
+        steps_out.push("        coolant:   flood\n")
+        steps_out.push("      }\n")
+        steps_out.push("    }\n")
+    } else {
+        steps_out.push("    pocket {\n")
+        steps_out.push("      tool:      ${ft}\n")
+        steps_out.push("      boundary:  ${hnm}\n")
+        if !h_isl_names.is_empty() {
+            steps_out.push("      islands:   [")
+            for k in 0..h_isl_names.len() {
+                if k > 0u64 { steps_out.push(", ") }
+                steps_out.push(h_isl_names[k].clone())
+            }
+            steps_out.push("]\n")
+        }
+        steps_out.push("      z_top:     ${rs_fmt_3(z_top)}mm\n")
+        steps_out.push("      z_bottom:  ${rs_fmt_3(z_bot)}mm\n")
+        steps_out.push("      step_down: ${rs_fmt_3(fsd)}mm\n")
+        steps_out.push("      step_over: 45%\n")
+        steps_out.push("      speed:     ${rs_fmt_int(frpm)} rpm\n")
+        steps_out.push("      feed:      ${rs_fmt_int(ffeed)} mm/min\n")
+        steps_out.push("      coolant:   flood\n")
+        steps_out.push("    }\n")
+    }
+    steps_out.push("  }\n")
 }
 
 priv fn rs_emit_slab_rest_ops(
@@ -3996,6 +4118,11 @@ pub fn synthesize_residual_slicer_from_tris(
         op1_steps.push("    }\n")
         op1_steps.push("  }\n")
         mut_summary.total_hole_pockets += 1u64
+        rs_emit_hole_corner_finish(
+            mut op1_steps, mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches,
+            "Residual Op1 Hole ${hi + 1}", hnm.clone(), h_isl_names.view_of(),
+            ch.outer.view_of(), ch.dia, ch.w_top, ch.w_bot, req_rc, "", cfg,
+        )
     }
 
     // --- Emit 3+2 cardinal & tilted work planes ---
@@ -4094,6 +4221,12 @@ pub fn synthesize_residual_slicer_from_tris(
             op1_steps.push("    }\n")
             op1_steps.push("  }\n")
             mut_summary.total_hole_pockets += 1u64
+            let rsh_hdr = "work_plane \"RSH_${ax.name}_${hi + 1}_R\" (tilt_a: ${rs_fmt_3(ax.tilt_a_deg)}deg, rotate_c: ${rs_fmt_3(ax.rotate_c_deg)}deg, origin: (${rs_fmt_3(wp_origin.x)}mm, ${rs_fmt_3(wp_origin.y)}mm, ${rs_fmt_3(wp_origin.z)}mm))"
+            rs_emit_hole_corner_finish(
+                mut op1_steps, mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches,
+                "Residual 3+2 ${ax.name} Hole ${hi + 1}", hnm.clone(), h_isl_names.view_of(),
+                ch.outer.view_of(), ch.dia, ch.w_top, ch.w_bot, req_rc, rsh_hdr, cfg,
+            )
         }
     }
 
@@ -4195,6 +4328,11 @@ pub fn synthesize_residual_slicer_from_tris(
         op2_steps.push("    }\n")
         op2_steps.push("  }\n")
         mut_summary.total_hole_pockets += 1u64
+        rs_emit_hole_corner_finish(
+            mut op2_steps, mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches,
+            "Residual Op2 Hole ${hi + 1}", hnm.clone(), h_isl_names.view_of(),
+            ch.outer.view_of(), ch.dia, ch.w_top, ch.w_bot, req_rc, "", cfg,
+        )
     }
     if !op2_oblique.is_empty() {
         mut_summary.tilted_slabs += rs_emit_oblique_planar_ops(
