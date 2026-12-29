@@ -124,6 +124,15 @@ pub struct CliClassifiedBodyJson {
 }
 
 @derive(Default, Eq, Show, std.Json)
+pub struct CliAssemblyNodeJson {
+    pub id: str = ""
+    pub parent_id: Option<str> = .None
+    pub name: str = ""
+    pub kind: str = "assembly"
+    pub solid_index: Option<u64> = .None
+}
+
+@derive(Default, Eq, Show, std.Json)
 pub struct CliClassifyResponseJson {
     pub ok: bool = true
     pub error: Option<str> = .None
@@ -132,6 +141,7 @@ pub struct CliClassifyResponseJson {
     pub declared_unit: str = "mm"
     pub body_count: u64 = 0u64
     pub pmi_count: u64 = 0u64
+    pub assembly_nodes: Vec<CliAssemblyNodeJson> = []
     pub bodies: Vec<CliClassifiedBodyJson> = []
 }
 
@@ -183,7 +193,7 @@ priv fn clone_pmi_list(src: [d2cnc_step_core.pmi.PmiAnnotation]) -> Vec<d2cnc_st
 /// Runs pure end-to-end lenient STEP import + full 3D B-Rep classification for every solid body.
 pub fn run_classify_pure(step_src: str) -> (u8, str) {
     let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
-    let (placed, pmi_all, ctx) = match d2cnc_step_core.step_brep.import_step_bodies_lenient(step_src, mut fuel) {
+    let (placed, tree_nodes, pmi_all, ctx) = match d2cnc_step_core.step_brep.import_step_bodies_lenient_with_tree(step_src, mut fuel) {
         .Ok(res) => move res
         .Err(err) => {
             let msg = match err {
@@ -201,7 +211,7 @@ pub fn run_classify_pure(step_src: str) -> (u8, str) {
     let out_bodies: Vec<CliClassifiedBodyJson> = Vec.with_capacity(placed.len())
     for bi in 0u64..placed.len() {
         let body = placed[bi]
-        let node_id = "0.$bi"
+        let node_id = if !body.node_id.is_empty() { body.node_id.clone() } else { "0.$bi" }
         let model = match d2cnc_mfg_model.model.build_mfg_part_model(body.brep, mut fuel) {
             .Ok(m) => move m
             .Err(err) => {
@@ -386,6 +396,18 @@ pub fn run_classify_pure(step_src: str) -> (u8, str) {
         })
     }
 
+    let asm_out: Vec<CliAssemblyNodeJson> = Vec.with_capacity(tree_nodes.len())
+    for ti in 0u64..tree_nodes.len() {
+        let tn = tree_nodes[ti].clone()
+        asm_out.push(CliAssemblyNodeJson {
+            id: tn.id,
+            parent_id: tn.parent_id,
+            name: tn.name,
+            kind: tn.kind,
+            solid_index: tn.solid_index,
+        })
+    }
+
     let resp = CliClassifyResponseJson {
         ok: true,
         error: .None,
@@ -394,6 +416,7 @@ pub fn run_classify_pure(step_src: str) -> (u8, str) {
         declared_unit: declared_unit_str(ctx.length_scale_to_mm),
         body_count: out_bodies.len(),
         pmi_count: pmi_all.len(),
+        assembly_nodes: asm_out,
         bodies: out_bodies,
     }
     (0u8, "${std.json.encode(resp)}\n")
@@ -554,6 +577,40 @@ priv fn glb_analytic_surface_normal(
     }
 }
 
+/// Renders a nested JSON `PartTreeNode` for `node_idx` from the flat pre-order `tree_nodes` list.
+priv fn glb_render_tree_node_json(
+    tree_nodes: [d2cnc_step_core.assembly.AssemblyTreeNode],
+    node_idx: u64,
+    rendered_mesh_by_id: Map<str, u64>,
+    depth: u64,
+) -> Option<str> {
+    if depth >= 64u64 || node_idx >= tree_nodes.len() {
+        return .None
+    }
+    let n = tree_nodes[node_idx].clone()
+    if n.kind == "solid" {
+        let .Some(midx) = rendered_mesh_by_id.lookup(n.id.clone()) else {
+            return .None
+        }
+        return .Some("{\"id\":${glb_esc(n.id)},\"name\":${glb_esc(n.name)},\"meshIndices\":[$midx],\"children\":[],\"kind\":\"solid\"}")
+    }
+    let child_jsons: Vec<str> = []
+    for ci in (node_idx + 1u64)..tree_nodes.len() {
+        let cn = tree_nodes[ci].clone()
+        if cn.parent_id is .Some(pid) {
+            if pid == n.id {
+                if glb_render_tree_node_json(tree_nodes, ci, rendered_mesh_by_id, depth + 1u64) is .Some(cj) {
+                    child_jsons.push(cj)
+                }
+            }
+        }
+    }
+    if child_jsons.is_empty() {
+        return .None
+    }
+    .Some("{\"id\":${glb_esc(n.id)},\"name\":${glb_esc(n.name)},\"meshIndices\":[],\"children\":${glb_join_arr(child_jsons.view_of())}}")
+}
+
 /// Builds a real D2O Display Mesh GLB v4 binary from STEP source text.
 /// Splits vertices per B-rep face with exact analytical outward normals so flat faces never
 /// bleed lighting across sharp edges, smooths curved arcs/circles, and hides periodic seam lines.
@@ -563,7 +620,7 @@ pub fn build_display_mesh_glb_v4_from_step(
     deflection_mm: f64,
 ) -> Result<(Vec<u8>, str), str> {
     let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
-    let (placed, _, _) = match d2cnc_step_core.step_brep.import_step_bodies_lenient(step_src, mut fuel) {
+    let (placed, tree_nodes, _, _) = match d2cnc_step_core.step_brep.import_step_bodies_lenient_with_tree(step_src, mut fuel) {
         .Ok(res) => move res
         .Err(err) => return .Err("step import failed: ${err}")
     }
@@ -576,12 +633,13 @@ pub fn build_display_mesh_glb_v4_from_step(
     let gltf_meshes: Vec<str> = []
     let nodes: Vec<str> = []
     let tree_children: Vec<str> = []
+    let rendered_mesh_by_id: Map<str, u64> = Map.new()
     let total_verts: u64 = 0u64
     let total_tris: u64 = 0u64
 
     for bi in 0u64..placed.len() {
         let body = placed[bi]
-        let node_id = "0.$bi"
+        let node_id = if !body.node_id.is_empty() { body.node_id.clone() } else { "0.$bi" }
         let pname = if !body.product_name.trim().is_empty() { body.product_name.trim() } else { "Part ${bi + 1u64}" }
         let bb = match d2cnc_brep_core.measure.compute_bbox(body.brep, true) {
             .Ok(b) => b
@@ -912,6 +970,7 @@ pub fn build_display_mesh_glb_v4_from_step(
         let mesh_idx = gltf_meshes.len()
         gltf_meshes.push("{\"name\":${glb_esc(node_id)},\"primitives\":[{\"mode\":4,\"attributes\":{\"POSITION\":$acc_pos,\"NORMAL\":$acc_norm},\"indices\":$acc_idx}]}")
         nodes.push("{\"name\":${glb_esc(node_id)},\"mesh\":$mesh_idx,\"scale\":[$sx,$sy,$sz],\"translation\":[$tx,$ty,$tz],\"extras\":{\"d2o\":$feat_j}}")
+        rendered_mesh_by_id.insert(node_id.clone(), mesh_idx)
         tree_children.push("{\"id\":${glb_esc(node_id)},\"name\":${glb_esc(pname)},\"meshIndices\":[$mesh_idx],\"children\":[],\"kind\":\"solid\"}")
     }
 
@@ -928,7 +987,12 @@ pub fn build_display_mesh_glb_v4_from_step(
     }
     node_idxs.push_byte(93u8)
     let node_idx_j = node_idxs.to_str() catch { std.Malformed { .. } => "[]" }
-    let tree_j = "{\"id\":\"0\",\"name\":\"root\",\"meshIndices\":[],\"children\":${glb_join_arr(tree_children.view_of())}}"
+    let tree_j = if !tree_nodes.is_empty() {
+        glb_render_tree_node_json(tree_nodes.view_of(), 0u64, rendered_mesh_by_id, 0u64)
+            ?? "{\"id\":\"0\",\"name\":\"\",\"meshIndices\":[],\"children\":${glb_join_arr(tree_children.view_of())}}"
+    } else {
+        "{\"id\":\"0\",\"name\":\"\",\"meshIndices\":[],\"children\":${glb_join_arr(tree_children.view_of())}}"
+    }
 
     let doc = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"D2O display mesh v$GLB_V4_SCHEMA\"},\"extensionsUsed\":[\"KHR_mesh_quantization\"],\"extensionsRequired\":[\"KHR_mesh_quantization\"],\"scene\":0,\"scenes\":[{\"nodes\":$node_idx_j,\"extras\":{\"d2o\":{\"schema\":$GLB_V4_SCHEMA,\"units\":\"mm\",\"tree\":$tree_j}}}],\"nodes\":${glb_join_arr(nodes.view_of())},\"meshes\":${glb_join_arr(gltf_meshes.view_of())},\"accessors\":${glb_join_arr(accessors.view_of())},\"bufferViews\":${glb_join_arr(views.view_of())},\"buffers\":[{\"byteLength\":${bin.len()}}]}"
 
