@@ -160,6 +160,9 @@ pub struct ResidualSurfaceConfig {
     pub sheet_min_normal_dot: f64 = 0.80
     /// Max `(u, v)` gap (mm) allowed between adjacent faces inside a dense co-directional sheet.
     pub sheet_merge_gap_mm: f64 = 4.5
+    /// Universal Analytical Mode guard: when `true`, skips strictly planar and vertical cylindrical
+    /// packets so Stage 2 `patch_rows` only covers genuinely freeform, tilted, or 3D curved faces.
+    pub freeform_only: bool = false
 }
 
 /// One triangle stored in flat CNC coordinates `[ax, ay, az, bx, by, bz, cx, cy, cz]` with
@@ -304,6 +307,54 @@ pub fn is_curved_or_tilted_surface(
         }
         _ => true,
     }
+}
+
+/// Strict Universal-Analytical-Mode admission gate for Stage 2 `patch_rows`:
+/// excludes flat planes (unless `allow_oblique_planes` is set for unclaimed oblique ramps)
+/// and pure vertical Z-axis cylinders/cones/extrusions (2.5D holes, bosses, chamfers, walls)
+/// so `patch_rows` is restricted strictly to genuinely 3D curved, tilted, or freeform faces.
+pub fn is_freeform_or_3d_curved_surface(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    face_normal_z: f64,
+    allow_oblique_planes: bool,
+) -> bool {
+    match surf {
+        .Plane { .. } => {
+            if !allow_oblique_planes { return false }
+            let az = face_normal_z.abs()
+            az > 0.05 && az < 0.9961946980917455
+        }
+        .Cylinder { frame, .. } => frame.z_dir.z.abs() < 0.995
+        .Cone { frame, .. } => frame.z_dir.z.abs() < 0.995
+        .Extrusion { dir, .. } => {
+            let dl = dir.norm()
+            dl > 1e-8 && dir.z.abs() < 0.995 * dl
+        }
+        _ => true,
+    }
+}
+
+/// Returns `true` when every sampled normal on `pkt` lies on a flat plane (`<= ~3.1deg` spread)
+/// or on a pure vertical cylindrical/extruded wall (`|nz| <= 0.05` everywhere).
+priv fn is_packet_planar_or_vertical_cyl(pkt: UncutFacePacket) -> bool {
+    let n = pkt.norms_cnc.len()
+    if n < 3u64 { return false }
+    let mn = mean_unit_normal(pkt.norms_cnc.view_of())
+    let min_dot = 1.0
+    let max_abs_nz = 0.0
+    for k in 0..n {
+        let nv = pkt.norms_cnc[k]
+        let nl = (nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2]).sqrt()
+        if nl <= 1e-8 { continue }
+        let ux = nv[0] / nl
+        let uy = nv[1] / nl
+        let uz = nv[2] / nl
+        let d = ux * mn.x + uy * mn.y + uz * mn.z
+        if d < min_dot { min_dot = d }
+        let az = uz.abs()
+        if az > max_abs_nz { max_abs_nz = az }
+    }
+    min_dot >= 0.9985 || max_abs_nz <= 0.05
 }
 
 /// Returns a conservative minimum concave curvature radius (mm) for ball-nose sizing
@@ -3864,10 +3915,23 @@ pub fn plan_residual_surface_finish(
     op2_z_offset_mm: f64,
     cfg: ResidualSurfaceConfig,
 ) -> ResidualSurfacePlan {
-    let faces_vec = split_wide_arc_faces(faces_in)
+    let skipped_non_curved: Vec<u32> = []
+    let filtered_in: Vec<UncutFacePacket> = []
+    if cfg.freeform_only {
+        for fin in faces_in {
+            if !fin.is_curved_or_tilted || is_packet_planar_or_vertical_cyl(fin.clone()) {
+                skipped_non_curved.push(fin.face_id)
+            } else {
+                filtered_in.push(fin.clone())
+            }
+        }
+    } else {
+        for fin in faces_in { filtered_in.push(fin.clone()) }
+    }
+    let faces_vec = split_wide_arc_faces(filtered_in.view_of())
     let faces = faces_vec.view_of()
     let global_tori: Vec<FittedConcaveTorus> = []
-    for tf in faces_in {
+    for tf in filtered_in.view_of() {
         let t_fit = fit_concave_torus(tf, false)
         if t_fit.active {
             global_tori.push(t_fit)
@@ -3883,7 +3947,6 @@ pub fn plan_residual_surface_finish(
     let patches: Vec<ResidualSurfacePatch> = []
     let skipped_occluded: Vec<u32> = []
     let skipped_micro: Vec<u32> = []
-    let skipped_non_curved: Vec<u32> = []
     let occ_fallback_fis: Vec<u64> = []
     let covered = 0u32
 
@@ -5542,4 +5605,86 @@ test "residual_surface projects exact normal clearance across smooth 76deg wall 
         assert mid_pt[2] - exact_z >= 0.045
         assert mid_pt[2] - exact_z <= 0.060
     }
+}
+
+test "residual_surface is_freeform_or_3d_curved_surface filters 2.5D planes and vertical cylinders" {
+    let z_frame = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0),
+        x_dir: d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0),
+        y_dir: d2cnc_brep_core.geom.Vec3.new(0.0, 1.0, 0.0),
+        z_dir: d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0),
+    }
+    let x_frame = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0),
+        x_dir: d2cnc_brep_core.geom.Vec3.new(0.0, 1.0, 0.0),
+        y_dir: d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0),
+        z_dir: d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0),
+    }
+    let plane = d2cnc_brep_core.curves_surfs.SurfaceGeom.Plane { frame: z_frame }
+    let v_cyl = d2cnc_brep_core.curves_surfs.SurfaceGeom.Cylinder { frame: z_frame, radius: 4.0 }
+    let h_cyl = d2cnc_brep_core.curves_surfs.SurfaceGeom.Cylinder { frame: x_frame, radius: 4.0 }
+    let v_cone = d2cnc_brep_core.curves_surfs.SurfaceGeom.Cone { frame: z_frame, semi_angle_rad: 0.785, ref_radius: 2.0 }
+    let h_cone = d2cnc_brep_core.curves_surfs.SurfaceGeom.Cone { frame: x_frame, semi_angle_rad: 0.785, ref_radius: 2.0 }
+    let tor = d2cnc_brep_core.curves_surfs.SurfaceGeom.Torus { frame: z_frame, major_r: 6.0, minor_r: 1.5 }
+    let v_ext = d2cnc_brep_core.curves_surfs.SurfaceGeom.Extrusion { profile_curve3: 0u32, dir: d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0) }
+    let h_ext = d2cnc_brep_core.curves_surfs.SurfaceGeom.Extrusion { profile_curve3: 0u32, dir: d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0) }
+
+    assert !is_freeform_or_3d_curved_surface(plane, 0.707, false)
+    assert is_freeform_or_3d_curved_surface(plane, 0.707, true)
+    assert !is_freeform_or_3d_curved_surface(plane, 1.0, true)
+    assert !is_freeform_or_3d_curved_surface(v_cyl, 0.0, true)
+    assert is_freeform_or_3d_curved_surface(h_cyl, 0.5, true)
+    assert !is_freeform_or_3d_curved_surface(v_cone, 0.707, true)
+    assert is_freeform_or_3d_curved_surface(h_cone, 0.5, true)
+    assert is_freeform_or_3d_curved_surface(tor, 0.5, false)
+    assert !is_freeform_or_3d_curved_surface(v_ext, 0.0, true)
+    assert is_freeform_or_3d_curved_surface(h_ext, 0.5, true)
+}
+
+test "residual_surface freeform_only skips planar and vertical cylindrical packets" {
+    let flat_oblique = UncutFacePacket {
+        face_id: 910u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 100.0,
+        pts_cnc: [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [4.0, 4.0, 4.0], [0.0, 4.0, 4.0]],
+        norms_cnc: [[0.0, -0.7071, 0.7071], [0.0, -0.7071, 0.7071], [0.0, -0.7071, 0.7071], [0.0, -0.7071, 0.7071]],
+    }
+    let vert_cyl = UncutFacePacket {
+        face_id: 911u32,
+        is_curved_or_tilted: true,
+        is_concave: true,
+        min_concave_r_mm: 4.0,
+        pts_cnc: [[4.0, 0.0, 0.0], [2.83, 2.83, 0.0], [0.0, 4.0, 0.0], [0.0, 4.0, -4.0]],
+        norms_cnc: [[-1.0, 0.0, 0.0], [-0.7071, -0.7071, 0.0], [0.0, -1.0, 0.0], [0.0, -1.0, 0.0]],
+    }
+    let dome_pts: Vec<[f64; 3]> = []
+    let dome_nrms: Vec<[f64; 3]> = []
+    for iu in 0..4u64 {
+        let a = -0.35 + iu.to_f64() * 0.23
+        for iv in 0..4u64 {
+            let b = -0.35 + iv.to_f64() * 0.23
+            let nx = a.sin() * b.cos()
+            let ny = b.sin()
+            let nz = a.cos() * b.cos()
+            dome_pts.push([5.0 * nx, 5.0 * ny, 5.0 * nz])
+            dome_nrms.push([nx, ny, nz])
+        }
+    }
+    let curved_dome = UncutFacePacket {
+        face_id: 912u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 5.0,
+        pts_cnc: dome_pts,
+        norms_cnc: dome_nrms,
+    }
+    let empty_tris: Vec<TriCnc> = []
+    let cfg = ResidualSurfaceConfig { freeform_only: true, enable_swarf: false, enable_lofted_5x: false }
+    let plan = plan_residual_surface_finish([flat_oblique, vert_cyl, curved_dome], empty_tris.view_of(), 0.0, cfg)
+    assert plan.skipped_non_curved_faces.len() == 2u64
+    assert plan.skipped_non_curved_faces[0u64] == 910u32
+    assert plan.skipped_non_curved_faces[1u64] == 911u32
+    assert plan.patches.len() == 1u64
+    assert plan.patches[0u64].face_ids[0u64] == 912u32
 }
