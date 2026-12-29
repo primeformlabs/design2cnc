@@ -3917,7 +3917,7 @@ priv fn rs_emit_slab_rest_ops(
     // capped corner rectangles (`8x` fewer CSG ops, zero missed rib gaps or acute corners).
     if rough_dia >= 5.0 && (islands.len() >= 2u64 || !extract_concave_corner_rest_windows(islands, rough_dia, req_rc, 1u64).is_empty()) {
         let fin_rc = std.f64.max(req_rc - 2.5, depth + 1.5)
-        let cands: [f64; 8] = [0.5, 0.8, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0]
+        let cands: [f64; 10] = [0.5, 0.8, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0]
         let f_dia: f64 = 0.0
         for cd in cands {
             if cd < cfg.min_tool_dia_mm { continue }
@@ -4151,9 +4151,14 @@ pub fn synthesize_residual_slicer_from_tris(
         }
     }
 
-    // Keep `cfg.max_slabs_per_axis` (14) globally so curved multi-hole impellers (`gmn50_impeller`)
-    // never blow `150s -> >260s` timeout budgets. (Adaptive 24-slab deferred until per-axis cost-gated.)
-    let op1_slabs = build_slabs_for_axis(op1_tris, 0.0, op1_w_min, cfg)
+    // Cost-gated slab budget: allow up to 22 exact shelf slabs per axis on normal parts
+    // (`span <= 350mm`, `<= 160k` tris) so complex multi-step pockets never drop real floors,
+    // while keeping giant castings and mega-meshes bounded at `cfg.max_slabs_per_axis` (14).
+    let axis_cfg = cfg
+    if std.f64.max(stock_dx, stock_dy) <= 350.0 && op1_tris.len() <= 160000u64 && axis_cfg.max_slabs_per_axis < 22u64 {
+        axis_cfg.max_slabs_per_axis = 22u64
+    }
+    let op1_slabs = build_slabs_for_axis(op1_tris, 0.0, op1_w_min, axis_cfg)
     mut_summary.op1_slabs = op1_slabs.len()
 
     // Plan 3+2 side & tilted axes (in Op 1 setup) with exact travel-envelope check.
@@ -4183,7 +4188,7 @@ pub fn synthesize_residual_slicer_from_tris(
         let ax_tris = transform_tris_to_axis(op1_tris, wp_origin, ax)
         let bb = axis_stock_bbox(stock_dx, stock_dy, stock_dz, wp_origin, ax)
         // Cut from stock exterior down to center plane `w = 0` so opposite sides stay decoupled.
-        let slabs = build_slabs_for_axis(ax_tris.view_of(), bb.5, 0.0, cfg)
+        let slabs = build_slabs_for_axis(ax_tris.view_of(), bb.5, 0.0, axis_cfg)
         if ax.is_tilted { mut_summary.tilted_slabs += slabs.len() } else { mut_summary.side_slabs += slabs.len() }
         side_slabs_all.push(move slabs)
         side_bbs_all.push(bb)
@@ -4219,10 +4224,10 @@ pub fn synthesize_residual_slicer_from_tris(
                 if shallow_min < end2_w { shallow_min = end2_w }
             }
         }
-        let op2_levels = extract_critical_w_levels(op2_tris.view_of(), 0.0, shallow_min, cfg)
+        let op2_levels = extract_critical_w_levels(op2_tris.view_of(), 0.0, shallow_min, axis_cfg)
         if deep_min < shallow_min - cfg.min_slab_depth_mm {
-            let deep_cfg = cfg
-            deep_cfg.max_slabs_per_axis = 8u64
+            let deep_cfg = axis_cfg
+            deep_cfg.max_slabs_per_axis = if std.f64.max(stock_dx, stock_dy) <= 350.0 && op1_tris.len() <= 160000u64 { 14u64 } else { 8u64 }
             let deep_levels = extract_critical_w_levels(op2_tris.view_of(), shallow_min, deep_min, deep_cfg)
             for wl in deep_levels { op2_levels.push(wl) }
         }
