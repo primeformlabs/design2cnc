@@ -291,6 +291,49 @@ pub fn rs_simplify_closed_outward_ccw(
     if out.len() >= 3 { out } else { work }
 }
 
+/// Compensates tessellation chord sag strictly on smooth convex curved arcs of a CCW outer
+/// keep-out island (`0`-gouge theorem): shifts vertices outward along their edge-normal
+/// bisector by `pad_mm` ONLY when turning convex (`0.17°..60°`) with at least one short
+/// adjacent arc segment (`<= 1.5mm`). Flat walls, sharp corners, and concave walls stay exact.
+pub fn rs_pad_convex_arc_ccw(
+    pts: [d2cnc_brep_core.geom.Pt2],
+    pad_mm: f64,
+) -> Vec<d2cnc_brep_core.geom.Pt2> {
+    let n = pts.len()
+    if n < 3u64 || pad_mm <= 0.0 { return rs_clone_pt2_vec(pts) }
+    let out: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+    let moved = false
+    for i in 0..n {
+        let p_prev = pts[(i + n - 1u64) % n]
+        let p_cur = pts[i]
+        let p_next = pts[(i + 1u64) % n]
+        let u0 = p_cur.x - p_prev.x; let v0 = p_cur.y - p_prev.y
+        let u1 = p_next.x - p_cur.x; let v1 = p_next.y - p_cur.y
+        let l0 = std.f64.hypot(u0, v0)
+        let l1 = std.f64.hypot(u1, v1)
+        if l0 > 1e-9 && l1 > 1e-9 && std.f64.min(l0, l1) <= 1.5 {
+            let ct = (u0 * u1 + v0 * v1) / (l0 * l1)
+            let st = (u0 * v1 - v0 * u1) / (l0 * l1)
+            if st > 0.003 && st < 0.87 && ct > 0.50 {
+                // Outward (right-hand) unit normals for CCW edges.
+                let nx = v0 / l0 + v1 / l1
+                let ny = -u0 / l0 - u1 / l1
+                let nl = std.f64.hypot(nx, ny)
+                if nl > 1e-6 {
+                    out.push(d2cnc_brep_core.geom.Pt2.new(
+                        p_cur.x + pad_mm * (nx / nl),
+                        p_cur.y + pad_mm * (ny / nl),
+                    ))
+                    moved = true
+                    continue
+                }
+            }
+        }
+        out.push(p_cur)
+    }
+    if moved && rs_is_simple_loop(out.view_of()) { out } else { rs_clone_pt2_vec(pts) }
+}
+
 /// Conservatively insets a simple CCW hole-pocket boundary inward by `offset` mm (miter clamped
 /// to `2.0 * offset`). Used solely on `preview`-tessellated mega-meshes (`> 220k` tris) where
 /// coarse arc chords can sag `0.020..0.035mm` past true curved cylinder walls. Returns `[]` if
@@ -3306,6 +3349,13 @@ pub fn keep_largest_regions(
     out
 }
 
+/// Emits a CCW outer keep-out island contour with single-pass non-compounding chord-sag
+/// compensation (`0.015mm` strictly on smooth convex curved arcs — never fed back into `prev_k`).
+priv fn emit_island_contour_decl(mut out: str, name: str, pts: [d2cnc_brep_core.geom.Pt2]) {
+    let padded = rs_pad_convex_arc_ccw(pts, 0.015)
+    emit_contour_decl(mut out, name, padded.view_of())
+}
+
 priv fn emit_contour_decl(mut out: str, name: str, pts: [d2cnc_brep_core.geom.Pt2]) {
     out.push("contour ${name} {\n")
     out.push("  polygon points: [\n")
@@ -4151,14 +4201,7 @@ pub fn synthesize_residual_slicer_from_tris(
         }
     }
 
-    // Cost-gated slab budget: allow up to 22 exact shelf slabs per axis on normal parts
-    // (`span <= 350mm`, `<= 160k` tris) so complex multi-step pockets never drop real floors,
-    // while keeping giant castings and mega-meshes bounded at `cfg.max_slabs_per_axis` (14).
-    let axis_cfg = cfg
-    if std.f64.max(stock_dx, stock_dy) <= 350.0 && op1_tris.len() <= 160000u64 && axis_cfg.max_slabs_per_axis < 22u64 {
-        axis_cfg.max_slabs_per_axis = 22u64
-    }
-    let op1_slabs = build_slabs_for_axis(op1_tris, 0.0, op1_w_min, axis_cfg)
+    let op1_slabs = build_slabs_for_axis(op1_tris, 0.0, op1_w_min, cfg)
     mut_summary.op1_slabs = op1_slabs.len()
 
     // Plan 3+2 side & tilted axes (in Op 1 setup) with exact travel-envelope check.
@@ -4188,7 +4231,7 @@ pub fn synthesize_residual_slicer_from_tris(
         let ax_tris = transform_tris_to_axis(op1_tris, wp_origin, ax)
         let bb = axis_stock_bbox(stock_dx, stock_dy, stock_dz, wp_origin, ax)
         // Cut from stock exterior down to center plane `w = 0` so opposite sides stay decoupled.
-        let slabs = build_slabs_for_axis(ax_tris.view_of(), bb.5, 0.0, axis_cfg)
+        let slabs = build_slabs_for_axis(ax_tris.view_of(), bb.5, 0.0, cfg)
         if ax.is_tilted { mut_summary.tilted_slabs += slabs.len() } else { mut_summary.side_slabs += slabs.len() }
         side_slabs_all.push(move slabs)
         side_bbs_all.push(bb)
@@ -4224,10 +4267,10 @@ pub fn synthesize_residual_slicer_from_tris(
                 if shallow_min < end2_w { shallow_min = end2_w }
             }
         }
-        let op2_levels = extract_critical_w_levels(op2_tris.view_of(), 0.0, shallow_min, axis_cfg)
+        let op2_levels = extract_critical_w_levels(op2_tris.view_of(), 0.0, shallow_min, cfg)
         if deep_min < shallow_min - cfg.min_slab_depth_mm {
-            let deep_cfg = axis_cfg
-            deep_cfg.max_slabs_per_axis = if std.f64.max(stock_dx, stock_dy) <= 350.0 && op1_tris.len() <= 160000u64 { 14u64 } else { 8u64 }
+            let deep_cfg = cfg
+            deep_cfg.max_slabs_per_axis = 8u64
             let deep_levels = extract_critical_w_levels(op2_tris.view_of(), shallow_min, deep_min, deep_cfg)
             for wl in deep_levels { op2_levels.push(wl) }
         }
@@ -4286,7 +4329,7 @@ pub fn synthesize_residual_slicer_from_tris(
         let isl_names: Vec<str> = []
         for ii in 0..sl.outer_islands.len() {
             let inm = "rs_op1_s${si + 1}_i${ii + 1}"
-            emit_contour_decl(mut contours, inm.clone(), sl.outer_islands[ii].outer.view_of())
+            emit_island_contour_decl(mut contours, inm.clone(), sl.outer_islands[ii].outer.view_of())
             isl_names.push(inm)
             mut_summary.total_islands += 1u64
         }
@@ -4385,7 +4428,7 @@ pub fn synthesize_residual_slicer_from_tris(
             let isl_names: Vec<str> = []
             for ii in 0..sl.outer_islands.len() {
                 let inm = "rs_${ax.name}_s${si + 1}_i${ii + 1}"
-                emit_contour_decl(mut contours, inm.clone(), sl.outer_islands[ii].outer.view_of())
+                emit_island_contour_decl(mut contours, inm.clone(), sl.outer_islands[ii].outer.view_of())
                 isl_names.push(inm)
                 mut_summary.total_islands += 1u64
             }
@@ -4495,7 +4538,7 @@ pub fn synthesize_residual_slicer_from_tris(
         let isl_names: Vec<str> = []
         for ii in 0..sl.outer_islands.len() {
             let inm = "rs_op2_s${si + 1}_i${ii + 1}"
-            emit_contour_decl(mut contours, inm.clone(), sl.outer_islands[ii].outer.view_of())
+            emit_island_contour_decl(mut contours, inm.clone(), sl.outer_islands[ii].outer.view_of())
             isl_names.push(inm)
             mut_summary.total_islands += 1u64
         }
@@ -4978,7 +5021,7 @@ pub fn extract_compound_fragment_from_tris(
         let isl_names: Vec<str> = []
         for ii in 0..sl.outer_islands.len() {
             let inm = "${prefix}_op1_s${si + 1}_i${ii + 1}"
-            emit_contour_decl(mut contours, inm.clone(), sl.outer_islands[ii].outer.view_of())
+            emit_island_contour_decl(mut contours, inm.clone(), sl.outer_islands[ii].outer.view_of())
             isl_names.push(inm)
             mut_summary.total_islands += 1u64
         }
@@ -5056,7 +5099,7 @@ pub fn extract_compound_fragment_from_tris(
             let isl_names: Vec<str> = []
             for ii in 0..sl.outer_islands.len() {
                 let inm = "${prefix}_${ax.name}_s${si + 1}_i${ii + 1}"
-                emit_contour_decl(mut contours, inm.clone(), sl.outer_islands[ii].outer.view_of())
+                emit_island_contour_decl(mut contours, inm.clone(), sl.outer_islands[ii].outer.view_of())
                 isl_names.push(inm)
                 mut_summary.total_islands += 1u64
             }
@@ -5143,7 +5186,7 @@ pub fn extract_compound_fragment_from_tris(
             let isl_names: Vec<str> = []
             for ii in 0..sl.outer_islands.len() {
                 let inm = "${prefix}_op2_s${si + 1}_i${ii + 1}"
-                emit_contour_decl(mut contours, inm.clone(), sl.outer_islands[ii].outer.view_of())
+                emit_island_contour_decl(mut contours, inm.clone(), sl.outer_islands[ii].outer.view_of())
                 isl_names.push(inm)
                 mut_summary.total_islands += 1u64
             }
