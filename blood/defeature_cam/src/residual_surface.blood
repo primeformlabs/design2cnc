@@ -2194,7 +2194,13 @@ priv fn build_surface_patch_inner_tori(
                 let gy = 0.5 * ((tw01 - tw00).abs() + (tw11 - tw10).abs()) / max_f(dv, 1e-4)
                 let g2 = gx * gx + gy * gy
                 if g2 > 0.65 {
-                    let e_sl = min_f(0.012, cfg.safe_pad_mm * ((1.0 + g2).sqrt() - 1.0))
+                    let ed0 = (tw10 - tw00).abs()
+                    let ed1 = (tw11 - tw01).abs()
+                    let ed2 = (tw01 - tw00).abs()
+                    let ed3 = (tw11 - tw10).abs()
+                    let max_ed = max_f(max_f(ed0, ed1), max_f(ed2, ed3))
+                    let sl_cap = if twist <= 0.15 && max_ed <= 1.2 { 0.045 } else { 0.012 }
+                    let e_sl = min_f(sl_cap, cfg.safe_pad_mm * ((1.0 + g2).sqrt() - 1.0))
                     if e_sl > e_use { e_use = e_sl }
                 }
                 if e_use > 1e-4 {
@@ -5500,5 +5506,40 @@ test "residual_surface fits concave torus with sliver equator normals and radial
     match ray_concave_torus_max_w(gu, gv, ax_u, ax_v, ax_w, tor) {
         .Some(hx) => assert (hx - expect_x).abs() < 0.005
         .None => assert false
+    }
+}
+
+test "residual_surface projects exact normal clearance across smooth 76deg wall without cliff bloat" {
+    let cfg = ResidualSurfaceConfig { safe_pad_mm: 0.012, min_grid_dim: 5u32, max_grid_dim: 5u32 }
+    let axis = SurfaceAxisSpec {
+        label: "+Z",
+        u: d2cnc_brep_core.geom.Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+        v: d2cnc_brep_core.geom.Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+        w: d2cnc_brep_core.geom.Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+        tilt_a_deg: 0.0,
+        rotate_c_deg: 0.0,
+        is_op2: false,
+    }
+    // Smooth 76deg slope (`dz/dx = 4.0`, `sqrt(1+16) = 4.123`, exact extra pad = 0.012 * 3.123 = 0.0375mm).
+    let wall_face = UncutFacePacket {
+        face_id: 903u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 2.0,
+        pts_cnc: [[0.0, 0.0, 0.0], [0.8, 0.0, 3.2], [0.8, 0.8, 3.2], [0.0, 0.8, 0.0]],
+        norms_cnc: [[-0.97, 0.0, 0.24], [-0.97, 0.0, 0.24], [-0.97, 0.0, 0.24], [-0.97, 0.0, 0.24]],
+    }
+    let wall_tris: Vec<TriCnc> = [
+        TriCnc { ax: 0.0, ay: 0.0, az: 0.0, bx: 0.8, by: 0.0, bz: 3.2, cx: 0.8, cy: 0.8, cz: 3.2, face_id: 903u32 },
+        TriCnc { ax: 0.0, ay: 0.0, az: 0.0, bx: 0.8, by: 0.8, bz: 3.2, cx: 0.0, cy: 0.8, cz: 0.0, face_id: 903u32 },
+    ]
+    let idx = build_uvw_tri_index(wall_tris.view_of(), axis.u, axis.v, axis.w, 1.0)
+    let sp = build_surface_patch_for_face(wall_face, axis, idx, "bm_sf_2", 2.0, cfg)
+    assert sp is .Some(_)
+    if sp is .Some(p) {
+        let mid_pt = p.rows[2u64][2u64]
+        let exact_z = 4.0 * mid_pt[0]
+        assert mid_pt[2] - exact_z >= 0.045
+        assert mid_pt[2] - exact_z <= 0.060
     }
 }
