@@ -3168,11 +3168,29 @@ pub fn keep_largest_regions(
         simplified_v += out_lp.len()
         work.push(d2cnc_brep_core.section_bool2d.PolyRegion2D { outer: out_lp, holes: [] })
     }
-    // Step 2: if a slab still carries mega-vertex / dense overlapping islands (`> 2500` verts),
-    // collapse it into strictly disjoint, simple CCW `0`-gouge raster loops (`256`-cell cover).
-    // Preserves exact CAD contours on smooth blades/curves while bounding extreme slabs.
-    if simplified_v > 2500u64 {
-        return rs_conservative_cell_cover_min(work.view_of(), 256i64, 0.08)
+    // Scale-guarded vertex & raster budget: keep exact high-resolution CAD contours (`2500` verts,
+    // `256`-cell cover, `64`-cell tail) on normal parts (`span <= 350mm`, `+271E` across 31 parts in
+    // `v46`), while bounding giant castings (`span > 350mm`, e.g. `563–864mm` `nist_ctc_02/05`) to
+    // `800` verts / `72`-cell / `12`-cell cover so ClearNC simulation never exceeds budget.
+    let bx0 = std.f64.INFINITY; let bx1 = std.f64.NEG_INFINITY
+    let by0 = std.f64.INFINITY; let by1 = std.f64.NEG_INFINITY
+    for i in 0..work.len() {
+        let wbb = rs_pt2_bbox(work[i].outer.view_of())
+        if wbb.0 < bx0 { bx0 = wbb.0 }
+        if wbb.1 > bx1 { bx1 = wbb.1 }
+        if wbb.2 < by0 { by0 = wbb.2 }
+        if wbb.3 > by1 { by1 = wbb.3 }
+    }
+    let work_span = if bx0.is_finite() { std.f64.max(bx1 - bx0, by1 - by0) } else { 0.0 }
+    let is_giant_slab = work_span > 350.0
+    let vert_cap: u64 = if is_giant_slab { 800u64 } else { 2500u64 }
+    let cover_cells: i64 = if is_giant_slab { 72i64 } else { 256i64 }
+    let cover_min: f64 = if is_giant_slab { 0.12 } else { 0.08 }
+    let tail_cells: i64 = if is_giant_slab { 12i64 } else { 64i64 }
+    // Step 2: if a slab still carries mega-vertex / dense overlapping islands (`> vert_cap`),
+    // collapse it into strictly disjoint, simple CCW `0`-gouge raster loops.
+    if simplified_v > vert_cap {
+        return rs_conservative_cell_cover_min(work.view_of(), cover_cells, cover_min)
     }
     if cap == 0u64 || work.len() <= cap { return work }
     // Never silently drop real islands! When island count exceeds `cap`, conservatively merge
@@ -3198,7 +3216,7 @@ pub fn keep_largest_regions(
     for k in 0..keep_n { out.push(rs_clone_region(work[order[k]])) }
     let tail_regs: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
     for k in keep_n..n { tail_regs.push(rs_clone_region(work[order[k]])) }
-    let tail_cov = rs_conservative_cell_cover_min(tail_regs.view_of(), 64i64, 0.12)
+    let tail_cov = rs_conservative_cell_cover_min(tail_regs.view_of(), tail_cells, 0.12)
     for r in tail_cov { out.push(rs_clone_region(r)) }
     out
 }
