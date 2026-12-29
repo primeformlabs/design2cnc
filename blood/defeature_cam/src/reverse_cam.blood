@@ -3678,6 +3678,26 @@ priv fn rc_emit_mill_turn(
                 src.push("  tool em_rslot_${ob_i + 1} { type: flat_end_mill, dia: ${fmt_num(td_o)}mm, flutes: 4, flute_len: ${fmt_2(fl_o)}mm, reach: ${fmt_2(rc_o)}mm, shank_dia: ${fmt_2(std.f64.max(td_o, 3.0))}mm, holder_dia: ${fmt_2(hd_o)}mm, holder_len: 40mm, gauge_len: ${fmt_2(gl_o)}mm, center_cutting: true }\n")
             }
         }
+        for rcb_i in 0..plan.axial_rim_counterbores.len() {
+            let rcb = plan.axial_rim_counterbores[rcb_i]
+            let is_front_rcb = (rcb.opens_at_z_max && !flip_z) || (!rcb.opens_at_z_max && flip_z)
+            if !is_front_rcb || rcb.cb_rad_mm < 1.5 || rcb.repeat_count < 3u32 { continue }
+            let sc_d = (rcb.z_open_mm - rcb.z_scallop_floor_mm).abs()
+            let dr_d = (rcb.z_open_mm - rcb.z_drill_floor_mm).abs()
+            if sc_d < 1.0 { continue }
+            let td_rcb = clamp_f(((0.7 * 2.0 * rcb.cb_rad_mm * 10.0).round()) * 0.1, 2.0, 4.0)
+            let fl_rcb = std.f64.max(sc_d + 6.0, 9.0)
+            let rc_rcb = fl_rcb + 4.0
+            let hd_rcb = std.f64.max(td_rcb + 4.0, 8.0)
+            let gl_rcb = std.f64.max(rc_rcb + 48.0, 90.0)
+            src.push("  tool em_rcb_${rcb_i + 1} { type: flat_end_mill, dia: ${fmt_num(td_rcb)}mm, flutes: 4, flute_len: ${fmt_2(fl_rcb)}mm, reach: ${fmt_2(rc_rcb)}mm, shank_dia: ${fmt_2(td_rcb)}mm, holder_dia: ${fmt_2(hd_rcb)}mm, holder_len: 40mm, gauge_len: ${fmt_2(gl_rcb)}mm, center_cutting: true }\n")
+            if dr_d > sc_d + 0.25 {
+                let d_dia_rcb = 2.0 * rcb.cb_rad_mm
+                let fl_d_rcb = std.f64.max(dr_d + 7.0, 15.0)
+                let rc_d_rcb = fl_d_rcb + 8.0
+                src.push("  tool d_rcb_${rcb_i + 1} { type: twist_drill, dia: ${fmt_num(d_dia_rcb)}mm, flute_len: ${fmt_2(fl_d_rcb)}mm, reach: ${fmt_2(rc_d_rcb)}mm, max_depth: ${fmt_2(fl_d_rcb)}mm, holder_dia: 12mm, holder_len: 40mm }\n")
+            }
+        }
         src.push("}\n\n")
 
         // Profiles (with real tapers & matched chamfer attributes!)
@@ -3966,6 +3986,24 @@ priv fn rc_emit_mill_turn(
         for r_i in 0..rim_slots.len() {
             let rs_c = rim_slots[r_i]
             src.push("contour rim_slot_${r_i + 1} {\n  rect center: (0mm, 0mm), size: (${fmt_2(rs_c.3)}mm, ${fmt_2(rs_c.4)}mm), corner_rad: 0mm\n}\n\n")
+        }
+        for rcb_i in 0..plan.axial_rim_counterbores.len() {
+            let rcb = plan.axial_rim_counterbores[rcb_i]
+            let is_front_rcb = (rcb.opens_at_z_max && !flip_z) || (!rcb.opens_at_z_max && flip_z)
+            if !is_front_rcb || rcb.cb_rad_mm < 1.5 || rcb.repeat_count < 3u32 { continue }
+            let sc_d = (rcb.z_open_mm - rcb.z_scallop_floor_mm).abs()
+            if sc_d < 1.0 { continue }
+            let x_out = rcb.r_bcd_mm + rcb.cb_rad_mm + 1.0
+            src.push("contour rcb_slot_${rcb_i + 1} {\n  polygon points: [\n")
+            src.push("    (${fmt_5(x_out)}mm, ${fmt_5(-rcb.cb_rad_mm)}mm),\n")
+            src.push("    (${fmt_5(x_out)}mm, ${fmt_5(rcb.cb_rad_mm)}mm)")
+            for ai in 0..17u64 {
+                let ang = 0.5 * std.f64.PI + std.f64.PI * (ai.to_f64() / 16.0)
+                let px = rcb.r_bcd_mm + rcb.cb_rad_mm * ang.cos()
+                let py = rcb.cb_rad_mm * ang.sin()
+                src.push(",\n    (${fmt_5(px)}mm, ${fmt_5(py)}mm)")
+            }
+            src.push("\n  ]\n}\n\n")
         }
         for ob_i in 0..plan.radial_obround_slots.len() {
             let rs_o = plan.radial_obround_slots[ob_i]
@@ -5754,6 +5792,79 @@ priv fn rc_emit_mill_turn(
                 0u32, "radial_obround_slot", "em_rslot_${ob_i + 1}", n_ob, 0.0,
                 "B90 ${n_ob}x radial obround slot Z=${fmt_2(z_mid_o)}", "Blind radial obround slot pattern",
             )
+        }
+
+        // Stage 7.9: Pure B-Rep open-rim axial bolt-circle counterbore scallops (+ deeper coaxial drill if collar-clamped)
+        for rcb_i in 0..plan.axial_rim_counterbores.len() {
+            let rcb = plan.axial_rim_counterbores[rcb_i]
+            let is_front_rcb = (rcb.opens_at_z_max && !flip_z) || (!rcb.opens_at_z_max && flip_z)
+            if !is_front_rcb || rcb.cb_rad_mm < 1.5 || rcb.repeat_count < 3u32 { continue }
+            let sc_d = (rcb.z_open_mm - rcb.z_scallop_floor_mm).abs()
+            let dr_d = (rcb.z_open_mm - rcb.z_drill_floor_mm).abs()
+            if sc_d < 1.0 { continue }
+            let td_rcb = clamp_f(((0.7 * 2.0 * rcb.cb_rad_mm * 10.0).round()) * 0.1, 2.0, 4.0)
+            let n_rcb = rcb.repeat_count
+            let pitch_rcb = 360.0 / n_rcb.to_u64().to_f64()
+            let sa_raw_rcb = if flip_z { -rcb.start_angle_deg } else { rcb.start_angle_deg }
+            let s_ang_rcb = std.f64.rem_euclid(sa_raw_rcb, pitch_rcb)
+            let ang_rcb = if s_ang_rcb.abs() < 0.05 {
+                "i * (360deg / ${n_rcb})"
+            } else {
+                "${fmt_5(s_ang_rcb)}deg + i * (360deg / ${n_rcb})"
+            }
+            let (rpm_rcb, feed_rcb) = calc_mill_rpm_feed(mat, td_rcb, 4u32, false)
+            src.push("\n  step \"B0 Bolt-Circle Open-Rim Scallops ${rcb_i + 1} (${n_rcb}x, D${fmt_num(td_rcb)}mm)\" {\n")
+            src.push("    repeat ${n_rcb} as i {\n")
+            src.push("      work_plane (\n")
+            src.push("        tilt_b:   0deg,\n")
+            src.push("        rotate_c: ${ang_rcb},\n")
+            src.push("        origin:   (0mm, 0mm, 0mm)\n")
+            src.push("      ) {\n")
+            src.push("        pocket {\n")
+            src.push("          tool:      em_rcb_${rcb_i + 1}\n")
+            src.push("          boundary:  rcb_slot_${rcb_i + 1}\n")
+            src.push("          z_top:     1mm\n")
+            src.push("          z_bottom:  ${fmt_5(-sc_d)}mm\n")
+            src.push("          step_down: 2.0mm\n")
+            src.push("          step_over: 45%\n")
+            src.push("          entry:     ramp\n")
+            src.push("          speed:     ${fmt_int(rpm_rcb)} rpm\n")
+            src.push("          feed:      ${fmt_int(feed_rcb)} mm/min\n")
+            src.push("          coolant:   flood\n")
+            src.push("        }\n")
+            src.push("      }\n")
+            src.push("    }\n")
+            src.push("  }\n")
+            cum_vol = push_cam_step(
+                mut cam_steps, cum_vol, total_vol_removed,
+                0u32, "axial_rim_counterbore", "em_rcb_${rcb_i + 1}", n_rcb, 0.0,
+                "B0 ${n_rcb}x open-rim counterbore scallop depth=${fmt_2(sc_d)}", "Open-rim axial counterbore scallop",
+            )
+            if dr_d > sc_d + 0.25 {
+                let d_dia_rcb = 2.0 * rcb.cb_rad_mm
+                let bcd_rcb = 2.0 * rcb.r_bcd_mm
+                src.push("\n  step \"B0 Bolt-Circle Counterbore ${rcb_i + 1} (${n_rcb}x D${fmt_num(d_dia_rcb)}mm)\" {\n")
+                src.push("    work_plane \"Axial_RCB_${rcb_i + 1}\" (tilt_b: 0deg, rotate_c: 0deg, origin: (0mm, 0mm, 0mm)) {\n")
+                src.push("      apply bolt_circle(center: (0mm, 0mm), dia: ${fmt_num(bcd_rcb)}mm, count: ${n_rcb}, start_angle: ${fmt_5(s_ang_rcb)}deg) {\n")
+                src.push("        drill {\n")
+                src.push("          tool:    d_rcb_${rcb_i + 1}\n")
+                src.push("          at:      [(0mm, 0mm)]\n")
+                src.push("          z_top:   0mm\n")
+                src.push("          depth:   ${fmt_5(dr_d)}mm\n")
+                src.push("          peck:    3mm\n")
+                src.push("          speed:   3000 rpm\n")
+                src.push("          feed:    200 mm/min\n")
+                src.push("          coolant: through_spindle\n")
+                src.push("        }\n")
+                src.push("      }\n")
+                src.push("    }\n")
+                src.push("  }\n")
+                cum_vol = push_cam_step(
+                    mut cam_steps, cum_vol, total_vol_removed,
+                    0u32, "axial_rim_counterbore_drill", "d_rcb_${rcb_i + 1}", n_rcb, 0.0,
+                    "B0 ${n_rcb}x rim counterbore drill depth=${fmt_2(dr_d)}", "Axial rim counterbore full-depth drill",
+                )
+            }
         }
 
         // Stage 8: Automated Sub-Spindle Handoff + Op 2 Back-Face, Rear Stepped Bore & Rear-Face Holes

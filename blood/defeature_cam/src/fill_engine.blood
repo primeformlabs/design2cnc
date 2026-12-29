@@ -364,6 +364,20 @@ pub struct RadialObroundSlotSpec {
     pub repeat_count: u32 = 0u32
 }
 
+/// Pure analytical B-Rep descriptor for a polar pattern of open-rim axial bolt-circle counterbores
+/// whose cylindrical wall breaks radially through the local outer cylindrical diameter.
+@derive(Default, Eq, Show, std.Json)
+pub struct AxialRimCounterboreSpec {
+    pub r_bcd_mm: f64 = 0.0
+    pub cb_rad_mm: f64 = 0.0
+    pub z_open_mm: f64 = 0.0
+    pub z_scallop_floor_mm: f64 = 0.0
+    pub z_drill_floor_mm: f64 = 0.0
+    pub opens_at_z_max: bool = true
+    pub start_angle_deg: f64 = 0.0
+    pub repeat_count: u32 = 0u32
+}
+
 /// Pure analytical B-Rep descriptor for a radial crown V-tooth coupling (e.g. Hirth face teeth).
 @derive(Default, Eq, Show, std.Json)
 pub struct CrownVCouplingSpec {
@@ -454,6 +468,8 @@ pub struct DefeaturePlan {
     pub od_revolved_meridian: Vec<OdRevolvedSeg> = []
     /// Exact pure B-Rep polar patterns of blind radial obround/rounded-bottom slots on cylindrical barrels.
     pub radial_obround_slots: Vec<RadialObroundSlotSpec> = []
+    /// Exact pure B-Rep polar patterns of open-rim axial bolt-circle counterbores breaking through the OD.
+    pub axial_rim_counterbores: Vec<AxialRimCounterboreSpec> = []
 }
 
 // ---------------------------------------------------------------------------
@@ -12650,6 +12666,7 @@ pub fn plan_defeature_to_stock(
     let od_torus_crowns = extract_od_torus_crowns(init_snap, frame, stock)
     let od_revolved_meridian = extract_od_revolved_meridian(init_snap, frame, stock)
     let radial_obround_slots = extract_radial_obround_slots(init_snap, frame, stock)
+    let axial_rim_counterbores = extract_axial_rim_counterbores(init_snap, frame, stock)
 
     .Ok(DefeaturePlan {
         stock,
@@ -12696,6 +12713,7 @@ pub fn plan_defeature_to_stock(
         od_torus_crowns,
         od_revolved_meridian,
         radial_obround_slots,
+        axial_rim_counterbores,
     })
 }
 
@@ -13635,6 +13653,265 @@ priv fn extract_radial_obround_slots(
             z_hi_mm: s0.z_hi,
             corner_r_xy_mm: s0.corner_r_xy,
             bottom_fillet_r_mm: s0.bottom_fillet_r,
+            start_angle_deg: angs[0],
+            repeat_count: n_p.to_u32(),
+        })
+    }
+    out
+}
+
+priv struct AxOdBand {
+    r: f64
+    z_lo: f64
+    z_hi: f64
+}
+
+priv struct AxRcbOne {
+    r_bcd: f64
+    cb_rad: f64
+    z_open: f64
+    z_scallop_floor: f64
+    z_drill_floor: f64
+    opens_at_z_max: bool
+    ang_deg: f64
+}
+
+/// Extracts polar patterns (`N >= 3`, equal pitch `±1.5°`) of open-rim axial bolt-circle counterbores
+/// whose cylindrical wall breaks radially through the local outer cylindrical diameter and terminates
+/// on a perpendicular flat bottom seat plane. Automatically clamps the open-rim scallop depth above
+/// any wider stepped outer collar encountered between the opening end face and the seat plane.
+priv fn extract_axial_rim_counterbores(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+    stock: d2cnc_defeature_cam.surface_graph.StockEnvelope,
+) -> Vec<AxialRimCounterboreSpec> {
+    let out: Vec<AxialRimCounterboreSpec> = []
+    if stock.kind != "cylinder" || stock.part_dia_mm < 16.0 || stock.part_length_mm < 4.0 {
+        return out
+    }
+    let part_r = 0.5 * stock.part_dia_mm
+    let z_min_s = stock.z_min_mm
+    let z_max_s = stock.z_max_mm
+    let nf = snap.face_count()
+
+    // Collect coaxial forward cylindrical OD bands to measure local rim OD and stepped collars.
+    let od_bands: Vec<AxOdBand> = []
+    for fi in 0..nf {
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        if !fr.forward { continue }
+        let sid = fr.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        let .Cylinder { frame: cf, radius: rad } = snap.surfaces[sid] else { continue }
+        if cf.z_dir.dot(frame.z_dir).abs() < 0.99 { continue }
+        let cq = cf.origin.sub_pt(frame.origin)
+        let dr = std.f64.hypot(cq.dot(frame.x_dir), cq.dot(frame.y_dir))
+        if dr > 0.15 || rad < 0.35 * part_r || rad > part_r + 0.5 { continue }
+        let pts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+        if pts.len() < 2u64 { continue }
+        let z_lo = std.f64.INFINITY; let z_hi = std.f64.NEG_INFINITY
+        for pw in pts {
+            let lz = pw.sub_pt(frame.origin).dot(frame.z_dir)
+            if lz < z_lo { z_lo = lz }
+            if lz > z_hi { z_hi = lz }
+        }
+        if z_hi - z_lo >= 0.4 {
+            od_bands.push(AxOdBand { r: rad, z_lo, z_hi })
+        }
+    }
+    if od_bands.is_empty() {
+        return out
+    }
+
+    // Collect concave axial counterbore candidate faces breaking through the local rim OD.
+    let singles: Vec<AxRcbOne> = []
+    for fi in 0..nf {
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        if fr.forward { continue }
+        let sid = fr.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        let .Cylinder { frame: cf, radius: cb_rad } = snap.surfaces[sid] else { continue }
+        if cf.z_dir.dot(frame.z_dir).abs() < 0.98 { continue }
+        if cb_rad < 1.5 || cb_rad > 8.0 { continue }
+        let cq = cf.origin.sub_pt(frame.origin)
+        let cx = cq.dot(frame.x_dir)
+        let cy = cq.dot(frame.y_dir)
+        let r_bcd = std.f64.hypot(cx, cy)
+        if r_bcd < 0.35 * part_r || r_bcd > part_r + 1.0 { continue }
+        let pts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+        if pts.len() < 2u64 { continue }
+        let z_lo_f = std.f64.INFINITY; let z_hi_f = std.f64.NEG_INFINITY
+        for pw in pts {
+            let lz = pw.sub_pt(frame.origin).dot(frame.z_dir)
+            if lz < z_lo_f { z_lo_f = lz }
+            if lz > z_hi_f { z_hi_f = lz }
+        }
+        if z_hi_f - z_lo_f < 0.5 { continue }
+
+        let d_top = z_max_s - z_hi_f
+        let d_bot = z_lo_f - z_min_s
+        let opens_at_z_max = true
+        let z_open = z_max_s
+        let z_floor_est = z_lo_f
+        if d_top <= 3.0 && d_top <= d_bot {
+            opens_at_z_max = true
+            z_open = z_max_s
+            z_floor_est = z_lo_f
+        } else if d_bot <= 3.0 && d_bot < d_top {
+            opens_at_z_max = false
+            z_open = z_min_s
+            z_floor_est = z_hi_f
+        } else {
+            continue
+        }
+
+        // Measure local rim OD radius strictly near the opening end face.
+        let local_od_r = 0.0
+        for b in od_bands {
+            let touches_rim = if opens_at_z_max {
+                b.z_hi >= z_open - 2.0 && b.z_lo <= z_open - 0.3
+            } else {
+                b.z_lo <= z_open + 2.0 && b.z_hi >= z_open + 0.3
+            }
+            if touches_rim && b.r > local_od_r {
+                local_od_r = b.r
+            }
+        }
+        if local_od_r <= 0.5 { continue }
+        // Require the counterbore cylinder to genuinely break through the local rim OD.
+        if r_bcd + cb_rad <= local_od_r + 0.02 { continue }
+
+        // Require a perpendicular flat bottom seat plane facing the opening end.
+        let found_seat = false
+        let z_seat = z_floor_est
+        let best_dz = std.f64.INFINITY
+        for fj in 0..nf {
+            if fj == fi { continue }
+            let .Some(fr2) = snap.get_face(fj) else { continue }
+            let sid2 = fr2.surf_id.to_u64()
+            if sid2 >= snap.surfaces.len() { continue }
+            let .Plane { frame: pf2 } = snap.surfaces[sid2] else { continue }
+            let n2 = if fr2.forward { pf2.z_dir } else { pf2.z_dir.scale(-1.0) }
+            let n2z = n2.dot(frame.z_dir)
+            if opens_at_z_max {
+                if n2z < 0.98 { continue }
+            } else {
+                if n2z > -0.98 { continue }
+            }
+            let z_p = pf2.origin.sub_pt(frame.origin).dot(frame.z_dir)
+            let dz_ok = if opens_at_z_max {
+                z_p >= z_floor_est - 1.5 && z_p <= z_floor_est + 0.5 && z_p < z_open - 1.0
+            } else {
+                z_p <= z_floor_est + 1.5 && z_p >= z_floor_est - 0.5 && z_p > z_open + 1.0
+            }
+            if !dz_ok { continue }
+            let pts2 = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fj.to_u32())
+            if pts2.len() < 2u64 { continue }
+            let hit_in_cb = false
+            for pw2 in pts2 {
+                let q2 = pw2.sub_pt(frame.origin)
+                let d2 = std.f64.hypot(q2.dot(frame.x_dir) - cx, q2.dot(frame.y_dir) - cy)
+                if d2 <= cb_rad + 0.5 {
+                    hit_in_cb = true
+                    break
+                }
+            }
+            if hit_in_cb {
+                let adz = (z_p - z_floor_est).abs()
+                if adz < best_dz {
+                    best_dz = adz
+                    z_seat = z_p
+                    found_seat = true
+                }
+            }
+        }
+        if !found_seat { continue }
+
+        // Clamp open-rim scallop pocket strictly above any wider stepped outer collar.
+        let z_scallop_floor = z_seat
+        for b in od_bands {
+            if b.r > local_od_r + 0.3 && b.r >= r_bcd + cb_rad - 0.8 {
+                if opens_at_z_max {
+                    if b.z_hi < z_open - 0.5 && b.z_hi > z_scallop_floor {
+                        z_scallop_floor = b.z_hi
+                    }
+                } else {
+                    if b.z_lo > z_open + 0.5 && b.z_lo < z_scallop_floor {
+                        z_scallop_floor = b.z_lo
+                    }
+                }
+            }
+        }
+        if (z_open - z_scallop_floor).abs() < 1.5 { continue }
+
+        let ang_deg = std.f64.rem_euclid(std.f64.atan2(cy, cx) * (180.0 / std.f64.PI), 360.0)
+        // Deduplicate split half-cylinder faces belonging to the same counterbore hole.
+        let dup = false
+        for s_prev in singles {
+            if s_prev.opens_at_z_max == opens_at_z_max
+                && (s_prev.r_bcd - r_bcd).abs() <= 0.15
+                && (s_prev.cb_rad - cb_rad).abs() <= 0.15
+                && (s_prev.z_drill_floor - z_seat).abs() <= 0.25
+            {
+                let da = (s_prev.ang_deg - ang_deg).abs()
+                let da_wrap = if da > 180.0 { 360.0 - da } else { da }
+                if da_wrap <= 1.0 {
+                    dup = true
+                    break
+                }
+            }
+        }
+        if dup { continue }
+        singles.push(AxRcbOne {
+            r_bcd,
+            cb_rad,
+            z_open,
+            z_scallop_floor,
+            z_drill_floor: z_seat,
+            opens_at_z_max,
+            ang_deg,
+        })
+    }
+
+    let used: Vec<bool> = []
+    for _ in 0..singles.len() { used.push(false) }
+    for i in 0..singles.len() {
+        if used[i] { continue }
+        used[i] = true
+        let s0 = singles[i]
+        let angs: Vec<f64> = [s0.ang_deg]
+        for j in (i + 1u64)..singles.len() {
+            if used[j] { continue }
+            let sj = singles[j]
+            if sj.opens_at_z_max == s0.opens_at_z_max
+                && (sj.r_bcd - s0.r_bcd).abs() <= 0.15
+                && (sj.cb_rad - s0.cb_rad).abs() <= 0.15
+                && (sj.z_scallop_floor - s0.z_scallop_floor).abs() <= 0.25
+                && (sj.z_drill_floor - s0.z_drill_floor).abs() <= 0.25
+            {
+                used[j] = true
+                angs.push(sj.ang_deg)
+            }
+        }
+        if angs.len() < 3u64 { continue }
+        rev_od_sort_f64(mut angs)
+        let n_p = angs.len()
+        let pitch = 360.0 / n_p.to_f64()
+        let eq_ok = true
+        for k in 0..n_p {
+            let nxt = if k + 1u64 < n_p { angs[k + 1u64] } else { angs[0] + 360.0 }
+            if ((nxt - angs[k]) - pitch).abs() > 1.5 {
+                eq_ok = false
+                break
+            }
+        }
+        if !eq_ok { continue }
+        out.push(AxialRimCounterboreSpec {
+            r_bcd_mm: s0.r_bcd,
+            cb_rad_mm: s0.cb_rad,
+            z_open_mm: s0.z_open,
+            z_scallop_floor_mm: s0.z_scallop_floor,
+            z_drill_floor_mm: s0.z_drill_floor,
+            opens_at_z_max: s0.opens_at_z_max,
             start_angle_deg: angs[0],
             repeat_count: n_p.to_u32(),
         })
