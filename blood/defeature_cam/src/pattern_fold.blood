@@ -13,8 +13,8 @@
 /// Zero part-specific hardcoding. Zero IO.
 namespace d2cnc_defeature_cam.pattern_fold
 
-pub const FOLD_POS_TOL_MM: f64 = 0.02
-pub const FOLD_ANG_TOL_DEG: f64 = 0.10
+pub const FOLD_POS_TOL_MM: f64 = 0.01
+pub const FOLD_ANG_TOL_DEG: f64 = 0.05
 
 @derive(Default, Eq, Show, std.Json)
 pub struct PatternFoldStats {
@@ -922,6 +922,33 @@ priv fn is_ident_byte(b: u8) -> bool {
         || b == 95u8
 }
 
+/// Returns the highest numeric suffix already used by any `contour <prefix><N>` declaration
+/// so repeated passes (e.g. `residual-cam` followed by `compound-cam`) NEVER emit duplicate names.
+priv fn max_existing_canon_seq(decls: [ContourDecl], prefix: str) -> u32 {
+    let pl = prefix.len()
+    let max_id: u32 = 0u32
+    for d in decls {
+        if d.name.len() > pl && d.name.starts_with(prefix) {
+            let tail = d.name[pl..d.name.len()]
+            let val: u32 = 0u32
+            let ok = true
+            for i in 0..tail.len() {
+                let b = tail.byte(i)
+                if b >= 48u8 && b <= 57u8 {
+                    val = val * 10u32 + (b - 48u8).to_u32()
+                } else {
+                    ok = false
+                    break
+                }
+            }
+            if ok && val > max_id {
+                max_id = val
+            }
+        }
+    }
+    max_id
+}
+
 /// Counts every unquoted whole-token identifier reference to `name` outside `//` comments,
 /// `"..."` string literals (e.g. `step "Bore/Hole c1"` display titles), and `contour <name> {` decls.
 priv fn count_ident_refs(lines: [str], name: str) -> u32 {
@@ -1137,7 +1164,7 @@ priv fn fold_sibling_steps(lines: [str], mut stats: PatternFoldStats) -> Vec<str
     }
 
     // 2B. Fold translated identical `contour` ops on identical `work_plane` (no islands!) -> `bolt_circle` / `grid`!
-    let canon_seq: u32 = 0u32
+    let canon_seq: u32 = max_existing_canon_seq(decls.view_of(), "pf_canon_")
     for a in 0..steps.len() {
         if step_skip[a] { continue }
         let sa = steps[a]
@@ -1432,7 +1459,7 @@ priv fn fold_sibling_wp_ops(lines: [str], mut stats: PatternFoldStats) -> Vec<st
     let op_has_repl: Vec<bool> = []
     for _ in 0..ops.len() { op_has_repl.push(false) }
     let extra_contours: Vec<str> = []
-    let canon_seq: u32 = 0u32
+    let canon_seq: u32 = max_existing_canon_seq(decls.view_of(), "pf_wp_canon_")
 
     for a in 0..ops.len() {
         if op_skip[a] { continue }
