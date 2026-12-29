@@ -547,12 +547,32 @@ priv fn face_piece_to_snapshot(fp: FacePiece) -> d2cnc_brep_core.topo.BrepSnapsh
         let lp = fp.loops[li]
         let closed_es = close_piece_loop_gaps(lp.edges.view_of())
         let n = closed_es.len()
-        // Create loop vertices so consecutive edge endpoints share identical VertexId cleanly.
+        // Create loop vertices at the symmetric corner midpoint of consecutive edges so
+        // sub-SEW_TOL_MM curve-fit endpoint drift is halved rather than biased onto one edge.
         let v_ids: Vec<u32> = Vec.with_capacity(n)
         for k in 0..n {
             let e = closed_es[k]
             let p_head = if e.forward { e.p_start } else { e.p_end }
-            let vid = b.add_vertex(p_head, std.f64.max(e.tol_mm, 1e-7))
+            let p_v = if n >= 2u64 && !e.closed {
+                let prev_e = closed_es[if k == 0u64 { n - 1u64 } else { k - 1u64 }]
+                if !prev_e.closed {
+                    let p_tail = if prev_e.forward { prev_e.p_end } else { prev_e.p_start }
+                    if p_tail.distance(p_head) <= SEW_TOL_MM {
+                        d2cnc_brep_core.geom.Pt3.new(
+                            0.5 * (p_tail.x + p_head.x),
+                            0.5 * (p_tail.y + p_head.y),
+                            0.5 * (p_tail.z + p_head.z),
+                        )
+                    } else {
+                        p_head
+                    }
+                } else {
+                    p_head
+                }
+            } else {
+                p_head
+            }
+            let vid = b.add_vertex(p_v, std.f64.max(e.tol_mm, 1e-7))
             v_ids.push(vid.idx)
         }
         let us = b.edge_uses.len().to_u32()
@@ -1027,7 +1047,8 @@ priv fn circle3_in_plane(
     radius: f64,
     tol: f64,
 ) -> Option<(d2cnc_brep_core.geom.Pt2, d2cnc_brep_core.geom.Vec2, f64, bool)> {
-    if cf.z_dir.cross(plane.z_dir).norm() > 1e-6 { return .None }
+    let sin_tilt = cf.z_dir.cross(plane.z_dir).norm()
+    if sin_tilt > 1e-4 || sin_tilt * radius > tol { return .None }
     let dist = plane.z_dir.dot(cf.origin.sub_pt(plane.origin)).abs()
     if dist > tol { return .None }
     let dc = cf.origin.sub_pt(plane.origin)
@@ -2434,13 +2455,13 @@ priv fn eval_ellipse_param_and_err(
 ) -> Option<(f64, f64)> {
     if ell.major_r <= 1e-6 || ell.minor_r <= 1e-6 { return .None }
     let lp = ell.frame.to_local_point(p3)
-    if lp.z.abs() > 2e-4 { return .None }
+    if lp.z.abs() > 8e-5 { return .None }
     let t = std.f64.atan2(lp.y / ell.minor_r, lp.x / ell.major_r)
     let (st, ct) = t.sin_cos()
     let dx = lp.x - ell.major_r * ct
     let dy = lp.y - ell.minor_r * st
     let err = (dx * dx + dy * dy + lp.z * lp.z).sqrt()
-    if err <= 2e-4 { .Some((t, err)) } else { .None }
+    if err <= 8e-5 { .Some((t, err)) } else { .None }
 }
 
 priv fn chord_fits_ellipse_3d(
@@ -2459,6 +2480,14 @@ priv fn chord_fits_ellipse_3d(
     while dt <= -std.f64.PI { dt += std.f64.TAU }
     if dt.abs() <= 1e-7 || dt.abs() > 0.65 { return .None }
     if require_sign && (dt > 0.0) != want_pos { return .None }
+    let (sa, ca) = ta.sin_cos()
+    let (sb, cb) = tb.sin_cos()
+    let sec_w = ell.frame.x_dir.scale(ell.major_r * (cb - ca))
+        .add(ell.frame.y_dir.scale(ell.minor_r * (sb - sa)))
+    let sec_len = sec_w.norm()
+    if sec_len <= 1e-12 { return .None }
+    let chord_hat = pb3.sub_pt(pa3).scale(1.0 / clen)
+    if chord_hat.dot(sec_w.scale(1.0 / sec_len)) < 0.995 { return .None }
     let tm = ta + 0.5 * dt
     let (sm, cm) = tm.sin_cos()
     let sgn = if dt > 0.0 { 1.0 } else { -1.0 }
@@ -2467,7 +2496,6 @@ priv fn chord_fits_ellipse_3d(
     let tnorm = std.f64.hypot(tx, ty)
     if tnorm <= 1e-12 { return .None }
     let tang_w = ell.frame.x_dir.scale(tx / tnorm).add(ell.frame.y_dir.scale(ty / tnorm))
-    let chord_hat = pb3.sub_pt(pa3).scale(1.0 / clen)
     if chord_hat.dot(tang_w) < 0.90 { return .None }
     .Some((dt, std.f64.max(ea, eb)))
 }
@@ -3536,7 +3564,7 @@ priv fn snap_cutter_poly_endpoints_uv(
     outer_uv: [d2cnc_brep_core.geom.Pt2],
     holes_uv: [Vec<d2cnc_brep_core.geom.Pt2>],
     mut cutter_polys: Vec<Vec<d2cnc_brep_core.geom.Pt2>>,
-    tol3: f64,
+    cutter_tols: [f64],
 ) {
     let nc = cutter_polys.len()
     if nc == 0 { return }
@@ -3548,6 +3576,7 @@ priv fn snap_cutter_poly_endpoints_uv(
         if m < 2 { continue }
         // Never disturb closed cutter loops!
         if cutter_polys[ci][0].distance(cutter_polys[ci][m - 1u64]) <= 1e-6 { continue }
+        let tol3 = cutter_tols[ci]
         let keep_iso_v = is_cyl_cone && (for k in 1..m {
             if (cutter_polys[ci][k].y - cutter_polys[ci][0].y).abs() > 1e-7 { break false }
         } else { true })
@@ -3558,7 +3587,22 @@ priv fn snap_cutter_poly_endpoints_uv(
         for ei in 0..2u64 {
             let idx = ends[ei]
             let p = cutter_polys[ci][idx]
+            let p_other = cutter_polys[ci][ends[1u64 - ei]]
             let .Ok(p3) = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, p.x, p.y, []) else { continue }
+            let has_partner_cutter = if keep_iso_v {
+                for cj in 0..nc {
+                    if cj == ci { continue }
+                    let other = cutter_polys[cj].view_of()
+                    if other.len() < 2 { continue }
+                    let hit = for k in 0..(other.len() - 1u64) {
+                        let q = closest_pt_on_seg_2d(p, other[k], other[k + 1u64])
+                        if p.distance(q) <= 2e-4 { break true }
+                    } else { false }
+                    if hit { break true }
+                } else { false }
+            } else {
+                false
+            }
             let best_q = p
             let best_d = tol3
             let found = false
@@ -3568,8 +3612,25 @@ priv fn snap_cutter_poly_endpoints_uv(
                 if p.distance(q) > 0.05 { continue }
                 if d2cnc_brep_core.curves_surfs.eval_surface_point(surf, q.x, q.y, []) is .Ok(q3) {
                     let d = p3.distance(q3)
-                    if d < best_d {
-                        best_d = d
+                    let tan_ok = if keep_iso_v && !has_partner_cutter {
+                        match surf {
+                            .Cylinder { radius, .. } => {
+                                let du = (p.x - q.x).abs()
+                                let d_other_q = q.distance(p_other)
+                                let d_other_p = p.distance(p_other)
+                                du <= 0.02
+                                    && (p.y - q.y).abs() <= 1e-6
+                                    && radius * (1.0 - du.cos()) <= tol3
+                                    && d_other_q > 1e-4
+                                    && d_other_q > 0.5 * d_other_p
+                            }
+                            _ => false
+                        }
+                    } else {
+                        false
+                    }
+                    if d < best_d || (tan_ok && !found) {
+                        if d < best_d { best_d = d }
                         best_q = q
                         found = true
                     }
@@ -3603,6 +3664,7 @@ priv fn snap_cutter_poly_endpoints_uv(
         let m = cutter_polys[ci].len()
         if m < 2 { continue }
         if cutter_polys[ci][0].distance(cutter_polys[ci][m - 1u64]) <= 1e-6 { continue }
+        let tol3 = cutter_tols[ci]
         let keep_iso_v = is_cyl_cone && (for k in 1..m {
             if (cutter_polys[ci][k].y - cutter_polys[ci][0].y).abs() > 1e-7 { break false }
         } else { true })
@@ -3640,13 +3702,126 @@ priv fn snap_cutter_poly_endpoints_uv(
         }
     }
 
+    // 1c. Shallow-angle dangling-ray closure on planar faces: if a straight-line cutter's open
+    //     endpoint is strictly dangling (not touching `outer_uv`, `holes_uv`, or any other cutter
+    //     within `tol3`), extend it strictly forward along its own ray (`0 < fwd <= 1e-3mm`,
+    //     perpendicular offset `<= SEW_TOL_MM`) to meet a mating cutter endpoint/segment that was
+    //     separated by `SEW_TOL_MM / sin(theta)` shallow-angle amplification.
+    if surf is .Plane { .. } {
+        for ci in 0..nc {
+            let m = cutter_polys[ci].len()
+            if m != 2u64 { continue }
+            let p0 = cutter_polys[ci][0]
+            let p1 = cutter_polys[ci][1]
+            let seg_len = p0.distance(p1)
+            if seg_len <= 1e-6 { continue }
+            let tol3 = cutter_tols[ci]
+            let ends: [u64; 2] = [0u64, 1u64]
+            for ei in 0..2u64 {
+                let idx = ends[ei]
+                let p = cutter_polys[ci][idx]
+                let p_other = cutter_polys[ci][1u64 - idx]
+                // Skip if already anchored on `outer_uv`, `holes_uv`, or another cutter within `tol3`.
+                let anchored = false
+                let no = outer_uv.len()
+                for k in 0..no {
+                    if p.distance(closest_pt_on_seg_2d(p, outer_uv[k], outer_uv[(k + 1u64) % no])) <= tol3 {
+                        anchored = true
+                        break
+                    }
+                }
+                if !anchored {
+                    for hi in 0..holes_uv.len() {
+                        let h = holes_uv[hi].view_of()
+                        let nh = h.len()
+                        for k in 0..nh {
+                            if p.distance(closest_pt_on_seg_2d(p, h[k], h[(k + 1u64) % nh])) <= tol3 {
+                                anchored = true
+                                break
+                            }
+                        }
+                        if anchored { break }
+                    }
+                }
+                if !anchored {
+                    for cj in 0..nc {
+                        if cj == ci { continue }
+                        let other = cutter_polys[cj].view_of()
+                        if other.len() < 2 { continue }
+                        for k in 0..(other.len() - 1u64) {
+                            if p.distance(closest_pt_on_seg_2d(p, other[k], other[k + 1u64])) <= tol3 {
+                                anchored = true
+                                break
+                            }
+                        }
+                        if anchored { break }
+                    }
+                }
+                if anchored { continue }
+                let ux = (p.x - p_other.x) / seg_len
+                let uy = (p.y - p_other.y) / seg_len
+                let best_q = p
+                let best_fwd = 1e-3
+                let hit = false
+                for cj in 0..nc {
+                    if cj == ci { continue }
+                    let other = cutter_polys[cj].view_of()
+                    if other.len() < 2 { continue }
+                    for k in 0..(other.len() - 1u64) {
+                        let a = other[k]
+                        let b = other[k + 1u64]
+                        // Check ray-segment intersection `p + fwd * u = a + s * (b - a)` (with `s in [-tol, 1+tol]`)
+                        // and direct projection of segment endpoints `a, b` onto the forward ray.
+                        let ex = b.x - a.x
+                        let ey = b.y - a.y
+                        let det = ux * ey - uy * ex
+                        if det.abs() > 1e-12 {
+                            let ax = a.x - p.x
+                            let ay = a.y - p.y
+                            let fwd = (ax * ey - ay * ex) / det
+                            let s = (ax * uy - ay * ux) / det
+                            if fwd > 0.0 && fwd < best_fwd && s >= -1e-4 && s <= 1.0 + 1e-4 {
+                                let sc = std.f64.clamp(s, 0.0, 1.0)
+                                let q = d2cnc_brep_core.geom.Pt2.new(a.x + sc * ex, a.y + sc * ey)
+                                let perp = ((q.x - p.x) * (-uy) + (q.y - p.y) * ux).abs()
+                                if perp <= SEW_TOL_MM {
+                                    best_fwd = fwd
+                                    best_q = q
+                                    hit = true
+                                }
+                            }
+                        }
+                        let end_pts: [d2cnc_brep_core.geom.Pt2; 2] = [a, b]
+                        for epi in 0..2u64 {
+                            let q = end_pts[epi]
+                            let rx = q.x - p.x
+                            let ry = q.y - p.y
+                            let fwd = rx * ux + ry * uy
+                            let perp = (rx * (-uy) + ry * ux).abs()
+                            if fwd > 0.0 && fwd < best_fwd && perp <= SEW_TOL_MM {
+                                best_fwd = fwd
+                                best_q = q
+                                hit = true
+                            }
+                        }
+                    }
+                }
+                if hit {
+                    cutter_polys[ci][idx] = best_q
+                }
+            }
+        }
+    }
+
     // 2. Weld near-coincident open cutter endpoints to each other (first-wins canonical cluster).
     let canon_uv: Vec<d2cnc_brep_core.geom.Pt2> = []
     let canon_p3: Vec<d2cnc_brep_core.geom.Pt3> = []
+    let canon_tol: Vec<f64> = []
     for ci in 0..nc {
         let m = cutter_polys[ci].len()
         if m < 2 { continue }
         if cutter_polys[ci][0].distance(cutter_polys[ci][m - 1u64]) <= 1e-6 { continue }
+        let tol3 = cutter_tols[ci]
         let ends: [u64; 2] = [0u64, m - 1u64]
         for ei in 0..2u64 {
             let idx = ends[ei]
@@ -3655,7 +3830,7 @@ priv fn snap_cutter_poly_endpoints_uv(
             let matched = false
             for k in 0..canon_uv.len() {
                 let d3 = p3.distance(canon_p3[k])
-                if p.distance(canon_uv[k]) <= 0.05 && d3 <= tol3 {
+                if p.distance(canon_uv[k]) <= 0.05 && d3 <= std.f64.max(tol3, canon_tol[k]) {
                     cutter_polys[ci][idx] = canon_uv[k]
                     matched = true
                     break
@@ -3664,6 +3839,7 @@ priv fn snap_cutter_poly_endpoints_uv(
             if !matched {
                 canon_uv.push(p)
                 canon_p3.push(p3)
+                canon_tol.push(tol3)
             }
         }
     }
@@ -4132,9 +4308,12 @@ priv fn split_face_general_uv(
     }
 
     let dom = (fp.u_min, fp.u_max, fp.v_min, fp.v_max)
+    let is_cone_face = fp.surf is .Cone { .. }
     let cutter_polys: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+    let cutter_tols: Vec<f64> = []
     for ci in 0..cutters.len() {
         let sc = cutters[ci]
+        let c_tol = if is_cone_face || (sc.curve3 is .Nurbs3 { .. }) { 3e-4 } else { SEW_TOL_MM }
         let used_canon = false
         if fp.surf is .Plane { frame: pf } && !plane_circles.is_empty() {
             if sc.curve3 is .Circle { frame: cf, radius } {
@@ -4155,6 +4334,7 @@ priv fn split_face_general_uv(
                         let pts = sample_canonical_plane_circle_arc(center, r, pc.center, pc.radius, a_start, a_end, circle_special_angles[idx].view_of(), circle_cc_angles[idx].view_of())
                         if pts.len() >= 2 {
                             cutter_polys.push(pts)
+                            cutter_tols.push(c_tol)
                         }
                         used_canon = true
                     }
@@ -4167,6 +4347,7 @@ priv fn split_face_general_uv(
                 let pts = sample_ellipse_uv_exact(fp.surf, ef, major_r, minor_r, sc.t_min, sc.t_max, true, ell_cut_planes.view_of())
                 if pts.len() >= 2 {
                     cutter_polys.push(clone_pt2_vec(pts.view_of()))
+                    cutter_tols.push(c_tol)
                     if u_per {
                         let plus: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(pts.len())
                         let minus: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(pts.len())
@@ -4175,7 +4356,9 @@ priv fn split_face_general_uv(
                             minus.push(d2cnc_brep_core.geom.Pt2.new(p.x - std.f64.TAU, p.y))
                         }
                         cutter_polys.push(plus)
+                        cutter_tols.push(c_tol)
                         cutter_polys.push(minus)
+                        cutter_tols.push(c_tol)
                     }
                     continue
                 }
@@ -4192,6 +4375,7 @@ priv fn split_face_general_uv(
         let (pts, _, _) = map_ssi_curve_to_uv(fp.surf, dom, sc, steps, mut fuel)?
         if pts.len() >= 2 {
             cutter_polys.push(clone_pt2_vec(pts.view_of()))
+            cutter_tols.push(c_tol)
             if u_per {
                 // Also add +/- TAU shifted copies so periodic seam crossings cut cleanly.
                 let plus: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(pts.len())
@@ -4201,7 +4385,9 @@ priv fn split_face_general_uv(
                     minus.push(d2cnc_brep_core.geom.Pt2.new(p.x - std.f64.TAU, p.y))
                 }
                 cutter_polys.push(plus)
+                cutter_tols.push(c_tol)
                 cutter_polys.push(minus)
+                cutter_tols.push(c_tol)
             }
         }
     }
@@ -4236,11 +4422,7 @@ priv fn split_face_general_uv(
         }
     }
 
-    let has_nurbs_cut = for ci in 0..cutters.len() {
-        if cutters[ci].curve3 is .Nurbs3 { .. } { break true }
-    } else { false }
-    let snap_tol3 = if (fp.surf is .Cone { .. }) || has_nurbs_cut { 3e-4 } else { SEW_TOL_MM }
-    snap_cutter_poly_endpoints_uv(fp.surf, outer_uv.view_of(), holes_uv.view_of(), mut cutter_polys, snap_tol3)
+    snap_cutter_poly_endpoints_uv(fp.surf, outer_uv.view_of(), holes_uv.view_of(), mut cutter_polys, cutter_tols.view_of())
 
     let .Ok(regions) = d2cnc_brep_core.section_bool2d.split_uv_face_by_polylines(
         outer_uv,
@@ -4461,18 +4643,19 @@ priv fn find_subface_witness_uv(fp: FacePiece) -> Result<d2cnc_brep_core.geom.Pt
     .Ok(best_p)
 }
 
-/// Returns the outward normal of a genuinely parallel (coplanar/coaxial, `|n_self × n_other| <= 1e-4`)
-/// face on `other` containing `p_w`. Never returns a transverse or shallowly-tilted wall normal!
+/// Returns `(n_other, strictly_outside_uv, par_dist)` for a genuinely parallel (`|n_self × n_other| <= 1e-4`)
+/// face on `other` containing `p_w` within `1e-4` UV tolerance. `strictly_outside_uv` is true iff
+/// `p_w` actually lies strictly outside `other`'s face UV domain at `1e-7` (merely grazing its edge).
 priv fn other_parallel_normal_at_boundary_point(
     other: d2cnc_brep_core.validate.ValidatedBrep,
     other_bbs: [d2cnc_brep_core.geom.BBox3],
     p_w: d2cnc_brep_core.geom.Pt3,
     n_self: d2cnc_brep_core.geom.Vec3,
     mut fuel: d2cnc_brep_core.error.CancelToken,
-) -> Result<Option<d2cnc_brep_core.geom.Vec3>, d2cnc_brep_core.error.CadError> {
+) -> Result<Option<(d2cnc_brep_core.geom.Vec3, bool, f64)>, d2cnc_brep_core.error.CadError> {
     let snap = other.snap
     let best_par_d = 2e-4
-    let best_par_n: Option<d2cnc_brep_core.geom.Vec3> = .None
+    let best_par_n: Option<(d2cnc_brep_core.geom.Vec3, bool, f64)> = .None
     for fi in 0..snap.face_count() {
         if !bbox_contains_pt(other_bbs[fi], p_w, 2e-4) { continue }
         let .Some(face) = snap.get_face(fi) else { continue }
@@ -4481,13 +4664,22 @@ priv fn other_parallel_normal_at_boundary_point(
         let .Ok(uv) = project_point_to_uv(surf, p_w, dom, mut fuel) else { continue }
         let .Ok(ps) = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, uv.x, uv.y, snap.curves3.view_of()) else { continue }
         let dist = p_w.distance(ps)
-        if dist > 2e-4 { continue }
-        if d2cnc_brep_core.query.classify_uv_in_face(snap, fi.to_u32(), uv, 1e-4) is .Outside { continue }
+        let is_pl = surf is .Plane { .. }
+        let max_par_d = if is_pl { 2e-5 } else { 2e-4 }
+        let max_cross = if is_pl { 1e-6 } else { 1e-4 }
+        if dist > max_par_d { continue }
+        let uv_cls = d2cnc_brep_core.query.classify_uv_in_face(snap, fi.to_u32(), uv, 1e-4)
+        if uv_cls is .Outside { continue }
+        let strict_out = if uv_cls is .OnBoundary {
+            d2cnc_brep_core.query.classify_uv_in_face(snap, fi.to_u32(), uv, 1e-7) is .Outside
+        } else {
+            false
+        }
         if d2cnc_brep_core.eval.face_normal_at(snap, fi.to_u32(), uv.x, uv.y) is .Ok(n) {
-            if n_self.cross(n).norm() <= 1e-4 {
+            if n_self.cross(n).norm() <= max_cross {
                 if dist < best_par_d || best_par_n is .None {
                     best_par_d = dist
-                    best_par_n = .Some(n)
+                    best_par_n = .Some((n, strict_out, dist))
                 }
             }
         }
@@ -4497,6 +4689,7 @@ priv fn other_parallel_normal_at_boundary_point(
 
 priv fn classify_subface(
     fp: FacePiece,
+    is_a: bool,
     other: d2cnc_brep_core.validate.ValidatedBrep,
     other_solid_bb: d2cnc_brep_core.geom.BBox3,
     other_bbs: [d2cnc_brep_core.geom.BBox3],
@@ -4514,7 +4707,24 @@ priv fn classify_subface(
         .OnBoundary => {
             let props = d2cnc_brep_core.eval.eval_surface_d2(fp.surf, uv_w.x, uv_w.y, [])?
             let n_self = if fp.forward { props.normal } else { props.normal.neg() }
-            if other_parallel_normal_at_boundary_point(other, other_bbs, p_w, n_self, mut fuel)? is .Some(n_other) {
+            if other_parallel_normal_at_boundary_point(other, other_bbs, p_w, n_self, mut fuel)? is .Some((n_other, strict_out, par_d)) {
+                if strict_out && is_a && (fp.surf is .Plane { .. }) {
+                    // `p_w` is strictly outside the coplanar face's 2D UV domain (merely grazing
+                    // its boundary edge within 1e-4mm). If both sides along `n_self` lie strictly
+                    // inside `other`, `p_w` is genuinely `.Inside` `other` (not coplanar!).
+                    let eps_probe = std.f64.max(5e-5, par_d + 5e-5)
+                    let c_plus = d2cnc_brep_core.query.classify_point_in_solid_with_bbs(
+                        other, other_solid_bb, other_bbs, other_edge_bbs,
+                        p_w.add_vec(n_self.scale(eps_probe)), 1e-7, mut fuel,
+                    )?
+                    let c_minus = d2cnc_brep_core.query.classify_point_in_solid_with_bbs(
+                        other, other_solid_bb, other_bbs, other_edge_bbs,
+                        p_w.add_vec(n_self.scale(-eps_probe)), 1e-7, mut fuel,
+                    )?
+                    if c_plus is .Inside && c_minus is .Inside {
+                        return .Ok(.Inside)
+                    }
+                }
                 if n_self.dot(n_other) >= 0.0 {
                     .Ok(.CoplanarSame)
                 } else {
@@ -5948,7 +6158,7 @@ pub fn boolean_3d(
         )?
         for pi in 0..pieces.len() {
             let fp = clone_face_piece(pieces[pi])
-            let cls = classify_subface(fp, b, bb_b, f_bbs_b.view_of(), e_bbs_b.view_of(), mut fuel)?
+            let cls = classify_subface(fp, true, b, bb_b, f_bbs_b.view_of(), e_bbs_b.view_of(), mut fuel)?
             let (keep, flip) = keep_subface_for_op(op, true, cls)
             if keep {
                 if flip { fp.forward = !fp.forward }
@@ -5972,7 +6182,7 @@ pub fn boolean_3d(
         )?
         for pi in 0..pieces.len() {
             let fp = clone_face_piece(pieces[pi])
-            let cls = classify_subface(fp, a, bb_a, f_bbs_a.view_of(), e_bbs_a.view_of(), mut fuel)?
+            let cls = classify_subface(fp, false, a, bb_a, f_bbs_a.view_of(), e_bbs_a.view_of(), mut fuel)?
             let (keep, flip) = keep_subface_for_op(op, false, cls)
             if keep {
                 if flip { fp.forward = !fp.forward }

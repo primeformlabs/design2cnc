@@ -1435,3 +1435,69 @@ test "boolean3d_wave7_coplanar_merge_preserves_inner_hole_loop" {
     let expected = 30.0 * 20.0 * 10.0 - std.f64.PI * 9.0 * 10.0 - 14.0 * 10.0 * 4.0
     assert approx(mp.volume_mm3, expected, 0.5)
 }
+
+test "boolean3d_wave8_tangent_cylinder_micro_shifted_wall_cut_exact" {
+    // A cylinder (R=4.49mm) whose tangent boundary grazes a planar wall shifted by 1.2e-5mm:
+    // verifies `tan_ok` iso-v endpoint snap closes the micro-tangency gap without collapsing
+    // interior corner junctions.
+    let block = make_box_at(-10.0, -10.0, -10.0, 20.0, 20.0, 10.0)
+    let cyl = make_cyl_z(0.0, 5.510012, -12.0, 4.49, 14.0)
+    let (res, _) = run_bool_and_validate(block, cyl, .Cut)
+    assert res.is_manifold_closed
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(res, 1e-4) else { assert false; return }
+    let expected = 20.0 * 20.0 * 10.0 - std.f64.PI * 4.49 * 4.49 * 10.0
+    assert approx(mp.volume_mm3, expected, 1.0)
+}
+
+test "boolean3d_wave8_oblique_near_perp_cylinder_plane_consistency" {
+    // A horizontal cylinder tilted by 2.2e-5 rad (~0.00126 deg) off a planar wall's normal:
+    // verifies `ssi_plane_cylinder` strict `sin(tilt) <= PARALLEL_SIN_TOL` emits an exact
+    // `.Ellipse` consistent with `circle3_in_plane` rather than a tilted `.Circle` rejected by planes.
+    let block = make_box_at(-10.0, -10.0, -10.0, 20.0, 20.0, 10.0)
+    let ax = d2cnc_brep_core.geom.Vec3.new(2.2e-5, 1.0, 0.0)
+    let .Ok(cf) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(0.0, -12.0, -5.0), ax) else { assert false; return }
+    let .Ok(raw_cyl) = d2cnc_brep_core.build.make_cylinder(cf, 2.0, 24.0, std.f64.TAU) else { assert false; return }
+    let cyl = validate_closed_full(move raw_cyl)
+    let (res, _) = run_bool_and_validate(block, cyl, .Cut)
+    assert res.is_manifold_closed
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(res, 1e-4) else { assert false; return }
+    let expected = 20.0 * 20.0 * 10.0 - std.f64.PI * 4.0 * 20.0
+    assert approx(mp.volume_mm3, expected, 1.0)
+}
+
+test "boolean3d_wave8_narrow_strip_oblique_ellipse_trim_exact" {
+    // A 0.005mm-wide vertical planar step face intersected obliquely by a horizontal cylinder
+    // (`0.005mm << ellipse_perimeter/128`): verifies `ssi.blood::collect_ellipse_face_params`
+    // catches exact planar-edge and cylinder-cap ellipse entry/exit parameters.
+    let block = make_box_at(-10.0, -10.0, -10.0, 20.0, 20.0, 10.0)
+    let step_a = make_box_at(0.0, 0.005, -10.0, 12.0, 12.0, 12.0)
+    let (s1, _) = run_bool_and_validate(block, step_a, .Cut)
+    assert s1.is_manifold_closed
+    let step_b = make_box_at(2.0, 0.0, -10.0, 10.0, 12.0, 12.0)
+    let (s2, _) = run_bool_and_validate(s1, step_b, .Cut)
+    assert s2.is_manifold_closed
+    // Solid block step has a 0.005mm-wide vertical planar face at x=2, y in [0.0, 0.005], z in [-10, 0].
+    // Slice obliquely right across x=2, y=0 with a horizontal cylinder tilted 15 deg off Y.
+    let .Ok(cf) = d2cnc_brep_core.geom.Frame3.from_origin_z(
+        d2cnc_brep_core.geom.Pt3.new(-1.0, -12.0, -5.0),
+        d2cnc_brep_core.geom.Vec3.new(0.258819, 0.965926, 0.0),
+    ) else { assert false; return }
+    let .Ok(raw_cyl) = d2cnc_brep_core.build.make_cylinder(cf, 2.5, 28.0, std.f64.TAU) else { assert false; return }
+    let cyl = validate_closed_full(move raw_cyl)
+    let (s3, _) = run_bool_and_validate(s2, cyl, .Cut)
+    assert s3.is_manifold_closed
+}
+
+test "boolean3d_wave8_corner_midpoint_and_micro_offset_exact" {
+    // Verifies symmetric corner-midpoint vertex placement in `face_piece_to_snapshot` and
+    // shallow-angle dangling-ray closure keep micro-offset (`1.1e-5mm`) corners strictly closed
+    // without distorting existing exact vertices.
+    let block = make_box_at(0.0, 0.0, -10.0, 20.0, 20.0, 10.0)
+    let cut_a = make_box_at(10.0, 0.0, -5.0, 12.0, 10.0, 6.0)
+    let (s1, _) = run_bool_and_validate(block, cut_a, .Cut)
+    assert s1.is_manifold_closed
+    // Second cut grazing the corner at x=10.000011, y=9.999989, z=-5.0.
+    let cut_b = make_box_at(10.000011, 9.999989, -12.0, 12.0, 12.0, 14.0)
+    let (s2, _) = run_bool_and_validate(s1, cut_b, .Cut)
+    assert s2.is_manifold_closed
+}

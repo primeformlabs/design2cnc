@@ -37,7 +37,7 @@ pub enum SsiResult {
 priv const PARALLEL_SIN_TOL: f64 = 1e-9
 priv const DEFAULT_TOL_MM: f64 = 1e-7
 priv const NEWTON_PT_TOL: f64 = 1e-12
-priv const CYL_ANGLE_STEPS: u64 = 128u64
+priv const CYL_ANGLE_STEPS: u64 = 512u64
 priv const CONIC_SAMPLES: u64 = 64u64
 priv const ANALYTIC_LOOP_SAMPLES: u64 = 64u64
 priv const MARCH_GRID_N: u64 = 9u64
@@ -531,9 +531,11 @@ pub fn ssi_plane_cylinder(
         return .Ok(.Curves(curves))
     }
 
-    // Case 2: Plane perpendicular to cylinder axis -> exact Circle.
+    // Case 2: Plane perpendicular to cylinder axis -> exact Circle (strict `sin(tilt) <= PARALLEL_SIN_TOL`,
+    // NOT `1 - cos(tilt) <= 1e-9` which falsely collapses tilts up to `4.5e-5 rad` into tilted circles!).
     let z_c = d / ln.z
-    if ln.z.abs() >= 1.0 - PARALLEL_SIN_TOL {
+    let n_xy_len = std.f64.hypot(ln.x, ln.y)
+    if n_xy_len <= PARALLEL_SIN_TOL {
         let center = cf.to_world_point(d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, z_c))
         let frame = d2cnc_brep_core.geom.Frame3 {
             origin: center,
@@ -545,7 +547,6 @@ pub fn ssi_plane_cylinder(
     }
 
     // Case 3: Oblique plane -> exact Ellipse.
-    let n_xy_len = std.f64.hypot(ln.x, ln.y)
     let minor_l = d2cnc_brep_core.geom.Vec3.new(-ln.y / n_xy_len, ln.x / n_xy_len, 0.0)
     let major_l = ln.cross(minor_l).normalize()?
     let center = cf.to_world_point(d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, z_c))
@@ -1869,6 +1870,93 @@ priv fn collect_line_plane_edge_params(
     }
 }
 
+/// Collects exact parameter values `t in [t_min, t_max]` where a 3D `.Ellipse` curve intersects
+/// the linear boundary edges of a coplanar `.Plane` face OR the axial `v_min / v_max` cap planes
+/// of a `.Cylinder` face so arbitrarily narrow strips/caps (< span/128) are never stepped over.
+priv fn collect_ellipse_face_params(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face: d2cnc_brep_core.topo.FaceRow,
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    ef: d2cnc_brep_core.geom.Frame3,
+    major_r: f64,
+    minor_r: f64,
+    t_min: f64,
+    t_max: f64,
+    mut out_ts: Vec<f64>,
+) {
+    if major_r <= 1e-9 || minor_r <= 1e-9 { return }
+    match surf {
+        .Plane { .. } => {
+            let inv_a = 1.0 / major_r
+            let inv_b = 1.0 / minor_r
+            let l0 = face.loop_start.to_u64()
+            let lc = face.loop_count.to_u64()
+            for li in l0..(l0 + lc) {
+                let lp = snap.loops[li]
+                let u0 = lp.use_start.to_u64()
+                let uc = lp.use_count.to_u64()
+                for k in 0..uc {
+                    let eu = snap.edge_uses[u0 + k]
+                    let .Some(ed) = snap.get_edge(eu.edge_id.to_u64()) else { continue }
+                    if ed.degenerated { continue }
+                    let .Some(v0) = snap.get_vertex(ed.v_start.to_u64()) else { continue }
+                    let .Some(v1) = snap.get_vertex(ed.v_end.to_u64()) else { continue }
+                    let a3 = ef.to_local_point(d2cnc_brep_core.geom.Pt3.new(v0.px, v0.py, v0.pz))
+                    let b3 = ef.to_local_point(d2cnc_brep_core.geom.Pt3.new(v1.px, v1.py, v1.pz))
+                    if a3.z.abs() > 1e-2 || b3.z.abs() > 1e-2 { continue }
+                    let ax = a3.x * inv_a; let ay = a3.y * inv_b
+                    let bx = b3.x * inv_a; let by = b3.y * inv_b
+                    let dx = bx - ax; let dy = by - ay
+                    let l2 = dx * dx + dy * dy
+                    if l2 <= 1e-16 { continue }
+                    let bb = 2.0 * (ax * dx + ay * dy)
+                    let cc = ax * ax + ay * ay - 1.0
+                    let disc = bb * bb - 4.0 * l2 * cc
+                    if disc < -1e-6 * l2 { continue }
+                    let sd = if disc > 0.0 { disc.sqrt() } else { 0.0 }
+                    let s_cands: [f64; 2] = [(-bb - sd) / (2.0 * l2), (-bb + sd) / (2.0 * l2)]
+                    for si in 0..2u64 {
+                        let s = s_cands[si]
+                        if s >= -1e-4 && s <= 1.0 + 1e-4 {
+                            let qx = ax + s * dx; let qy = ay + s * dy
+                            let raw_t = std.f64.atan2(qy, qx)
+                            let base = t_min + std.f64.rem_euclid(raw_t - t_min, std.f64.TAU)
+                            if base >= t_min - 1e-9 && base <= t_max + 1e-9 {
+                                out_ts.push(std.f64.clamp(base, t_min, t_max))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Cylinder { frame: cf, .. } => {
+            // Solve `(ef.origin + major_r*cos(t)*ef.x + minor_r*sin(t)*ef.y - cf.origin) · cf.z == v_cap`
+            let z0 = ef.origin.sub_pt(cf.origin).dot(cf.z_dir)
+            let ca = major_r * ef.x_dir.dot(cf.z_dir)
+            let cb = minor_r * ef.y_dir.dot(cf.z_dir)
+            let amp = std.f64.hypot(ca, cb)
+            if amp > 1e-9 {
+                let phi = std.f64.atan2(cb, ca)
+                let caps: [f64; 2] = [face.v_min, face.v_max]
+                for ci in 0..2u64 {
+                    let rhs = (caps[ci] - z0) / amp
+                    if rhs >= -1.0 - 1e-6 && rhs <= 1.0 + 1e-6 {
+                        let dth = std.f64.clamp(rhs, -1.0, 1.0).acos()
+                        let cands: [f64; 2] = [phi + dth, phi - dth]
+                        for ti in 0..2u64 {
+                            let base = t_min + std.f64.rem_euclid(cands[ti] - t_min, std.f64.TAU)
+                            if base >= t_min - 1e-9 && base <= t_max + 1e-9 {
+                                out_ts.push(std.f64.clamp(base, t_min, t_max))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 priv fn trim_curve_to_faces(
     snap_a: d2cnc_brep_core.topo.BrepSnapshot,
     fa: u32,
@@ -1901,6 +1989,10 @@ priv fn trim_curve_to_faces(
         .Circle { frame: cf, radius } => {
             collect_circle_plane_edge_params(snap_a, face_a, surf_a, cf, radius, sc.t_min, sc.t_max, mut hit_ts)
             collect_circle_plane_edge_params(snap_b, face_b, surf_b, cf, radius, sc.t_min, sc.t_max, mut hit_ts)
+        }
+        .Ellipse { frame: ef, major_r, minor_r } => {
+            collect_ellipse_face_params(snap_a, face_a, surf_a, ef, major_r, minor_r, sc.t_min, sc.t_max, mut hit_ts)
+            collect_ellipse_face_params(snap_b, face_b, surf_b, ef, major_r, minor_r, sc.t_min, sc.t_max, mut hit_ts)
         }
         .Line { origin: lo, dir: ld } => {
             collect_line_plane_edge_params(snap_a, face_a, surf_a, lo, ld, sc.t_min, sc.t_max, mut hit_ts)
