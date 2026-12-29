@@ -156,6 +156,7 @@ pub fn link_pmi_to_brep(
 /// A validated B-Rep body placed in world millimetres with assembly and STEP provenance metadata.
 @derive(Eq, Show)
 pub struct PlacedStepBody {
+    pub node_id: str
     pub product_name: str
     pub occurrence_path: str
     pub step_solid_id: u64
@@ -1345,10 +1346,56 @@ priv struct BoundEdgeSpec {
     forward: bool
 }
 
-/// Builds an `UncheckedBrep` and `StepProvenance` from a single `MANIFOLD_SOLID_BREP` entity ID.
+/// Extracts `(shell_face_refs, shell_flip, is_closed)` from a `CLOSED_SHELL`, `OPEN_SHELL`,
+/// `ORIENTED_CLOSED_SHELL`, or `ORIENTED_OPEN_SHELL` entity.
+priv fn decode_step_shell(
+    ex: d2cnc_step_core.p21.StepExchange,
+    shell_id: u64,
+) -> Result<(Vec<d2cnc_step_core.p21.StepValue>, bool, bool), d2cnc_brep_core.error.CadError> {
+    let shell_ent = require_entity(ex, shell_id, "CLOSED_SHELL")?
+    if d2cnc_step_core.p21.entity_has_keyword(shell_ent, "ORIENTED_CLOSED_SHELL")
+        || d2cnc_step_core.p21.entity_has_keyword(shell_ent, "ORIENTED_OPEN_SHELL")
+    {
+        let is_closed = d2cnc_step_core.p21.entity_has_keyword(shell_ent, "ORIENTED_CLOSED_SHELL")
+        let o_params = d2cnc_step_core.p21.entity_params_for(shell_ent, "ORIENTED_CLOSED_SHELL")
+            ?? d2cnc_step_core.p21.entity_params_for(shell_ent, "ORIENTED_OPEN_SHELL")
+            ?? []
+        if o_params.len() < 4 {
+            return .Err(.StepSyntaxError { line: 0, msg: "ORIENTED_SHELL #$shell_id missing parameters" })
+        }
+        let inner_id = decode_ref_param(o_params[2].clone(), "ORIENTED_SHELL #$shell_id.shell_element")?
+        let ori = decode_bool_param(o_params[3].clone(), "ORIENTED_SHELL #$shell_id.orientation")?
+        let inner_ent = require_entity(ex, inner_id, "CLOSED_SHELL")?
+        let inner_params = d2cnc_step_core.p21.entity_params_for(inner_ent, "CLOSED_SHELL")
+            ?? d2cnc_step_core.p21.entity_params_for(inner_ent, "OPEN_SHELL")
+            ?? []
+        if inner_params.len() < 2 {
+            return .Err(.StepSyntaxError { line: 0, msg: "SHELL #$inner_id missing face list" })
+        }
+        let .Some(face_refs) = d2cnc_step_core.p21.as_list(inner_params[1].clone()) else {
+            return .Err(.StepSyntaxError { line: 0, msg: "SHELL #$inner_id invalid face list" })
+        }
+        return .Ok((move face_refs, !ori, is_closed))
+    }
+    let is_closed = d2cnc_step_core.p21.entity_has_keyword(shell_ent, "CLOSED_SHELL")
+    let shell_params = d2cnc_step_core.p21.entity_params_for(shell_ent, "CLOSED_SHELL")
+        ?? d2cnc_step_core.p21.entity_params_for(shell_ent, "OPEN_SHELL")
+        ?? []
+    if shell_params.len() < 2 {
+        return .Err(.StepSyntaxError { line: 0, msg: "SHELL #$shell_id missing face list" })
+    }
+    let .Some(face_refs) = d2cnc_step_core.p21.as_list(shell_params[1].clone()) else {
+        return .Err(.StepSyntaxError { line: 0, msg: "SHELL #$shell_id invalid face list" })
+    }
+    .Ok((move face_refs, false, is_closed))
+}
+
+/// Builds an `UncheckedBrep` and `StepProvenance` from a single `MANIFOLD_SOLID_BREP` or
+/// `BREP_WITH_VOIDS` entity ID (supporting outer shell plus any `ORIENTED_CLOSED_SHELL` voids).
 ///
 /// Orientation convention mapping (ISO 10303-42 `ADVANCED_FACE` -> `d2cnc_brep_core` Model B):
-/// - `FaceRow.forward = step_same_sense` (preserves inward normals on internal holes!).
+/// - `FaceRow.forward = eff_same_sense` (preserves inward normals on internal holes and flipped
+///   `ORIENTED_CLOSED_SHELL(..., .F.)` void cavities).
 /// - In STEP, face loops (after applying `FACE_BOUND.orientation`) are already oriented
 ///   relative to the outward solid normal; in `d2cnc_brep_core`, loops are oriented relative
 ///   to the geometric surface normal so `compose(face.forward, eu.forward)` matches outward order.
@@ -1361,21 +1408,28 @@ pub fn build_solid_from_step(
     mut fuel: d2cnc_brep_core.error.CancelToken,
 ) -> Result<(d2cnc_brep_core.validate.UncheckedBrep, StepProvenance), d2cnc_brep_core.error.CadError> {
     let solid_ent = require_entity(ex, solid_id, "MANIFOLD_SOLID_BREP")?
-    let solid_params = require_params(solid_ent, "MANIFOLD_SOLID_BREP")?
-    if solid_params.len() < 2 {
-        return .Err(.StepSyntaxError { line: 0, msg: "MANIFOLD_SOLID_BREP #$solid_id missing shell ref" })
-    }
-    let shell_id = decode_ref_param(solid_params[1].clone(), "MANIFOLD_SOLID_BREP #$solid_id.outer")?
-    let shell_ent = require_entity(ex, shell_id, "CLOSED_SHELL")?
-    let is_closed = d2cnc_step_core.p21.entity_has_keyword(shell_ent, "CLOSED_SHELL")
-    let shell_params = d2cnc_step_core.p21.entity_params_for(shell_ent, "CLOSED_SHELL")
-        ?? d2cnc_step_core.p21.entity_params_for(shell_ent, "OPEN_SHELL")
-        ?? []
-    if shell_params.len() < 2 {
-        return .Err(.StepSyntaxError { line: 0, msg: "SHELL #$shell_id missing face list" })
-    }
-    let .Some(face_refs) = d2cnc_step_core.p21.as_list(shell_params[1].clone()) else {
-        return .Err(.StepSyntaxError { line: 0, msg: "SHELL #$shell_id invalid face list" })
+    let shell_ids: Vec<u64> = []
+    if d2cnc_step_core.p21.entity_params_for(solid_ent, "BREP_WITH_VOIDS") is .Some(bwv_params) {
+        if bwv_params.len() < 2 {
+            return .Err(.StepSyntaxError { line: 0, msg: "BREP_WITH_VOIDS #$solid_id missing outer shell ref" })
+        }
+        let outer_id = decode_ref_param(bwv_params[1].clone(), "BREP_WITH_VOIDS #$solid_id.outer")?
+        shell_ids.push(outer_id)
+        if bwv_params.len() >= 3 {
+            if d2cnc_step_core.p21.as_list(bwv_params[2].clone()) is .Some(void_refs) {
+                for vi in 0..void_refs.len() {
+                    let vid = decode_ref_param(void_refs[vi].clone(), "BREP_WITH_VOIDS #$solid_id.voids")?
+                    shell_ids.push(vid)
+                }
+            }
+        }
+    } else {
+        let solid_params = require_params(solid_ent, "MANIFOLD_SOLID_BREP")?
+        if solid_params.len() < 2 {
+            return .Err(.StepSyntaxError { line: 0, msg: "MANIFOLD_SOLID_BREP #$solid_id missing shell ref" })
+        }
+        let outer_id = decode_ref_param(solid_params[1].clone(), "MANIFOLD_SOLID_BREP #$solid_id.outer")?
+        shell_ids.push(outer_id)
     }
 
     let tol_mm = if ctx.uncertainty_mm > 0.0 && ctx.uncertainty_mm.is_finite() {
@@ -1389,172 +1443,178 @@ pub fn build_solid_from_step(
     let vmap: Map<u64, (d2cnc_brep_core.topo.VertexId, d2cnc_brep_core.geom.Pt3)> = Map.new()
     let emap: Map<u64, d2cnc_brep_core.topo.EdgeId> = Map.new()
 
-    let shell_face_start = builder.faces.len().to_u32()
+    for sh_i in 0..shell_ids.len() {
+        let shell_id = shell_ids[sh_i]
+        let (face_refs, shell_flip, is_closed) = decode_step_shell(ex, shell_id)?
+        let shell_face_start = builder.faces.len().to_u32()
 
-    for fi_idx in 0..face_refs.len() {
-        fuel.consume(1, "build_solid_from_step")?
-        let face_step_id = decode_ref_param(face_refs[fi_idx].clone(), "SHELL #$shell_id.face")?
-        let face_ent = require_entity(ex, face_step_id, "ADVANCED_FACE")?
-        let face_params = require_params(face_ent, "ADVANCED_FACE")?
-        if face_params.len() < 4 {
-            return .Err(.StepSyntaxError { line: 0, msg: "ADVANCED_FACE #$face_step_id missing parameters" })
-        }
-        let .Some(bound_refs) = d2cnc_step_core.p21.as_list(face_params[1].clone()) else {
-            return .Err(.StepSyntaxError { line: 0, msg: "ADVANCED_FACE #$face_step_id invalid bounds" })
-        }
-        let surf_step_id = decode_ref_param(face_params[2].clone(), "ADVANCED_FACE #$face_step_id.face_geometry")?
-        let face_same_sense = decode_bool_param(face_params[3].clone(), "ADVANCED_FACE #$face_step_id.same_sense")?
+        for fi_idx in 0..face_refs.len() {
+            fuel.consume(1, "build_solid_from_step")?
+            let face_step_id = decode_ref_param(face_refs[fi_idx].clone(), "SHELL #$shell_id.face")?
+            let face_ent = require_entity(ex, face_step_id, "ADVANCED_FACE")?
+            let face_params = require_params(face_ent, "ADVANCED_FACE")?
+            if face_params.len() < 4 {
+                return .Err(.StepSyntaxError { line: 0, msg: "ADVANCED_FACE #$face_step_id missing parameters" })
+            }
+            let .Some(bound_refs) = d2cnc_step_core.p21.as_list(face_params[1].clone()) else {
+                return .Err(.StepSyntaxError { line: 0, msg: "ADVANCED_FACE #$face_step_id invalid bounds" })
+            }
+            let surf_step_id = decode_ref_param(face_params[2].clone(), "ADVANCED_FACE #$face_step_id.face_geometry")?
+            let face_same_sense = decode_bool_param(face_params[3].clone(), "ADVANCED_FACE #$face_step_id.same_sense")?
+            let eff_same_sense = if shell_flip { !face_same_sense } else { face_same_sense }
 
-        let surf = decode_surface(ex, ctx, surf_step_id, mut builder)?
-        let (u_per, v_per) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
-        let surf_id = builder.add_surface(move surf)
+            let surf = decode_surface(ex, ctx, surf_step_id, mut builder)?
+            let (u_per, v_per) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
+            let surf_id = builder.add_surface(move surf)
 
-        let face_id_u32 = builder.faces.len().to_u32()
-        let loop_start = builder.loops.len().to_u32()
-        let has_explicit_outer = false
-        for bi in 0..bound_refs.len() {
-            let b_step_id = decode_ref_param(bound_refs[bi].clone(), "ADVANCED_FACE #$face_step_id.bound")?
-            let b_ent = require_entity(ex, b_step_id, "FACE_BOUND")?
-            if d2cnc_step_core.p21.entity_has_keyword(b_ent, "FACE_OUTER_BOUND") {
-                let b_params = d2cnc_step_core.p21.entity_params_for(b_ent, "FACE_OUTER_BOUND") ?? []
-                if b_params.len() >= 2 {
-                    if d2cnc_step_core.p21.as_ref(b_params[1].clone()) is .Some(lid_check) {
-                        if d2cnc_step_core.p21.find_entity(ex, lid_check) is .Some(lent_check) {
-                            if d2cnc_step_core.p21.entity_has_keyword(lent_check, "VERTEX_LOOP") {
-                                continue
+            let face_id_u32 = builder.faces.len().to_u32()
+            let loop_start = builder.loops.len().to_u32()
+            let has_explicit_outer = false
+            for bi in 0..bound_refs.len() {
+                let b_step_id = decode_ref_param(bound_refs[bi].clone(), "ADVANCED_FACE #$face_step_id.bound")?
+                let b_ent = require_entity(ex, b_step_id, "FACE_BOUND")?
+                if d2cnc_step_core.p21.entity_has_keyword(b_ent, "FACE_OUTER_BOUND") {
+                    let b_params = d2cnc_step_core.p21.entity_params_for(b_ent, "FACE_OUTER_BOUND") ?? []
+                    if b_params.len() >= 2 {
+                        if d2cnc_step_core.p21.as_ref(b_params[1].clone()) is .Some(lid_check) {
+                            if d2cnc_step_core.p21.find_entity(ex, lid_check) is .Some(lent_check) {
+                                if d2cnc_step_core.p21.entity_has_keyword(lent_check, "VERTEX_LOOP") {
+                                    continue
+                                }
                             }
                         }
                     }
+                    has_explicit_outer = true
                 }
-                has_explicit_outer = true
-            }
-        }
-
-        let outer_loop_id = loop_start
-        let added_loops: u32 = 0u32
-
-        for bi in 0..bound_refs.len() {
-            let b_step_id = decode_ref_param(bound_refs[bi].clone(), "ADVANCED_FACE #$face_step_id.bound")?
-            let b_ent = require_entity(ex, b_step_id, "FACE_BOUND")?
-            let is_outer_kw = d2cnc_step_core.p21.entity_has_keyword(b_ent, "FACE_OUTER_BOUND")
-            let b_params = d2cnc_step_core.p21.entity_params_for(b_ent, "FACE_OUTER_BOUND")
-                ?? d2cnc_step_core.p21.entity_params_for(b_ent, "FACE_BOUND")
-                ?? []
-            if b_params.len() < 3 {
-                return .Err(.StepSyntaxError { line: 0, msg: "FACE_BOUND #$b_step_id missing parameters" })
-            }
-            let loop_step_id = decode_ref_param(b_params[1].clone(), "FACE_BOUND #$b_step_id.bound")?
-            let bound_ori = decode_bool_param(b_params[2].clone(), "FACE_BOUND #$b_step_id.orientation")?
-
-            let loop_ent = require_entity(ex, loop_step_id, "EDGE_LOOP")?
-            if d2cnc_step_core.p21.entity_has_keyword(loop_ent, "VERTEX_LOOP") {
-                // Degenerate pole vertex on a sphere/cone apex — record safely by skipping loop edges.
-                continue
-            }
-            let loop_params = require_params(loop_ent, "EDGE_LOOP")?
-            if loop_params.len() < 2 {
-                return .Err(.StepSyntaxError { line: 0, msg: "EDGE_LOOP #$loop_step_id missing edge_list" })
-            }
-            let .Some(oe_refs) = d2cnc_step_core.p21.as_list(loop_params[1].clone()) else {
-                return .Err(.StepSyntaxError { line: 0, msg: "EDGE_LOOP #$loop_step_id invalid edge_list" })
-            }
-            if oe_refs.is_empty() {
-                continue
             }
 
-            let specs: Vec<BoundEdgeSpec> = Vec.with_capacity(oe_refs.len())
-            for oei in 0..oe_refs.len() {
-                fuel.consume(1, "build_solid_from_step_edge")?
-                let oe_step_id = decode_ref_param(oe_refs[oei].clone(), "EDGE_LOOP #$loop_step_id.edge")?
-                let oe_ent = require_entity(ex, oe_step_id, "ORIENTED_EDGE")?
-                let oe_params = require_params(oe_ent, "ORIENTED_EDGE")?
-                if oe_params.len() < 5 {
-                    return .Err(.StepSyntaxError { line: 0, msg: "ORIENTED_EDGE #$oe_step_id missing parameters" })
+            let outer_loop_id = loop_start
+            let added_loops: u32 = 0u32
+
+            for bi in 0..bound_refs.len() {
+                let b_step_id = decode_ref_param(bound_refs[bi].clone(), "ADVANCED_FACE #$face_step_id.bound")?
+                let b_ent = require_entity(ex, b_step_id, "FACE_BOUND")?
+                let is_outer_kw = d2cnc_step_core.p21.entity_has_keyword(b_ent, "FACE_OUTER_BOUND")
+                let b_params = d2cnc_step_core.p21.entity_params_for(b_ent, "FACE_OUTER_BOUND")
+                    ?? d2cnc_step_core.p21.entity_params_for(b_ent, "FACE_BOUND")
+                    ?? []
+                if b_params.len() < 3 {
+                    return .Err(.StepSyntaxError { line: 0, msg: "FACE_BOUND #$b_step_id missing parameters" })
                 }
-                let ec_step_id = decode_ref_param(oe_params[3].clone(), "ORIENTED_EDGE #$oe_step_id.edge_element")?
-                let oe_ori = decode_bool_param(oe_params[4].clone(), "ORIENTED_EDGE #$oe_step_id.orientation")?
-                let eid = get_or_add_edge(
-                    ex,
-                    ctx,
-                    ec_step_id,
-                    tol_mm,
-                    mut builder,
-                    mut prov,
-                    mut vmap,
-                    mut emap,
-                )?
-                specs.push(BoundEdgeSpec { edge_id: eid.idx, forward: oe_ori })
-            }
+                let loop_step_id = decode_ref_param(b_params[1].clone(), "FACE_BOUND #$b_step_id.bound")?
+                let bound_ori = decode_bool_param(b_params[2].clone(), "FACE_BOUND #$b_step_id.orientation")?
 
-            // First align with bound_ori (outward-normal winding), then convert to surface-normal
-            // winding by comparing against face_same_sense.
-            let keep_order = bound_ori == face_same_sense
-            let use_start = builder.edge_uses.len().to_u32()
-            let n_specs = specs.len()
-            for k in 0..n_specs {
-                let sp = if keep_order {
-                    specs[k]
-                } else {
-                    let rev = specs[n_specs - 1 - k]
-                    BoundEdgeSpec { edge_id: rev.edge_id, forward: !rev.forward }
+                let loop_ent = require_entity(ex, loop_step_id, "EDGE_LOOP")?
+                if d2cnc_step_core.p21.entity_has_keyword(loop_ent, "VERTEX_LOOP") {
+                    // Degenerate pole vertex on a sphere/cone apex — record safely by skipping loop edges.
+                    continue
                 }
-                builder.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
-                    edge_id: sp.edge_id,
+                let loop_params = require_params(loop_ent, "EDGE_LOOP")?
+                if loop_params.len() < 2 {
+                    return .Err(.StepSyntaxError { line: 0, msg: "EDGE_LOOP #$loop_step_id missing edge_list" })
+                }
+                let .Some(oe_refs) = d2cnc_step_core.p21.as_list(loop_params[1].clone()) else {
+                    return .Err(.StepSyntaxError { line: 0, msg: "EDGE_LOOP #$loop_step_id invalid edge_list" })
+                }
+                if oe_refs.is_empty() {
+                    continue
+                }
+
+                let specs: Vec<BoundEdgeSpec> = Vec.with_capacity(oe_refs.len())
+                for oei in 0..oe_refs.len() {
+                    fuel.consume(1, "build_solid_from_step_edge")?
+                    let oe_step_id = decode_ref_param(oe_refs[oei].clone(), "EDGE_LOOP #$loop_step_id.edge")?
+                    let oe_ent = require_entity(ex, oe_step_id, "ORIENTED_EDGE")?
+                    let oe_params = require_params(oe_ent, "ORIENTED_EDGE")?
+                    if oe_params.len() < 5 {
+                        return .Err(.StepSyntaxError { line: 0, msg: "ORIENTED_EDGE #$oe_step_id missing parameters" })
+                    }
+                    let ec_step_id = decode_ref_param(oe_params[3].clone(), "ORIENTED_EDGE #$oe_step_id.edge_element")?
+                    let oe_ori = decode_bool_param(oe_params[4].clone(), "ORIENTED_EDGE #$oe_step_id.orientation")?
+                    let eid = get_or_add_edge(
+                        ex,
+                        ctx,
+                        ec_step_id,
+                        tol_mm,
+                        mut builder,
+                        mut prov,
+                        mut vmap,
+                        mut emap,
+                    )?
+                    specs.push(BoundEdgeSpec { edge_id: eid.idx, forward: oe_ori })
+                }
+
+                // First align with bound_ori (outward-normal winding), then convert to surface-normal
+                // winding by comparing against face_same_sense. When `shell_flip` is true, both
+                // `bound_ori` and `face_same_sense` flip together so `keep_order` is invariant.
+                let keep_order = bound_ori == face_same_sense
+                let use_start = builder.edge_uses.len().to_u32()
+                let n_specs = specs.len()
+                for k in 0..n_specs {
+                    let sp = if keep_order {
+                        specs[k]
+                    } else {
+                        let rev = specs[n_specs - 1 - k]
+                        BoundEdgeSpec { edge_id: rev.edge_id, forward: !rev.forward }
+                    }
+                    builder.add_edge_use(d2cnc_brep_core.topo.EdgeUseEntry {
+                        edge_id: sp.edge_id,
+                        face_id: face_id_u32,
+                        has_pcurve: false,
+                        pcurve_id: 0u32,
+                        p_t_min: 0.0,
+                        p_t_max: 0.0,
+                        forward: sp.forward,
+                    })
+                }
+
+                let is_outer = if has_explicit_outer { is_outer_kw } else { added_loops == 0u32 }
+                let lid = builder.add_loop(d2cnc_brep_core.topo.LoopEntry {
                     face_id: face_id_u32,
-                    has_pcurve: false,
-                    pcurve_id: 0u32,
-                    p_t_min: 0.0,
-                    p_t_max: 0.0,
-                    forward: sp.forward,
+                    use_start,
+                    use_count: n_specs.to_u32(),
+                    is_outer,
                 })
+                if is_outer {
+                    outer_loop_id = lid.idx
+                }
+                added_loops += 1u32
             }
 
-            let is_outer = if has_explicit_outer { is_outer_kw } else { added_loops == 0u32 }
-            let lid = builder.add_loop(d2cnc_brep_core.topo.LoopEntry {
-                face_id: face_id_u32,
-                use_start,
-                use_count: n_specs.to_u32(),
-                is_outer,
+            let u_max_init = if u_per { std.f64.TAU } else { 1.0 }
+            let v_max_init = if v_per { std.f64.TAU } else { 1.0 }
+            let fid = builder.add_face(d2cnc_brep_core.topo.FaceRow {
+                surf_id,
+                has_nurbs_fallback: false,
+                nurbs_fallback_id: 0u32,
+                u_min: 0.0,
+                u_max: u_max_init,
+                v_min: 0.0,
+                v_max: v_max_init,
+                outer_loop: outer_loop_id,
+                loop_start,
+                loop_count: added_loops,
+                forward: eff_same_sense,
+                tol_mm,
             })
-            if is_outer {
-                outer_loop_id = lid.idx
+            let fi = fid.idx.to_u64()
+            if builder.face_step_ids.len() <= fi {
+                builder.face_step_ids.reserve(fi + 1 - builder.face_step_ids.len())
+                while builder.face_step_ids.len() <= fi {
+                    builder.face_step_ids.push(0u64)
+                }
             }
-            added_loops += 1u32
+            builder.face_step_ids[fi] = face_step_id
+            prov.record_face(fid.idx, face_step_id)
         }
 
-        let u_max_init = if u_per { std.f64.TAU } else { 1.0 }
-        let v_max_init = if v_per { std.f64.TAU } else { 1.0 }
-        let fid = builder.add_face(d2cnc_brep_core.topo.FaceRow {
-            surf_id,
-            has_nurbs_fallback: false,
-            nurbs_fallback_id: 0u32,
-            u_min: 0.0,
-            u_max: u_max_init,
-            v_min: 0.0,
-            v_max: v_max_init,
-            outer_loop: outer_loop_id,
-            loop_start,
-            loop_count: added_loops,
-            forward: face_same_sense,
-            tol_mm,
+        let shell_face_count = builder.faces.len().to_u32() - shell_face_start
+        builder.add_shell(d2cnc_brep_core.topo.ShellEntry {
+            face_start: shell_face_start,
+            face_count: shell_face_count,
+            is_closed,
         })
-        let fi = fid.idx.to_u64()
-        if builder.face_step_ids.len() <= fi {
-            builder.face_step_ids.reserve(fi + 1 - builder.face_step_ids.len())
-            while builder.face_step_ids.len() <= fi {
-                builder.face_step_ids.push(0u64)
-            }
-        }
-        builder.face_step_ids[fi] = face_step_id
-        prov.record_face(fid.idx, face_step_id)
     }
-
-    let shell_face_count = builder.faces.len().to_u32() - shell_face_start
-    builder.add_shell(d2cnc_brep_core.topo.ShellEntry {
-        face_start: shell_face_start,
-        face_count: shell_face_count,
-        is_closed,
-    })
 
     .Ok((builder.build(), prov))
 }
@@ -1591,7 +1651,7 @@ pub fn import_step_bodies(
         }
     }
     let ctx = d2cnc_step_core.units.extract_step_context(ex)
-    let occs = match d2cnc_step_core.assembly.resolve_assemblies(ex) {
+    let (occs, _) = match d2cnc_step_core.assembly.resolve_assembly_tree(ex) {
         .Ok(o) => move o
         .Err(err) => {
             return .Err(step_err_to_cad_err(err))
@@ -1606,6 +1666,11 @@ pub fn import_step_bodies(
 
         for si in 0..occ.solid_entity_ids.len() {
             let solid_id = occ.solid_entity_ids[si]
+            let node_id = if si < occ.solid_node_ids.len() {
+                occ.solid_node_ids[si].clone()
+            } else {
+                "0.${bodies.len()}"
+            }
             let (raw, prov) = build_solid_from_step(ex, ctx, solid_id, mut fuel)?
             let with_uv = d2cnc_brep_core.validate.reconstruct_missing_uv_pcurves(move raw, mut fuel)?
             let ready = if needs_trsf {
@@ -1623,6 +1688,7 @@ pub fn import_step_bodies(
                 }
             }
             bodies.push(PlacedStepBody {
+                node_id,
                 product_name: occ.product_name.clone(),
                 occurrence_path: occ.occurrence_path.clone(),
                 step_solid_id: solid_id,
@@ -1637,14 +1703,60 @@ pub fn import_step_bodies(
     .Ok((move bodies, move pmi, move ctx))
 }
 
-/// Lenient pure STEP importer for production customer CAD files:
-/// Uses `validate_brep_lenient` (Full -> Level1 -> Level0 fallback) so modeled threads, minor OCCT
-/// trim gaps, or isolated opposite-sense edges never abort classification/meshing, and preserves
-/// valid solids even if one solid in a multi-part assembly is degenerate.
-pub fn import_step_bodies_lenient(
+/// Filters `raw_tree` down to surviving solid leaf nodes (remapping `solid_index` via
+/// `kept_map`) and any assembly ancestor that still has at least one surviving solid descendant.
+priv fn prune_assembly_tree(
+    raw_tree: [d2cnc_step_core.assembly.AssemblyTreeNode],
+    kept_map: Map<str, u64>,
+) -> Vec<d2cnc_step_core.assembly.AssemblyTreeNode> {
+    let keep_ids: Set<str> = Set.new()
+    let parent_of: Map<str, str> = Map.new()
+    for i in 0..raw_tree.len() {
+        let n = raw_tree[i].clone()
+        if n.parent_id is .Some(pid) {
+            parent_of.insert(n.id.clone(), pid)
+        }
+        if n.kind == "solid" && kept_map.lookup(n.id.clone()) is .Some(_) {
+            let cur = n.id.clone()
+            let _ = keep_ids.insert(cur.clone())
+            for _ in 0..d2cnc_step_core.assembly.MAX_ASSEMBLY_DEPTH {
+                if parent_of.lookup(cur) is .Some(p) {
+                    let _ = keep_ids.insert(p.clone())
+                    cur = p
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    let out: Vec<d2cnc_step_core.assembly.AssemblyTreeNode> = []
+    for i in 0..raw_tree.len() {
+        let n = raw_tree[i].clone()
+        if !keep_ids.contains(n.id.clone()) {
+            continue
+        }
+        if n.kind == "solid" {
+            let new_idx = kept_map.lookup(n.id.clone())
+            out.push(d2cnc_step_core.assembly.AssemblyTreeNode {
+                id: n.id,
+                parent_id: n.parent_id,
+                name: n.name,
+                kind: n.kind,
+                solid_index: new_idx,
+            })
+        } else {
+            out.push(n)
+        }
+    }
+    out
+}
+
+/// Lenient pure STEP importer returning both placed B-Rep bodies and the hierarchical
+/// pre-order assembly tree (`AssemblyTreeNode`s matching SolidCore / OCCT node IDs).
+pub fn import_step_bodies_lenient_with_tree(
     src: str,
     mut fuel: d2cnc_brep_core.error.CancelToken,
-) -> Result<(Vec<PlacedStepBody>, Vec<d2cnc_step_core.pmi.PmiAnnotation>, d2cnc_step_core.units.StepContext), d2cnc_brep_core.error.CadError> {
+) -> Result<(Vec<PlacedStepBody>, Vec<d2cnc_step_core.assembly.AssemblyTreeNode>, Vec<d2cnc_step_core.pmi.PmiAnnotation>, d2cnc_step_core.units.StepContext), d2cnc_brep_core.error.CadError> {
     let ex = match d2cnc_step_core.p21.parse_step(src) {
         .Ok(parsed) => move parsed
         .Err(err) => {
@@ -1652,7 +1764,7 @@ pub fn import_step_bodies_lenient(
         }
     }
     let ctx = d2cnc_step_core.units.extract_step_context(ex)
-    let occs = match d2cnc_step_core.assembly.resolve_assemblies(ex) {
+    let (occs, raw_tree) = match d2cnc_step_core.assembly.resolve_assembly_tree(ex) {
         .Ok(o) => move o
         .Err(err) => {
             return .Err(step_err_to_cad_err(err))
@@ -1660,6 +1772,7 @@ pub fn import_step_bodies_lenient(
     }
 
     let bodies: Vec<PlacedStepBody> = []
+    let kept_map: Map<str, u64> = Map.new()
     let first_err: Option<d2cnc_brep_core.error.CadError> = .None
     for oi in 0..occs.len() {
         let occ = occs[oi].clone()
@@ -1674,6 +1787,11 @@ pub fn import_step_bodies_lenient(
 
         for si in 0..occ.solid_entity_ids.len() {
             let solid_id = occ.solid_entity_ids[si]
+            let node_id = if si < occ.solid_node_ids.len() {
+                occ.solid_node_ids[si].clone()
+            } else {
+                "0.${bodies.len()}"
+            }
             match build_solid_from_step(ex, ctx, solid_id, mut fuel) {
                 .Err(err) => {
                     if first_err.is_none() { first_err = .Some(err) }
@@ -1698,7 +1816,10 @@ pub fn import_step_bodies_lenient(
                             }
                             match d2cnc_brep_core.validate.validate_brep_lenient(move ready, mut fuel) {
                                 .Ok(validated) => {
+                                    let new_idx = bodies.len()
+                                    kept_map.insert(node_id.clone(), new_idx)
                                     bodies.push(PlacedStepBody {
+                                        node_id,
                                         product_name: occ.product_name.clone(),
                                         occurrence_path: occ.occurrence_path.clone(),
                                         step_solid_id: solid_id,
@@ -1725,6 +1846,19 @@ pub fn import_step_bodies_lenient(
         }
     }
 
+    let pruned_tree = prune_assembly_tree(raw_tree.view_of(), kept_map)
     let pmi = d2cnc_step_core.pmi.extract_pmi(ex)
+    .Ok((move bodies, move pruned_tree, move pmi, move ctx))
+}
+
+/// Lenient pure STEP importer for production customer CAD files:
+/// Uses `validate_brep_lenient` (Full -> Level1 -> Level0 fallback) so modeled threads, minor OCCT
+/// trim gaps, or isolated opposite-sense edges never abort classification/meshing, and preserves
+/// valid solids even if one solid in a multi-part assembly is degenerate.
+pub fn import_step_bodies_lenient(
+    src: str,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<(Vec<PlacedStepBody>, Vec<d2cnc_step_core.pmi.PmiAnnotation>, d2cnc_step_core.units.StepContext), d2cnc_brep_core.error.CadError> {
+    let (bodies, _tree, pmi, ctx) = import_step_bodies_lenient_with_tree(src, mut fuel)?
     .Ok((move bodies, move pmi, move ctx))
 }

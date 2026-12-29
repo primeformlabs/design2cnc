@@ -9,14 +9,28 @@ pub const MAX_ASSEMBLY_DEPTH: u64 = 64
 pub struct AssemblyOccurrence {
     pub product_name: str
     pub solid_entity_ids: Vec<u64>
+    pub solid_node_ids: Vec<str>
     pub placement_chain_ids: Vec<(u64, u64)>
     pub occurrence_path: str
 }
 
-@derive(Copy)
+/// A single node in the hierarchical STEP assembly tree (pre-order DFS).
+/// - Virtual document root: `id = "0"`, `parent_id = .None`, `name = ""`, `kind = "assembly"`, `solid_index = .None`.
+/// - Top-level product / sub-assemblies: `id = "0.0"`, `"0.0.0"`, ..., `kind = "assembly"`, `solid_index = .None`.
+/// - Leaf solids: `id = "0.0.0.0"`, `"0.0.3"`, ..., `kind = "solid"`, `solid_index = .Some(0..N-1)`.
+@derive(Eq, Show)
+pub struct AssemblyTreeNode {
+    pub id: str
+    pub parent_id: Option<str>
+    pub name: str
+    pub kind: str
+    pub solid_index: Option<u64>
+}
+
 priv struct AssemblyEdge {
     nauo_id: u64
     child_pd_id: u64
+    occ_name: str
     transform_pair: Option<(u64, u64)>
 }
 
@@ -31,6 +45,24 @@ priv fn push_unique_u64(mut xs: Vec<u64>, val: u64) {
     if !xs.contains(val) {
         xs.push(val)
     }
+}
+
+priv fn is_solid_brep_entity(ent: d2cnc_step_core.p21.StepEntity) -> bool {
+    d2cnc_step_core.p21.entity_has_keyword(ent, "MANIFOLD_SOLID_BREP")
+        || d2cnc_step_core.p21.entity_has_keyword(ent, "BREP_WITH_VOIDS")
+}
+
+priv fn resolve_solid_name(ex: d2cnc_step_core.p21.StepExchange, solid_id: u64) -> str {
+    let .Some(ent) = d2cnc_step_core.p21.find_entity(ex, solid_id) else {
+        return ""
+    }
+    let params = d2cnc_step_core.p21.entity_params_for(ent, "MANIFOLD_SOLID_BREP")
+        ?? d2cnc_step_core.p21.entity_params_for(ent, "BREP_WITH_VOIDS")
+        ?? []
+    if params.is_empty() {
+        return ""
+    }
+    (d2cnc_step_core.p21.as_str(params[0].clone()) ?? "").trim()
 }
 
 priv fn resolve_product_name(ex: d2cnc_step_core.p21.StepExchange, pd_id: u64) -> str {
@@ -67,7 +99,14 @@ priv fn resolve_product_name(ex: d2cnc_step_core.p21.StepExchange, pd_id: u64) -
     if prod_params.is_empty() {
         return ""
     }
-    d2cnc_step_core.p21.as_str(prod_params[0].clone()) ?? ""
+    // Prefer PRODUCT.name (params[1]) when non-empty, falling back to PRODUCT.id (params[0]).
+    if prod_params.len() >= 2 {
+        let pname = (d2cnc_step_core.p21.as_str(prod_params[1].clone()) ?? "").trim()
+        if !pname.is_empty() {
+            return pname
+        }
+    }
+    (d2cnc_step_core.p21.as_str(prod_params[0].clone()) ?? "").trim()
 }
 
 priv fn extract_transform_pair(
@@ -147,7 +186,7 @@ priv fn collect_solids_from_rep(
         for i in 0..items.len() {
             let item_id = items[i]
             if d2cnc_step_core.p21.find_entity(ex, item_id) is .Some(item_ent) {
-                if d2cnc_step_core.p21.entity_has_keyword(item_ent, "MANIFOLD_SOLID_BREP") {
+                if is_solid_brep_entity(item_ent) {
                     push_unique_u64(mut solids, item_id)
                 } else if d2cnc_step_core.p21.entity_params_for(item_ent, "MAPPED_ITEM") is .Some(mp) {
                     if mp.len() >= 3 {
@@ -200,11 +239,16 @@ priv fn walk_product_definition(
     ex: d2cnc_step_core.p21.StepExchange,
     g: AssemblyGraph,
     pd_id: u64,
+    node_id: str,
+    parent_id: str,
+    occ_name: str,
     depth: u64,
     path: str,
     chain: Vec<(u64, u64)>,
     mut active_pds: Vec<u64>,
     mut out: Vec<AssemblyOccurrence>,
+    mut tree_nodes: Vec<AssemblyTreeNode>,
+    mut next_solid_idx: u64,
 ) fails { d2cnc_step_core.p21.StepError } {
     if depth >= MAX_ASSEMBLY_DEPTH {
         fail .DepthExceeded(depth)
@@ -214,11 +258,16 @@ priv fn walk_product_definition(
     }
     active_pds.push(pd_id)
 
-    let name = g.pd_names.lookup(pd_id) ?? "PD#$pd_id"
-    let occ_path = if path.is_empty() {
-        name.clone()
+    let pd_name = g.pd_names.lookup(pd_id) ?? "PD#$pd_id"
+    let display_name = if !occ_name.trim().is_empty() {
+        occ_name.trim()
     } else {
-        "$path/$name"
+        pd_name.clone()
+    }
+    let occ_path = if path.is_empty() {
+        pd_name.clone()
+    } else {
+        "$path/$pd_name"
     }
 
     let solids: Vec<u64> = []
@@ -238,39 +287,113 @@ priv fn walk_product_definition(
         }
     }
 
-    if !solids.is_empty() {
+    let child_edges: Vec<AssemblyEdge> = g.children.lookup(pd_id) ?? []
+    let has_children = !child_edges.is_empty()
+
+    if !has_children && solids.len() == 1u64 {
+        let sidx = next_solid_idx
+        next_solid_idx += 1u64
+        let solid_name = if !display_name.is_empty() {
+            display_name.clone()
+        } else {
+            let sn = resolve_solid_name(ex, solids[0u64])
+            if !sn.is_empty() { sn } else { "Part ${sidx + 1u64}" }
+        }
+        tree_nodes.push(AssemblyTreeNode {
+            id: node_id.clone(),
+            parent_id: .Some(parent_id.clone()),
+            name: solid_name.clone(),
+            kind: "solid",
+            solid_index: .Some(sidx),
+        })
         out.push(AssemblyOccurrence {
-            product_name: name,
+            product_name: solid_name,
             solid_entity_ids: move solids,
+            solid_node_ids: [node_id.clone()],
             placement_chain_ids: move rep_placements,
             occurrence_path: occ_path.clone(),
         })
-    }
+    } else if has_children || !solids.is_empty() {
+        let start_tree_len = tree_nodes.len()
+        let start_solid_idx = next_solid_idx
+        tree_nodes.push(AssemblyTreeNode {
+            id: node_id.clone(),
+            parent_id: .Some(parent_id.clone()),
+            name: display_name.clone(),
+            kind: "assembly",
+            solid_index: .None,
+        })
 
-    if g.children.lookup(pd_id) is .Some(edges) {
-        for i in 0..edges.len() {
-            let edge = edges[i]
+        for i in 0..child_edges.len() {
+            let edge = child_edges[i].clone()
             let next_chain = chain.clone()
             if edge.transform_pair is .Some(pair) {
                 next_chain.push(pair)
             }
+            let child_node_id = "$node_id.$i"
             walk_product_definition(
                 ex,
                 g,
                 edge.child_pd_id,
+                child_node_id,
+                node_id.clone(),
+                edge.occ_name,
                 depth + 1,
-                occ_path,
+                occ_path.clone(),
                 next_chain,
                 mut active_pds,
                 mut out,
+                mut tree_nodes,
+                mut next_solid_idx,
             )?
+        }
+
+        if !solids.is_empty() {
+            let snids: Vec<str> = []
+            for si in 0..solids.len() {
+                let leaf_id = "$node_id.${child_edges.len() + si}"
+                let sidx = next_solid_idx
+                next_solid_idx += 1u64
+                let raw_sn = resolve_solid_name(ex, solids[si])
+                let leaf_name = if !raw_sn.is_empty() {
+                    raw_sn
+                } else if !display_name.is_empty() {
+                    display_name.clone()
+                } else {
+                    "Part ${sidx + 1u64}"
+                }
+                tree_nodes.push(AssemblyTreeNode {
+                    id: leaf_id.clone(),
+                    parent_id: .Some(node_id.clone()),
+                    name: leaf_name,
+                    kind: "solid",
+                    solid_index: .Some(sidx),
+                })
+                snids.push(leaf_id)
+            }
+            out.push(AssemblyOccurrence {
+                product_name: display_name,
+                solid_entity_ids: move solids,
+                solid_node_ids: move snids,
+                placement_chain_ids: move rep_placements,
+                occurrence_path: occ_path.clone(),
+            })
+        }
+
+        // Prune geometry-less assembly subtrees so empty nodes never pollute the tree.
+        if next_solid_idx == start_solid_idx {
+            while tree_nodes.len() > start_tree_len {
+                let _ = try { tree_nodes.pop()? }
+            }
         }
     }
 
     let _popped = try { active_pds.pop()? }
 }
 
-priv fn resolve_assemblies_inner(ex: d2cnc_step_core.p21.StepExchange) -> Vec<AssemblyOccurrence> fails { d2cnc_step_core.p21.StepError } {
+priv fn resolve_assembly_tree_inner(
+    ex: d2cnc_step_core.p21.StepExchange,
+) -> (Vec<AssemblyOccurrence>, Vec<AssemblyTreeNode>) fails { d2cnc_step_core.p21.StepError } {
     // Map PRODUCT_DEFINITION_SHAPE -> PRODUCT_DEFINITION (or NAUO).
     let pds_to_def: Map<u64, u64> = Map.new()
     let pds_ents = d2cnc_step_core.p21.entities_by_keyword(ex, "PRODUCT_DEFINITION_SHAPE")
@@ -325,7 +448,7 @@ priv fn resolve_assemblies_inner(ex: d2cnc_step_core.p21.StepExchange) -> Vec<As
         }
     }
 
-    // Map non-transform SHAPE_REPRESENTATION_RELATIONSHIP links between representations.
+    // Map non-transform SHAPE_REPRESENTATION_RELATIONSHIP links between representations (bidirectional).
     let rep_links: Map<u64, Vec<u64>> = Map.new()
     let srr_ents = d2cnc_step_core.p21.entities_by_keyword(ex, "SHAPE_REPRESENTATION_RELATIONSHIP")
     for i in 0..srr_ents.len() {
@@ -340,6 +463,9 @@ priv fn resolve_assemblies_inner(ex: d2cnc_step_core.p21.StepExchange) -> Vec<As
                         let l1 = rep_links.lookup(r1) ?? []
                         push_unique_u64(mut l1, r2)
                         rep_links.insert(r1, move l1)
+                        let l2 = rep_links.lookup(r2) ?? []
+                        push_unique_u64(mut l2, r1)
+                        rep_links.insert(r2, move l2)
                     }
                 }
             }
@@ -356,11 +482,13 @@ priv fn resolve_assemblies_inner(ex: d2cnc_step_core.p21.StepExchange) -> Vec<As
             if params.len() >= 5 {
                 if d2cnc_step_core.p21.as_ref(params[3].clone()) is .Some(parent_pd) {
                     if d2cnc_step_core.p21.as_ref(params[4].clone()) is .Some(child_pd) {
+                        let occ_name = (d2cnc_step_core.p21.as_str(params[1].clone()) ?? "").trim()
                         let trsf = nauo_to_trsf.lookup(ent.id)
                         let edges = children.lookup(parent_pd) ?? []
                         edges.push(AssemblyEdge {
                             nauo_id: ent.id,
                             child_pd_id: child_pd,
+                            occ_name,
                             transform_pair: trsf,
                         })
                         children.insert(parent_pd, move edges)
@@ -391,6 +519,15 @@ priv fn resolve_assemblies_inner(ex: d2cnc_step_core.p21.StepExchange) -> Vec<As
     }
 
     let out: Vec<AssemblyOccurrence> = []
+    let tree_nodes: Vec<AssemblyTreeNode> = [AssemblyTreeNode {
+        id: "0",
+        parent_id: .None,
+        name: "",
+        kind: "assembly",
+        solid_index: .None,
+    }]
+    let next_solid_idx: u64 = 0u64
+
     if !pd_ents.is_empty() && roots.is_empty() {
         // Every product definition is marked as a child -> cycle in assembly graph.
         fail .DepthExceeded(MAX_ASSEMBLY_DEPTH)
@@ -398,32 +535,81 @@ priv fn resolve_assemblies_inner(ex: d2cnc_step_core.p21.StepExchange) -> Vec<As
 
     for i in 0..roots.len() {
         let active_pds: Vec<u64> = []
-        walk_product_definition(ex, g, roots[i], 0, "", [], mut active_pds, mut out)?
+        let root_id = "0.$i"
+        walk_product_definition(
+            ex,
+            g,
+            roots[i],
+            root_id,
+            "0",
+            "",
+            0,
+            "",
+            [],
+            mut active_pds,
+            mut out,
+            mut tree_nodes,
+            mut next_solid_idx,
+        )?
     }
 
-    // Fallback: if no PRODUCT_DEFINITION root yielded solids, surface standalone MANIFOLD_SOLID_BREPs.
+    // Fallback: if no PRODUCT_DEFINITION root yielded solids, surface standalone MANIFOLD_SOLID_BREP / BREP_WITH_VOIDS.
     if out.is_empty() {
-        let solid_ents = d2cnc_step_core.p21.entities_by_keyword(ex, "MANIFOLD_SOLID_BREP")
-        if !solid_ents.is_empty() {
-            let ids: Vec<u64> = []
-            for i in 0..solid_ents.len() {
-                ids.push(solid_ents[i].id)
+        let ids: Vec<u64> = []
+        for i in 0..ex.entities.len() {
+            let ent = ex.entities[i].clone()
+            if is_solid_brep_entity(ent) {
+                push_unique_u64(mut ids, ent.id)
+            }
+        }
+        if !ids.is_empty() {
+            let snids: Vec<str> = []
+            for si in 0..ids.len() {
+                let leaf_id = "0.$si"
+                let sn = resolve_solid_name(ex, ids[si])
+                let leaf_name = if !sn.is_empty() {
+                    sn
+                } else if !ex.header_file_name.trim().is_empty() {
+                    ex.header_file_name.trim()
+                } else {
+                    "Part ${si + 1u64}"
+                }
+                tree_nodes.push(AssemblyTreeNode {
+                    id: leaf_id.clone(),
+                    parent_id: .Some("0"),
+                    name: leaf_name,
+                    kind: "solid",
+                    solid_index: .Some(si),
+                })
+                snids.push(leaf_id)
             }
             out.push(AssemblyOccurrence {
                 product_name: ex.header_file_name.clone(),
                 solid_entity_ids: move ids,
+                solid_node_ids: move snids,
                 placement_chain_ids: [],
                 occurrence_path: ex.header_file_name.clone(),
             })
         }
     }
 
-    out
+    (out, tree_nodes)
 }
 
-/// Resolves all reachable assembly occurrences and `MANIFOLD_SOLID_BREP` IDs deterministically.
+/// Resolves all reachable assembly occurrences, solid entity IDs, and the full hierarchical
+/// assembly tree (`AssemblyTreeNode`s in pre-order DFS matching SolidCore / OCCT node IDs).
+pub fn resolve_assembly_tree(
+    ex: d2cnc_step_core.p21.StepExchange,
+) -> Result<(Vec<AssemblyOccurrence>, Vec<AssemblyTreeNode>), d2cnc_step_core.p21.StepError> {
+    try {
+        resolve_assembly_tree_inner(ex)?
+    }
+}
+
+/// Resolves all reachable assembly occurrences and `MANIFOLD_SOLID_BREP`/`BREP_WITH_VOIDS` IDs deterministically.
 pub fn resolve_assemblies(ex: d2cnc_step_core.p21.StepExchange) -> Result<Vec<AssemblyOccurrence>, d2cnc_step_core.p21.StepError> {
     try {
-        resolve_assemblies_inner(ex)?
+        let (occs, _) = resolve_assembly_tree_inner(ex)?
+        occs
     }
 }
