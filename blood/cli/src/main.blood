@@ -3755,15 +3755,36 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
             let ucy = 0.5 * (uy0 + uy1)
             let utop = opts.axial_allow_mm
             let un_pos = ufpos.len()
-            let utris_rs: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = Vec.with_capacity(um.triangles.len())
-            let utris_sf: Vec<d2cnc_defeature_cam.residual_surface.TriCnc> = Vec.with_capacity(um.triangles.len())
-            for tri in um.triangles {
+            let un_tri = um.triangles.len()
+            let usnap = body.brep.snap
+            let unf = usnap.faces.len()
+            let ucpos: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(un_pos)
+            for pf in ufpos {
+                ucpos.push(d2cnc_brep_core.geom.Pt3.new(pf.x - ucx, pf.y - ucy, (pf.z - uz1) - utop))
+            }
+            let tri_is_planar: Vec<bool> = Vec.with_capacity(un_tri)
+            for _ in 0..un_tri { tri_is_planar.push(false) }
+            for fr_p in um.face_triangle_ranges {
+                let fi_p = fr_p.face_id.idx.to_u64()
+                if fi_p >= unf { continue }
+                let .Some(frec_p) = usnap.get_face(fi_p) else { continue }
+                let sid_p = frec_p.surf_id.to_u64()
+                if sid_p >= usnap.surfaces.len() { continue }
+                if usnap.surfaces[sid_p] is .Plane { .. } {
+                    let s0_p = fr_p.start.to_u64(); let c0_p = fr_p.count.to_u64()
+                    for kp in 0..c0_p {
+                        let tip = s0_p + kp
+                        if tip < un_tri { tri_is_planar[tip] = true }
+                    }
+                }
+            }
+            let utris_rs: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = Vec.with_capacity(un_tri)
+            let utris_sf: Vec<d2cnc_defeature_cam.residual_surface.TriCnc> = Vec.with_capacity(un_tri)
+            for ti_m in 0..un_tri {
+                let tri = um.triangles[ti_m]
                 let i0 = tri.v0.to_u64(); let i1 = tri.v1.to_u64(); let i2 = tri.v2.to_u64()
                 if i0 >= un_pos || i1 >= un_pos || i2 >= un_pos { continue }
-                let pa = ufpos[i0]; let pb = ufpos[i1]; let pc = ufpos[i2]
-                let a = d2cnc_brep_core.geom.Pt3.new(pa.x - ucx, pa.y - ucy, (pa.z - uz1) - utop)
-                let b = d2cnc_brep_core.geom.Pt3.new(pb.x - ucx, pb.y - ucy, (pb.z - uz1) - utop)
-                let c = d2cnc_brep_core.geom.Pt3.new(pc.x - ucx, pc.y - ucy, (pc.z - uz1) - utop)
+                let a = ucpos[i0]; let b = ucpos[i1]; let c = ucpos[i2]
                 let cr = b.sub_pt(a).cross(c.sub_pt(a))
                 let clen = cr.norm()
                 if clen > 1e-12 {
@@ -3771,7 +3792,7 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                         a, b, c,
                         normal: cr.scale(1.0 / clen),
                         area: 0.5 * clen,
-                        is_planar: true,
+                        is_planar: tri_is_planar[ti_m],
                     })
                 }
                 utris_sf.push(d2cnc_defeature_cam.residual_surface.TriCnc {
@@ -3783,9 +3804,8 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
             }
             let uncut_bbs: Vec<(f64, f64, f64, f64, f64, f64)> = []
             let upkts_sf: Vec<d2cnc_defeature_cam.residual_surface.UncutFacePacket> = []
-            let un_tri = um.triangles.len()
-            let usnap = body.brep.snap
-            let unf = usnap.faces.len()
+            let need_vg: Vec<bool> = Vec.with_capacity(unf)
+            for fi_v in 0..unf { need_vg.push(!ua_res.covered_mask[fi_v]) }
             for fr in um.face_triangle_ranges {
                 let fi_u = fr.face_id.idx
                 let fi = fi_u.to_u64()
@@ -3913,6 +3933,114 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                 }
             }
 
+            // Stage 2A-Oblique: exact analytical 3+2 flat-endmill clearing on uncovered oblique planes
+            // (eliminates ball-end `patch_rows` carpets on flat chamfers/ramps!).
+            let obl_tools = ""
+            let obl_contours = ""
+            let obl_op1 = ""
+            let obl_op2 = ""
+            let obl_cnt: u64 = 0u64
+            if !opts.no_3p2 && !opts.no_tilted && !utris_rs.is_empty() {
+                let obl_wp_orig = d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -0.5 * ua_res.stock_dz_mm)
+                let obl_vz = -(opts.axial_allow_mm + ua_res.part_dz_mm)
+                let seen_obl_t: Vec<str> = []
+                let empty_cyls: Vec<d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D> = []
+                let ops_o1 = d2cnc_defeature_cam.residual_slicer.extract_oblique_planar_ops(
+                    utris_rs.view_of(), obl_wp_orig, ua_res.stock_dx_mm, ua_res.stock_dy_mm, ua_res.stock_dz_mm, obl_vz, false, ua_rs_cfg,
+                )
+                for oi in 0..ops_o1.len() {
+                    let op = ops_o1[oi]
+                    let td = op.dia.max(0.5)
+                    let cut_d = (op.w_top - op.w_face).max(0.2)
+                    let fl = std.f64.max(cut_d + 4.0, td * 2.0)
+                    let rc = fl + 2.0
+                    let dt_k = (td * 100.0 + 0.5).floor().to_i64()
+                    let rb_k = ((rc + 4.0) / 10.0).ceil().to_i64() * 10i64
+                    let tn = "ua_obl_em_${dt_k}_r${rb_k}"
+                    let dup_ot = false
+                    for s_t in seen_obl_t { if s_t == tn { dup_ot = true; break } }
+                    if !dup_ot {
+                        seen_obl_t.push(tn.clone())
+                        let rcf = rb_k.to_f64()
+                        let flf = std.f64.max(rcf - 2.0, td * 2.0)
+                        let hd = std.f64.max(td + 2.0, 6.0)
+                        obl_tools.push("  tool ${tn} { type: flat_end_mill, dia: ${fmt_cb_fixed(td, 2u32)}mm, flutes: 3, flute_len: ${fmt_cb_fixed(flf, 2u32)}mm, reach: ${fmt_cb_fixed(rcf, 2u32)}mm, shank_dia: ${fmt_cb_fixed(td, 2u32)}mm, holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm, holder_len: 40mm, gauge_len: ${fmt_cb_fixed(rcf + 50.0, 2u32)}mm, center_cutting: true }\n")
+                    }
+                    let bnm = "ua_obl1_f${oi + 1}"
+                    obl_contours.push(d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(bnm.clone(), op.boundary.view_of(), empty_cyls.view_of()))
+                    let isl_s = ""
+                    for ii in 0..op.islands.len() {
+                        let inm = "ua_obl1_f${oi + 1}_i${ii + 1}"
+                        obl_contours.push(d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(inm.clone(), op.islands[ii].view_of(), empty_cyls.view_of()))
+                        if ii > 0u64 { isl_s.push(", ") }
+                        isl_s.push(inm)
+                    }
+                    let sd = std.f64.clamp(std.f64.min(td * 0.65, cut_d), 0.2, cut_d)
+                    let rpm: i64 = if td <= 3.0 { 12000 } else if td <= 6.0 { 8000 } else { 5000 }
+                    let feed: i64 = if td <= 3.0 { 600 } else { 1000 }
+                    obl_op1.push("\n  step \"Universal Oblique OP1 Face ${oi + 1} (A${fmt_cb_fixed(op.axis.tilt_a_deg, 3u32)} C${fmt_cb_fixed(op.axis.rotate_c_deg, 3u32)})\" {\n")
+                    obl_op1.push("    work_plane \"UA_OBL1_${oi + 1}\" (tilt_a: ${fmt_cb_fixed(op.axis.tilt_a_deg, 3u32)}deg, rotate_c: ${fmt_cb_fixed(op.axis.rotate_c_deg, 3u32)}deg, origin: (0.000mm, 0.000mm, ${fmt_cb_fixed(obl_wp_orig.z, 3u32)}mm)) {\n")
+                    obl_op1.push("      pocket {\n        tool:      ${tn}\n        boundary:  ${bnm}\n")
+                    if !isl_s.is_empty() { obl_op1.push("        islands:   [${isl_s}]\n") }
+                    obl_op1.push("        z_top:     ${fmt_cb_fixed(op.w_top, 3u32)}mm\n        z_bottom:  ${fmt_cb_fixed(op.w_face, 3u32)}mm\n        step_down: ${fmt_cb_fixed(sd, 3u32)}mm\n        step_over: 55%\n        speed:     ${rpm} rpm\n        feed:      ${feed} mm/min\n        coolant:   flood\n      }\n    }\n  }\n")
+                    obl_cnt += 1u64
+                }
+                if !opts.no_op2 {
+                    let op2_tris_rs = d2cnc_defeature_cam.residual_slicer.flip_tris_front_to_back(utris_rs.view_of(), ua_res.stock_dz_mm)
+                    let ops_o2 = d2cnc_defeature_cam.residual_slicer.extract_oblique_planar_ops(
+                        op2_tris_rs.view_of(), obl_wp_orig, ua_res.stock_dx_mm, ua_res.stock_dy_mm, ua_res.stock_dz_mm, obl_vz, true, ua_rs_cfg,
+                    )
+                    for oi in 0..ops_o2.len() {
+                        let op = ops_o2[oi]
+                        let td = op.dia.max(0.5)
+                        let cut_d = (op.w_top - op.w_face).max(0.2)
+                        let fl = std.f64.max(cut_d + 4.0, td * 2.0)
+                        let rc = fl + 2.0
+                        let dt_k = (td * 100.0 + 0.5).floor().to_i64()
+                        let rb_k = ((rc + 4.0) / 10.0).ceil().to_i64() * 10i64
+                        let tn = "ua_obl_em_${dt_k}_r${rb_k}"
+                        let dup_ot = false
+                        for s_t in seen_obl_t { if s_t == tn { dup_ot = true; break } }
+                        if !dup_ot {
+                            seen_obl_t.push(tn.clone())
+                            let rcf = rb_k.to_f64()
+                            let flf = std.f64.max(rcf - 2.0, td * 2.0)
+                            let hd = std.f64.max(td + 2.0, 6.0)
+                            obl_tools.push("  tool ${tn} { type: flat_end_mill, dia: ${fmt_cb_fixed(td, 2u32)}mm, flutes: 3, flute_len: ${fmt_cb_fixed(flf, 2u32)}mm, reach: ${fmt_cb_fixed(rcf, 2u32)}mm, shank_dia: ${fmt_cb_fixed(td, 2u32)}mm, holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm, holder_len: 40mm, gauge_len: ${fmt_cb_fixed(rcf + 50.0, 2u32)}mm, center_cutting: true }\n")
+                        }
+                        let bnm = "ua_obl2_f${oi + 1}"
+                        obl_contours.push(d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(bnm.clone(), op.boundary.view_of(), empty_cyls.view_of()))
+                        let isl_s = ""
+                        for ii in 0..op.islands.len() {
+                            let inm = "ua_obl2_f${oi + 1}_i${ii + 1}"
+                            obl_contours.push(d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(inm.clone(), op.islands[ii].view_of(), empty_cyls.view_of()))
+                            if ii > 0u64 { isl_s.push(", ") }
+                            isl_s.push(inm)
+                        }
+                        let sd = std.f64.clamp(std.f64.min(td * 0.65, cut_d), 0.2, cut_d)
+                        let rpm: i64 = if td <= 3.0 { 12000 } else if td <= 6.0 { 8000 } else { 5000 }
+                        let feed: i64 = if td <= 3.0 { 600 } else { 1000 }
+                        obl_op2.push("\n  step \"Universal Oblique OP2 Face ${oi + 1} (A${fmt_cb_fixed(op.axis.tilt_a_deg, 3u32)} C${fmt_cb_fixed(op.axis.rotate_c_deg, 3u32)})\" {\n")
+                        obl_op2.push("    work_plane \"UA_OBL2_${oi + 1}\" (tilt_a: ${fmt_cb_fixed(op.axis.tilt_a_deg, 3u32)}deg, rotate_c: ${fmt_cb_fixed(op.axis.rotate_c_deg, 3u32)}deg, origin: (0.000mm, 0.000mm, ${fmt_cb_fixed(obl_wp_orig.z, 3u32)}mm)) {\n")
+                        obl_op2.push("      pocket {\n        tool:      ${tn}\n        boundary:  ${bnm}\n")
+                        if !isl_s.is_empty() { obl_op2.push("        islands:   [${isl_s}]\n") }
+                        obl_op2.push("        z_top:     ${fmt_cb_fixed(op.w_top, 3u32)}mm\n        z_bottom:  ${fmt_cb_fixed(op.w_face, 3u32)}mm\n        step_down: ${fmt_cb_fixed(sd, 3u32)}mm\n        step_over: 55%\n        speed:     ${rpm} rpm\n        feed:      ${feed} mm/min\n        coolant:   flood\n      }\n    }\n  }\n")
+                        obl_cnt += 1u64
+                    }
+                }
+            }
+
+            // Stage 2A-VGroove: exact 3+2 axial clearing of uncovered concave V-groove / hex-socket pairs.
+            let (vg_tools, vg_contours, vg_op1, vg_op2, vg_cnt) = if !opts.no_3p2 && !opts.no_tilted {
+                synthesize_missed_vgrooves_dsl(
+                    usnap, ua_frame, need_vg.view_of(), um, ucpos.view_of(),
+                    1.0, 1.0, ua_res.stock_dx_mm, ua_res.stock_dy_mm, ua_res.stock_dz_mm,
+                    !opts.no_op2, false,
+                )
+            } else {
+                ("", "", "", "", 0u64)
+            }
+
             let s2b_tools = ""
             let s2b_op1 = ""
             let s2b_op2 = ""
@@ -3947,23 +4075,23 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
             let safe_sphere = (ua_res.stock_dx_mm * ua_res.stock_dx_mm + ua_res.stock_dy_mm * ua_res.stock_dy_mm + ua_res.stock_dz_mm * ua_res.stock_dz_mm).sqrt() * 0.65 + 15.0
             let u_dsl = "clearnc v1\n"
             u_dsl.push("// Synthesized by Design2CNC Universal Analytical Mode (caps: [])\n")
-            u_dsl.push("// UNIVERSAL_STAGE1: covered=${ua_res.covered_faces}/${ua_res.total_faces} outer=${ua_res.outer_tier_count} holes=${ua_res.hole_op_count} pockets=${ua_res.pocket_op_count} s2a_slabs=${s2a_slabs} s2b_patches=${sf_patches_u}\n\n")
+            u_dsl.push("// UNIVERSAL_STAGE1: covered=${ua_res.covered_faces}/${ua_res.total_faces} outer=${ua_res.outer_tier_count} holes=${ua_res.hole_op_count} pockets=${ua_res.pocket_op_count} s2a_slabs=${s2a_slabs} obl=${obl_cnt} vg=${vg_cnt} s2b_patches=${sf_patches_u}\n\n")
             u_dsl.push("program \"${basename_stem(opts.path)}\" {\n  flavor:   mill_5axis\n  units:    metric\n  material: \"6061-T6\" (95 HB)\n  author:   design2cnc\n}\n\n")
             u_dsl.push("stock {\n  form: block\n  size: (${d2cnc_defeature_cam.cam_common.fmt_4(ua_res.stock_dx_mm)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(ua_res.stock_dy_mm)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(ua_res.stock_dz_mm)}mm)\n}\n\n")
-            u_dsl.push("tools {\n${ua_res.tools_dsl}${s2a_tools}${s2b_tools}}\n\n")
-            u_dsl.push("${ua_res.contours_dsl}${s2a_contours}")
+            u_dsl.push("tools {\n${ua_res.tools_dsl}${s2a_tools}${obl_tools}${vg_tools}${s2b_tools}}\n\n")
+            u_dsl.push("${ua_res.contours_dsl}${s2a_contours}${obl_contours}${vg_contours}")
             u_dsl.push("setup \"Op 1 - Analytical Prismatic Features\" (axis: +Z) {\n")
             u_dsl.push("  workholding {\n    type:         five_axis_vise\n    vise_top_z:   ${d2cnc_defeature_cam.cam_common.fmt_3(-(opts.axial_allow_mm + ua_res.part_dz_mm))}mm\n    riser_height: 25mm\n  }\n")
             u_dsl.push("  datum {\n    work_offset: \"G54\"\n    x_zero:      stock_center\n    y_zero:      stock_center\n    z_zero:      stock_top\n  }\n")
             u_dsl.push("  safety {\n    retract_z:            25mm\n    clearance_z:          3mm\n    clearance_sphere_rad: ${d2cnc_defeature_cam.cam_common.fmt_3(safe_sphere)}mm\n  }\n\n")
-            u_dsl.push("${ua_res.op1_steps_dsl}${s2a_op1}${s2b_op1}}\n")
-            let emit_op2 = ua_res.has_op2 || (!opts.no_op2 && (!s2a_op2.is_empty() || !s2b_op2.is_empty()))
+            u_dsl.push("${ua_res.op1_steps_dsl}${s2a_op1}${obl_op1}${vg_op1}${s2b_op1}}\n")
+            let emit_op2 = ua_res.has_op2 || (!opts.no_op2 && (!s2a_op2.is_empty() || !obl_op2.is_empty() || !vg_op2.is_empty() || !s2b_op2.is_empty()))
             if emit_op2 {
                 u_dsl.push("\nsetup \"Op 2 - Bottom Datum & Underside (Flipped)\" (axis: +Z) {\n")
                 u_dsl.push("  workholding {\n    type:         five_axis_vise\n    from_setup:   1\n    flip:         \"flip_front_to_back\"\n    vise_top_z:   ${d2cnc_defeature_cam.cam_common.fmt_3(-(opts.axial_allow_mm + ua_res.part_dz_mm))}mm\n    riser_height: 25mm\n  }\n")
                 u_dsl.push("  datum {\n    work_offset: \"G55\"\n    x_zero:      stock_center\n    y_zero:      stock_center\n    z_zero:      stock_top\n  }\n")
                 u_dsl.push("  safety {\n    retract_z:            25mm\n    clearance_z:          3mm\n    clearance_sphere_rad: ${d2cnc_defeature_cam.cam_common.fmt_3(safe_sphere)}mm\n  }\n\n")
-                u_dsl.push("${ua_res.op2_steps_dsl}${s2a_op2}${s2b_op2}}\n")
+                u_dsl.push("${ua_res.op2_steps_dsl}${s2a_op2}${obl_op2}${vg_op2}${s2b_op2}}\n")
             }
             let u_xf_out: Vec<f64> = if emit_op2 && !ua_res.has_op2 && ua_res.stock_frame_to_cnc.len() == 16u64 {
                 let x0 = ua_res.stock_frame_to_cnc
