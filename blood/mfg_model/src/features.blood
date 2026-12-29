@@ -6,6 +6,7 @@ namespace d2cnc_mfg_model.features
 priv const MIN_HOLE_SPAN_DEG: f64 = 175.0
 priv const HOLE_AXIS_DOT: f64 = 0.999
 priv const HOLE_AXIS_TOL_MM: f64 = 0.05
+priv const HOLE_AXIAL_GAP_TOL_MM: f64 = 0.25
 priv const CAP_NORMAL_DOT: f64 = 0.995
 priv const CAP_AXIAL_TOL_MM: f64 = 0.15
 priv const MIN_SHEET_THICKNESS_MM: f64 = 0.05
@@ -142,6 +143,12 @@ priv fn face_list_contains(
 // Hole Recognition (Through, Blind, Counterbore, Countersink)
 // ---------------------------------------------------------------------------
 
+priv struct CoaxialLineGroup {
+    axis_origin: d2cnc_brep_core.geom.Pt3
+    axis_dir: d2cnc_brep_core.geom.Vec3
+    face_indices: Vec<u64>
+}
+
 priv struct HoleGroup {
     axis_origin: d2cnc_brep_core.geom.Pt3
     axis_dir: d2cnc_brep_core.geom.Vec3
@@ -161,12 +168,14 @@ priv fn push_unique_radius(mut radii: Vec<f64>, r: f64) {
 }
 
 /// Extracts cylindrical hole features (through, blind, counterbore, countersink)
-/// by grouping coaxial concave cylindrical/conical walls and inspecting axial end-caps.
+/// by grouping coaxial concave cylindrical/conical walls into axially connected
+/// intervals (so opposite coaxial blind holes separated by solid material or a
+/// pocket are never merged into one bogus through-hole) and inspecting axial end-caps.
 pub fn extract_holes(t0: d2cnc_mfg_model.tier0.Tier0Model) -> Vec<HoleFeature> {
     let faces = t0.faces.view_of()
-    let groups: Vec<HoleGroup> = []
+    let line_groups: Vec<CoaxialLineGroup> = []
 
-    // 1. Group coaxial concave cylindrical faces.
+    // 1. Group coaxial concave cylindrical faces onto shared infinite axes.
     for i in 0..faces.len() {
         let f = faces[i]
         if f.kind != .Cylinder || !f.is_concave || f.radius_mm <= 0.0 {
@@ -177,8 +186,8 @@ pub fn extract_holes(t0: d2cnc_mfg_model.tier0.Tier0Model) -> Vec<HoleFeature> {
         }
         let canon_o = d2cnc_mfg_model.tier0.canonical_line_origin(f.axis_origin, dir)
         let matched: Option<u64> = .None
-        for gi in 0..groups.len() {
-            let g = groups[gi]
+        for gi in 0..line_groups.len() {
+            let g = line_groups[gi]
             if g.axis_dir.dot(dir).abs() >= HOLE_AXIS_DOT
                 && d2cnc_mfg_model.tier0.point_to_line_distance(canon_o, g.axis_origin, g.axis_dir) <= HOLE_AXIS_TOL_MM
             {
@@ -187,22 +196,17 @@ pub fn extract_holes(t0: d2cnc_mfg_model.tier0.Tier0Model) -> Vec<HoleFeature> {
             }
         }
         if matched is .Some(gi) {
-            groups[gi].face_indices.push(i)
-            push_unique_radius(mut groups[gi].cyl_radii, f.radius_mm)
-            groups[gi].combined_span_deg += f.angular_span_deg
+            line_groups[gi].face_indices.push(i)
         } else {
-            groups.push(HoleGroup {
+            line_groups.push(CoaxialLineGroup {
                 axis_origin: canon_o,
                 axis_dir: dir,
                 face_indices: [i],
-                cyl_radii: [f.radius_mm],
-                has_cone: false,
-                combined_span_deg: f.angular_span_deg,
             })
         }
     }
 
-    // 2. Attach coaxial concave cones (countersinks / drill-point bottoms).
+    // 2. Attach coaxial concave cones (countersinks / drill-point bottoms) to their coaxial line.
     for i in 0..faces.len() {
         let f = faces[i]
         if f.kind != .Cone || !f.is_concave {
@@ -212,15 +216,100 @@ pub fn extract_holes(t0: d2cnc_mfg_model.tier0.Tier0Model) -> Vec<HoleFeature> {
             continue
         }
         let canon_o = d2cnc_mfg_model.tier0.canonical_line_origin(f.axis_origin, dir)
-        for gi in 0..groups.len() {
-            let g = groups[gi]
+        for gi in 0..line_groups.len() {
+            let g = line_groups[gi]
             if g.axis_dir.dot(dir).abs() >= HOLE_AXIS_DOT
                 && d2cnc_mfg_model.tier0.point_to_line_distance(canon_o, g.axis_origin, g.axis_dir) <= HOLE_AXIS_TOL_MM
             {
-                groups[gi].face_indices.push(i)
-                groups[gi].has_cone = true
+                line_groups[gi].face_indices.push(i)
                 break
             }
+        }
+    }
+
+    // 2b. Partition each coaxial line group into axially connected clusters so
+    // disconnected coaxial holes (e.g. two opposite 18 mm blind holes on an 84 mm plate)
+    // remain separate features instead of merging across solid walls / cutouts.
+    let groups: Vec<HoleGroup> = []
+    for li in 0..line_groups.len() {
+        let lg = line_groups[li]
+        let m_idx: Vec<u64> = []
+        let m_lo: Vec<f64> = []
+        let m_hi: Vec<f64> = []
+        for fi_u64 in lg.face_indices {
+            let f = faces[fi_u64]
+            let (flo, fhi) = d2cnc_mfg_model.tier0.project_bbox_rel(f.bbox, lg.axis_origin, lg.axis_dir)
+            if !(flo.is_finite() && fhi.is_finite()) {
+                continue
+            }
+            m_idx.push(fi_u64)
+            m_lo.push(flo)
+            m_hi.push(fhi)
+        }
+        // Insertion sort members by axial start coordinate ascending.
+        for a in 1..m_idx.len() {
+            let k_idx = m_idx[a]
+            let k_lo = m_lo[a]
+            let k_hi = m_hi[a]
+            let b: u64 = a
+            while b > 0 && m_lo[b - 1] > k_lo {
+                m_idx[b] = m_idx[b - 1]
+                m_lo[b] = m_lo[b - 1]
+                m_hi[b] = m_hi[b - 1]
+                b -= 1
+            }
+            m_idx[b] = k_idx
+            m_lo[b] = k_lo
+            m_hi[b] = k_hi
+        }
+
+        let cur_faces: Vec<u64> = []
+        let cur_radii: Vec<f64> = []
+        let cur_cone = false
+        let cur_span = 0.0
+        let cur_hi = std.f64.NEG_INFINITY
+        for mi in 0..m_idx.len() {
+            let fi_u64 = m_idx[mi]
+            let flo = m_lo[mi]
+            let fhi = m_hi[mi]
+            let f = faces[fi_u64]
+            if !cur_faces.is_empty() && flo > cur_hi + HOLE_AXIAL_GAP_TOL_MM {
+                if !cur_radii.is_empty() {
+                    groups.push(HoleGroup {
+                        axis_origin: lg.axis_origin,
+                        axis_dir: lg.axis_dir,
+                        face_indices: cur_faces,
+                        cyl_radii: cur_radii,
+                        has_cone: cur_cone,
+                        combined_span_deg: cur_span,
+                    })
+                }
+                cur_faces = []
+                cur_radii = []
+                cur_cone = false
+                cur_span = 0.0
+                cur_hi = std.f64.NEG_INFINITY
+            }
+            cur_faces.push(fi_u64)
+            if f.kind == .Cylinder {
+                push_unique_radius(mut cur_radii, f.radius_mm)
+                cur_span += f.angular_span_deg
+            } else if f.kind == .Cone {
+                cur_cone = true
+            }
+            if fhi > cur_hi {
+                cur_hi = fhi
+            }
+        }
+        if !cur_faces.is_empty() && !cur_radii.is_empty() {
+            groups.push(HoleGroup {
+                axis_origin: lg.axis_origin,
+                axis_dir: lg.axis_dir,
+                face_indices: cur_faces,
+                cyl_radii: cur_radii,
+                has_cone: cur_cone,
+                combined_span_deg: cur_span,
+            })
         }
     }
 
