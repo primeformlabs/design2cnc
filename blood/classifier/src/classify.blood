@@ -925,7 +925,8 @@ pub fn analyze_features_and_edm(
         let tall_thresh = std.f64.max(h.depth_mm * 2.5, 10.0)
         let entry_blocked = false
         let exit_blocked = false
-        let tall_side_obstructed = false
+        let entry_tall_obstructed = false
+        let exit_tall_obstructed = false
         for f in faces {
             if vec_contains_face(h.face_ids.view_of(), f.face_id) { continue }
             let (flo, fhi) = d2cnc_mfg_model.tier0.project_bbox_rel(f.bbox, h.axis_origin, h.axis_dir)
@@ -937,14 +938,16 @@ pub fn analyze_features_and_edm(
             if rad_d < clear_r {
                 if flo > h_hi + 0.5 { exit_blocked = true }
                 if fhi < h_lo - 0.5 { entry_blocked = true }
-                if (fhi - h_hi) > tall_thresh || (h_lo - flo) > tall_thresh {
-                    tall_side_obstructed = true
-                }
+                if (h_lo - flo) > tall_thresh { entry_tall_obstructed = true }
+                if (fhi - h_hi) > tall_thresh { exit_tall_obstructed = true }
             }
         }
+        // For blind holes, `h_lo` is the open entry mouth and `h_hi` is the closed bottom:
+        // solid body material behind the closed bottom (`fhi > h_hi`) never obstructs drilling.
         let is_obstructed = match h.kind {
-            .Through => (entry_blocked && exit_blocked) || tall_side_obstructed
-            _ => entry_blocked || tall_side_obstructed
+            .Through => (entry_blocked && exit_blocked) || entry_tall_obstructed || exit_tall_obstructed
+            .Blind => entry_blocked || entry_tall_obstructed
+            _ => entry_blocked || entry_tall_obstructed || exit_tall_obstructed
         }
         let obs_reason = if is_obstructed { "local_holder_clearance_obstructed" } else { "" }
         entries.push(d2cnc_classifier.types.FeatureRegisterEntry {

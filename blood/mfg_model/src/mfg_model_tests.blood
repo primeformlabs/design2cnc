@@ -466,3 +466,93 @@ test "step_integration_real_parts_mfg_model" {
         assert !input_s.tier0.coaxial.eccentric_face_ids.is_empty()
     }
 }
+
+// ---------------------------------------------------------------------------
+// Regression Test: PT-016282 opposite coaxial blind side holes stay separate
+// ---------------------------------------------------------------------------
+
+test "test7_pt16282_opposite_coaxial_blind_holes_do_not_merge" {
+    // 84 x 80 x 10 mm plate with 2 x Ø4.2 x 18 mm blind holes from +X (X=[66,84])
+    // and 2 coaxial Ø4.2 x 18 mm blind holes from -X (X=[0,18]) at Y=18 and Y=62, Z=5.
+    let part = make_box_at(0.0, 0.0, 0.0, 84.0, 80.0, 10.0)
+    let ys: [f64; 2] = [18.0, 62.0]
+    for yi in 0..2 {
+        let neg_x_hole = make_cyl_axis(
+            d2cnc_brep_core.geom.Pt3.new(-2.0, ys[yi], 5.0),
+            d2cnc_brep_core.geom.Vec3.unit_x(),
+            2.1,
+            20.0,
+        )
+        part = bool_op(part, neg_x_hole, .Cut)
+        let pos_x_hole = make_cyl_axis(
+            d2cnc_brep_core.geom.Pt3.new(66.0, ys[yi], 5.0),
+            d2cnc_brep_core.geom.Vec3.unit_x(),
+            2.1,
+            20.0,
+        )
+        part = bool_op(part, pos_x_hole, .Cut)
+    }
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(model) = d2cnc_mfg_model.model.build_mfg_part_model(part, mut fuel) else {
+        assert false
+        return
+    }
+    assert model.holes.len() == 4
+    let pos_x_entries: u32 = 0u32
+    let neg_x_entries: u32 = 0u32
+    for h in model.holes {
+        assert h.kind == .Blind
+        assert approx(h.diameter_mm, 4.2, 0.05)
+        assert approx(h.depth_mm, 18.0, 0.15)
+        // Blind hole axis_dir points INTO the hole (from open mouth to bottom cap).
+        if h.axis_dir.x < -0.99 {
+            pos_x_entries += 1u32
+        } else if h.axis_dir.x > 0.99 {
+            neg_x_entries += 1u32
+        }
+    }
+    assert pos_x_entries == 2u32
+    assert neg_x_entries == 2u32
+}
+
+// ---------------------------------------------------------------------------
+// Regression Test: PT-016289 coaxial bores across an open cavity stay separate
+// ---------------------------------------------------------------------------
+
+test "test8_pt16289_coaxial_bores_across_cavity_stay_separate" {
+    // Two parallel walls along X separated by a 20 mm open cavity (cradle geometry):
+    // base slab Z=[0,10], wall A X=[0,10] Z=[10,54], wall B X=[30,35] Z=[10,54],
+    // coaxial Ø26.2 mm bores through both walls at Y=23, Z=32.
+    let base = make_box_at(0.0, 0.0, 0.0, 35.0, 46.0, 10.0)
+    let wall_a = make_box_at(0.0, 0.0, 8.0, 10.0, 46.0, 46.0)
+    let wall_b = make_box_at(30.0, 0.0, 8.0, 5.0, 46.0, 46.0)
+    let cradle = bool_op(bool_op(base, wall_a, .Fuse), wall_b, .Fuse)
+    let bore = make_cyl_axis(
+        d2cnc_brep_core.geom.Pt3.new(-2.0, 23.0, 32.0),
+        d2cnc_brep_core.geom.Vec3.unit_x(),
+        13.1,
+        40.0,
+    )
+    let part = bool_op(cradle, bore, .Cut)
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(model) = d2cnc_mfg_model.model.build_mfg_part_model(part, mut fuel) else {
+        assert false
+        return
+    }
+    let big_bores: u32 = 0u32
+    let saw_10 = false
+    let saw_5 = false
+    for h in model.holes {
+        if approx(h.diameter_mm, 26.2, 0.1) {
+            big_bores += 1u32
+            assert h.depth_mm < 15.0
+            if approx(h.depth_mm, 10.0, 0.2) { saw_10 = true }
+            if approx(h.depth_mm, 5.0, 0.2) { saw_5 = true }
+        }
+    }
+    assert big_bores == 2u32
+    assert saw_10
+    assert saw_5
+}
