@@ -404,6 +404,10 @@ pub struct CrownVCouplingSpec {
     pub has_conical_crests: bool = false
     pub crest_tilt_deg: f64 = 0.0
     pub crest_apex_z_mm: f64 = 0.0
+    pub has_root_fillet: bool = false
+    pub root_fillet_rad_mm: f64 = 0.0
+    pub root_tilt_b_deg: f64 = 0.0
+    pub root_apex_z_mm: f64 = 0.0
 }
 
 /// Complete serialized output of the Pure-CAD De-Feature-to-Stock Engine.
@@ -13174,6 +13178,8 @@ priv fn extract_radial_crown_v_coupling(
             // the two flank planes inside this valley wedge (pure geometric tangent clearance).
             let half_width_eff = y_min_loc
             let fillet_max_y = 0.0
+            let rf_pts: Vec<(f64, f64, f64)> = [] // (r_pf, yl_signed, z_eff)
+            let rf_cl_pts: Vec<(f64, f64)> = []   // (r_pf, z_eff) near valley centerline
             for fi_f in 0..snap.faces.len() {
                 let .Some(fr_f) = snap.get_face(fi_f) else { continue }
                 let sid_f = fr_f.surf_id.to_u64()
@@ -13190,29 +13196,176 @@ priv fn extract_radial_crown_v_coupling(
                 let f_r_ok = true
                 let f_z_ok = true
                 let f_ymax = 0.0
+                let face_rf_pts: Vec<(f64, f64, f64)> = []
+                let face_rf_cl: Vec<(f64, f64)> = []
                 for pw_f in fpts_w {
                     let qf = pw_f.sub_pt(frame.origin)
                     let qfx = qf.dot(frame.x_dir)
                     let qfy = y_s * qf.dot(frame.y_dir)
-                    let qfz = z_s * qf.dot(frame.z_dir) - apex_z_eff
+                    let qfz_raw = z_s * qf.dot(frame.z_dir)
+                    let qfz = qfz_raw - apex_z_eff
                     let r_pf = std.f64.hypot(qfx, qfy)
                     if r_pf < r_in_all - 0.5 || r_pf > r_out_all + 0.5 { f_r_ok = false; break }
                     let zl_f = qfx * zax_x + qfy * zax_y + qfz * zax_z
                     if zl_f < -0.5 || zl_f > z_max_loc { f_z_ok = false; break }
-                    let yl_f = (qfx * yax_x + qfy * yax_y).abs()
+                    let yl_s = qfx * yax_x + qfy * yax_y
+                    let yl_f = yl_s.abs()
                     if yl_f > f_ymax { f_ymax = yl_f }
                     sx_f += qfx
                     sy_f += qfy
+                    face_rf_pts.push((r_pf, yl_s, qfz_raw))
+                    if yl_f <= 0.04 {
+                        face_rf_cl.push((r_pf, qfz_raw))
+                    }
                 }
                 if !f_r_ok || !f_z_ok { continue }
                 let inv_nf = 1.0 / fpts_w.len().to_f64()
                 let f_ang = std.f64.rem_euclid(std.f64.atan2(sy_f * inv_nf, sx_f * inv_nf) * 180.0 / std.f64.PI, 360.0)
                 if cv_circ_diff_deg(f_ang, v_ang_deg).abs() <= 0.35 * pitch && f_ymax < 0.45 * (r_in_all * pitch * std.f64.PI / 180.0) {
                     if f_ymax > fillet_max_y { fillet_max_y = f_ymax }
+                    if face_rf_pts.len() >= rf_pts.len() {
+                        rf_pts = face_rf_pts
+                        rf_cl_pts = face_rf_cl
+                    }
                 }
             }
             if fillet_max_y > half_width_eff {
                 half_width_eff = fillet_max_y
+            }
+
+            // Fit exact rounded valley root-fillet radius & radial centerline slope (for ball_end_mill finishing).
+            let has_root_fillet = false
+            let root_fillet_rad_mm = 0.0
+            let root_tilt_b_deg = 0.0
+            let root_apex_z_mm = 0.0
+            if rf_pts.len() >= 6u64 {
+                let r_min_f = std.f64.INFINITY
+                let r_max_f = std.f64.NEG_INFINITY
+                for rp in rf_pts {
+                    if rp.0 < r_min_f { r_min_f = rp.0 }
+                    if rp.0 > r_max_f { r_max_f = rp.0 }
+                }
+                let r_span_f = r_max_f - r_min_f
+                if r_span_f > 0.5 {
+                    let r_in_cut = r_min_f + 0.15 * r_span_f
+                    let r_out_cut = r_max_f - 0.15 * r_span_f
+                    let r0 = 0.0; let z0 = std.f64.INFINITY
+                    let r1 = 0.0; let z1 = std.f64.INFINITY
+                    for rp in rf_pts {
+                        if rp.0 <= r_in_cut && rp.2 < z0 { r0 = rp.0; z0 = rp.2 }
+                        if rp.0 >= r_out_cut && rp.2 < z1 { r1 = rp.0; z1 = rp.2 }
+                    }
+                    if z0.is_finite() && z1.is_finite() && r1 - r0 > 0.3 {
+                        let r_slope = (z1 - z0) / (r1 - r0)
+                        let r_apex_eff = z0 - r_slope * r0
+                        let r_ang_rad = std.f64.atan(r_slope)
+                        let r_tb = -r_ang_rad * 180.0 / std.f64.PI
+                        if (r_tb - tilt_b_deg).abs() <= 4.0 {
+                            let cos_ra = std.f64.cos(r_ang_rad)
+                            // Fit symmetric circle `y^2 + (zl - zc)^2 = R^2` in transverse root plane.
+                            let ns = rf_pts.len().to_f64()
+                            let sz = 0.0
+                            let sz2 = 0.0
+                            let sw = 0.0
+                            let szw = 0.0
+                            for rp in rf_pts {
+                                let yv = rp.1
+                                let zv = (rp.2 - (r_apex_eff + rp.0 * r_slope)) * cos_ra
+                                let wv = yv * yv + zv * zv
+                                sz += zv
+                                sz2 += zv * zv
+                                sw += wv
+                                szw += zv * wv
+                            }
+                            let det = ns * sz2 - sz * sz
+                            if det.abs() > 1e-10 {
+                                let zc_f = 0.5 * (ns * szw - sz * sw) / det
+                                let c0_f = (sz2 * sw - sz * szw) / det
+                                let r2_f = c0_f + zc_f * zc_f
+                                if r2_f > 0.0 {
+                                    let r_fit = std.f64.sqrt(r2_f)
+                                    if r_fit >= 0.12 && r_fit <= 2.5 {
+                                        let max_err = 0.0
+                                        for rp in rf_pts {
+                                            let zv = (rp.2 - (r_apex_eff + rp.0 * r_slope)) * cos_ra
+                                            let err = (std.f64.hypot(rp.1, zv - zc_f) - r_fit).abs()
+                                            if err > max_err { max_err = err }
+                                        }
+                                        if max_err <= 0.025 {
+                                            let r_apex_bot = r_apex_eff + (zc_f - r_fit) / cos_ra
+                                            has_root_fillet = true
+                                            root_fillet_rad_mm = r_fit
+                                            root_tilt_b_deg = r_tb
+                                            root_apex_z_mm = z_s * r_apex_bot
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Fallback: exact self-similar conical Hirth root fillet (`R(r) = k * r`, apex at `(0, 0, apex_z_eff)`).
+                    if !has_root_fillet && r_min_f > 0.5 && r_max_f > r_min_f {
+                        let srr_a = 0.0
+                        let srz_a = 0.0
+                        for rp in rf_pts {
+                            srr_a += rp.0 * rp.0
+                            srz_a += rp.0 * (rp.2 - apex_z_eff)
+                        }
+                        if srr_a > 0.5 {
+                            let r_slope = srz_a / srr_a
+                            let r_ang_rad = std.f64.atan(r_slope)
+                            let r_tb = -r_ang_rad * 180.0 / std.f64.PI
+                            if (r_tb - tilt_b_deg).abs() <= 4.0 {
+                                let cos_ra = std.f64.cos(r_ang_rad)
+                                let ns = rf_pts.len().to_f64()
+                                let sz = 0.0
+                                let sz2 = 0.0
+                                let sw = 0.0
+                                let szw = 0.0
+                                for rp in rf_pts {
+                                    let sc_r = r_max_f / rp.0
+                                    let yv = rp.1 * sc_r
+                                    let zv = (rp.2 - (apex_z_eff + rp.0 * r_slope)) * cos_ra * sc_r
+                                    let wv = yv * yv + zv * zv
+                                    sz += zv
+                                    sz2 += zv * zv
+                                    sw += wv
+                                    szw += zv * wv
+                                }
+                                let det = ns * sz2 - sz * sz
+                                if det.abs() > 1e-10 {
+                                    let zc_s = 0.5 * (ns * szw - sz * sw) / det
+                                    let c0_s = (sz2 * sw - sz * szw) / det
+                                    let r2_s = c0_s + zc_s * zc_s
+                                    if r2_s > 0.0 {
+                                        let r_fit_s = std.f64.sqrt(r2_s)
+                                        if r_fit_s >= 0.12 && r_fit_s <= 2.5 {
+                                            let max_err_s = 0.0
+                                            for rp in rf_pts {
+                                                let sc_r = r_max_f / rp.0
+                                                let yv = rp.1 * sc_r
+                                                let zv = (rp.2 - (apex_z_eff + rp.0 * r_slope)) * cos_ra * sc_r
+                                                let err = (std.f64.hypot(yv, zv - zc_s) - r_fit_s).abs()
+                                                if err > max_err_s { max_err_s = err }
+                                            }
+                                            if max_err_s <= 0.03 {
+                                                // Fit at `r_ref = 0.8 * r_max_f` (scaled exact root radius + bottom ray tilt_b).
+                                                let r_ref = 0.8 * r_max_f
+                                                let d_bot_at_rmax = (zc_s - r_fit_s) / cos_ra
+                                                let r_slope_bot = r_slope + d_bot_at_rmax / r_max_f
+                                                let r_tb_bot = -std.f64.atan(r_slope_bot) * 180.0 / std.f64.PI
+                                                has_root_fillet = true
+                                                root_fillet_rad_mm = r_fit_s * (r_ref / r_max_f)
+                                                root_tilt_b_deg = r_tb_bot
+                                                root_apex_z_mm = z_s * apex_z_eff
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // Check for matching N conical crests sharing a single coaxial cone of revolution.
@@ -13270,6 +13423,10 @@ priv fn extract_radial_crown_v_coupling(
                 has_conical_crests,
                 crest_tilt_deg,
                 crest_apex_z_mm,
+                has_root_fillet,
+                root_fillet_rad_mm,
+                root_tilt_b_deg,
+                root_apex_z_mm,
             })
         }
     }

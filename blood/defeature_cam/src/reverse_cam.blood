@@ -3576,6 +3576,13 @@ priv fn rc_emit_mill_turn(
         let cv_has_cone = false
         let cv_cone_z_in_mach = 0.0
         let cv_cone_z_out_mach = 0.0
+        let cv_emit_root_ball = false
+        let cv_rb_dia = 0.0
+        let cv_rb_fl = 0.0
+        let cv_rb_rc = 0.0
+        let cv_rb_tb = 0.0
+        let cv_rb_apex_z_mach = 0.0
+        let cv_rb_z_top = 0.0
         if is_cyl {
             if plan.crown_v_coupling is .Some(cv) {
                 if cv.tooth_count >= 6u32 && cv.is_rear == flip_z && cv.v_angle_deg >= 20.0 && cv.v_angle_deg <= 150.0 {
@@ -3604,6 +3611,24 @@ priv fn rc_emit_mill_turn(
                         let (cv_fl, cv_rc) = law3_clamp_flute_reach(cv_dia, std.f64.max(10.0, zf_cv + 4.0), std.f64.max(14.0, zf_cv + 8.0))
                         let cv_hd = std.f64.max(cv_dia + 6.0, 12.0)
                         src.push("  tool crown_v_cut { type: chamfer_mill, dia: ${fmt_2(cv_dia)}mm, flute_len: ${fmt_2(cv_fl)}mm, reach: ${fmt_2(cv_rc)}mm, shank_dia: ${fmt_2(cv_dia)}mm, holder_dia: ${fmt_2(cv_hd)}mm, holder_len: 40mm, angle: ${fmt_2(cv_v_ang)}deg }\n")
+                        if cv.has_root_fillet && cv.root_fillet_rad_mm >= 0.12 && cv.root_fillet_rad_mm <= 2.5 {
+                            let rb_d = ((2.0 * cv.root_fillet_rad_mm * 50.0).round()) * 0.02
+                            if rb_d >= 0.24 {
+                                let (rb_fl, rb_rc) = law3_clamp_flute_reach(rb_d, rb_d * 5.0, rb_d * 8.0)
+                                let rb_zt = clamp_f(3.0 * cv.root_fillet_rad_mm, 0.5, std.f64.max(0.5, rb_fl - 0.1))
+                                if rb_zt <= rb_fl - 0.05 {
+                                    cv_emit_root_ball = true
+                                    cv_rb_dia = rb_d
+                                    cv_rb_fl = rb_fl
+                                    cv_rb_rc = rb_rc
+                                    cv_rb_tb = cv.root_tilt_b_deg
+                                    cv_rb_apex_z_mach = stock_z_to_mach(cv.root_apex_z_mm, z_min, z_max, flip_z)
+                                    cv_rb_z_top = rb_zt
+                                    let rb_hd = std.f64.max(rb_d + 3.0, 4.0)
+                                    src.push("  tool crown_v_ball { type: ball_end_mill, dia: ${fmt_2(rb_d)}mm, flutes: 2, flute_len: ${fmt_2(rb_fl)}mm, reach: ${fmt_2(rb_rc)}mm, shank_dia: ${fmt_2(rb_d)}mm, holder_dia: ${fmt_2(rb_hd)}mm, holder_len: 40mm, gauge_len: 90mm, center_cutting: true }\n")
+                                }
+                            }
+                        }
                         if cv.has_conical_crests && cv.crest_tilt_deg > 0.25 && cv.r_out_mm >= 0.5 * part_dia - 0.5 {
                             let tan_c_cv = std.f64.tan(cv.crest_tilt_deg * std.f64.PI / 180.0)
                             let s_nz_cv = if cv.is_rear { -1.0 } else { 1.0 }
@@ -4075,6 +4100,12 @@ priv fn rc_emit_mill_turn(
             src.push("    (${fmt_2(cv_r_out)}mm, ${fmt_2(cv_hw)}mm),\n")
             src.push("    (${fmt_2(cv_r_in)}mm, ${fmt_2(cv_hw)}mm)\n")
             src.push("  ]\n}\n\n")
+            if cv_emit_root_ball {
+                let rb_mid_r = 0.5 * (cv_r_in + cv_r_out)
+                let rb_len_x = (cv_r_out - cv_r_in) + cv_rb_dia
+                let rb_cr = 0.475 * cv_rb_dia
+                src.push("contour crown_v_root {\n  rect center: (${fmt_2(rb_mid_r)}mm, 0mm), size: (${fmt_2(rb_len_x)}mm, ${fmt_2(cv_rb_dia)}mm), corner_rad: ${fmt_2(rb_cr)}mm\n}\n\n")
+            }
         }
         for r_i in 0..rim_slots.len() {
             let rs_c = rim_slots[r_i]
@@ -5885,6 +5916,35 @@ priv fn rc_emit_mill_turn(
                 0u32, "radial_crown_v_coupling", "crown_v_cut", cv_count, 0.0,
                 "B=${fmt_2(cv_tilt_b)} ${cv_count}x crown V-teeth", "Analytical radial crown V-tooth coupling",
             )
+            if cv_emit_root_ball {
+                let rb_sd = clamp_f(std.f64.min(cv_rb_dia * 1.25, cv_rb_z_top), 0.2, cv_rb_z_top)
+                src.push("\n  step \"Radial Crown V-Root Fillet (${cv_count}x)\" {\n")
+                src.push("    repeat ${cv_count} as i {\n")
+                src.push("      work_plane (\n")
+                src.push("        tilt_b:   ${fmt_5(cv_rb_tb)}deg,\n")
+                src.push("        rotate_c: ${cv_ang_expr},\n")
+                src.push("        origin:   (0mm, 0mm, ${fmt_5(cv_rb_apex_z_mach)}mm)\n")
+                src.push("      ) {\n")
+                src.push("        pocket {\n")
+                src.push("          tool:      crown_v_ball\n")
+                src.push("          boundary:  crown_v_root\n")
+                src.push("          z_top:     ${fmt_2(cv_rb_z_top)}mm\n")
+                src.push("          z_bottom:  0mm\n")
+                src.push("          step_down: ${fmt_2(rb_sd)}mm\n")
+                src.push("          step_over: 45%\n")
+                src.push("          speed:     12000 rpm\n")
+                src.push("          feed:      240 mm/min\n")
+                src.push("          coolant:   flood\n")
+                src.push("        }\n")
+                src.push("      }\n")
+                src.push("    }\n")
+                src.push("  }\n")
+                cum_vol = push_cam_step(
+                    mut cam_steps, cum_vol, total_vol_removed,
+                    0u32, "radial_crown_v_root_fillet", "crown_v_ball", cv_count, 0.0,
+                    "B=${fmt_5(cv_rb_tb)} ${cv_count}x D${fmt_2(cv_rb_dia)}mm root fillet", "Ball end mill radial V-valley root-fillet finishing pass",
+                )
+            }
         }
 
         // Stage 7.7: Open-Rim Radial Slot Mouths paired with front-adjacent polar radial pockets
