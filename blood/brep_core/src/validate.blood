@@ -325,6 +325,67 @@ pub fn reconstruct_missing_uv_pcurves(
         let curve3 = d2cnc_brep_core.curves_surfs.clone_curve3(snap.curves3[e.curve3_id.to_u64()])
         let surf = d2cnc_brep_core.curves_surfs.clone_surface(snap.surfaces[f.surf_id.to_u64()])
         let (u_per, v_per) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
+
+        // Exact pole-and-knot-preserving UV projection for untrimmed degree-1 Nurbs3 curves:
+        // preserves 100% of chord-length knots & adaptive vertices without down-sampling to 96!
+        let exact_deg1_pc: Option<(d2cnc_brep_core.curves_surfs.Curve2Geom, f64, f64)> = match curve3 {
+            .Nurbs3 { degree: 1u8, rational: false, knots, poles, .. } => {
+                let np = poles.len()
+                if np >= 2u64 && knots.len() == np + 2u64
+                    && (e.t_min - knots[1]).abs() <= 1e-12 && (e.t_max - knots[np]).abs() <= 1e-12
+                {
+                    let uv_pts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(np)
+                    for s in 0..np {
+                        let seed_opt: Option<d2cnc_brep_core.geom.Pt2> = if s > 0u64 { .Some(uv_pts[s - 1u64]) } else { .None }
+                        let uv = d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves_seeded(
+                            surf, snap.curves3.view_of(), poles[s], seed_opt,
+                        )?
+                        if s > 0u64 {
+                            let prev = uv_pts[s - 1u64]
+                            if u_per {
+                                while uv.x - prev.x > std.f64.PI { uv.x -= std.f64.TAU }
+                                while uv.x - prev.x < -std.f64.PI { uv.x += std.f64.TAU }
+                            }
+                            if v_per {
+                                while uv.y - prev.y > std.f64.PI { uv.y -= std.f64.TAU }
+                                while uv.y - prev.y < -std.f64.PI { uv.y += std.f64.TAU }
+                            }
+                        }
+                        uv_pts.push(uv)
+                    }
+                    .Some((
+                        d2cnc_brep_core.curves_surfs.Curve2Geom.Nurbs2 {
+                            degree: 1u8,
+                            rational: false,
+                            knots: knots.clone(),
+                            weights: [],
+                            poles: uv_pts,
+                        },
+                        e.t_min,
+                        e.t_max,
+                    ))
+                } else {
+                    .None
+                }
+            }
+            _ => .None
+        }
+
+        if exact_deg1_pc is .Some((pc_e, pt0, pt1)) {
+            let pc_id = snap.curves2.len().to_u32()
+            snap.curves2.push(pc_e)
+            snap.edge_uses[ui] = d2cnc_brep_core.topo.EdgeUseEntry {
+                edge_id: eu.edge_id,
+                face_id: eu.face_id,
+                has_pcurve: true,
+                pcurve_id: pc_id,
+                p_t_min: pt0,
+                p_t_max: pt1,
+                forward: eu.forward,
+            }
+            continue
+        }
+
         let surf_steps: u64 = match surf {
             .NurbsSurf { .. } => 24
             .Extrusion { .. } => 24

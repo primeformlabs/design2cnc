@@ -1992,3 +1992,64 @@ test "boolean3d_wave10c_conical_frustum_nurbs_patch_triple_point" {
     assert res.is_manifold_closed
     assert mp.volume_mm3 > 5000.0 && mp.volume_mm3 < 9000.0
 }
+
+test "boolean3d_wave10c2_steep_cliff_nurbs_and_cross_nurbs_triple_points" {
+    // Steep heightfield patch (4mm vertical step over one grid interval) cut into a block,
+    // followed by a transverse curved NURBS heightfield cutting across both the steep NURBS
+    // face and its planar side walls: verifies adaptive-sagitta `make_uv_curve_edge` keeps
+    // Full trim gaps tight on steep cliffs, `polish_nurbs_nurbs_triple_endpoint` + degree>=2
+    // `solve_nurbs_vs_face_edges_triple` close 3-surface triple points, and `.Nurbs3`-endpoint
+    // root injection on planar degree>=2 `.Nurbs2` walls yields a strictly closed 2-manifold.
+    let block = make_box_at(-10.0, -10.0, -10.0, 20.0, 20.0, 10.0)
+    let nr = 5u64
+    let nc = 8u64
+    let pts1: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(nr * nc)
+    for i in 0..nr {
+        let x = -8.0 + 16.0 * (i.to_f64() / (nr - 1u64).to_f64())
+        for j in 0..nc {
+            let y = -12.0 + 24.0 * (j.to_f64() / (nc - 1u64).to_f64())
+            // Steep cliff transition between j=2 and j=3 (4.0mm drop in one span).
+            let z = if j <= 2u64 {
+                -1.0 - 0.02 * x * x
+            } else {
+                -5.0 - 0.02 * x * x - 0.05 * (y + 2.0)
+            }
+            pts1.push(d2cnc_brep_core.geom.Pt3.new(x, y, z))
+        }
+    }
+    let .Ok(raw1) = d2cnc_brep_core.build.make_heightfield_patch_cutter(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.unit_x(),
+        d2cnc_brep_core.geom.Vec3.unit_y(),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        nr, nc, pts1.view_of(), 4.0, 0.005,
+    ) else { assert false; return }
+    let cut1 = validate_closed_full(move raw1)
+    let (s1, mp1) = run_bool_and_validate(block, cut1, .Cut)
+    assert s1.is_manifold_closed
+    assert mp1.volume_mm3 > 2500.0 && mp1.volume_mm3 < 3800.0
+
+    // Transverse curved NURBS patch crossing both the cliff NURBS face and its cubic side walls.
+    let nr2 = 5u64
+    let nc2 = 5u64
+    let pts2: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(nr2 * nc2)
+    for i in 0..nr2 {
+        let x = -12.0 + 24.0 * (i.to_f64() / (nr2 - 1u64).to_f64())
+        for j in 0..nc2 {
+            let y = -6.0 + 12.0 * (j.to_f64() / (nc2 - 1u64).to_f64())
+            let z = -3.0 - 0.025 * x * x + 0.04 * y
+            pts2.push(d2cnc_brep_core.geom.Pt3.new(x, y, z))
+        }
+    }
+    let .Ok(raw2) = d2cnc_brep_core.build.make_heightfield_patch_cutter(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.unit_x(),
+        d2cnc_brep_core.geom.Vec3.unit_y(),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        nr2, nc2, pts2.view_of(), 4.0, 0.005,
+    ) else { assert false; return }
+    let cut2 = validate_closed_full(move raw2)
+    let (s2, mp2) = run_bool_and_validate(s1, cut2, .Cut)
+    assert s2.is_manifold_closed
+    assert mp2.volume_mm3 > 1800.0 && mp2.volume_mm3 < mp1.volume_mm3 - 50.0
+}
