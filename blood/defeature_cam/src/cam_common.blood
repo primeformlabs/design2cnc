@@ -1,0 +1,1234 @@
+/// Shared Pure-Blood CAM geometry, tolerance policy, rigid tool selection, and Law 1+2
+/// clear-sky accessibility primitives (`caps: []`).
+///
+/// Single source of truth across `prismatic_analytical`, `residual_slicer`,
+/// `residual_surface`, `fill_engine`, and `reverse_cam` (`#1941`, `#1957`).
+/// Zero part-specific constants, names, IDs, or magic overrides (`#811`).
+namespace d2cnc_defeature_cam.cam_common
+
+// ---------------------------------------------------------------------------
+// 1. Single Source of Truth: TolerancePolicy
+// ---------------------------------------------------------------------------
+
+/// Named geometric and machining tolerances shared across all CAM synthesizers.
+@derive(Copy, Eq, Show, std.Json)
+pub struct TolerancePolicy {
+    /// Vertex deduplication and degenerate-segment floor (mm).
+    pub geom_eps_mm: f64 = 1e-6
+    /// Minimum unit-vector dot product for parallel / coplanar alignment.
+    pub axis_cos_tol: f64 = 0.999
+    /// Planar Z-tier and coplanar bevel merge tolerance (mm).
+    pub coplanar_z_tol_mm: f64 = 0.05
+    /// Coaxial cylinder centerline distance tolerance (mm).
+    pub coaxial_pos_tol_mm: f64 = 0.05
+    /// Coaxial cylinder radius match tolerance (mm).
+    pub coaxial_rad_tol_mm: f64 = 0.02
+    /// Kasa circle / arc least-squares radial fit tolerance (mm).
+    pub arc_fit_tol_mm: f64 = 0.02
+    /// Law-2 clear-sky prism / cylinder obstacle clearance band (mm).
+    pub collision_guard_tol_mm: f64 = 0.05
+    /// Law-1 extra radial exit clearance past `tool_r` on open-air pocket edges (mm).
+    pub open_edge_overcut_mm: f64 = 0.25
+    /// Minimum machinable planar pocket area (mm^2).
+    pub min_feature_area_mm2: f64 = 0.25
+    /// Smallest standard flat / ball end mill diameter (mm).
+    pub min_end_mill_dia_mm: f64 = 0.40
+    /// Default carbide stickout rigidity ceiling (`reach / dia`).
+    pub default_max_l_over_d: f64 = 6.0
+    /// Safe default spindle speed cap matching ClearNC validator `CNC-MC01` (rpm).
+    pub default_machine_max_rpm: f64 = 12000.0
+}
+
+pub fn TolerancePolicy.default_cnc() -> TolerancePolicy {
+    TolerancePolicy {}
+}
+
+// ---------------------------------------------------------------------------
+// 2. Deterministic Formatting (Replaces 4x Duplicated fmt_* Implementations)
+// ---------------------------------------------------------------------------
+
+pub fn clean_zero(v: f64) -> f64 {
+    if !v.is_finite() || v.abs() < 1e-7 { 0.0 } else { v }
+}
+
+pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+/// Deterministic fixed-decimal formatter (`decimals` in `0..=5`) with `-0.0` suppression.
+pub fn fmt_fixed(v: f64, decimals: u32) -> str {
+    let cv = clean_zero(v)
+    if decimals == 0u32 {
+        let s0 = cv.round().to_i64()
+        return "${s0}"
+    }
+    let scale = if decimals == 1u32 {
+        10.0
+    } else if decimals == 2u32 {
+        100.0
+    } else if decimals == 3u32 {
+        1000.0
+    } else if decimals == 4u32 {
+        10000.0
+    } else {
+        100000.0
+    }
+    let scaled = (cv * scale).round().to_i64()
+    let neg = scaled < 0i64
+    let abs_s = if neg { -scaled } else { scaled }
+    let sc_i = scale.to_i64()
+    let ip = abs_s / sc_i
+    let fp = abs_s % sc_i
+    let sign = if neg && abs_s > 0i64 { "-" } else { "" }
+    if decimals == 1u32 {
+        "${sign}${ip}.${fp}"
+    } else if decimals == 2u32 {
+        let p = if fp < 10i64 { "0" } else { "" }
+        "${sign}${ip}.${p}${fp}"
+    } else if decimals == 3u32 {
+        let p = if fp < 10i64 { "00" } else if fp < 100i64 { "0" } else { "" }
+        "${sign}${ip}.${p}${fp}"
+    } else if decimals == 4u32 {
+        let p = if fp < 10i64 {
+            "000"
+        } else if fp < 100i64 {
+            "00"
+        } else if fp < 1000i64 {
+            "0"
+        } else {
+            ""
+        }
+        "${sign}${ip}.${p}${fp}"
+    } else {
+        let p = if fp < 10i64 {
+            "0000"
+        } else if fp < 100i64 {
+            "000"
+        } else if fp < 1000i64 {
+            "00"
+        } else if fp < 10000i64 {
+            "0"
+        } else {
+            ""
+        }
+        "${sign}${ip}.${p}${fp}"
+    }
+}
+
+pub fn fmt_2(v: f64) -> str { fmt_fixed(v, 2u32) }
+pub fn fmt_3(v: f64) -> str { fmt_fixed(v, 3u32) }
+pub fn fmt_4(v: f64) -> str { fmt_fixed(v, 4u32) }
+pub fn fmt_5(v: f64) -> str { fmt_fixed(v, 5u32) }
+pub fn fmt_int(v: i64) -> str { "${v}" }
+
+/// Identifier-safe diameter encoding at 0.1 mm resolution (`6.0 -> "6"`, `2.5 -> "2_5"`).
+pub fn fmt_dia_ident(d: f64) -> str {
+    let s = (std.f64.max(d, 0.0) * 10.0).round().to_i64()
+    let ip = s / 10i64
+    let fp = s % 10i64
+    if fp == 0i64 { "${ip}" } else { "${ip}_${fp}" }
+}
+
+/// Identifier-safe diameter encoding at 0.01 mm resolution (`6.0 -> "6"`, `2.5 -> "250"`).
+pub fn fmt_dia_ident_100(d: f64) -> str {
+    let k = (std.f64.max(d, 0.0) * 100.0 + 0.5).floor().to_i64()
+    if k % 100i64 == 0i64 { "${k / 100i64}" } else { "${k}" }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Shared 2D Polygon Area & Bounding Box Helpers (Delegates to brep_core)
+// ---------------------------------------------------------------------------
+
+/// Signed 2D polygon area using `d2cnc_brep_core.section_bool2d.polygon_signed_area_2d`
+/// (adaptive-precision Shewchuk `orient2d`). Positive for CCW, negative for CW.
+pub fn poly_signed_area_2d(pts: [d2cnc_brep_core.geom.Pt2]) -> f64 {
+    d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(pts)
+}
+
+/// Unsigned 2D polygon area (`>= 0`).
+pub fn poly_area_2d(pts: [d2cnc_brep_core.geom.Pt2]) -> f64 {
+    d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(pts).abs()
+}
+
+/// Total unsigned area across a list of 2D polygons.
+pub fn poly_area_sum(polys: [Vec<d2cnc_brep_core.geom.Pt2>]) -> f64 {
+    let total = 0.0
+    for i in 0..polys.len() {
+        total += poly_area_2d(polys[i].view_of())
+    }
+    total
+}
+
+/// 2D axis-aligned bounding box `(min_x, max_x, min_y, max_y)`. Returns zeros if empty.
+pub fn bbox_2d(pts: [d2cnc_brep_core.geom.Pt2]) -> (f64, f64, f64, f64) {
+    if pts.is_empty() { return (0.0, 0.0, 0.0, 0.0) }
+    let mnx = pts[0].x
+    let mxx = pts[0].x
+    let mny = pts[0].y
+    let mxy = pts[0].y
+    for i in 1..pts.len() {
+        let p = pts[i]
+        if p.x < mnx { mnx = p.x }
+        if p.x > mxx { mxx = p.x }
+        if p.y < mny { mny = p.y }
+        if p.y > mxy { mxy = p.y }
+    }
+    (mnx, mxx, mny, mxy)
+}
+
+/// Returns true if 2D bounding boxes `a` and `b` overlap after expanding by `pad`.
+pub fn bbox_2d_overlaps(
+    a: (f64, f64, f64, f64),
+    b: (f64, f64, f64, f64),
+    pad: f64,
+) -> bool {
+    a.0 <= b.1 + pad && a.1 + pad >= b.0 && a.2 <= b.3 + pad && a.3 + pad >= b.2
+}
+
+// ---------------------------------------------------------------------------
+// 4. Unified Rigid Tool Sizing & Registration (CNC-MC01 / M05 / M12 / 5X03)
+// ---------------------------------------------------------------------------
+
+/// Input parameters for selecting a rigid flat or ball end mill.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ToolSizingRequest {
+    pub max_dia_mm: f64 = 12.0
+    pub min_dia_mm: f64 = 0.4
+    pub cut_depth_mm: f64 = 5.0
+    pub machine_max_rpm: f64 = 12000.0
+    pub max_l_over_d: f64 = 6.0
+    pub span_fill_ratio: f64 = 0.90
+    pub is_ball: bool = false
+    pub surface_speed_m_min: f64 = 180.0
+}
+
+/// Authoritative rigid mill tool specification compliant with ClearNC validators.
+@derive(Default, Eq, Show, std.Json)
+pub struct RigidToolSpec {
+    pub dsl_name: str = ""
+    pub dia_mm: f64 = 6.0
+    pub flutes: u32 = 3u32
+    pub flute_len_mm: f64 = 18.0
+    pub reach_mm: f64 = 24.0
+    pub shank_dia_mm: f64 = 6.0
+    pub holder_dia_mm: f64 = 16.0
+    pub holder_len_mm: f64 = 40.0
+    pub gauge_len_mm: f64 = 90.0
+    pub rpm: i64 = 9500
+    pub feed_mm_min: i64 = 1200
+    pub l_over_d: f64 = 4.0
+    pub exceeds_l_over_d_limit: bool = false
+    pub is_ball: bool = false
+}
+
+/// Picks the stiffest standard metric end-mill diameter fitting within
+/// `[min_dia_mm, max_dia_mm * span_fill_ratio]`, sizes `flute_len` / `reach` / `gauge_len`
+/// to satisfy ClearNC `CNC-M05`/`CNC-M12`/`CNC-5X03`, evaluates stickout `L/D` rigidity,
+/// and clamps spindle RPM strictly to `<= machine_max_rpm` (`CNC-MC01`).
+pub fn pick_rigid_tool(req: ToolSizingRequest, pol: TolerancePolicy) -> RigidToolSpec {
+    let min_d = std.f64.max(
+        if req.min_dia_mm > 0.0 { req.min_dia_mm } else { pol.min_end_mill_dia_mm },
+        0.2,
+    )
+    let ratio = clamp_f64(if req.span_fill_ratio > 0.0 { req.span_fill_ratio } else { 0.90 }, 0.1, 1.0)
+    let target_max = std.f64.max(req.max_dia_mm * ratio, min_d)
+    let std_dias: [f64; 18] = [
+        20.0, 16.0, 12.0, 10.0, 8.0, 6.0, 5.0, 4.0, 3.0, 2.5, 2.0, 1.5, 1.0, 0.8, 0.6, 0.5, 0.4, 0.3,
+    ]
+    let dia = 0.0
+    for d in std_dias {
+        if d <= target_max + 1e-6 && d >= min_d - 1e-6 {
+            dia = d
+            break
+        }
+    }
+    if dia <= 0.0 {
+        let floored = (target_max * 10.0).floor() / 10.0
+        dia = clamp_f64(floored, min_d, std.f64.max(target_max, min_d))
+    }
+
+    let dep = std.f64.max(req.cut_depth_mm, 0.5)
+    let flute_len = std.f64.max(
+        dep + 2.0,
+        dia * d2cnc_milling_math.deflection_relief.ASSUMED_FLUTE_RATIO,
+    )
+    let reach = std.f64.max(
+        std.f64.max(dep + 4.0, flute_len + 4.0),
+        dia * 4.5,
+    )
+    let l_over_d = reach / std.f64.max(dia, 0.1)
+    let max_ld = if req.max_l_over_d > 0.0 { req.max_l_over_d } else { pol.default_max_l_over_d }
+    let exceeds_ld = l_over_d > max_ld + 1e-6
+
+    let holder_dia = std.f64.max(dia + 6.0, 10.0)
+    let holder_len = 40.0
+    let gauge_len = std.f64.max(reach + 50.0, 90.0)
+    let flutes: u32 = if req.is_ball { 2u32 } else { 3u32 }
+
+    let cap_rpm = if req.machine_max_rpm > 0.0 { req.machine_max_rpm } else { pol.default_machine_max_rpm }
+    let vc = if req.surface_speed_m_min > 0.0 { req.surface_speed_m_min } else { 180.0 }
+    let raw_rpm = (vc * 1000.0) / (std.f64.PI * std.f64.max(dia, 0.4))
+    let rpm_lo = std.f64.min(2500.0, cap_rpm)
+    let rpm_f = clamp_f64(raw_rpm, rpm_lo, cap_rpm)
+    let rpm = rpm_f.floor().to_i64()
+
+    // Scale chip load slightly down when stickout exceeds target L/D ceiling to suppress chatter.
+    let ld_feed_scale = if exceeds_ld { 0.70 } else { 1.0 }
+    let fz = clamp_f64(dia * 0.008 * ld_feed_scale, 0.012, 0.08)
+    let feed = clamp_f64(rpm.to_f64() * flutes.to_f64() * fz, 180.0, 1800.0).round().to_i64()
+
+    let prefix = if req.is_ball { "bm" } else { "em" }
+    let dsl_name = "${prefix}_${fmt_dia_ident_100(dia)}"
+
+    RigidToolSpec {
+        dsl_name,
+        dia_mm: dia,
+        flutes,
+        flute_len_mm: flute_len,
+        reach_mm: reach,
+        shank_dia_mm: dia,
+        holder_dia_mm: holder_dia,
+        holder_len_mm: holder_len,
+        gauge_len_mm: gauge_len,
+        rpm,
+        feed_mm_min: feed,
+        l_over_d,
+        exceeds_l_over_d_limit: exceeds_ld,
+        is_ball: req.is_ball,
+    }
+}
+
+/// Deduplicates a `RigidToolSpec` into `tools` by `(is_ball, dia_mm)`, monotonically
+/// widening `flute_len_mm`, `reach_mm`, and `gauge_len_mm`, and clamping `rpm` to the
+/// minimum safe cap across callers. Returns the registered DSL tool name.
+pub fn intern_rigid_tool(mut tools: Vec<RigidToolSpec>, spec: RigidToolSpec) -> str {
+    for i in 0..tools.len() {
+        if tools[i].is_ball == spec.is_ball && (tools[i].dia_mm - spec.dia_mm).abs() < 0.02 {
+            if spec.flute_len_mm > tools[i].flute_len_mm {
+                tools[i].flute_len_mm = spec.flute_len_mm
+            }
+            if spec.reach_mm > tools[i].reach_mm {
+                tools[i].reach_mm = spec.reach_mm
+                tools[i].l_over_d = tools[i].reach_mm / std.f64.max(tools[i].dia_mm, 0.1)
+            }
+            if spec.gauge_len_mm > tools[i].gauge_len_mm {
+                tools[i].gauge_len_mm = spec.gauge_len_mm
+            }
+            if spec.rpm < tools[i].rpm {
+                tools[i].rpm = spec.rpm
+            }
+            if spec.exceeds_l_over_d_limit {
+                tools[i].exceeds_l_over_d_limit = true
+            }
+            return tools[i].dsl_name.clone()
+        }
+    }
+    let name = spec.dsl_name.clone()
+    tools.push(spec.clone())
+    name
+}
+
+/// Renders a ClearNC v1 DSL `tool` declaration line for a flat or ball end mill.
+pub fn render_mill_tool_dsl(t: RigidToolSpec) -> str {
+    let tkind = if t.is_ball { "ball_end_mill" } else { "flat_end_mill" }
+    let cc = if t.is_ball { "" } else { ", center_cutting: true" }
+    "  tool ${t.dsl_name} { type: ${tkind}, dia: ${fmt_3(t.dia_mm)}mm, flutes: ${t.flutes}, flute_len: ${fmt_3(t.flute_len_mm)}mm, reach: ${fmt_3(t.reach_mm)}mm, shank_dia: ${fmt_3(t.shank_dia_mm)}mm, holder_dia: ${fmt_3(t.holder_dia_mm)}mm, holder_len: ${fmt_3(t.holder_len_mm)}mm, gauge_len: ${fmt_3(t.gauge_len_mm)}mm${cc} }\n"
+}
+
+// ---------------------------------------------------------------------------
+// 5. Shared 3D Triangle & 2D Analytical Loop Types
+// ---------------------------------------------------------------------------
+
+/// Lightweight 3D triangle with source face index (replaces private `PaTri`/`Tri3`/`TriCnc`).
+@derive(Copy, Default, Eq, Show)
+pub struct Tri3Cam {
+    pub a: d2cnc_brep_core.geom.Pt3 = d2cnc_brep_core.geom.Pt3 {}
+    pub b: d2cnc_brep_core.geom.Pt3 = d2cnc_brep_core.geom.Pt3 {}
+    pub c: d2cnc_brep_core.geom.Pt3 = d2cnc_brep_core.geom.Pt3 {}
+    pub face_idx: u32 = 0u32
+}
+
+/// One exact 2D analytical contour segment (`line` or circular `arc`).
+@derive(Copy, Default, Eq, Show)
+pub struct Seg2Cam {
+    pub x0: f64 = 0.0
+    pub y0: f64 = 0.0
+    pub x1: f64 = 0.0
+    pub y1: f64 = 0.0
+    pub is_arc: bool = false
+    pub rad: f64 = 0.0
+    pub cw: bool = false
+    pub cx: f64 = 0.0
+    pub cy: f64 = 0.0
+    pub src_face: u32 = 0u32
+}
+
+/// Closed 2D analytical contour loop (`Line` + `Circle` arcs, CCW for outer / CW for islands).
+@derive(Default, Eq, Show)
+pub struct Loop2Cam {
+    pub segs: Vec<Seg2Cam> = []
+    pub is_full_circle: bool = false
+    pub circ_cx: f64 = 0.0
+    pub circ_cy: f64 = 0.0
+    pub circ_rad: f64 = 0.0
+    pub signed_area: f64 = 0.0
+    pub min_x: f64 = 0.0
+    pub max_x: f64 = 0.0
+    pub min_y: f64 = 0.0
+    pub max_y: f64 = 0.0
+}
+
+/// Result of `extend_open_edges_clear_sky` with explicit per-edge open-sky flags
+/// (eliminating implicit cross-pass padding coupling).
+@derive(Default, Eq, Show)
+pub struct OpenEdgeExtension {
+    pub extended_loop: Loop2Cam = Loop2Cam {}
+    pub extended_edge_flags: Vec<bool> = []
+    pub applied_pad_mm: f64 = 0.0
+}
+
+/// Exact signed area of a closed 2D analytical loop (chord shoelace + circular segment correction).
+pub fn loop2_signed_area(segs: [Seg2Cam]) -> f64 {
+    let area = 0.0
+    for s in segs {
+        area += (s.x0 * s.y1 - s.x1 * s.y0) * 0.5
+        if s.is_arc && s.rad > 1e-6 {
+            let a0 = (s.y0 - s.cy).atan2(s.x0 - s.cx)
+            let a1 = (s.y1 - s.cy).atan2(s.x1 - s.cx)
+            let sw = a1 - a0
+            if s.cw {
+                while sw >= 0.0 { sw -= std.f64.TAU }
+            } else {
+                while sw <= 0.0 { sw += std.f64.TAU }
+            }
+            area += 0.5 * s.rad * s.rad * (sw - sw.sin())
+        }
+    }
+    area
+}
+
+/// Reverses a closed `Loop2Cam` (flipping segment order, endpoints, arc `cw` flag, and signed area).
+pub fn loop2_reverse(lp: Loop2Cam) -> Loop2Cam {
+    let n = lp.segs.len()
+    let out: Vec<Seg2Cam> = Vec.with_capacity(n)
+    for i in 0..n {
+        let s = lp.segs[n - 1u64 - i]
+        out.push(Seg2Cam {
+            x0: s.x1, y0: s.y1, x1: s.x0, y1: s.y0,
+            is_arc: s.is_arc, rad: s.rad, cw: !s.cw,
+            cx: s.cx, cy: s.cy, src_face: s.src_face,
+        })
+    }
+    Loop2Cam {
+        segs: out,
+        is_full_circle: lp.is_full_circle,
+        circ_cx: lp.circ_cx,
+        circ_cy: lp.circ_cy,
+        circ_rad: lp.circ_rad,
+        signed_area: -lp.signed_area,
+        min_x: lp.min_x,
+        max_x: lp.max_x,
+        min_y: lp.min_y,
+        max_y: lp.max_y,
+    }
+}
+
+/// Populates tight 2D bounding box and exact signed area on a `Loop2Cam`.
+pub fn loop2_finalize(lp_in: Loop2Cam) -> Loop2Cam {
+    let lp = lp_in.clone()
+    if lp.is_full_circle {
+        lp.min_x = lp.circ_cx - lp.circ_rad
+        lp.max_x = lp.circ_cx + lp.circ_rad
+        lp.min_y = lp.circ_cy - lp.circ_rad
+        lp.max_y = lp.circ_cy + lp.circ_rad
+        lp.signed_area = std.f64.PI * lp.circ_rad * lp.circ_rad
+        return lp
+    }
+    let mnx = 1e30
+    let mxx = -1e30
+    let mny = 1e30
+    let mxy = -1e30
+    for s in lp.segs {
+        if s.x0 < mnx { mnx = s.x0 }
+        if s.x0 > mxx { mxx = s.x0 }
+        if s.y0 < mny { mny = s.y0 }
+        if s.y0 > mxy { mxy = s.y0 }
+        if s.x1 < mnx { mnx = s.x1 }
+        if s.x1 > mxx { mxx = s.x1 }
+        if s.y1 < mny { mny = s.y1 }
+        if s.y1 > mxy { mxy = s.y1 }
+        if s.is_arc && s.rad > 1e-6 {
+            let a0 = (s.y0 - s.cy).atan2(s.x0 - s.cx)
+            let a1 = (s.y1 - s.cy).atan2(s.x1 - s.cx)
+            let sw = a1 - a0
+            if s.cw {
+                while sw >= 0.0 { sw -= std.f64.TAU }
+            } else {
+                while sw <= 0.0 { sw += std.f64.TAU }
+            }
+            for k in 1..4 {
+                let am = a0 + sw * (k.to_f64() * 0.25)
+                let px = s.cx + s.rad * am.cos()
+                let py = s.cy + s.rad * am.sin()
+                if px < mnx { mnx = px }
+                if px > mxx { mxx = px }
+                if py < mny { mny = py }
+                if py > mxy { mxy = py }
+            }
+        }
+    }
+    lp.min_x = if mnx < mxx { mnx } else { 0.0 }
+    lp.max_x = if mnx < mxx { mxx } else { 0.0 }
+    lp.min_y = if mny < mxy { mny } else { 0.0 }
+    lp.max_y = if mny < mxy { mxy } else { 0.0 }
+    lp.signed_area = loop2_signed_area(lp.segs.view_of())
+    lp
+}
+
+/// Builds a finalized linear closed `Loop2Cam` from a list of 2D vertices.
+pub fn loop2_from_poly(pts: [d2cnc_brep_core.geom.Pt2]) -> Loop2Cam {
+    let n = pts.len()
+    let segs: Vec<Seg2Cam> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p0 = pts[i]
+        let p1 = pts[(i + 1u64) % n]
+        segs.push(Seg2Cam { x0: p0.x, y0: p0.y, x1: p1.x, y1: p1.y, is_arc: false })
+    }
+    loop2_finalize(Loop2Cam { segs })
+}
+
+/// Builds an axis-aligned CCW rectangular `Loop2Cam`.
+pub fn loop2_rect(u0: f64, v0: f64, u1: f64, v1: f64) -> Loop2Cam {
+    loop2_finalize(Loop2Cam {
+        segs: [
+            Seg2Cam { x0: u0, y0: v0, x1: u1, y1: v0, is_arc: false },
+            Seg2Cam { x0: u1, y0: v0, x1: u1, y1: v1, is_arc: false },
+            Seg2Cam { x0: u1, y0: v1, x1: u0, y1: v1, is_arc: false },
+            Seg2Cam { x0: u0, y0: v1, x1: u0, y1: v0, is_arc: false },
+        ],
+    })
+}
+
+/// Point-in-loop containment test (exact for circles, 8-subdivision even-odd for arcs).
+pub fn loop2_contains_pt(lp: Loop2Cam, px: f64, py: f64) -> bool {
+    if lp.is_full_circle {
+        let dx = px - lp.circ_cx
+        let dy = py - lp.circ_cy
+        return dx * dx + dy * dy < lp.circ_rad * lp.circ_rad
+    }
+    if px < lp.min_x - 1e-4 || px > lp.max_x + 1e-4 || py < lp.min_y - 1e-4 || py > lp.max_y + 1e-4 {
+        return false
+    }
+    let poly_x: Vec<f64> = []
+    let poly_y: Vec<f64> = []
+    for s in lp.segs {
+        poly_x.push(s.x0)
+        poly_y.push(s.y0)
+        if s.is_arc && s.rad > 1e-6 {
+            let a0 = (s.y0 - s.cy).atan2(s.x0 - s.cx)
+            let a1 = (s.y1 - s.cy).atan2(s.x1 - s.cx)
+            let sw = a1 - a0
+            if s.cw {
+                while sw >= 0.0 { sw -= std.f64.TAU }
+            } else {
+                while sw <= 0.0 { sw += std.f64.TAU }
+            }
+            let n_sub = 8u64
+            for k in 1..n_sub {
+                let am = a0 + sw * (k.to_f64() / n_sub.to_f64())
+                poly_x.push(s.cx + s.rad * am.cos())
+                poly_y.push(s.cy + s.rad * am.sin())
+            }
+        }
+    }
+    let n = poly_x.len()
+    if n < 3 { return false }
+    let inside = false
+    let j = n - 1u64
+    for i in 0..n {
+        let yi = poly_y[i]
+        let yj = poly_y[j]
+        if (yi > py) != (yj > py) {
+            let xint = poly_x[i] + (py - yi) * (poly_x[j] - poly_x[i]) / (yj - yi)
+            if px < xint { inside = !inside }
+        }
+        j = i
+    }
+    inside
+}
+
+/// Minimum 2D Euclidean distance from `(px, py)` to the boundary of `lp`.
+pub fn loop2_boundary_dist(lp: Loop2Cam, px: f64, py: f64) -> f64 {
+    if lp.is_full_circle {
+        let dx = px - lp.circ_cx
+        let dy = py - lp.circ_cy
+        return ((dx * dx + dy * dy).sqrt() - lp.circ_rad).abs()
+    }
+    let best = 1e30
+    for s in lp.segs {
+        if s.is_arc && s.rad > 1e-6 {
+            let dx = px - s.cx
+            let dy = py - s.cy
+            let r_d = (dx * dx + dy * dy).sqrt()
+            let ang = dy.atan2(dx)
+            let a0 = (s.y0 - s.cy).atan2(s.x0 - s.cx)
+            let a1 = (s.y1 - s.cy).atan2(s.x1 - s.cx)
+            let sw = a1 - a0
+            let da = ang - a0
+            let on_arc = if s.cw {
+                while sw >= 0.0 { sw -= std.f64.TAU }
+                while da > 0.0 { da -= std.f64.TAU }
+                da >= sw - 1e-4 && da <= 1e-4
+            } else {
+                while sw <= 0.0 { sw += std.f64.TAU }
+                while da < 0.0 { da += std.f64.TAU }
+                da <= sw + 1e-4 && da >= -1e-4
+            }
+            if on_arc {
+                let bd = (r_d - s.rad).abs()
+                if bd < best { best = bd }
+            } else {
+                let d0 = ((px - s.x0) * (px - s.x0) + (py - s.y0) * (py - s.y0)).sqrt()
+                let d1 = ((px - s.x1) * (px - s.x1) + (py - s.y1) * (py - s.y1)).sqrt()
+                if d0 < best { best = d0 }
+                if d1 < best { best = d1 }
+            }
+        } else {
+            let dx = s.x1 - s.x0
+            let dy = s.y1 - s.y0
+            let l2 = dx * dx + dy * dy
+            let d = if l2 > 1e-12 {
+                let t = clamp_f64(((px - s.x0) * dx + (py - s.y0) * dy) / l2, 0.0, 1.0)
+                let qx = s.x0 + t * dx
+                let qy = s.y0 + t * dy
+                ((px - qx) * (px - qx) + (py - qy) * (py - qy)).sqrt()
+            } else {
+                ((px - s.x0) * (px - s.x0) + (py - s.y0) * (py - s.y0)).sqrt()
+            }
+            if d < best { best = d }
+        }
+    }
+    best
+}
+
+/// Returns true iff `(pu, pv)` is strictly inside `outer` and strictly outside all `islands`
+/// by more than `tol`.
+pub fn in_cut_region(
+    outer: Loop2Cam,
+    islands: [Loop2Cam],
+    pu: f64,
+    pv: f64,
+    tol: f64,
+) -> bool {
+    if !loop2_contains_pt(outer, pu, pv) || loop2_boundary_dist(outer, pu, pv) <= tol {
+        return false
+    }
+    for isl in islands {
+        if loop2_contains_pt(isl, pu, pv) || loop2_boundary_dist(isl, pu, pv) <= tol {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ray_hits_tri_uvw(
+    qu: f64, qv: f64,
+    au: f64, av: f64, aw: f64,
+    bu: f64, bv: f64, bw: f64,
+    cu: f64, cv: f64, cw: f64,
+    z_lo: f64, z_hi: f64,
+) -> bool {
+    let denom = (bv - cv) * (au - cu) + (cu - bu) * (av - cv)
+    if denom.abs() < 1e-10 { return false }
+    let inv_d = 1.0 / denom
+    let l1 = ((bv - cv) * (qu - cu) + (cu - bu) * (qv - cv)) * inv_d
+    let l2 = ((cv - av) * (qu - cu) + (au - cu) * (qv - cv)) * inv_d
+    let l3 = 1.0 - l1 - l2
+    if l1 < 1e-5 || l2 < 1e-5 || l3 < 1e-5 { return false }
+    let w_hit = l1 * aw + l2 * bw + l3 * cw
+    w_hit > z_lo && w_hit < z_hi
+}
+
+// ---------------------------------------------------------------------------
+// 6. Law-2 Clear-Sky 3D Obstacle Guards (Prism & Cylinder)
+// ---------------------------------------------------------------------------
+
+/// Returns true if any solid triangle intrudes into the swept cut prism
+/// `(outer \ islands) x (w_bot + tol, w_top - tol)` in the orthonormal `(u, v, w)` frame.
+/// Combines triangle-centroid testing (catches fine curved facets) with a 5x5 interior
+/// ray-pierce grid (catches large planar triangles straddling the pocket interior).
+pub fn tris_block_prism(
+    tris: [Tri3Cam],
+    outer: Loop2Cam,
+    islands: [Loop2Cam],
+    u: d2cnc_brep_core.geom.Vec3,
+    v: d2cnc_brep_core.geom.Vec3,
+    w: d2cnc_brep_core.geom.Vec3,
+    w_bot: f64,
+    w_top: f64,
+    pol: TolerancePolicy,
+) -> bool {
+    let tol = pol.collision_guard_tol_mm
+    let z_lo = w_bot + tol
+    let z_hi = w_top - tol
+    if z_hi <= z_lo { return false }
+    let ray_u: Vec<f64> = []
+    let ray_v: Vec<f64> = []
+    let nx: u64 = 5u64
+    let ny: u64 = 5u64
+    let du = (outer.max_x - outer.min_x) / (nx + 1u64).to_f64()
+    let dv = (outer.max_y - outer.min_y) / (ny + 1u64).to_f64()
+    if du > 1e-4 && dv > 1e-4 {
+        for ix in 1..=nx {
+            for iy in 1..=ny {
+                let qu = outer.min_x + du * ix.to_f64()
+                let qv = outer.min_y + dv * iy.to_f64()
+                if in_cut_region(outer, islands, qu, qv, tol) {
+                    ray_u.push(qu)
+                    ray_v.push(qv)
+                }
+            }
+        }
+    }
+    for t in tris {
+        let au = t.a.x * u.x + t.a.y * u.y + t.a.z * u.z
+        let av = t.a.x * v.x + t.a.y * v.y + t.a.z * v.z
+        let aw = t.a.x * w.x + t.a.y * w.y + t.a.z * w.z
+        let bu = t.b.x * u.x + t.b.y * u.y + t.b.z * u.z
+        let bv = t.b.x * v.x + t.b.y * v.y + t.b.z * v.z
+        let bw = t.b.x * w.x + t.b.y * w.y + t.b.z * w.z
+        let cu = t.c.x * u.x + t.c.y * u.y + t.c.z * u.z
+        let cv = t.c.x * v.x + t.c.y * v.y + t.c.z * v.z
+        let cw = t.c.x * w.x + t.c.y * w.y + t.c.z * w.z
+        let tw_min = aw.min(bw).min(cw)
+        let tw_max = aw.max(bw).max(cw)
+        if tw_max <= z_lo || tw_min >= z_hi { continue }
+        let tu_min = au.min(bu).min(cu)
+        let tu_max = au.max(bu).max(cu)
+        if tu_max <= outer.min_x + tol || tu_min >= outer.max_x - tol { continue }
+        let tv_min = av.min(bv).min(cv)
+        let tv_max = av.max(bv).max(cv)
+        if tv_max <= outer.min_y + tol || tv_min >= outer.max_y - tol { continue }
+        let cen_w = (aw + bw + cw) * (1.0 / 3.0)
+        if cen_w > z_lo && cen_w < z_hi {
+            let cen_u = (au + bu + cu) * (1.0 / 3.0)
+            let cen_v = (av + bv + cv) * (1.0 / 3.0)
+            if in_cut_region(outer, islands, cen_u, cen_v, tol) {
+                return true
+            }
+        }
+        for ri in 0..ray_u.len() {
+            let qu = ray_u[ri]
+            let qv = ray_v[ri]
+            if qu < tu_min || qu > tu_max || qv < tv_min || qv > tv_max { continue }
+            if ray_hits_tri_uvw(qu, qv, au, av, aw, bu, bv, bw, cu, cv, cw, z_lo, z_hi) {
+                return true
+            }
+        }
+        // Horizontal mid-plane slice check: catches huge vertical/steep walls spanning
+        // `[z_lo, z_hi]` whose centroid lies outside `outer` and which vertical rays see edge-on.
+        let w_mid = 0.5 * (z_lo + z_hi)
+        if tw_min < w_mid && tw_max > w_mid {
+            let hx: Vec<f64> = []
+            let hy: Vec<f64> = []
+            if (aw < w_mid && bw > w_mid) || (bw < w_mid && aw > w_mid) {
+                let s = (w_mid - aw) / (bw - aw)
+                hx.push(au + (bu - au) * s)
+                hy.push(av + (bv - av) * s)
+            }
+            if (bw < w_mid && cw > w_mid) || (cw < w_mid && bw > w_mid) {
+                let s = (w_mid - bw) / (cw - bw)
+                hx.push(bu + (cu - bu) * s)
+                hy.push(bv + (cv - bv) * s)
+            }
+            if (cw < w_mid && aw > w_mid) || (aw < w_mid && cw > w_mid) {
+                let s = (w_mid - cw) / (aw - cw)
+                hx.push(cu + (au - cu) * s)
+                hy.push(cv + (av - cv) * s)
+            }
+            if hx.len() >= 2u64 {
+                let x0 = hx[0]; let y0 = hy[0]
+                let x1 = hx[1]; let y1 = hy[1]
+                // Clip segment parameter t in [0, 1] against `outer` AABB so arbitrarily long
+                // spanning walls are always sampled inside `outer`!
+                let dx = x1 - x0; let dy = y1 - y0
+                let t_lo = 0.0; let t_hi = 1.0
+                let clip_ok = true
+                if dx.abs() < 1e-12 {
+                    if x0 <= outer.min_x + tol || x0 >= outer.max_x - tol { clip_ok = false }
+                } else {
+                    let tx0 = (outer.min_x + tol - x0) / dx
+                    let tx1 = (outer.max_x - tol - x0) / dx
+                    let lo_x = std.f64.min(tx0, tx1)
+                    let hi_x = std.f64.max(tx0, tx1)
+                    if lo_x > t_lo { t_lo = lo_x }
+                    if hi_x < t_hi { t_hi = hi_x }
+                }
+                if clip_ok {
+                    if dy.abs() < 1e-12 {
+                        if y0 <= outer.min_y + tol || y0 >= outer.max_y - tol { clip_ok = false }
+                    } else {
+                        let ty0 = (outer.min_y + tol - y0) / dy
+                        let ty1 = (outer.max_y - tol - y0) / dy
+                        let lo_y = std.f64.min(ty0, ty1)
+                        let hi_y = std.f64.max(ty0, ty1)
+                        if lo_y > t_lo { t_lo = lo_y }
+                        if hi_y < t_hi { t_hi = hi_y }
+                    }
+                }
+                if clip_ok && t_hi >= t_lo {
+                    for k in 1..=3u64 {
+                        let f = k.to_f64() * 0.25
+                        let tt = t_lo + (t_hi - t_lo) * f
+                        let sx = x0 + dx * tt
+                        let sy = y0 + dy * tt
+                        if in_cut_region(outer, islands, sx, sy, tol) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn slice_tri_w_blocks_disk(
+    au: f64, av: f64, aw: f64,
+    bu: f64, bv: f64, bw: f64,
+    cu: f64, cv: f64, cw: f64,
+    w_s: f64,
+    r2_lim: f64,
+) -> bool {
+    let x0 = 0.0; let y0 = 0.0
+    let x1 = 0.0; let y1 = 0.0
+    let cnt: u64 = 0u64
+    if (aw < w_s && bw > w_s) || (bw < w_s && aw > w_s) {
+        let s = (w_s - aw) / (bw - aw)
+        x0 = au + (bu - au) * s
+        y0 = av + (bv - av) * s
+        cnt = 1u64
+    }
+    if (bw < w_s && cw > w_s) || (cw < w_s && bw > w_s) {
+        let s = (w_s - bw) / (cw - bw)
+        let hx = bu + (cu - bu) * s
+        let hy = bv + (cv - bv) * s
+        if cnt == 0u64 { x0 = hx; y0 = hy } else { x1 = hx; y1 = hy }
+        cnt += 1u64
+    }
+    if cnt < 2u64 && ((cw < w_s && aw > w_s) || (aw < w_s && cw > w_s)) {
+        let s = (w_s - cw) / (aw - cw)
+        let hx = cu + (au - cu) * s
+        let hy = cv + (av - cv) * s
+        if cnt == 0u64 { x0 = hx; y0 = hy } else { x1 = hx; y1 = hy }
+        cnt += 1u64
+    }
+    if cnt < 2u64 { return false }
+    let ex = x1 - x0
+    let ey = y1 - y0
+    let el2 = ex * ex + ey * ey
+    let tt = if el2 > 1e-12 {
+        clamp_f64((-x0 * ex - y0 * ey) / el2, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let du = x0 + ex * tt
+    let dv = y0 + ey * tt
+    du * du + dv * dv < r2_lim
+}
+
+/// Returns true iff any solid triangle intrudes into the swept cylinder
+/// `r < rad - tol` over `w in (w_bot + tol, w_top - tol)`.
+///
+/// Zero-allocation fast cylinder guard (AABB cull + centroid-window vertex check +
+/// single mid-plane `w_mid` chord slice). Designed for bore-interior checks where
+/// curved/filleted mouths must not false-trigger; use `tris_block_cylinder_entry`
+/// for clear-sky entry shafts that must also catch thin horizontal overhanging webs.
+pub fn tris_block_cylinder(
+    tris: [Tri3Cam],
+    u: d2cnc_brep_core.geom.Vec3,
+    v: d2cnc_brep_core.geom.Vec3,
+    w: d2cnc_brep_core.geom.Vec3,
+    cu_0: f64,
+    cv_0: f64,
+    rad: f64,
+    w_bot: f64,
+    w_top: f64,
+    pol: TolerancePolicy,
+) -> bool {
+    let r_tol = pol.collision_guard_tol_mm
+    let z_tol = pol.collision_guard_tol_mm
+    let r_lim = rad - r_tol
+    if r_lim <= 0.05 { return false }
+    let r2_lim = r_lim * r_lim
+    let z_lo = w_bot + z_tol
+    let z_hi = w_top - z_tol
+    if z_hi <= z_lo { return false }
+    let w_mid = 0.5 * (z_lo + z_hi)
+    for t in tris {
+        let aw = t.a.x * w.x + t.a.y * w.y + t.a.z * w.z
+        let bw = t.b.x * w.x + t.b.y * w.y + t.b.z * w.z
+        let cw = t.c.x * w.x + t.c.y * w.y + t.c.z * w.z
+        let min_w = aw.min(bw).min(cw)
+        let max_w = aw.max(bw).max(cw)
+        if max_w <= z_lo || min_w >= z_hi { continue }
+
+        let au = (t.a.x * u.x + t.a.y * u.y + t.a.z * u.z) - cu_0
+        let bu = (t.b.x * u.x + t.b.y * u.y + t.b.z * u.z) - cu_0
+        let cu = (t.c.x * u.x + t.c.y * u.y + t.c.z * u.z) - cu_0
+        let min_u = au.min(bu).min(cu)
+        let max_u = au.max(bu).max(cu)
+        if max_u <= -r_lim || min_u >= r_lim { continue }
+
+        let av = (t.a.x * v.x + t.a.y * v.y + t.a.z * v.z) - cv_0
+        let bv = (t.b.x * v.x + t.b.y * v.y + t.b.z * v.z) - cv_0
+        let cv = (t.c.x * v.x + t.c.y * v.y + t.c.z * v.z) - cv_0
+        let min_v = av.min(bv).min(cv)
+        let max_v = av.max(bv).max(cv)
+        if max_v <= -r_lim || min_v >= r_lim { continue }
+
+        let cen_w = (aw + bw + cw) * (1.0 / 3.0)
+        if cen_w > z_lo && cen_w < z_hi {
+            if au * au + av * av < r2_lim { return true }
+            if bu * bu + bv * bv < r2_lim { return true }
+            if cu * cu + cv * cv < r2_lim { return true }
+        }
+        if min_w < w_mid && max_w > w_mid {
+            if slice_tri_w_blocks_disk(au, av, aw, bu, bv, bw, cu, cv, cw, w_mid, r2_lim) { return true }
+        }
+    }
+    false
+}
+
+/// Returns true iff any solid triangle intrudes into the clear-sky entry shaft
+/// `r < rad - tol` over `w in (w_bot + tol, w_top - tol)`.
+///
+/// Zero-allocation Law-2 clear-sky entry-shaft guard combining:
+/// 1. Fast `(u, v, w)` AABB culling,
+/// 2. Triangle centroid-window vertex intrusion check,
+/// 3. Multi-slab horizontal chord slicing (`25% / 50% / 75%` of `(z_lo, z_hi)`), and
+/// 4. Exact Möller–Trumbore centerline raycast over `(z_lo, z_hi)` (catches thin horizontal
+///    gussets / overhanging webs at any axial station without false-triggering on bore rims).
+pub fn tris_block_cylinder_entry(
+    tris: [Tri3Cam],
+    u: d2cnc_brep_core.geom.Vec3,
+    v: d2cnc_brep_core.geom.Vec3,
+    w: d2cnc_brep_core.geom.Vec3,
+    cu_0: f64,
+    cv_0: f64,
+    rad: f64,
+    w_bot: f64,
+    w_top: f64,
+    pol: TolerancePolicy,
+) -> bool {
+    let r_tol = pol.collision_guard_tol_mm
+    let z_tol = pol.collision_guard_tol_mm
+    let r_lim = rad - r_tol
+    if r_lim <= 0.05 { return false }
+    let r2_lim = r_lim * r_lim
+    let z_lo = w_bot + z_tol
+    let z_hi = w_top - z_tol
+    if z_hi <= z_lo { return false }
+    let w_q1 = z_lo + 0.25 * (z_hi - z_lo)
+    let w_mid = 0.5 * (z_lo + z_hi)
+    let w_q3 = z_lo + 0.75 * (z_hi - z_lo)
+    let ox = u.x * cu_0 + v.x * cv_0
+    let oy = u.y * cu_0 + v.y * cv_0
+    let oz = u.z * cu_0 + v.z * cv_0
+    for t in tris {
+        let aw = t.a.x * w.x + t.a.y * w.y + t.a.z * w.z
+        let bw = t.b.x * w.x + t.b.y * w.y + t.b.z * w.z
+        let cw = t.c.x * w.x + t.c.y * w.y + t.c.z * w.z
+        let min_w = aw.min(bw).min(cw)
+        let max_w = aw.max(bw).max(cw)
+        if max_w <= z_lo || min_w >= z_hi { continue }
+
+        let au = (t.a.x * u.x + t.a.y * u.y + t.a.z * u.z) - cu_0
+        let bu = (t.b.x * u.x + t.b.y * u.y + t.b.z * u.z) - cu_0
+        let cu = (t.c.x * u.x + t.c.y * u.y + t.c.z * u.z) - cu_0
+        let min_u = au.min(bu).min(cu)
+        let max_u = au.max(bu).max(cu)
+        if max_u <= -r_lim || min_u >= r_lim { continue }
+
+        let av = (t.a.x * v.x + t.a.y * v.y + t.a.z * v.z) - cv_0
+        let bv = (t.b.x * v.x + t.b.y * v.y + t.b.z * v.z) - cv_0
+        let cv = (t.c.x * v.x + t.c.y * v.y + t.c.z * v.z) - cv_0
+        let min_v = av.min(bv).min(cv)
+        let max_v = av.max(bv).max(cv)
+        if max_v <= -r_lim || min_v >= r_lim { continue }
+
+        // 1. Centroid-window vertex intrusion check.
+        let cen_w = (aw + bw + cw) * (1.0 / 3.0)
+        if cen_w > z_lo && cen_w < z_hi {
+            if au * au + av * av < r2_lim { return true }
+            if bu * bu + bv * bv < r2_lim { return true }
+            if cu * cu + cv * cv < r2_lim { return true }
+        }
+
+        // 2. Multi-slab horizontal chord slicing (25%, 50%, 75%).
+        if min_w < w_mid && max_w > w_mid {
+            if slice_tri_w_blocks_disk(au, av, aw, bu, bv, bw, cu, cv, cw, w_mid, r2_lim) { return true }
+        }
+        if min_w < w_q1 && max_w > w_q1 {
+            if slice_tri_w_blocks_disk(au, av, aw, bu, bv, bw, cu, cv, cw, w_q1, r2_lim) { return true }
+        }
+        if min_w < w_q3 && max_w > w_q3 {
+            if slice_tri_w_blocks_disk(au, av, aw, bu, bv, bw, cu, cv, cw, w_q3, r2_lim) { return true }
+        }
+
+        // 3. Exact Möller–Trumbore centerline raycast over `(z_lo, z_hi)`.
+        if min_u <= 1e-6 && max_u >= -1e-6 && min_v <= 1e-6 && max_v >= -1e-6 {
+            let e1x = t.b.x - t.a.x; let e1y = t.b.y - t.a.y; let e1z = t.b.z - t.a.z
+            let e2x = t.c.x - t.a.x; let e2y = t.c.y - t.a.y; let e2z = t.c.z - t.a.z
+            let hx = w.y * e2z - w.z * e2y
+            let hy = w.z * e2x - w.x * e2z
+            let hz = w.x * e2y - w.y * e2x
+            let det = e1x * hx + e1y * hy + e1z * hz
+            if det.abs() >= 1e-12 {
+                let inv_det = 1.0 / det
+                let sx = ox - t.a.x; let sy = oy - t.a.y; let sz = oz - t.a.z
+                let bu_r = (sx * hx + sy * hy + sz * hz) * inv_det
+                if bu_r >= -1e-6 && bu_r <= 1.0 + 1e-6 {
+                    let qx = sy * e1z - sz * e1y
+                    let qy = sz * e1x - sx * e1z
+                    let qz = sx * e1y - sy * e1x
+                    let bv_r = (w.x * qx + w.y * qy + w.z * qz) * inv_det
+                    if bv_r >= -1e-6 && bu_r + bv_r <= 1.0 + 1e-6 {
+                        let w_hit = (e2x * qx + e2y * qy + e2z * qz) * inv_det
+                        if w_hit > z_lo && w_hit < z_hi {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// 7. Law-1 Unified Open-Air Edge Extension (#1944, #1951, #1957)
+// ---------------------------------------------------------------------------
+
+/// Intersects two 2D lines `p1 + t*d1` and `p2 + s*d2`. Returns `.None` if nearly parallel.
+priv fn intersect_lines_2d(
+    p1x: f64, p1y: f64, d1x: f64, d1y: f64,
+    p2x: f64, p2y: f64, d2x: f64, d2y: f64,
+) -> Option<(f64, f64)> {
+    let det = d1x * d2y - d1y * d2x
+    if det.abs() < 1e-9 { return .None }
+    let rx = p2x - p1x
+    let ry = p2y - p1y
+    let t = (rx * d2y - ry * d2x) / det
+    .Some((p1x + t * d1x, p1y + t * d1y))
+}
+
+/// Unified Law-1 open-air edge extension for ANY planar pocket, U-channel, or 3+2 bevel loop:
+/// - **Axis-aligned 4-edge rectangle fast path:** tests each of the 4 exterior strips of width
+///   `pad_mm` independently (exact behavioral parity with `#1951`).
+/// - **General linear polygon path (`N >= 3`):** tests an outward normal strip `[0.01, pad_mm]`
+///   along each linear edge of the CCW loop via `tris_block_prism`, shifts clear-sky edges
+///   outward by `pad_mm`, re-intersects adjacent shifted lines cleanly, and validates the final
+///   extended loop against `tris_block_prism` (rolling back safely if any corner intrusion occurs).
+///
+/// Always returns explicit per-edge `extended_edge_flags` so downstream passes never rely on
+/// implicit pre-pad magic offsets.
+pub fn extend_open_edges_clear_sky(
+    tris: [Tri3Cam],
+    u: d2cnc_brep_core.geom.Vec3,
+    v: d2cnc_brep_core.geom.Vec3,
+    w: d2cnc_brep_core.geom.Vec3,
+    w_bot: f64,
+    w_top: f64,
+    lp_in: Loop2Cam,
+    pad_mm: f64,
+    pol: TolerancePolicy,
+) -> OpenEdgeExtension {
+    let n = lp_in.segs.len()
+    let empty_flags: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { empty_flags.push(false) }
+    if pad_mm <= 0.02 || lp_in.is_full_circle || n < 3u64 || tris.is_empty() {
+        return OpenEdgeExtension {
+            extended_loop: lp_in.clone(),
+            extended_edge_flags: empty_flags,
+            applied_pad_mm: 0.0,
+        }
+    }
+    let w0 = w_bot
+    let w1 = w_top
+    if w1 <= w0 + 2.0 * pol.collision_guard_tol_mm + 0.02 {
+        return OpenEdgeExtension {
+            extended_loop: lp_in.clone(),
+            extended_edge_flags: empty_flags,
+            applied_pad_mm: 0.0,
+        }
+    }
+
+    // Ensure CCW orientation so outward edge normal is always `(dy/L, -dx/L)`.
+    let lp = if lp_in.signed_area < 0.0 { loop2_reverse(lp_in.clone()) } else { lp_in.clone() }
+    let has_arc = false
+    for s in lp.segs {
+        if s.is_arc { has_arc = true; break }
+    }
+    if has_arc {
+        return OpenEdgeExtension {
+            extended_loop: lp_in.clone(),
+            extended_edge_flags: empty_flags,
+            applied_pad_mm: 0.0,
+        }
+    }
+
+    // Straddle each candidate edge slightly inward (`inward > collision_guard_tol_mm`) so a solid
+    // bounding wall sitting RIGHT ON the edge is strictly interior to the probe strip (and never
+    // jumped over into the hollow interior of a thick watertight wall!).
+    let bw = lp.max_x - lp.min_x
+    let bh = lp.max_y - lp.min_y
+    let inward = std.f64.min(0.15, std.f64.min(bw, bh) * 0.25)
+    let end_inset = std.f64.min(0.10, std.f64.min(bw, bh) * 0.10)
+
+    // Fast path: axis-aligned 4-edge rectangle (exact parity with #1951 + thick-wall safe).
+    if n == 4u64 && (lp.signed_area.abs() - bw * bh).abs() <= 0.1 {
+        let bu0 = lp.min_x; let bu1 = lp.max_x
+        let bv0 = lp.min_y; let bv1 = lp.max_y
+        let open_v0 = !tris_block_prism(
+            tris, loop2_rect(bu0 + end_inset, bv0 - pad_mm, bu1 - end_inset, bv0 + inward),
+            [], u, v, w, w0, w1, pol,
+        )
+        if open_v0 { bv0 -= pad_mm }
+        let open_v1 = !tris_block_prism(
+            tris, loop2_rect(bu0 + end_inset, bv1 - inward, bu1 - end_inset, bv1 + pad_mm),
+            [], u, v, w, w0, w1, pol,
+        )
+        if open_v1 { bv1 += pad_mm }
+        let open_u0 = !tris_block_prism(
+            tris, loop2_rect(bu0 - pad_mm, bv0 + end_inset, bu0 + inward, bv1 - end_inset),
+            [], u, v, w, w0, w1, pol,
+        )
+        if open_u0 { bu0 -= pad_mm }
+        let open_u1 = !tris_block_prism(
+            tris, loop2_rect(bu1 - inward, bv0 + end_inset, bu1 + pad_mm, bv1 - end_inset),
+            [], u, v, w, w0, w1, pol,
+        )
+        if open_u1 { bu1 += pad_mm }
+        if !open_v0 && !open_v1 && !open_u0 && !open_u1 {
+            return OpenEdgeExtension {
+                extended_loop: lp_in.clone(),
+                extended_edge_flags: empty_flags,
+                applied_pad_mm: 0.0,
+            }
+        }
+        let ext = loop2_rect(bu0, bv0, bu1, bv1)
+        if tris_block_prism(tris, ext, [], u, v, w, w0, w1, pol) {
+            return OpenEdgeExtension {
+                extended_loop: lp_in.clone(),
+                extended_edge_flags: empty_flags,
+                applied_pad_mm: 0.0,
+            }
+        }
+        return OpenEdgeExtension {
+            extended_loop: ext,
+            extended_edge_flags: [open_v0, open_u1, open_v1, open_u0],
+            applied_pad_mm: pad_mm,
+        }
+    }
+
+    // General linear polygonal loop path (N >= 3): test straddling outward strip per edge.
+    let flags: Vec<bool> = Vec.with_capacity(n)
+    let any_open = false
+    let sh_px: Vec<f64> = Vec.with_capacity(n)
+    let sh_py: Vec<f64> = Vec.with_capacity(n)
+    let sh_dx: Vec<f64> = Vec.with_capacity(n)
+    let sh_dy: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let s = lp.segs[i]
+        let ex = s.x1 - s.x0
+        let ey = s.y1 - s.y0
+        let el = (ex * ex + ey * ey).sqrt()
+        if el <= 0.05 {
+            flags.push(false)
+            sh_px.push(s.x0); sh_py.push(s.y0)
+            sh_dx.push(1.0); sh_dy.push(0.0)
+            continue
+        }
+        let ux = ex / el
+        let uy = ey / el
+        // Outward normal for CCW loop: rotate edge tangent clockwise by 90 deg -> (uy, -ux).
+        let nx = uy
+        let ny = -ux
+        let ei = std.f64.min(end_inset, el * 0.15)
+        let ax = s.x0 + ei * ux; let ay = s.y0 + ei * uy
+        let bx = s.x1 - ei * ux; let by = s.y1 - ei * uy
+        let q0x = ax - inward * nx; let q0y = ay - inward * ny
+        let q1x = bx - inward * nx; let q1y = by - inward * ny
+        let q2x = bx + pad_mm * nx; let q2y = by + pad_mm * ny
+        let q3x = ax + pad_mm * nx; let q3y = ay + pad_mm * ny
+        // Orient strip CCW: q0 -> q3 -> q2 -> q1 (since (q3-q0)=(pad+inward)*n is right of tangent).
+        let strip = loop2_finalize(Loop2Cam {
+            segs: [
+                Seg2Cam { x0: q0x, y0: q0y, x1: q3x, y1: q3y, is_arc: false },
+                Seg2Cam { x0: q3x, y0: q3y, x1: q2x, y1: q2y, is_arc: false },
+                Seg2Cam { x0: q2x, y0: q2y, x1: q1x, y1: q1y, is_arc: false },
+                Seg2Cam { x0: q1x, y0: q1y, x1: q0x, y1: q0y, is_arc: false },
+            ],
+        })
+        let open_i = !tris_block_prism(tris, strip, [], u, v, w, w0, w1, pol)
+        flags.push(open_i)
+        if open_i { any_open = true }
+        let off = if open_i { pad_mm } else { 0.0 }
+        sh_px.push(s.x0 + off * nx)
+        sh_py.push(s.y0 + off * ny)
+        sh_dx.push(ux)
+        sh_dy.push(uy)
+    }
+
+    if !any_open {
+        return OpenEdgeExtension {
+            extended_loop: lp_in.clone(),
+            extended_edge_flags: flags,
+            applied_pad_mm: 0.0,
+        }
+    }
+
+    // Reconstruct shifted vertices by intersecting consecutive shifted edge lines.
+    let new_pts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+    let miter_cap = pad_mm * 4.0
+    for i in 0..n {
+        let prev = if i == 0u64 { n - 1u64 } else { i - 1u64 }
+        let orig_x = lp.segs[i].x0
+        let orig_y = lp.segs[i].y0
+        let pt = match intersect_lines_2d(
+            sh_px[prev], sh_py[prev], sh_dx[prev], sh_dy[prev],
+            sh_px[i], sh_py[i], sh_dx[i], sh_dy[i],
+        ) {
+            .Some((ix, iy)) => {
+                let dist = ((ix - orig_x) * (ix - orig_x) + (iy - orig_y) * (iy - orig_y)).sqrt()
+                if dist <= miter_cap {
+                    d2cnc_brep_core.geom.Pt2.new(ix, iy)
+                } else {
+                    // Acute-angle miter cap: abort general shift safely.
+                    return OpenEdgeExtension {
+                        extended_loop: lp_in.clone(),
+                        extended_edge_flags: empty_flags,
+                        applied_pad_mm: 0.0,
+                    }
+                }
+            }
+            .None => d2cnc_brep_core.geom.Pt2.new(sh_px[i], sh_py[i]),
+        }
+        new_pts.push(pt)
+    }
+
+    let cand = loop2_from_poly(new_pts.view_of())
+    if cand.signed_area <= lp.signed_area * 0.99 || tris_block_prism(tris, cand, [], u, v, w, w0, w1, pol) {
+        return OpenEdgeExtension {
+            extended_loop: lp_in.clone(),
+            extended_edge_flags: empty_flags,
+            applied_pad_mm: 0.0,
+        }
+    }
+    OpenEdgeExtension {
+        extended_loop: cand,
+        extended_edge_flags: flags,
+        applied_pad_mm: pad_mm,
+    }
+}

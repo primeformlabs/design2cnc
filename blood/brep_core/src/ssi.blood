@@ -37,7 +37,7 @@ pub enum SsiResult {
 priv const PARALLEL_SIN_TOL: f64 = 1e-9
 priv const DEFAULT_TOL_MM: f64 = 1e-7
 priv const NEWTON_PT_TOL: f64 = 1e-12
-priv const CYL_ANGLE_STEPS: u64 = 128u64
+priv const CYL_ANGLE_STEPS: u64 = 512u64
 priv const CONIC_SAMPLES: u64 = 64u64
 priv const ANALYTIC_LOOP_SAMPLES: u64 = 64u64
 priv const MARCH_GRID_N: u64 = 9u64
@@ -124,7 +124,7 @@ priv fn bbox_z_span_in_frame(
 }
 
 priv fn clip_slab(o: f64, d: f64, lo: f64, hi: f64, t_lo: f64, t_hi: f64, pad: f64) -> Option<(f64, f64)> {
-    if d.abs() <= 1e-15 {
+    if d.abs() <= 1e-11 {
         if o < lo - pad || o > hi + pad { return .None }
         return .Some((t_lo, t_hi))
     }
@@ -531,9 +531,11 @@ pub fn ssi_plane_cylinder(
         return .Ok(.Curves(curves))
     }
 
-    // Case 2: Plane perpendicular to cylinder axis -> exact Circle.
+    // Case 2: Plane perpendicular to cylinder axis -> exact Circle (strict `sin(tilt) <= PARALLEL_SIN_TOL`,
+    // NOT `1 - cos(tilt) <= 1e-9` which falsely collapses tilts up to `4.5e-5 rad` into tilted circles!).
     let z_c = d / ln.z
-    if ln.z.abs() >= 1.0 - PARALLEL_SIN_TOL {
+    let n_xy_len = std.f64.hypot(ln.x, ln.y)
+    if n_xy_len <= PARALLEL_SIN_TOL {
         let center = cf.to_world_point(d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, z_c))
         let frame = d2cnc_brep_core.geom.Frame3 {
             origin: center,
@@ -545,7 +547,6 @@ pub fn ssi_plane_cylinder(
     }
 
     // Case 3: Oblique plane -> exact Ellipse.
-    let n_xy_len = std.f64.hypot(ln.x, ln.y)
     let minor_l = d2cnc_brep_core.geom.Vec3.new(-ln.y / n_xy_len, ln.x / n_xy_len, 0.0)
     let major_l = ln.cross(minor_l).normalize()?
     let center = cf.to_world_point(d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, z_c))
@@ -623,10 +624,17 @@ priv fn cone_conic_branch(
     bb: d2cnc_brep_core.geom.BBox3,
     pad: f64,
 ) -> Option<SsiCurve> {
+    // Extend sampling slightly beyond `bb` so `trim_ssi_curve_to_faces` can bisect the exact
+    // boundary endpoints instead of truncating up to `span / CONIC_SAMPLES` short of `bb`!
+    let span_x = x_hi - x_lo
+    let x_pad = std.f64.max(0.05 * span_x, 0.05)
+    let x0 = x_lo - x_pad
+    let x1 = x_hi + x_pad
+    let bb_pad = std.f64.max(pad, x_pad)
     let pts: Vec<d2cnc_brep_core.geom.Pt3> = []
     for i in 0..=CONIC_SAMPLES {
         let frac = i.to_f64() / CONIC_SAMPLES.to_f64()
-        let x = x_lo + frac * (x_hi - x_lo)
+        let x = x0 + frac * (x1 - x0)
         let rhs = a_coef - b_coef * x
         let y_sq = rhs * rhs - x * x
         if y_sq < -1e-12 { continue }
@@ -635,7 +643,7 @@ priv fn cone_conic_branch(
         let lx = cos_phi * x - sin_phi * y
         let ly = sin_phi * x + cos_phi * y
         let wp = cf.to_world_point(d2cnc_brep_core.geom.Pt3.new(lx, ly, z))
-        if bbox_contains_padded(bb, wp, pad) {
+        if bbox_contains_padded(bb, wp, bb_pad) {
             pts.push(wp)
         }
     }
@@ -766,7 +774,11 @@ pub fn ssi_plane_cone(
     let pad = std.f64.max(tol, 1e-5)
     if ln.z.abs() <= PARALLEL_SIN_TOL {
         let x_val = d / n_r
-        let (z_lo, z_hi) = bbox_z_span_in_frame(bb, cf)
+        let (z_lo_raw, z_hi_raw) = bbox_z_span_in_frame(bb, cf)
+        let z_pad = std.f64.max(0.05 * (z_hi_raw - z_lo_raw), 0.05)
+        let z_lo = z_lo_raw - z_pad
+        let z_hi = z_hi_raw + z_pad
+        let bb_pad = std.f64.max(pad, z_pad)
         let curves: Vec<SsiCurve> = []
         let neg_pts: Vec<d2cnc_brep_core.geom.Pt3> = []
         let pos_pts: Vec<d2cnc_brep_core.geom.Pt3> = []
@@ -778,8 +790,8 @@ pub fn ssi_plane_cone(
             let y = if y_sq > 0.0 { y_sq.sqrt() } else { 0.0 }
             let wp = rot_pt_to_world(cf, cos_phi, sin_phi, x_val, y, z)
             let wm = rot_pt_to_world(cf, cos_phi, sin_phi, x_val, -y, z)
-            if bbox_contains_padded(bb, wp, pad) { pos_pts.push(wp) }
-            if bbox_contains_padded(bb, wm, pad) { neg_pts.push(wm) }
+            if bbox_contains_padded(bb, wp, bb_pad) { pos_pts.push(wp) }
+            if bbox_contains_padded(bb, wm, bb_pad) { neg_pts.push(wm) }
         }
         if neg_pts.len() >= 2 && pos_pts.len() >= 2 && neg_pts[0].distance(pos_pts[0]) <= 0.5 {
             let combined: Vec<d2cnc_brep_core.geom.Pt3> = []
@@ -920,25 +932,55 @@ priv fn push_clipped_branch(
     pad: f64,
     mut out: Vec<SsiCurve>,
 ) {
-    if raw_pts.len() < 2 { return }
-    let all_in = for p in raw_pts {
-        if !bbox_contains_padded(bb, p, pad) {
-            break false
-        }
-    } else {
-        true
+    let n = raw_pts.len()
+    if n < 2 { return }
+    let in_bb: Vec<bool> = Vec.with_capacity(n)
+    let all_in = true
+    let any_in = false
+    for i in 0..n {
+        let inside = bbox_contains_padded(bb, raw_pts[i], pad)
+        if inside { any_in = true } else { all_in = false }
+        in_bb.push(inside)
     }
+    if !any_in { return }
     if all_in && closed_candidate {
         if fit_nurbs_ssi(raw_pts, true) is .Some(c) {
             out.push(c)
         }
         return
     }
+    // For a closed loop partially inside `bb`, rotate the traversal start to an outside sample
+    // so an in-box arc spanning `raw_pts[0]` is emitted as ONE continuous chain, and keep
+    // 1-sample exterior overhang on both ends so `trim_curve_to_faces` bisects exact boundaries!
+    let pts: Vec<d2cnc_brep_core.geom.Pt3> = []
+    let ins: Vec<bool> = []
+    if closed_candidate && n >= 3 && in_bb[0] {
+        let m = if raw_pts[0].distance(raw_pts[n - 1u64]) <= 1e-9 { n - 1u64 } else { n }
+        let start_out = for i in 0..m {
+            if !in_bb[i] { break i }
+        } else { 0u64 }
+        for k in 0..=m {
+            let idx = (start_out + k) % m
+            pts.push(raw_pts[idx])
+            ins.push(in_bb[idx])
+        }
+    } else {
+        for i in 0..n {
+            pts.push(raw_pts[i])
+            ins.push(in_bb[i])
+        }
+    }
+
+    let len = pts.len()
     let cur: Vec<d2cnc_brep_core.geom.Pt3> = []
-    for p in raw_pts {
-        if bbox_contains_padded(bb, p, pad) {
-            cur.push(p)
+    for i in 0..len {
+        if ins[i] {
+            if cur.is_empty() && i > 0 {
+                cur.push(pts[i - 1u64])
+            }
+            cur.push(pts[i])
         } else if !cur.is_empty() {
+            cur.push(pts[i])
             flush_open_chain(cur.view_of(), mut out)
             cur.clear()
         }
@@ -971,11 +1013,12 @@ pub fn ssi_cylinder_cylinder(
     if cross.norm() <= PARALLEL_SIN_TOL {
         let lp = f1.to_local_point(f2.origin)
         let axis_dist = std.f64.hypot(lp.x, lp.y)
+        let coax_tol = std.f64.max(tol, 1.2e-4)
+        if axis_dist <= coax_tol && (r1 - r2).abs() <= coax_tol {
+            let ov = if a1.dot(a2) > 0.0 { SsiOverlap.CoaxialSame } else { SsiOverlap.CoaxialOpposite }
+            return .Ok(.Overlap(ov))
+        }
         if axis_dist <= tol {
-            if (r1 - r2).abs() <= tol {
-                let ov = if a1.dot(a2) > 0.0 { SsiOverlap.CoaxialSame } else { SsiOverlap.CoaxialOpposite }
-                return .Ok(.Overlap(ov))
-            }
             return .Ok(.Empty)
         }
         if axis_dist > r1 + r2 + tol || axis_dist < (r1 - r2).abs() - tol {
@@ -1399,6 +1442,202 @@ pub fn ssi_general_marching(
     if curves.is_empty() { .Ok(.Empty) } else { .Ok(.Curves(curves)) }
 }
 
+/// Exact analytical intersection for coaxial Cylinder-Cone pairs (e.g. conical chamfers,
+/// countersinks, and tapered necks meeting cylindrical bores/bosses).
+/// Returns `.None` if axes are not coaxial (letting the general marching solver handle skew pairs).
+priv fn try_ssi_coaxial_cylinder_cone(
+    cyl_f: d2cnc_brep_core.geom.Frame3,
+    cyl_r: f64,
+    cone_f: d2cnc_brep_core.geom.Frame3,
+    semi_angle_rad: f64,
+    ref_radius: f64,
+    tol: f64,
+) -> Option<SsiResult> {
+    if !cyl_r.is_finite() || cyl_r <= d2cnc_brep_core.geom.ZERO_TOL { return .None }
+    let .Ok(a1) = cyl_f.z_dir.normalize() else { return .None }
+    let .Ok(a2) = cone_f.z_dir.normalize() else { return .None }
+    if a1.cross(a2).norm() > PARALLEL_SIN_TOL { return .None }
+    let lp = cone_f.to_local_point(cyl_f.origin)
+    if std.f64.hypot(lp.x, lp.y) > tol { return .None }
+
+    let (sa, ca) = semi_angle_rad.sin_cos()
+    if sa.abs() <= 1e-12 {
+        if (ref_radius - cyl_r).abs() <= tol {
+            let ov = if a1.dot(a2) > 0.0 { SsiOverlap.CoaxialSame } else { SsiOverlap.CoaxialOpposite }
+            return .Some(.Overlap(ov))
+        }
+        return .Some(.Empty)
+    }
+    let v_hit = (cyl_r - ref_radius) / sa
+    let z_hit = v_hit * ca
+    let cf = d2cnc_brep_core.geom.Frame3 {
+        origin: cone_f.origin.add_vec(cone_f.z_dir.scale(z_hit)),
+        x_dir: cone_f.x_dir,
+        y_dir: cone_f.y_dir,
+        z_dir: cone_f.z_dir,
+    }
+    .Some(.Curves([make_circle_ssi(cf, cyl_r)]))
+}
+
+/// Exact analytical intersection for parallel-axis (non-coaxial) Cylinder-Cone pairs
+/// (e.g. chamfer cones grazing cylindrical walls, axial pocket/gear-tooth fillets cutting
+/// turned conical bevels). Solves `R(theta)^2 = d^2 + r_c^2 + 2 d r_c cos(theta)` and
+/// `z(theta) = (R(theta) - r_ref) / tan(alpha)` in closed form to 1e-15mm, guaranteeing
+/// arbitrarily narrow intersections are never missed by coarse grid marching!
+priv fn try_ssi_parallel_cylinder_cone(
+    cyl_f: d2cnc_brep_core.geom.Frame3,
+    cyl_r: f64,
+    cone_f: d2cnc_brep_core.geom.Frame3,
+    semi_angle_rad: f64,
+    ref_radius: f64,
+    dom_cone_opt: Option<UvBox>,
+    bb: d2cnc_brep_core.geom.BBox3,
+    tol: f64,
+) -> Option<SsiResult> {
+    if !cyl_r.is_finite() || cyl_r <= d2cnc_brep_core.geom.ZERO_TOL { return .None }
+    let .Ok(a1) = cyl_f.z_dir.normalize() else { return .None }
+    let .Ok(a2) = cone_f.z_dir.normalize() else { return .None }
+    if a1.cross(a2).norm() > PARALLEL_SIN_TOL { return .None }
+
+    let (sa, ca) = semi_angle_rad.sin_cos()
+    if sa.abs() <= 1e-12 {
+        return match ssi_cylinder_cylinder(cyl_f, cyl_r, cone_f, ref_radius, bb, tol) {
+            .Ok(r) => .Some(r)
+            .Err(_) => .None
+        }
+    }
+    if ca.abs() <= 1e-12 { return .None }
+
+    let lp = cone_f.to_local_point(cyl_f.origin)
+    let cx = lp.x
+    let cy = lp.y
+    let d = std.f64.hypot(cx, cy)
+    if d <= tol {
+        // Coaxial — already handled by `try_ssi_coaxial_cylinder_cone`.
+        return .None
+    }
+
+    let k = sa / ca
+    let (z_bb_lo, z_bb_hi) = bbox_z_span_in_frame(bb, cone_f)
+    let z_pad = std.f64.max(tol * 10.0, 2e-3)
+    let z_lo = z_bb_lo - z_pad
+    let z_hi = z_bb_hi + z_pad
+    if dom_cone_opt is .Some(dk) {
+        let za = dk.v_min * ca
+        let zb = dk.v_max * ca
+        let dz_lo = std.f64.min(za, zb) - z_pad
+        let dz_hi = std.f64.max(za, zb) + z_pad
+        if dz_lo > z_lo { z_lo = dz_lo }
+        if dz_hi < z_hi { z_hi = dz_hi }
+    }
+    if z_lo > z_hi { return .Some(.Empty) }
+
+    let ra = ref_radius + k * z_lo
+    let rb = ref_radius + k * z_hi
+    let r_lo = std.f64.max(0.0, std.f64.min(ra, rb))
+    let r_hi = std.f64.max(ra, rb)
+    if r_hi <= 0.0 { return .Some(.Empty) }
+
+    let cyl_r_min = (d - cyl_r).abs()
+    let cyl_r_max = d + cyl_r
+    if cyl_r_max < r_lo - tol || cyl_r_min > r_hi + tol {
+        return .Some(.Empty)
+    }
+
+    let phi = std.f64.atan2(cy, cx)
+    let denom = 2.0 * d * cyl_r
+    let cos_lo = (r_lo * r_lo - d * d - cyl_r * cyl_r) / denom
+    let cos_hi = (r_hi * r_hi - d * d - cyl_r * cyl_r) / denom
+    // theta = 0 -> R = d + cyl_r (max); theta = PI -> R = |d - cyl_r| (min).
+    // Valid domain: R(theta) in [r_lo, r_hi] <=> cos(theta) in [cos_lo, cos_hi].
+    let hits_lo = cos_lo > -1.0 + 1e-14
+    let hits_hi = cos_hi < 1.0 - 1e-14
+    let th_lo = if hits_lo { std.f64.clamp(cos_lo, -1.0, 1.0).acos() } else { std.f64.PI }
+    let th_hi = if hits_hi { std.f64.clamp(cos_hi, -1.0, 1.0).acos() } else { 0.0 }
+
+    let intervals: Vec<(f64, f64, bool)> = []
+    if !hits_lo && !hits_hi {
+        intervals.push((0.0, std.f64.TAU, true))
+    } else if hits_lo && !hits_hi {
+        if th_lo > 1e-9 { intervals.push((-th_lo, th_lo, false)) }
+    } else if !hits_lo && hits_hi {
+        if th_hi < std.f64.PI - 1e-9 { intervals.push((th_hi, std.f64.TAU - th_hi, false)) }
+    } else {
+        if th_lo > th_hi + 1e-9 {
+            intervals.push((th_hi, th_lo, false))
+            intervals.push((-th_lo, -th_hi, false))
+        }
+    }
+
+    let curves: Vec<SsiCurve> = []
+    let n_samp: u64 = 48u64
+    for iv_i in 0..intervals.len() {
+        let (t0, t1, is_closed) = intervals[iv_i]
+        let pts: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(n_samp + 1u64)
+        for s in 0..=n_samp {
+            let th = t0 + (s.to_f64() / n_samp.to_f64()) * (t1 - t0)
+            let ang = phi + th
+            let (sn, cs) = ang.sin_cos()
+            let lx = cx + cyl_r * cs
+            let ly = cy + cyl_r * sn
+            let rr = std.f64.hypot(lx, ly)
+            let lz = (rr - ref_radius) / k
+            let p3 = cone_f.to_world_point(d2cnc_brep_core.geom.Pt3.new(lx, ly, lz))
+            pts.push(p3)
+        }
+        if fit_nurbs_ssi(pts.view_of(), is_closed) is .Some(crv) {
+            curves.push(crv)
+        }
+    }
+    if curves.is_empty() { .Some(.Empty) } else { .Some(.Curves(curves)) }
+}
+
+/// Exact analytical intersection for coaxial Cone-Cone pairs (e.g. stepped chamfers / drill tips).
+/// Returns `.None` if axes are not coaxial.
+priv fn try_ssi_coaxial_cone_cone(
+    f1: d2cnc_brep_core.geom.Frame3,
+    sa1: f64,
+    r1_ref: f64,
+    f2: d2cnc_brep_core.geom.Frame3,
+    sa2: f64,
+    r2_ref: f64,
+    tol: f64,
+) -> Option<SsiResult> {
+    let .Ok(a1) = f1.z_dir.normalize() else { return .None }
+    let .Ok(a2) = f2.z_dir.normalize() else { return .None }
+    if a1.cross(a2).norm() > PARALLEL_SIN_TOL { return .None }
+    let lp = f1.to_local_point(f2.origin)
+    if std.f64.hypot(lp.x, lp.y) > tol { return .None }
+
+    let (s1, c1) = sa1.sin_cos()
+    let (s2, c2) = sa2.sin_cos()
+    if c1.abs() <= 1e-12 || c2.abs() <= 1e-12 { return .None }
+    let k1 = s1 / c1
+    let sgn = if a1.dot(a2) >= 0.0 { 1.0 } else { -1.0 }
+    let k2 = (s2 / c2) * sgn
+    let z2_0 = lp.z
+    // r1(z) = r1_ref + k1 * z, r2(z) = r2_ref + k2 * (z - z2_0) = (r2_ref - k2 * z2_0) + k2 * z
+    let r2_at_0 = r2_ref - k2 * z2_0
+    let dk = k1 - k2
+    if dk.abs() <= 1e-12 {
+        if (r1_ref - r2_at_0).abs() <= tol {
+            let ov = if sgn > 0.0 { SsiOverlap.CoaxialSame } else { SsiOverlap.CoaxialOpposite }
+            return .Some(.Overlap(ov))
+        }
+        return .Some(.Empty)
+    }
+    let z_hit = (r2_at_0 - r1_ref) / dk
+    let r_hit = r1_ref + k1 * z_hit
+    if r_hit <= tol { return .Some(.Empty) }
+    let cf = d2cnc_brep_core.geom.Frame3 {
+        origin: f1.origin.add_vec(f1.z_dir.scale(z_hit)),
+        x_dir: f1.x_dir,
+        y_dir: f1.y_dir,
+        z_dir: f1.z_dir,
+    }
+    .Some(.Curves([make_circle_ssi(cf, r_hit)]))
+}
+
 // ---------------------------------------------------------------------------
 // Surface-Surface Dispatcher & Face-Pair Trimmed Intersection
 // ---------------------------------------------------------------------------
@@ -1449,6 +1688,37 @@ priv fn intersect_surfaces_with_domains(
         (.Cylinder { frame: f1, radius: r1 }, .Cylinder { frame: f2, radius: r2 }) => {
             ssi_cylinder_cylinder(f1, r1, f2, r2, bb, tol)
         }
+        (.Cylinder { frame: cf, radius: cr }, .Cone { frame: kf, semi_angle_rad, ref_radius }) => {
+            if try_ssi_coaxial_cylinder_cone(cf, cr, kf, semi_angle_rad, ref_radius, tol) is .Some(res) {
+                .Ok(res)
+            } else if try_ssi_parallel_cylinder_cone(cf, cr, kf, semi_angle_rad, ref_radius, dom2_opt, bb, tol) is .Some(res) {
+                .Ok(res)
+            } else {
+                let d1 = dom1_opt ?? heuristic_surface_uv_box(s1, bb)
+                let d2 = dom2_opt ?? heuristic_surface_uv_box(s2, bb)
+                ssi_general_marching(s1, c1, d1, s2, c2, d2, bb, tol, mut fuel)
+            }
+        }
+        (.Cone { frame: kf, semi_angle_rad, ref_radius }, .Cylinder { frame: cf, radius: cr }) => {
+            if try_ssi_coaxial_cylinder_cone(cf, cr, kf, semi_angle_rad, ref_radius, tol) is .Some(res) {
+                .Ok(res)
+            } else if try_ssi_parallel_cylinder_cone(cf, cr, kf, semi_angle_rad, ref_radius, dom1_opt, bb, tol) is .Some(res) {
+                .Ok(res)
+            } else {
+                let d1 = dom1_opt ?? heuristic_surface_uv_box(s1, bb)
+                let d2 = dom2_opt ?? heuristic_surface_uv_box(s2, bb)
+                ssi_general_marching(s1, c1, d1, s2, c2, d2, bb, tol, mut fuel)
+            }
+        }
+        (.Cone { frame: f1, semi_angle_rad: sa1, ref_radius: r1 }, .Cone { frame: f2, semi_angle_rad: sa2, ref_radius: r2 }) => {
+            if try_ssi_coaxial_cone_cone(f1, sa1, r1, f2, sa2, r2, tol) is .Some(res) {
+                .Ok(res)
+            } else {
+                let d1 = dom1_opt ?? heuristic_surface_uv_box(s1, bb)
+                let d2 = dom2_opt ?? heuristic_surface_uv_box(s2, bb)
+                ssi_general_marching(s1, c1, d1, s2, c2, d2, bb, tol, mut fuel)
+            }
+        }
         _ => {
             let d1 = dom1_opt ?? heuristic_surface_uv_box(s1, bb)
             let d2 = dom2_opt ?? heuristic_surface_uv_box(s2, bb)
@@ -1479,6 +1749,7 @@ priv fn point_in_face_3d(
     surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
     p: d2cnc_brep_core.geom.Pt3,
     tol_mm: f64,
+    uv_tol: f64,
     mut fuel: d2cnc_brep_core.error.CancelToken,
 ) -> Result<bool, d2cnc_brep_core.error.CadError> {
     let uv = match d2cnc_brep_core.curves_surfs.inverse_surface_uv(surf, p) {
@@ -1496,9 +1767,29 @@ priv fn point_in_face_3d(
             u
         }
     }
-    let uv_tol = std.f64.max(tol_mm, 1e-6)
-    let cls = d2cnc_brep_core.query.classify_uv_in_face(snap, face_idx, uv, uv_tol)
+    // `uv_tol` is a 3D millimeter tolerance; on curved surfaces where `u` is in radians
+    // (1 rad = R mm), cap `eff_uv_tol` at `1e-6` so large-radius cylinders don't over-pad arc length.
+    let eff_uv_tol = match surf {
+        .Plane { .. } => uv_tol
+        _ => std.f64.min(uv_tol, 1e-6)
+    }
+    let cls = d2cnc_brep_core.query.classify_uv_in_face(snap, face_idx, uv, eff_uv_tol)
     .Ok(!(cls is .Outside))
+}
+
+priv fn face_total_edge_uses(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face: d2cnc_brep_core.topo.FaceRow,
+) -> u64 {
+    let l0 = face.loop_start.to_u64()
+    let lc = face.loop_count.to_u64()
+    let total: u64 = 0u64
+    for li in l0..(l0 + lc) {
+        if li < snap.loops.len() {
+            total += snap.loops[li].use_count.to_u64()
+        }
+    }
+    total
 }
 
 priv fn point_in_both_faces(
@@ -1513,15 +1804,24 @@ priv fn point_in_both_faces(
     curve: d2cnc_brep_core.curves_surfs.Curve3Geom,
     t: f64,
     tol_mm: f64,
+    uv_tol: f64,
     mut fuel: d2cnc_brep_core.error.CancelToken,
 ) -> Result<bool, d2cnc_brep_core.error.CadError> {
     let .Ok(p) = d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, t) else {
         return .Ok(false)
     }
-    if !point_in_face_3d(snap_a, fa, face_a, surf_a, p, tol_mm, mut fuel)? {
+    // Check the face with fewer boundary edge uses first so a small 4-edge tool face
+    // immediately rejects out-of-range samples before scanning a 1,200-edge stock face!
+    if face_total_edge_uses(snap_b, face_b) < face_total_edge_uses(snap_a, face_a) {
+        if !point_in_face_3d(snap_b, fb, face_b, surf_b, p, tol_mm, uv_tol, mut fuel)? {
+            return .Ok(false)
+        }
+        return point_in_face_3d(snap_a, fa, face_a, surf_a, p, tol_mm, uv_tol, mut fuel)
+    }
+    if !point_in_face_3d(snap_a, fa, face_a, surf_a, p, tol_mm, uv_tol, mut fuel)? {
         return .Ok(false)
     }
-    point_in_face_3d(snap_b, fb, face_b, surf_b, p, tol_mm, mut fuel)
+    point_in_face_3d(snap_b, fb, face_b, surf_b, p, tol_mm, uv_tol, mut fuel)
 }
 
 priv fn bisect_trim_boundary(
@@ -1539,11 +1839,29 @@ priv fn bisect_trim_boundary(
     mut fuel: d2cnc_brep_core.error.CancelToken,
     tol_mm: f64,
 ) -> Result<f64, d2cnc_brep_core.error.CadError> {
+    // Pick the tightest UV tolerance that preserves the true bisection bracket
+    // (`pred(t_in_start) == true && pred(t_out_start) == false`): interior crossings
+    // stay at machine-grade `1e-10` (zero overshoot whiskers), while curves skimming
+    // along an existing boundary edge (~1e-9..1e-5mm) escalate cleanly instead of
+    // collapsing back to the coarse sample grid!
+    let coarse_uv = std.f64.max(tol_mm, 5e-6)
+    let cands: [f64; 5] = [1e-10, 1e-8, 1e-6, 1e-5, coarse_uv]
+    let uv_use = coarse_uv
+    for ci in 0..5u64 {
+        let u = cands[ci]
+        if u > coarse_uv { continue }
+        if point_in_both_faces(snap_a, fa, face_a, surf_a, snap_b, fb, face_b, surf_b, curve, t_in_start, tol_mm, u, mut fuel)? {
+            if !point_in_both_faces(snap_a, fa, face_a, surf_a, snap_b, fb, face_b, surf_b, curve, t_out_start, tol_mm, u, mut fuel)? {
+                uv_use = u
+                break
+            }
+        }
+    }
     let t_in = t_in_start
     let t_out = t_out_start
     for _ in 0..48u64 {
         let mid = 0.5 * (t_in + t_out)
-        if point_in_both_faces(snap_a, fa, face_a, surf_a, snap_b, fb, face_b, surf_b, curve, mid, tol_mm, mut fuel)? {
+        if point_in_both_faces(snap_a, fa, face_a, surf_a, snap_b, fb, face_b, surf_b, curve, mid, tol_mm, uv_use, mut fuel)? {
             t_in = mid
         } else {
             t_out = mid
@@ -1565,6 +1883,230 @@ priv fn clone_ssi_curve(sc: SsiCurve) -> SsiCurve {
     }
 }
 
+/// Collects exact parameter values `t in [t_min, t_max]` where a 3D `.Circle` curve intersects
+/// the linear boundary edges of a coplanar `.Plane` face so narrow planar strips (< 2*pi*R/128)
+/// are never stepped over by uniform coarse trimming.
+priv fn collect_circle_plane_edge_params(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face: d2cnc_brep_core.topo.FaceRow,
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    cf: d2cnc_brep_core.geom.Frame3,
+    radius: f64,
+    t_min: f64,
+    t_max: f64,
+    mut out_ts: Vec<f64>,
+) {
+    if !(surf is .Plane { .. }) || radius <= 1e-9 { return }
+    let l0 = face.loop_start.to_u64()
+    let lc = face.loop_count.to_u64()
+    for li in l0..(l0 + lc) {
+        let lp = snap.loops[li]
+        let u0 = lp.use_start.to_u64()
+        let uc = lp.use_count.to_u64()
+        for k in 0..uc {
+            let eu = snap.edge_uses[u0 + k]
+            let .Some(ed) = snap.get_edge(eu.edge_id.to_u64()) else { continue }
+            if ed.degenerated { continue }
+            let .Some(v0) = snap.get_vertex(ed.v_start.to_u64()) else { continue }
+            let .Some(v1) = snap.get_vertex(ed.v_end.to_u64()) else { continue }
+            let a = cf.to_local_point(d2cnc_brep_core.geom.Pt3.new(v0.px, v0.py, v0.pz))
+            let b = cf.to_local_point(d2cnc_brep_core.geom.Pt3.new(v1.px, v1.py, v1.pz))
+            if a.z.abs() > 1e-2 || b.z.abs() > 1e-2 { continue }
+            let dx = b.x - a.x; let dy = b.y - a.y
+            let l2 = dx * dx + dy * dy
+            if l2 <= 1e-16 { continue }
+            let bb = 2.0 * (a.x * dx + a.y * dy)
+            let cc = a.x * a.x + a.y * a.y - radius * radius
+            let disc = bb * bb - 4.0 * l2 * cc
+            if disc < -1e-6 * l2 { continue }
+            let sd = if disc > 0.0 { disc.sqrt() } else { 0.0 }
+            let s_cands: [f64; 2] = [(-bb - sd) / (2.0 * l2), (-bb + sd) / (2.0 * l2)]
+            for si in 0..2u64 {
+                let s = s_cands[si]
+                if s >= -1e-4 && s <= 1.0 + 1e-4 {
+                    let qx = a.x + s * dx; let qy = a.y + s * dy
+                    let raw_t = std.f64.atan2(qy, qx)
+                    let base = t_min + std.f64.rem_euclid(raw_t - t_min, std.f64.TAU)
+                    if base >= t_min - 1e-9 && base <= t_max + 1e-9 {
+                        out_ts.push(std.f64.clamp(base, t_min, t_max))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Collects exact parameter values `t in [t_min, t_max]` where a 3D `.Line` curve intersects
+/// the linear or circular boundary edges of a coplanar `.Plane` face so arbitrarily narrow
+/// planar strips/wedges (< span/64) are never stepped over by uniform coarse trimming.
+priv fn collect_line_plane_edge_params(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face: d2cnc_brep_core.topo.FaceRow,
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    lo: d2cnc_brep_core.geom.Pt3,
+    ld: d2cnc_brep_core.geom.Vec3,
+    t_min: f64,
+    t_max: f64,
+    mut out_ts: Vec<f64>,
+) {
+    let .Plane { frame: pf } = surf else { return }
+    let o_loc = pf.to_local_point(lo)
+    let d_loc = d2cnc_brep_core.geom.Vec3.new(ld.dot(pf.x_dir), ld.dot(pf.y_dir), ld.dot(pf.z_dir))
+    if o_loc.z.abs() > 1e-2 || d_loc.z.abs() > 1e-2 { return }
+    let d2_sq = d_loc.x * d_loc.x + d_loc.y * d_loc.y
+    if d2_sq <= 1e-16 { return }
+    let d2_len = d2_sq.sqrt()
+    let l0 = face.loop_start.to_u64()
+    let lc = face.loop_count.to_u64()
+    for li in l0..(l0 + lc) {
+        let lp = snap.loops[li]
+        let u0 = lp.use_start.to_u64()
+        let uc = lp.use_count.to_u64()
+        for k in 0..uc {
+            let eu = snap.edge_uses[u0 + k]
+            let .Some(ed) = snap.get_edge(eu.edge_id.to_u64()) else { continue }
+            if ed.degenerated { continue }
+            let c3 = snap.curves3[ed.curve3_id.to_u64()]
+            if c3 is .Circle { frame: cf, radius } {
+                let c_loc = pf.to_local_point(cf.origin)
+                let rx = o_loc.x - c_loc.x
+                let ry = o_loc.y - c_loc.y
+                let qb = 2.0 * (rx * d_loc.x + ry * d_loc.y)
+                let qc = rx * rx + ry * ry - radius * radius
+                let disc = qb * qb - 4.0 * d2_sq * qc
+                if disc >= -1e-6 * d2_sq {
+                    let sd = if disc > 0.0 { disc.sqrt() } else { 0.0 }
+                    let ts2: [f64; 2] = [(-qb - sd) / (2.0 * d2_sq), (-qb + sd) / (2.0 * d2_sq)]
+                    for ti in 0..2u64 {
+                        let t = ts2[ti]
+                        if t >= t_min - 1e-9 && t <= t_max + 1e-9 {
+                            out_ts.push(std.f64.clamp(t, t_min, t_max))
+                        }
+                    }
+                }
+                continue
+            }
+            let .Some(v0) = snap.get_vertex(ed.v_start.to_u64()) else { continue }
+            let .Some(v1) = snap.get_vertex(ed.v_end.to_u64()) else { continue }
+            let a = pf.to_local_point(d2cnc_brep_core.geom.Pt3.new(v0.px, v0.py, v0.pz))
+            let b = pf.to_local_point(d2cnc_brep_core.geom.Pt3.new(v1.px, v1.py, v1.pz))
+            let ex = b.x - a.x
+            let ey = b.y - a.y
+            let det = d_loc.x * ey - d_loc.y * ex
+            let ax = a.x - o_loc.x
+            let ay = a.y - o_loc.y
+            if det.abs() > 1e-12 {
+                let s = (ax * d_loc.y - ay * d_loc.x) / det
+                if s >= -1e-4 && s <= 1.0 + 1e-4 {
+                    let t = (ax * ey - ay * ex) / det
+                    if t >= t_min - 1e-9 && t <= t_max + 1e-9 {
+                        out_ts.push(std.f64.clamp(t, t_min, t_max))
+                    }
+                }
+            } else {
+                let perp = (ax * d_loc.y - ay * d_loc.x).abs() / d2_len
+                if perp <= 1e-2 {
+                    let ta = (ax * d_loc.x + ay * d_loc.y) / d2_sq
+                    let tb = ((b.x - o_loc.x) * d_loc.x + (b.y - o_loc.y) * d_loc.y) / d2_sq
+                    if ta >= t_min - 1e-9 && ta <= t_max + 1e-9 {
+                        out_ts.push(std.f64.clamp(ta, t_min, t_max))
+                    }
+                    if tb >= t_min - 1e-9 && tb <= t_max + 1e-9 {
+                        out_ts.push(std.f64.clamp(tb, t_min, t_max))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Collects exact parameter values `t in [t_min, t_max]` where a 3D `.Ellipse` curve intersects
+/// the linear boundary edges of a coplanar `.Plane` face OR the axial `v_min / v_max` cap planes
+/// of a `.Cylinder` face so arbitrarily narrow strips/caps (< span/128) are never stepped over.
+priv fn collect_ellipse_face_params(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face: d2cnc_brep_core.topo.FaceRow,
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    ef: d2cnc_brep_core.geom.Frame3,
+    major_r: f64,
+    minor_r: f64,
+    t_min: f64,
+    t_max: f64,
+    mut out_ts: Vec<f64>,
+) {
+    if major_r <= 1e-9 || minor_r <= 1e-9 { return }
+    match surf {
+        .Plane { .. } => {
+            let inv_a = 1.0 / major_r
+            let inv_b = 1.0 / minor_r
+            let l0 = face.loop_start.to_u64()
+            let lc = face.loop_count.to_u64()
+            for li in l0..(l0 + lc) {
+                let lp = snap.loops[li]
+                let u0 = lp.use_start.to_u64()
+                let uc = lp.use_count.to_u64()
+                for k in 0..uc {
+                    let eu = snap.edge_uses[u0 + k]
+                    let .Some(ed) = snap.get_edge(eu.edge_id.to_u64()) else { continue }
+                    if ed.degenerated { continue }
+                    let .Some(v0) = snap.get_vertex(ed.v_start.to_u64()) else { continue }
+                    let .Some(v1) = snap.get_vertex(ed.v_end.to_u64()) else { continue }
+                    let a3 = ef.to_local_point(d2cnc_brep_core.geom.Pt3.new(v0.px, v0.py, v0.pz))
+                    let b3 = ef.to_local_point(d2cnc_brep_core.geom.Pt3.new(v1.px, v1.py, v1.pz))
+                    if a3.z.abs() > 1e-2 || b3.z.abs() > 1e-2 { continue }
+                    let ax = a3.x * inv_a; let ay = a3.y * inv_b
+                    let bx = b3.x * inv_a; let by = b3.y * inv_b
+                    let dx = bx - ax; let dy = by - ay
+                    let l2 = dx * dx + dy * dy
+                    if l2 <= 1e-16 { continue }
+                    let bb = 2.0 * (ax * dx + ay * dy)
+                    let cc = ax * ax + ay * ay - 1.0
+                    let disc = bb * bb - 4.0 * l2 * cc
+                    if disc < -1e-6 * l2 { continue }
+                    let sd = if disc > 0.0 { disc.sqrt() } else { 0.0 }
+                    let s_cands: [f64; 2] = [(-bb - sd) / (2.0 * l2), (-bb + sd) / (2.0 * l2)]
+                    for si in 0..2u64 {
+                        let s = s_cands[si]
+                        if s >= -1e-4 && s <= 1.0 + 1e-4 {
+                            let qx = ax + s * dx; let qy = ay + s * dy
+                            let raw_t = std.f64.atan2(qy, qx)
+                            let base = t_min + std.f64.rem_euclid(raw_t - t_min, std.f64.TAU)
+                            if base >= t_min - 1e-9 && base <= t_max + 1e-9 {
+                                out_ts.push(std.f64.clamp(base, t_min, t_max))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Cylinder { frame: cf, .. } => {
+            // Solve `(ef.origin + major_r*cos(t)*ef.x + minor_r*sin(t)*ef.y - cf.origin) · cf.z == v_cap`
+            let z0 = ef.origin.sub_pt(cf.origin).dot(cf.z_dir)
+            let ca = major_r * ef.x_dir.dot(cf.z_dir)
+            let cb = minor_r * ef.y_dir.dot(cf.z_dir)
+            let amp = std.f64.hypot(ca, cb)
+            if amp > 1e-9 {
+                let phi = std.f64.atan2(cb, ca)
+                let caps: [f64; 2] = [face.v_min, face.v_max]
+                for ci in 0..2u64 {
+                    let rhs = (caps[ci] - z0) / amp
+                    if rhs >= -1.0 - 1e-6 && rhs <= 1.0 + 1e-6 {
+                        let dth = std.f64.clamp(rhs, -1.0, 1.0).acos()
+                        let cands: [f64; 2] = [phi + dth, phi - dth]
+                        for ti in 0..2u64 {
+                            let base = t_min + std.f64.rem_euclid(cands[ti] - t_min, std.f64.TAU)
+                            if base >= t_min - 1e-9 && base <= t_max + 1e-9 {
+                                out_ts.push(std.f64.clamp(base, t_min, t_max))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 priv fn trim_curve_to_faces(
     snap_a: d2cnc_brep_core.topo.BrepSnapshot,
     fa: u32,
@@ -1580,20 +2122,80 @@ priv fn trim_curve_to_faces(
 ) -> Result<Vec<SsiCurve>, d2cnc_brep_core.error.CadError> {
     let span = sc.t_max - sc.t_min
     if span <= 1e-12 { return .Ok([]) }
+    let coarse_uv = std.f64.max(tol_mm, 5e-6)
     let n_sub: u64 = if sc.closed {
         128u64
     } else {
         std.f64.max(64.0, (sc.sample_pts.len() * 2).to_f64()).to_u64()
     }
-    let ts: Vec<f64> = Vec.with_capacity(n_sub + 1)
-    let ins: Vec<bool> = Vec.with_capacity(n_sub + 1)
-    let all_in = true
+    let raw_ts: Vec<f64> = Vec.with_capacity(n_sub + 16)
     for i in 0..=n_sub {
+        raw_ts.push(sc.t_min + (i.to_f64() / n_sub.to_f64()) * span)
+    }
+    // Inject exact circle/line-edge intersection parameters + their midpoints so arbitrarily
+    // narrow planar strip/wedge faces (< span/n_sub) are never stepped over by uniform sampling.
+    let hit_ts: Vec<f64> = []
+    match sc.curve3 {
+        .Circle { frame: cf, radius } => {
+            collect_circle_plane_edge_params(snap_a, face_a, surf_a, cf, radius, sc.t_min, sc.t_max, mut hit_ts)
+            collect_circle_plane_edge_params(snap_b, face_b, surf_b, cf, radius, sc.t_min, sc.t_max, mut hit_ts)
+        }
+        .Ellipse { frame: ef, major_r, minor_r } => {
+            collect_ellipse_face_params(snap_a, face_a, surf_a, ef, major_r, minor_r, sc.t_min, sc.t_max, mut hit_ts)
+            collect_ellipse_face_params(snap_b, face_b, surf_b, ef, major_r, minor_r, sc.t_min, sc.t_max, mut hit_ts)
+        }
+        .Line { origin: lo, dir: ld } => {
+            collect_line_plane_edge_params(snap_a, face_a, surf_a, lo, ld, sc.t_min, sc.t_max, mut hit_ts)
+            collect_line_plane_edge_params(snap_b, face_b, surf_b, lo, ld, sc.t_min, sc.t_max, mut hit_ts)
+        }
+        _ => {}
+    }
+    if !hit_ts.is_empty() {
+        for i in 1..hit_ts.len() {
+            let key = hit_ts[i]
+            let j = i
+            while j > 0 && hit_ts[j - 1] > key {
+                hit_ts[j] = hit_ts[j - 1]
+                j -= 1
+            }
+            hit_ts[j] = key
+        }
+        for i in 0..hit_ts.len() {
+            raw_ts.push(hit_ts[i])
+            if i + 1u64 < hit_ts.len() && hit_ts[i + 1u64] - hit_ts[i] > 1e-8 {
+                raw_ts.push(0.5 * (hit_ts[i] + hit_ts[i + 1u64]))
+            }
+        }
+        if sc.closed && hit_ts.len() >= 2u64 {
+            let wrap_mid = 0.5 * (hit_ts[hit_ts.len() - 1u64] + (hit_ts[0] + span))
+            let wm = sc.t_min + std.f64.rem_euclid(wrap_mid - sc.t_min, span)
+            raw_ts.push(wm)
+        }
+    }
+    // Sort and deduplicate `raw_ts` into `ts`.
+    for i in 1..raw_ts.len() {
+        let key = raw_ts[i]
+        let j = i
+        while j > 0 && raw_ts[j - 1] > key {
+            raw_ts[j] = raw_ts[j - 1]
+            j -= 1
+        }
+        raw_ts[j] = key
+    }
+    let ts: Vec<f64> = Vec.with_capacity(raw_ts.len())
+    for i in 0..raw_ts.len() {
+        if ts.is_empty() || raw_ts[i] - ts[ts.len() - 1u64] > 1e-9 {
+            ts.push(raw_ts[i])
+        }
+    }
+    let m_last = ts.len() - 1u64
+    let ins: Vec<bool> = Vec.with_capacity(ts.len())
+    let all_in = true
+    for i in 0..=m_last {
         fuel.consume(1, "ssi_trim_sample")?
-        let t = sc.t_min + (i.to_f64() / n_sub.to_f64()) * span
-        let ok = point_in_both_faces(snap_a, fa, face_a, surf_a, snap_b, fb, face_b, surf_b, sc.curve3, t, tol_mm, mut fuel)?
+        let t = ts[i]
+        let ok = point_in_both_faces(snap_a, fa, face_a, surf_a, snap_b, fb, face_b, surf_b, sc.curve3, t, tol_mm, coarse_uv, mut fuel)?
         if !ok { all_in = false }
-        ts.push(t)
         ins.push(ok)
     }
 
@@ -1603,7 +2205,7 @@ priv fn trim_curve_to_faces(
 
     let intervals: Vec<(f64, f64)> = []
     let i = 0u64
-    while i <= n_sub {
+    while i <= m_last {
         if !ins[i] {
             i += 1
             continue
@@ -1614,10 +2216,10 @@ priv fn trim_curve_to_faces(
             ts[i]
         }
         let j = i
-        while j + 1 <= n_sub && ins[j + 1] {
+        while j + 1 <= m_last && ins[j + 1] {
             j += 1
         }
-        let t_end = if j < n_sub && !ins[j + 1] {
+        let t_end = if j < m_last && !ins[j + 1] {
             bisect_trim_boundary(snap_a, fa, face_a, surf_a, snap_b, fb, face_b, surf_b, sc.curve3, ts[j], ts[j + 1], mut fuel, tol_mm)?
         } else {
             ts[j]
@@ -1628,8 +2230,24 @@ priv fn trim_curve_to_faces(
         i = j + 1
     }
 
+    // Merge closed periodic wrap-around interval across `t_min / t_max` seam.
+    if sc.closed && intervals.len() >= 2 {
+        let last_idx = intervals.len() - 1
+        let (a0, a1) = intervals[0]
+        let (b0, b1) = intervals[last_idx]
+        if (a0 - sc.t_min).abs() <= 1e-9 && (b1 - sc.t_max).abs() <= 1e-9 {
+            let merged: Vec<(f64, f64)> = []
+            for k in 1..last_idx { merged.push(intervals[k]) }
+            merged.push((b0, a1 + span))
+            intervals = merged
+        }
+    }
+
     let out: Vec<SsiCurve> = Vec.with_capacity(intervals.len())
     for (t0, t1) in intervals {
+        let tm = 0.5 * (t0 + t1)
+        let mid_ok = point_in_both_faces(snap_a, fa, face_a, surf_a, snap_b, fb, face_b, surf_b, sc.curve3, tm, tol_mm, coarse_uv, mut fuel)?
+        if !mid_ok { continue }
         let p0 = d2cnc_brep_core.curves_surfs.eval_curve3_point(sc.curve3, t0)?
         let p1 = d2cnc_brep_core.curves_surfs.eval_curve3_point(sc.curve3, t1)?
         let len_approx = p0.distance(p1)
@@ -1642,7 +2260,7 @@ priv fn trim_curve_to_faces(
             for k in 1..samples.len() { acc += samples[k].distance(samples[k - 1]) }
             acc
         }
-        if chord_len <= std.f64.max(tol_mm * 0.1, 1e-9) { continue }
+        if chord_len <= std.f64.max(tol_mm * 2.0, 1e-4) { continue }
         out.push(SsiCurve {
             curve3: d2cnc_brep_core.curves_surfs.clone_curve3(sc.curve3),
             t_min: t0,
@@ -1655,14 +2273,14 @@ priv fn trim_curve_to_faces(
 }
 
 /// Computes the exact trimmed surface-surface intersection between face `fa` of `snap_a`
-/// and face `fb` of `snap_b`.
-/// Fast-rejects disjoint face AABBs, reconciles `Overlap` orientation by `FaceRow.forward`,
-/// and bisection-trims intersection curves to `classify_uv_in_face != .Outside` on both faces.
-pub fn intersect_face_pair(
+/// and face `fb` of `snap_b` using caller-provided conservative face AABBs `bbox_a` and `bbox_b`.
+pub fn intersect_face_pair_with_bbs(
     snap_a: d2cnc_brep_core.topo.BrepSnapshot,
     fa: u32,
+    bbox_a: d2cnc_brep_core.geom.BBox3,
     snap_b: d2cnc_brep_core.topo.BrepSnapshot,
     fb: u32,
+    bbox_b: d2cnc_brep_core.geom.BBox3,
     tol_mm: f64,
     mut fuel: d2cnc_brep_core.error.CancelToken,
 ) -> Result<SsiResult, d2cnc_brep_core.error.CadError> {
@@ -1678,8 +2296,6 @@ pub fn intersect_face_pair(
     if sa_i >= snap_a.surfaces.len() || sb_i >= snap_b.surfaces.len() {
         return .Err(.TopologyInvalid(.DanglingIndex { msg: "intersect_face_pair surf_id out of bounds" }))
     }
-    let bbox_a = d2cnc_brep_core.measure.compute_face_bbox(snap_a, fa, true)?
-    let bbox_b = d2cnc_brep_core.measure.compute_face_bbox(snap_b, fb, true)?
     if bbox_overlap_padded(bbox_a, bbox_b, tol) is .None {
         return .Ok(.Empty)
     }
@@ -1718,4 +2334,21 @@ pub fn intersect_face_pair(
             }
         }
     }
+}
+
+/// Computes the exact trimmed surface-surface intersection between face `fa` of `snap_a`
+/// and face `fb` of `snap_b`.
+/// Fast-rejects disjoint face AABBs, reconciles `Overlap` orientation by `FaceRow.forward`,
+/// and bisection-trims intersection curves to `classify_uv_in_face != .Outside` on both faces.
+pub fn intersect_face_pair(
+    snap_a: d2cnc_brep_core.topo.BrepSnapshot,
+    fa: u32,
+    snap_b: d2cnc_brep_core.topo.BrepSnapshot,
+    fb: u32,
+    tol_mm: f64,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<SsiResult, d2cnc_brep_core.error.CadError> {
+    let bbox_a = d2cnc_brep_core.measure.compute_face_bbox(snap_a, fa, true)?
+    let bbox_b = d2cnc_brep_core.measure.compute_face_bbox(snap_b, fb, true)?
+    intersect_face_pair_with_bbs(snap_a, fa, bbox_a, snap_b, fb, bbox_b, tol_mm, mut fuel)
 }

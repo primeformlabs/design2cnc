@@ -474,6 +474,235 @@ priv fn loop_boundary_and_crossings(
     (false, crossings)
 }
 
+/// Exact analytic boundary distance & horizontal `+u` ray crossings for a planar loop
+/// composed solely of `Line2` and `Circle2` pcurves (zero polygonization / zero sagitta error!).
+priv fn try_exact_planar_loop_crossings(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    lp: d2cnc_brep_core.topo.LoopEntry,
+    p: d2cnc_brep_core.geom.Pt2,
+    tol: f64,
+) -> Option<(bool, u64)> {
+    let u0 = lp.use_start.to_u64()
+    let uc = lp.use_count.to_u64()
+    if uc == 0 { return .None }
+
+    // Fast exact closed-form for single closed full-circle loop (e.g. drill hole / cylindrical bore cap).
+    if uc == 1 {
+        let eu = snap.edge_uses[u0]
+        if !eu.has_pcurve || eu.pcurve_id.to_u64() >= snap.curves2.len() { return .None }
+        if snap.get_edge(eu.edge_id.to_u64()) is .Some(edge) {
+            if edge.closed {
+                if snap.curves2[eu.pcurve_id.to_u64()] is .Circle2 { center, radius, .. } {
+                    let d = p.distance(center)
+                    if (d - radius).abs() <= tol {
+                        return .Some((true, 0u64))
+                    }
+                    return .Some((false, if d < radius { 1u64 } else { 0u64 }))
+                }
+            }
+        }
+    }
+
+    let crossings: u64 = 0u64
+    let px = p.x
+    let py = p.y
+    let gap_band = std.f64.max(tol, 1e-3)
+    let has_first = false
+    let first_near = false
+    let first_start = d2cnc_brep_core.geom.Pt2.origin()
+    let has_prev = false
+    let prev_near = false
+    let prev_end = d2cnc_brep_core.geom.Pt2.origin()
+    let tol_sq = tol * tol
+
+    for k in 0..uc {
+        let eu = snap.edge_uses[u0 + k]
+        let .Some(edge) = snap.get_edge(eu.edge_id.to_u64()) else { return .None }
+        if edge.degenerated { continue }
+        if !eu.has_pcurve || eu.pcurve_id.to_u64() >= snap.curves2.len() { return .None }
+        let c2 = snap.curves2[eu.pcurve_id.to_u64()]
+        match c2 {
+            .Line2 { origin, dir } => {
+                let ax = origin.x + dir.x * eu.p_t_min
+                let ay = origin.y + dir.y * eu.p_t_min
+                let bx = origin.x + dir.x * eu.p_t_max
+                let by = origin.y + dir.y * eu.p_t_max
+                let sx = if eu.forward { ax } else { bx }
+                let sy = if eu.forward { ay } else { by }
+                let ex = if eu.forward { bx } else { ax }
+                let ey = if eu.forward { by } else { ay }
+                let cur_near = (sy - py).abs() <= gap_band || (ey - py).abs() <= gap_band
+                if !has_first {
+                    has_first = true
+                    first_near = (sy - py).abs() <= gap_band
+                    first_start = d2cnc_brep_core.geom.Pt2.new(sx, sy)
+                } else if prev_near || (sy - py).abs() <= gap_band {
+                    if prev_end.y != sy {
+                        if prev_end.y <= py && py < sy {
+                            if d2cnc_brep_core.robust_pred.orient2d(prev_end, d2cnc_brep_core.geom.Pt2.new(sx, sy), p) > 0.0 { crossings += 1u64 }
+                        } else if sy <= py && py < prev_end.y {
+                            if d2cnc_brep_core.robust_pred.orient2d(d2cnc_brep_core.geom.Pt2.new(sx, sy), prev_end, p) > 0.0 { crossings += 1u64 }
+                        }
+                    }
+                }
+                has_prev = true
+                prev_near = (ey - py).abs() <= gap_band
+                prev_end = d2cnc_brep_core.geom.Pt2.new(ex, ey)
+
+                let min_y = if ay < by { ay } else { by }
+                let max_y = if ay < by { by } else { ay }
+                if py < min_y - tol || py > max_y + tol {
+                    continue
+                }
+                let min_x = if ax < bx { ax } else { bx }
+                let max_x = if ax < bx { bx } else { ax }
+                if px >= min_x - tol && px <= max_x + tol {
+                    let dx = bx - ax
+                    let dy = by - ay
+                    let len_sq = dx * dx + dy * dy
+                    let dist_sq = if len_sq <= 1e-30 {
+                        let ddx = px - ax
+                        let ddy = py - ay
+                        ddx * ddx + ddy * ddy
+                    } else {
+                        let t = std.f64.clamp(((px - ax) * dx + (py - ay) * dy) / len_sq, 0.0, 1.0)
+                        let ddx = px - (ax + dx * t)
+                        let ddy = py - (ay + dy * t)
+                        ddx * ddx + ddy * ddy
+                    }
+                    if dist_sq <= tol_sq {
+                        return .Some((true, 0u64))
+                    }
+                }
+                if px <= max_x {
+                    if ay <= py && py < by {
+                        if d2cnc_brep_core.robust_pred.orient2d(d2cnc_brep_core.geom.Pt2.new(ax, ay), d2cnc_brep_core.geom.Pt2.new(bx, by), p) > 0.0 { crossings += 1u64 }
+                    } else if by <= py && py < ay {
+                        if d2cnc_brep_core.robust_pred.orient2d(d2cnc_brep_core.geom.Pt2.new(bx, by), d2cnc_brep_core.geom.Pt2.new(ax, ay), p) > 0.0 { crossings += 1u64 }
+                    }
+                }
+                let _ = cur_near
+            }
+            .Circle2 { center, x_axis, radius, ccw } => {
+                let t_lo = std.f64.min(eu.p_t_min, eu.p_t_max)
+                let t_hi = std.f64.max(eu.p_t_min, eu.p_t_max)
+                if t_hi - t_lo <= 1e-12 { continue }
+                let dy_c = (py - center.y).abs()
+                let y_far = dy_c > radius + gap_band + 1e-2
+                // Fast O(1) circle Y-band reject: if circle cannot reach `py` within `gap_band`
+                // and previous edge endpoint is also outside `gap_band`, skip all trig completely!
+                if y_far && has_first && !prev_near && k + 1u64 < uc {
+                    prev_near = false
+                    continue
+                }
+                let xl = (x_axis.x * x_axis.x + x_axis.y * x_axis.y).sqrt()
+                if xl <= 1e-30 { return .None }
+                let ux = x_axis.x / xl
+                let uy = x_axis.y / xl
+                let vx = -uy
+                let vy = ux
+                let sgn = if ccw { 1.0 } else { -1.0 }
+                let (s_min, c_min) = (eu.p_t_min * sgn).sin_cos()
+                let p_min = d2cnc_brep_core.geom.Pt2.new(
+                    center.x + radius * (ux * c_min + vx * s_min),
+                    center.y + radius * (uy * c_min + vy * s_min),
+                )
+                let (s_max, c_max) = (eu.p_t_max * sgn).sin_cos()
+                let p_max = d2cnc_brep_core.geom.Pt2.new(
+                    center.x + radius * (ux * c_max + vx * s_max),
+                    center.y + radius * (uy * c_max + vy * s_max),
+                )
+                let cur_start = if eu.forward { p_min } else { p_max }
+                let cur_end = if eu.forward { p_max } else { p_min }
+                if !has_first {
+                    has_first = true
+                    first_near = (cur_start.y - py).abs() <= gap_band
+                    first_start = cur_start
+                } else if prev_near || (cur_start.y - py).abs() <= gap_band {
+                    if prev_end.y != cur_start.y {
+                        if prev_end.y <= py && py < cur_start.y {
+                            if d2cnc_brep_core.robust_pred.orient2d(prev_end, cur_start, p) > 0.0 { crossings += 1u64 }
+                        } else if cur_start.y <= py && py < prev_end.y {
+                            if d2cnc_brep_core.robust_pred.orient2d(cur_start, prev_end, p) > 0.0 { crossings += 1u64 }
+                        }
+                    }
+                }
+                has_prev = true
+                prev_near = (cur_end.y - py).abs() <= gap_band
+                prev_end = cur_end
+
+                if dy_c > radius + tol || px > center.x + radius + tol {
+                    continue
+                }
+                let p_lo = if eu.p_t_min <= eu.p_t_max { p_min } else { p_max }
+                let p_hi = if eu.p_t_min <= eu.p_t_max { p_max } else { p_min }
+                // Exact distance from `p` to circular arc.
+                let x_ang = std.f64.atan2(uy, ux)
+                let raw_ang = std.f64.atan2(py - center.y, px - center.x)
+                let t_p = wrap_into_range((raw_ang - x_ang) * sgn, t_lo)
+                let d_arc = if t_p >= t_lo - 1e-12 && t_p <= t_hi + 1e-12 {
+                    (p.distance(center) - radius).abs()
+                } else {
+                    std.f64.min(p.distance(p_lo), p.distance(p_hi))
+                }
+                if d_arc <= tol {
+                    return .Some((true, 0u64))
+                }
+                // Split arc at Y-extrema (world angles +PI/2 and -PI/2) into Y-monotone sub-arcs.
+                let ts: Vec<f64> = [t_lo]
+                let crit_w: [f64; 2] = [0.5 * std.f64.PI, -0.5 * std.f64.PI]
+                for ci in 0..2u64 {
+                    let t_c = wrap_into_range((crit_w[ci] - x_ang) * sgn, t_lo)
+                    for m in 0..2u64 {
+                        let tc = t_c + m.to_f64() * std.f64.TAU
+                        if tc > t_lo + 1e-12 && tc < t_hi - 1e-12 {
+                            ts.push(tc)
+                        }
+                    }
+                }
+                ts.push(t_hi)
+                for i in 1..ts.len() {
+                    let key = ts[i]
+                    let j = i
+                    while j > 0 && ts[j - 1] > key { ts[j] = ts[j - 1]; j -= 1 }
+                    ts[j] = key
+                }
+                for si in 0..(ts.len() - 1) {
+                    let ta = ts[si]; let tb = ts[si + 1]
+                    if tb - ta <= 1e-12 { continue }
+                    let (sa, ca) = (ta * sgn).sin_cos()
+                    let pa_y = center.y + radius * (uy * ca + vy * sa)
+                    let (sb, cb) = (tb * sgn).sin_cos()
+                    let pb_y = center.y + radius * (uy * cb + vy * sb)
+                    let straddles = (pa_y <= py && py < pb_y) || (pb_y <= py && py < pa_y)
+                    if !straddles { continue }
+                    let (sm, cm) = (0.5 * (ta + tb) * sgn).sin_cos()
+                    let pm_x = center.x + radius * (ux * cm + vx * sm)
+                    let dy = py - center.y
+                    let dx_sq = std.f64.max(0.0, radius * radius - dy * dy)
+                    let dx = dx_sq.sqrt()
+                    let x_hit = if pm_x >= center.x { center.x + dx } else { center.x - dx }
+                    if x_hit > px {
+                        crossings += 1u64
+                    }
+                }
+            }
+            _ => { return .None }
+        }
+    }
+    // Close final wrap-around micro-gap `(last_end -> first_start)`.
+    if has_first && has_prev && (prev_near || first_near) {
+        if prev_end.y != first_start.y {
+            if prev_end.y <= py && py < first_start.y {
+                if d2cnc_brep_core.robust_pred.orient2d(prev_end, first_start, p) > 0.0 { crossings += 1u64 }
+            } else if first_start.y <= py && py < prev_end.y {
+                if d2cnc_brep_core.robust_pred.orient2d(first_start, prev_end, p) > 0.0 { crossings += 1u64 }
+            }
+        }
+    }
+    .Some((false, crossings))
+}
+
 /// Exact-predicate 2D UV point-in-face classifier supporting periodic surfaces,
 /// seam-less full-revolution bands (2 full-circle loops at `v0..v1`), and interior hole loops.
 pub fn classify_uv_in_face(
@@ -500,6 +729,28 @@ pub fn classify_uv_in_face(
     let lc = face.loop_count.to_u64()
     if lc == 0 || l0 > snap.loops.len() || lc > snap.loops.len() - l0 {
         return .Outside
+    }
+
+    // Fast exact analytic path for non-periodic faces (Plane) with pure Line2/Circle2 pcurves
+    // (eliminates 32-gon sagitta error during SSI trimming & solid classification!).
+    if !u_per && !v_per {
+        let all_exact = true
+        let total_exact_cross: u64 = 0u64
+        for li in l0..(l0 + lc) {
+            match try_exact_planar_loop_crossings(snap, snap.loops[li], uv, eff_tol) {
+                .Some((on_b, c)) => {
+                    if on_b { return .OnBoundary }
+                    total_exact_cross += c
+                }
+                .None => {
+                    all_exact = false
+                    break
+                }
+            }
+        }
+        if all_exact {
+            return if (total_exact_cross & 1) == 1 { .Inside } else { .Outside }
+        }
     }
 
     let loops: Vec<QueryLoopUv> = Vec.with_capacity(lc)
@@ -1072,11 +1323,11 @@ priv fn ray_surface_newton(
     .Ok(out)
 }
 
-/// Computes all ray-face intersections for ray `origin + t * dir` (`t >= -1e-9`) against `brep`,
-/// culling via face AABBs, filtering by `classify_uv_in_face != .Outside`, deduplicating per face,
-/// and sorting ascending by `t`.
-pub fn ray_intersect_faces(
+/// Computes all ray-face intersections using precomputed per-face AABBs `face_bbs` (avoiding
+/// repeated O(nf) face-bbox recomputation during solid classification / booleans).
+pub fn ray_intersect_faces_with_bbs(
     brep: d2cnc_brep_core.validate.ValidatedBrep,
+    face_bbs: [d2cnc_brep_core.geom.BBox3],
     origin: d2cnc_brep_core.geom.Pt3,
     dir: d2cnc_brep_core.geom.Vec3,
     mut fuel: d2cnc_brep_core.error.CancelToken,
@@ -1090,14 +1341,18 @@ pub fn ray_intersect_faces(
     let hits: Vec<RayFaceHit> = []
 
     for fi in 0..nf {
-        fuel.consume(1, "ray_intersect_faces")?
         let .Some(face) = snap.get_face(fi) else { continue }
         let si = face.surf_id.to_u64()
         if si >= snap.surfaces.len() { continue }
-        let fbb = d2cnc_brep_core.measure.compute_face_bbox(snap, fi.to_u32(), false)?
+        let fbb = if fi < face_bbs.len() {
+            face_bbs[fi]
+        } else {
+            d2cnc_brep_core.measure.compute_face_bbox(snap, fi.to_u32(), false)?
+        }
         let .Some((t_enter, t_exit)) = ray_aabb_interval(origin, rd, fbb, 1e-4) else {
             continue
         }
+        fuel.consume(1, "ray_intersect_faces")?
         let surf = snap.surfaces[si]
         let face_cands: Vec<(f64, d2cnc_brep_core.geom.Pt2)> = []
 
@@ -1393,10 +1648,11 @@ priv fn point_near_face_boundary(
 
 /// Drops `p` onto face `face_idx`, using unconstrained analytic inverse for quadrics when
 /// `FaceRow` bounds may be loose, and clamping to domain bounds for NURBS/sweeps.
-priv fn drop_point_on_face(
+priv fn drop_point_on_face_tol(
     snap: d2cnc_brep_core.topo.BrepSnapshot,
     face_idx: u32,
     p: d2cnc_brep_core.geom.Pt3,
+    uv_tol: f64,
     mut fuel: d2cnc_brep_core.error.CancelToken,
 ) -> Result<Option<(d2cnc_brep_core.geom.Pt2, d2cnc_brep_core.geom.Pt3, f64)>, d2cnc_brep_core.error.CadError> {
     let .Some(face) = snap.get_face(face_idx.to_u64()) else {
@@ -1409,7 +1665,7 @@ priv fn drop_point_on_face(
     let surf = snap.surfaces[si]
     // First try unconstrained analytic inverse when available so periodic wrap never misses.
     if d2cnc_brep_core.curves_surfs.inverse_surface_uv(surf, p) is .Ok(uv) {
-        if !(classify_uv_in_face(snap, face_idx, uv, 1e-6) is .Outside) {
+        if !(classify_uv_in_face(snap, face_idx, uv, uv_tol) is .Outside) {
             if d2cnc_brep_core.curves_surfs.eval_surface_point(surf, uv.x, uv.y, snap.curves3.view_of()) is .Ok(pt) {
                 return .Ok(.Some((uv, pt, p.distance(pt))))
             }
@@ -1421,22 +1677,51 @@ priv fn drop_point_on_face(
         face.u_min, face.u_max, face.v_min, face.v_max,
         mut fuel,
     )?
-    if !(classify_uv_in_face(snap, face_idx, uv, 1e-6) is .Outside) {
+    if !(classify_uv_in_face(snap, face_idx, uv, uv_tol) is .Outside) {
         .Ok(.Some((uv, pt, dist)))
     } else {
         .Ok(.None)
     }
 }
 
+priv fn drop_point_on_face(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face_idx: u32,
+    p: d2cnc_brep_core.geom.Pt3,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<Option<(d2cnc_brep_core.geom.Pt2, d2cnc_brep_core.geom.Pt3, f64)>, d2cnc_brep_core.error.CadError> {
+    drop_point_on_face_tol(snap, face_idx, p, 1e-6, mut fuel)
+}
+
 // ---------------------------------------------------------------------------
 // 3D Point-in-Solid Classification (Boundary Priority + 3-Ray Consensus)
 // ---------------------------------------------------------------------------
 
-/// Classifies a 3D point `p` relative to a closed B-Rep solid `brep`.
-/// Prioritizes boundary proximity (`<= tol`), then casts 3 non-coplanar irrational/golden-ratio
-/// rays rejecting grazing or edge-hitting rays and taking majority crossing parity.
-pub fn classify_point_in_solid(
+/// Computes all ray-face intersections for ray `origin + t * dir` (`t >= -1e-9`) against `brep`,
+/// culling via face AABBs, filtering by `classify_uv_in_face != .Outside`, deduplicating per face,
+/// and sorting ascending by `t`.
+pub fn ray_intersect_faces(
     brep: d2cnc_brep_core.validate.ValidatedBrep,
+    origin: d2cnc_brep_core.geom.Pt3,
+    dir: d2cnc_brep_core.geom.Vec3,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<Vec<RayFaceHit>, d2cnc_brep_core.error.CadError> {
+    let snap = brep.snap
+    let nf = snap.face_count()
+    let face_bbs: Vec<d2cnc_brep_core.geom.BBox3> = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        face_bbs.push(d2cnc_brep_core.measure.compute_face_bbox(snap, fi.to_u32(), false)?)
+    }
+    ray_intersect_faces_with_bbs(brep, face_bbs.view_of(), origin, dir, mut fuel)
+}
+
+/// Classifies a 3D point `p` relative to a closed B-Rep solid `brep` using precomputed
+/// solid, face, and edge AABBs (zero repeated O(nf+ne) bbox recomputation!).
+pub fn classify_point_in_solid_with_bbs(
+    brep: d2cnc_brep_core.validate.ValidatedBrep,
+    solid_bb: d2cnc_brep_core.geom.BBox3,
+    face_bbs: [d2cnc_brep_core.geom.BBox3],
+    edge_bbs: [d2cnc_brep_core.geom.BBox3],
     p: d2cnc_brep_core.geom.Pt3,
     tol: f64,
     mut fuel: d2cnc_brep_core.error.CancelToken,
@@ -1447,8 +1732,7 @@ pub fn classify_point_in_solid(
     let eff_tol = if tol.is_finite() && tol >= 0.0 { tol } else { 1e-6 }
     let snap = brep.snap
 
-    let bbox = d2cnc_brep_core.measure.compute_bbox(brep, true)?
-    if point_to_bbox_dist(p, bbox) > eff_tol {
+    if point_to_bbox_dist(p, solid_bb) > eff_tol {
         return .Ok(.Outside)
     }
 
@@ -1465,7 +1749,11 @@ pub fn classify_point_in_solid(
     // 2. Check edge proximity.
     let ne = snap.edge_count()
     for ei in 0..ne {
-        let ebb = d2cnc_brep_core.measure.compute_edge_bbox(snap, ei.to_u32(), false)?
+        let ebb = if ei < edge_bbs.len() {
+            edge_bbs[ei]
+        } else {
+            d2cnc_brep_core.measure.compute_edge_bbox(snap, ei.to_u32(), false)?
+        }
         if point_to_bbox_dist(p, ebb) <= eff_tol {
             if closest_point_on_edge(snap, ei.to_u32(), p) is .Some((_, d)) {
                 if d <= eff_tol {
@@ -1477,11 +1765,16 @@ pub fn classify_point_in_solid(
 
     // 3. Check face interior proximity.
     let nf = snap.face_count()
+    let drop_uv_tol = std.f64.max(1e-6, eff_tol)
     for fi in 0..nf {
-        fuel.consume(1, "classify_point_in_solid_boundary")?
-        let fbb = d2cnc_brep_core.measure.compute_face_bbox(snap, fi.to_u32(), false)?
+        let fbb = if fi < face_bbs.len() {
+            face_bbs[fi]
+        } else {
+            d2cnc_brep_core.measure.compute_face_bbox(snap, fi.to_u32(), false)?
+        }
         if point_to_bbox_dist(p, fbb) <= eff_tol {
-            if drop_point_on_face(snap, fi.to_u32(), p, mut fuel)? is .Some((_, _, d)) {
+            fuel.consume(1, "classify_point_in_solid_boundary")?
+            if drop_point_on_face_tol(snap, fi.to_u32(), p, drop_uv_tol, mut fuel)? is .Some((_, _, d)) {
                 if d <= eff_tol {
                     return .Ok(.OnBoundary)
                 }
@@ -1507,7 +1800,7 @@ pub fn classify_point_in_solid(
             break
         }
         let rd = dirs[di].normalize()?
-        let hits = ray_intersect_faces(brep, p, rd, mut fuel)?
+        let hits = ray_intersect_faces_with_bbs(brep, face_bbs, p, rd, mut fuel)?
         let ambiguous = for h in hits {
             if rd.dot(h.normal).abs() < GRAZE_COS_TOL {
                 break true
@@ -1548,6 +1841,34 @@ pub fn classify_point_in_solid(
     } else {
         .Ok(.Outside)
     }
+}
+
+/// Classifies a 3D point `p` relative to a closed B-Rep solid `brep`.
+/// Prioritizes boundary proximity (`<= tol`), then casts 3 non-coplanar irrational/golden-ratio
+/// rays rejecting grazing or edge-hitting rays and taking majority crossing parity.
+pub fn classify_point_in_solid(
+    brep: d2cnc_brep_core.validate.ValidatedBrep,
+    p: d2cnc_brep_core.geom.Pt3,
+    tol: f64,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<PointClass, d2cnc_brep_core.error.CadError> {
+    let snap = brep.snap
+    let bbox = d2cnc_brep_core.measure.compute_bbox(brep, true)?
+    let eff_tol = if tol.is_finite() && tol >= 0.0 { tol } else { 1e-6 }
+    if point_to_bbox_dist(p, bbox) > eff_tol {
+        return .Ok(.Outside)
+    }
+    let nf = snap.face_count()
+    let face_bbs: Vec<d2cnc_brep_core.geom.BBox3> = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        face_bbs.push(d2cnc_brep_core.measure.compute_face_bbox(snap, fi.to_u32(), false)?)
+    }
+    let ne = snap.edge_count()
+    let edge_bbs: Vec<d2cnc_brep_core.geom.BBox3> = Vec.with_capacity(ne)
+    for ei in 0..ne {
+        edge_bbs.push(d2cnc_brep_core.measure.compute_edge_bbox(snap, ei.to_u32(), false)?)
+    }
+    classify_point_in_solid_with_bbs(brep, bbox, face_bbs.view_of(), edge_bbs.view_of(), p, tol, mut fuel)
 }
 
 // ---------------------------------------------------------------------------
