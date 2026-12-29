@@ -545,6 +545,251 @@ pub fn ray_max_w_tris(gu: f64, gv: f64, tris_uvw: [[f64; 9]]) -> Option<f64> {
     if hit { .Some(best) } else { .None }
 }
 
+
+/// Fits a local 2x2 positive-semidefinite convex curvature tensor `[kuu, kuv, kvv, active]`
+/// in `(u, v)` from `(pts_uvw, norms_cnc)` so flat `tris_cnc` chords on convex curved surfaces
+/// (e.g. `R = 50mm` cylinders where `mesh.blood`'s `max(0.06, 4*defl)` split gate freezes a
+/// `0.04..0.055mm` chord) can be lifted analytically back to the true curved surface.
+/// Returns `[0.0, 0.0, 0.0, 0.0]` for planes, concave faces, sharp corners, or noisy blends.
+priv fn fit_convex_uv_curvature(
+    fpts_uvw: [[f64; 3]],
+    norms_cnc: [[f64; 3]],
+    ax_u: d2cnc_brep_core.geom.Vec3,
+    ax_v: d2cnc_brep_core.geom.Vec3,
+    ax_w: d2cnc_brep_core.geom.Vec3,
+) -> [f64; 4] {
+    let off: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    if fpts_uvw.len() < 6u64 || norms_cnc.len() != fpts_uvw.len() {
+        return off
+    }
+    // Auto-orient consistent normal winding so inverted triangle normals still recover exact curvature.
+    let sum_nw = 0.0
+    for k in 0..fpts_uvw.len() {
+        let nm = norms_cnc[k]
+        sum_nw += nm[0] * ax_w.x + nm[1] * ax_w.y + nm[2] * ax_w.z
+    }
+    let n_sign = if sum_nw < 0.0 { -1.0 } else { 1.0 }
+    // Collapse repeated flat-triangle vertex normals into unique (centroid, normal) samples.
+    let g_p: Vec<[f64; 3]> = []
+    let g_n: Vec<[f64; 3]> = []
+    let g_c: Vec<f64> = []
+    for k in 0..fpts_uvw.len() {
+        let nm = norms_cnc[k]
+        let nu = n_sign * (nm[0] * ax_u.x + nm[1] * ax_u.y + nm[2] * ax_u.z)
+        let nv = n_sign * (nm[0] * ax_v.x + nm[1] * ax_v.y + nm[2] * ax_v.z)
+        let nw = n_sign * (nm[0] * ax_w.x + nm[1] * ax_w.y + nm[2] * ax_w.z)
+        if nw < 0.25 { continue }
+        let p = fpts_uvw[k]
+        let found = false
+        for gi in 0..g_p.len() {
+            let gn = g_n[gi]
+            let dn2 = (nu - gn[0]) * (nu - gn[0]) + (nv - gn[1]) * (nv - gn[1]) + (nw - gn[2]) * (nw - gn[2])
+            if dn2 < 1e-6 {
+                let cnt = g_c[gi]
+                let cx = g_p[gi][0] / cnt; let cy = g_p[gi][1] / cnt; let cz = g_p[gi][2] / cnt
+                let dp2 = (p[0] - cx) * (p[0] - cx) + (p[1] - cy) * (p[1] - cy) + (p[2] - cz) * (p[2] - cz)
+                if dp2 < 16.0 {
+                    g_p[gi] = [g_p[gi][0] + p[0], g_p[gi][1] + p[1], g_p[gi][2] + p[2]]
+                    g_c[gi] = cnt + 1.0
+                    found = true
+                    break
+                }
+            }
+        }
+        if !found {
+            g_p.push([p[0], p[1], p[2]])
+            g_n.push([nu, nv, nw])
+            g_c.push(1.0)
+        }
+    }
+    let np = g_p.len()
+    if np < 3u64 { return off }
+    for gi in 0..np {
+        let cnt = g_c[gi]
+        g_p[gi] = [g_p[gi][0] / cnt, g_p[gi][1] / cnt, g_p[gi][2] / cnt]
+    }
+    let a00 = 0.0; let a01 = 0.0; let a02 = 0.0
+    let a11 = 0.0; let a12 = 0.0; let a22 = 0.0
+    let b0 = 0.0; let b1 = 0.0; let b2 = 0.0
+    let pos = 0u64; let neg = 0u64; let tot = 0u64
+    for i in 0..np {
+        let pi = g_p[i]; let ni = g_n[i]
+        for j in (i + 1u64)..np {
+            let pj = g_p[j]; let nj = g_n[j]
+            let du = pj[0] - pi[0]
+            let dv = pj[1] - pi[1]
+            let d2 = du * du + dv * dv
+            if d2 < 0.25 { continue }
+            let dnu = nj[0] - ni[0]
+            let dnv = nj[1] - ni[1]
+            if (dnu * dnu + dnv * dnv) > 0.65 { continue }
+            let ip = dnu * du + dnv * dv
+            tot += 1u64
+            if ip > 1e-5 { pos += 1u64 } else if ip < -1e-5 { neg += 1u64 }
+            a00 += du * du
+            a01 += du * dv
+            a11 += dv * dv + du * du
+            a12 += du * dv
+            a22 += dv * dv
+            b0 += du * dnu
+            b1 += dv * dnu + du * dnv
+            b2 += dv * dnv
+        }
+    }
+    if tot < 3u64 || pos * 100u64 < (pos + neg) * 85u64 { return off }
+    let mat: [[f64; 4]; 3] = [
+        [a00, a01, a02, b0],
+        [a01, a11, a12, b1],
+        [a02, a12, a22, b2],
+    ]
+    for i in 0..3u64 {
+        let piv_r = i
+        let best_v = mat[i][i].abs()
+        for r in (i + 1u64)..3u64 {
+            if mat[r][i].abs() > best_v {
+                best_v = mat[r][i].abs()
+                piv_r = r
+            }
+        }
+        if best_v < 1e-12 { return off }
+        if piv_r != i {
+            let tmp = mat[i]
+            mat[i] = mat[piv_r]
+            mat[piv_r] = tmp
+        }
+        let piv = mat[i][i]
+        for r in 0..3u64 {
+            if r == i { continue }
+            let fac = mat[r][i] / piv
+            for c in i..4u64 {
+                mat[r][c] -= fac * mat[i][c]
+            }
+        }
+    }
+    let kuu = mat[0][3] / mat[0][0]
+    let kuv = mat[1][3] / mat[1][1]
+    let kvv = mat[2][3] / mat[2][2]
+    if !kuu.is_finite() || !kuv.is_finite() || !kvv.is_finite() { return off }
+    let tr = kuu + kvv
+    let df = kuu - kvv
+    let disc = (df * df + 4.0 * kuv * kuv).sqrt()
+    let l1 = 0.5 * (tr + disc)
+    let l2 = 0.5 * (tr - disc)
+    if l1 < 0.002 || l1 > 0.05 { return off }
+    let err2 = 0.0; let sig2 = 0.0
+    for i in 0..np {
+        let pi = g_p[i]; let ni = g_n[i]
+        for j in (i + 1u64)..np {
+            let pj = g_p[j]; let nj = g_n[j]
+            let du = pj[0] - pi[0]
+            let dv = pj[1] - pi[1]
+            let d2 = du * du + dv * dv
+            if d2 < 0.25 { continue }
+            let dnu = nj[0] - ni[0]
+            let dnv = nj[1] - ni[1]
+            if (dnu * dnu + dnv * dnv) > 0.65 { continue }
+            let pnu = kuu * du + kuv * dv
+            let pnv = kuv * du + kvv * dv
+            err2 += (dnu - pnu) * (dnu - pnu) + (dnv - pnv) * (dnv - pnv)
+            sig2 += dnu * dnu + dnv * dnv
+        }
+    }
+    if sig2 < 1e-12 || (err2 / sig2).sqrt() > 0.45 { return off }
+    let cl1 = d2cnc_defeature_cam.cam_common.clamp_f64(l1, 0.0, 0.05)
+    let cl2 = d2cnc_defeature_cam.cam_common.clamp_f64(l2, 0.0, 0.05)
+    let ex = 1.0; let ey = 0.0
+    if kuv.abs() > 1e-12 {
+        ex = l1 - kvv
+        ey = kuv
+        let ln = (ex * ex + ey * ey).sqrt()
+        if ln > 1e-12 { ex /= ln; ey /= ln } else { ex = 1.0; ey = 0.0 }
+    } else if kvv > kuu {
+        ex = 0.0; ey = 1.0
+    }
+    let pk_uu = cl1 * ex * ex + cl2 * ey * ey
+    let pk_uv = (cl1 - cl2) * ex * ey
+    let pk_vv = cl1 * ey * ey + cl2 * ex * ex
+    [pk_uu, pk_uv, pk_vv, 1.0]
+}
+
+/// Evaluates `(raw_w_ray, convex_sag_w)` over `UvwTriIndex` so `is_occ` always compares against
+/// raw geometry while `w_safe` lifts inscribed convex chords back to the true curved surface.
+priv fn ray_max_w_indexed_convex(
+    gu: f64,
+    gv: f64,
+    idx: UvwTriIndex,
+    convex_k: [f64; 4],
+    w_tgt_ref: f64,
+) -> Option<(f64, f64)> {
+    if idx.tris.is_empty() || idx.nx == 0u64 || idx.ny == 0u64 { return .None }
+    let ix_f = ((gu - idx.u0) * idx.inv_cell_u).floor()
+    let iy_f = ((gv - idx.v0) * idx.inv_cell_v).floor()
+    let nx_f = idx.nx.to_f64()
+    let ny_f = idx.ny.to_f64()
+    if gu < idx.u0 - 1e-5 || gv < idx.v0 - 1e-5 || ix_f > nx_f + 1e-5 || iy_f > ny_f + 1e-5 {
+        return .None
+    }
+    let cid = d2cnc_defeature_cam.cam_common.clamp_f64(iy_f, 0.0, ny_f - 1.0).to_u64() * idx.nx
+        + d2cnc_defeature_cam.cam_common.clamp_f64(ix_f, 0.0, nx_f - 1.0).to_u64()
+    if cid >= idx.cells.len() { return .None }
+    let best = std.f64.NEG_INFINITY
+    let best_ti = 0u64
+    let best_bu = 0.0
+    let best_bv = 0.0
+    let hit = false
+    for ti in idx.cells[cid] {
+        let t = idx.tris[ti]
+        let v0x = t[6] - t[0]
+        let v0y = t[7] - t[1]
+        let v1x = t[3] - t[0]
+        let v1y = t[4] - t[1]
+        let v2x = gu - t[0]
+        let v2y = gv - t[1]
+        let den = v0x * v1y - v1x * v0y
+        if den.abs() < 1e-12 { continue }
+        let inv = 1.0 / den
+        let bu = (v2x * v1y - v1x * v2y) * inv
+        let bv = (v0x * v2y - v2x * v0y) * inv
+        if bu >= -1e-4 && bv >= -1e-4 && (bu + bv) <= 1.0 + 1e-4 {
+            let zw = t[2] + bu * (t[8] - t[2]) + bv * (t[5] - t[2])
+            if zw > best {
+                best = zw
+                best_ti = ti
+                best_bu = d2cnc_defeature_cam.cam_common.clamp_f64(bu, 0.0, 1.0)
+                best_bv = d2cnc_defeature_cam.cam_common.clamp_f64(bv, 0.0, 1.0)
+                hit = true
+            }
+        }
+    }
+    if !hit { return .None }
+    let sag_w = 0.0
+    if convex_k[3] > 0.5 && (best - w_tgt_ref).abs() <= 0.35 {
+        let t = idx.tris[best_ti]
+        let e1x = t[3] - t[0]; let e1y = t[4] - t[1]; let e1z = t[5] - t[2]
+        let e2x = t[6] - t[0]; let e2y = t[7] - t[1]; let e2z = t[8] - t[2]
+        let nx_t = e1y * e2z - e1z * e2y
+        let ny_t = e1z * e2x - e1x * e2z
+        let nz_t = e1x * e2y - e1y * e2x
+        let n_len = (nx_t * nx_t + ny_t * ny_t + nz_t * nz_t).sqrt()
+        let nw_tri = if n_len > 1e-10 { nz_t.abs() / n_len } else { 0.0 }
+        if nw_tri >= 0.35 {
+            let b0 = max_f(0.0, 1.0 - best_bu - best_bv)
+            let b1 = best_bv
+            let b2 = best_bu
+            let kuu = convex_k[0]; let kuv = convex_k[1]; let kvv = convex_k[2]
+            let dabx = t[3] - t[0]; let daby = t[4] - t[1]
+            let dbcx = t[6] - t[3]; let dbcy = t[7] - t[4]
+            let dcax = t[0] - t[6]; let dcay = t[1] - t[7]
+            let qab = max_f(0.0, kuu * dabx * dabx + 2.0 * kuv * dabx * daby + kvv * daby * daby)
+            let qbc = max_f(0.0, kuu * dbcx * dbcx + 2.0 * kuv * dbcx * dbcy + kvv * dbcy * dbcy)
+            let qca = max_f(0.0, kuu * dcax * dcax + 2.0 * kuv * dcax * dcay + kvv * dcay * dcay)
+            let sag_n = 0.5 * (b0 * b1 * qab + b1 * b2 * qbc + b2 * b0 * qca)
+            sag_w = min_f(sag_n / nw_tri, 0.065)
+        }
+    }
+    .Some((best, sag_w))
+}
+
 /// Indexed `O(1)` exact `+w` ray max-`w` over `UvwTriIndex`.
 pub fn ray_max_w_indexed(gu: f64, gv: f64, idx: UvwTriIndex) -> Option<f64> {
     if idx.tris.is_empty() || idx.nx == 0u64 || idx.ny == 0u64 { return .None }
@@ -1147,6 +1392,13 @@ priv fn build_surface_patch_inner(
     } else {
         cfg.max_grid_dim.to_f64()
     }
+    let convex_k: [f64; 4] = if is_planar_bevel_strip(face) {
+        [0.0, 0.0, 0.0, 0.0]
+    } else {
+        fit_convex_uv_curvature(
+            fpts_uvw.view_of(), face.norms_cnc.view_of(), axis.u, axis.v, axis.w,
+        )
+    }
     let allow_trim = true
     let cur_u_lo = u_lo
     let cur_u_hi = u_hi
@@ -1192,16 +1444,20 @@ priv fn build_surface_patch_inner(
                 // so steep `45deg` chamfers never falsely self-occlude; oblique `±40deg` fallback
                 // checks strictly against local `w_tgt` so tilted wide faces can never punch
                 // straight through an overhead roof canopy!
-                let (w_safe, occ) = match ray_max_w_indexed(gu, gv, tri_idx) {
-                    .Some(w_ray) => {
+                let (w_safe, occ) = match ray_max_w_indexed_convex(gu, gv, tri_idx, convex_k, w_tgt) {
+                    .Some((w_ray, sag_w)) => {
                         let is_occ = if strict_occ {
                             w_ray > w_tgt + cfg.occlusion_tol_mm + 0.25
                         } else {
                             w_ray > w_hi + cfg.occlusion_tol_mm
                         }
                         // When hitting the face itself (not occluded by a higher overhang), trust
-                        // the exact ray-hit elevation directly instead of sparse-corner IDW!
-                        let ws = if !is_occ { w_ray + cfg.safe_pad_mm } else { max_f(w_tgt, w_ray) + cfg.safe_pad_mm }
+                        // the exact ray-hit elevation (+ convex chord sagitta) instead of sparse IDW!
+                        let ws = if !is_occ {
+                            w_ray + sag_w + cfg.safe_pad_mm
+                        } else {
+                            max_f(w_tgt, w_ray + sag_w) + cfg.safe_pad_mm
+                        }
                         (ws, is_occ)
                     }
                     .None => (w_tgt + cfg.safe_pad_mm, false),
@@ -1314,9 +1570,10 @@ priv fn build_surface_patch_inner(
                     for cj in 0..(nv - 1u64) {
                         let v_a = v_lo + cj.to_f64() * dv
                         let vm = v_a + 0.5 * dv
-                        if ray_max_w_indexed(um, vm, tri_idx) is .Some(wm) {
+                        let wt_m = 0.25 * (rows[ci][cj][2] + rows[ci + 1u64][cj][2] + rows[ci][cj + 1u64][2] + rows[ci + 1u64][cj + 1u64][2])
+                        if ray_max_w_indexed_convex(um, vm, tri_idx, convex_k, wt_m) is .Some((wm_raw, sag_m)) {
                             if apply_sample_lift(
-                                um, vm, wm,
+                                um, vm, wm_raw + sag_m,
                                 u_lo, v_lo, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
                             ) {
                                 any_lift = true
@@ -1335,9 +1592,9 @@ priv fn build_surface_patch_inner(
                                 let qu = u_a + qs * du
                                 for qt in q_offs {
                                     let qv = v_a + qt * dv
-                                    if ray_max_w_indexed(qu, qv, tri_idx) is .Some(qw) {
+                                    if ray_max_w_indexed_convex(qu, qv, tri_idx, convex_k, wt_m) is .Some((qw_raw, sag_q)) {
                                         if apply_sample_lift(
-                                            qu, qv, qw,
+                                            qu, qv, qw_raw + sag_q,
                                             u_lo, v_lo, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
                                         ) {
                                             any_lift = true
@@ -1351,9 +1608,9 @@ priv fn build_surface_patch_inner(
                                 for mi in 0..4u64 {
                                     let mu = u_a + mids_u[mi] * du
                                     let mv = v_a + mids_v[mi] * dv
-                                    if ray_max_w_indexed(mu, mv, tri_idx) is .Some(mw) {
+                                    if ray_max_w_indexed_convex(mu, mv, tri_idx, convex_k, wt_m) is .Some((mw_raw, sag_e)) {
                                         if apply_sample_lift(
-                                            mu, mv, mw,
+                                            mu, mv, mw_raw + sag_e,
                                             u_lo, v_lo, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
                                         ) {
                                             any_lift = true
@@ -1371,10 +1628,10 @@ priv fn build_surface_patch_inner(
         // - Flat faces and bevels up to ~39deg (`gx^2 + gy^2 <= 0.65`) stay at exact
         //   `cfg.safe_pad_mm` (`0.012mm`) so razor-exact planar bevels never lose tolerance.
         // - On steeper curved/tilted cells, `+w` lift only creates `dw / sqrt(1 + gx^2 + gy^2)`
-        //   perpendicular clearance; adding the exact deficit (capped at `+0.028mm`) restores true
+        //   perpendicular clearance; adding the exact deficit (capped at `+0.012mm`) restores true
         //   normal-space safety margin without exceeding ClearNC's `0.050mm` leftover tolerance.
         // - On twisted saddles (`|twist| > 0.020mm`), max-pool exact `0.25 * |twist|` capped at
-        //   `0.040mm` total (`+0.028mm` extra, leaving `0.010mm` headroom under `0.050mm`).
+        //   `0.024mm` total (`+0.012mm` extra, leaving `0.026mm` headroom under `0.050mm`).
         let spad_arr: Vec<f64> = Vec.with_capacity(nu * nv)
         for _ in 0..(nu * nv) { spad_arr.push(0.0) }
         for ci in 0..(nu - 1u64) {
@@ -4641,3 +4898,11 @@ test "residual_surface splits 180deg half-cylinder ring with m_len>0.55 and min_
     let parts = split_wide_arc_faces([half_ring])
     assert parts.len() >= 2u64
 }
+
+
+
+
+
+
+
+
