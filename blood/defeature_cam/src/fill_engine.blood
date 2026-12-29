@@ -106,6 +106,12 @@ pub struct StepGeomSummary {
     /// cavity floor inner loops (`fr.loop_count >= 2`) for ClearNC `pocket { islands: [...] }` CSG.
     pub island_loops_uv: Vec<Vec<ContourSeg2>> = []
     pub island_top_z_mm: f64 = 0.0
+    /// Exact included point angle (`deg`, e.g. `118.0`) of a matched blind twist-drill `.Cone` tip (`0.0` if flat/through).
+    pub drill_tip_angle_deg: f64 = 0.0
+    /// Stock-frame axial Z coordinate of the blind drill cone apex (when `drill_tip_angle_deg > 10.0`).
+    pub drill_tip_apex_z_mm: f64 = 0.0
+    /// True when the blind drill cone apex lies toward `+Z` (`z_max`), i.e. drilled from `-Z`.
+    pub drill_tip_at_z_max: bool = false
 }
 
 /// Pure B-Rep repeated coaxial stepped recess tier extracted directly from inward-bounded
@@ -12454,6 +12460,12 @@ pub fn plan_defeature_to_stock(
         stock,
         mut steps,
     )
+    annotate_blind_drill_tips(
+        init_snap,
+        frame,
+        stock,
+        mut steps,
+    )
 
     // Collect exact analytical Z-normal planar shoulder stations (radial span >= 0.5mm)
     // so downstream turned OD profiles snap binned 90-degree shoulders to 0.000mm exact CAD Z
@@ -12931,4 +12943,161 @@ priv fn extract_radial_crown_v_coupling(
         }
     }
     best_spec
+}
+
+priv struct BlindConeTipCand {
+    cx: f64
+    cy: f64
+    r_max: f64
+    z_rim: f64
+    z_apex: f64
+    tip_at_z_max: bool
+    pa_deg: f64
+}
+
+/// Matches internal coaxial `.Cone` blind twist-drill tip faces (`point_angle in [100°, 155°]`)
+/// onto their parent blind axial drill steps, recording exact included point angle, apex Z,
+/// and drilling orientation (so holes whose tip points toward `+Z` route cleanly to Op 2).
+priv fn annotate_blind_drill_tips(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+    stock: d2cnc_defeature_cam.surface_graph.StockEnvelope,
+    mut steps: Vec<DefeatureStep>,
+) {
+    let cones: Vec<BlindConeTipCand> = []
+    for fi in 0..snap.faces.len() {
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        // Only interior concave cones (`!fr.forward`) represent blind drill tips.
+        if fr.forward { continue }
+        let sid = fr.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        match snap.surfaces[sid] {
+            .Cone { frame: cf, semi_angle_rad, .. } => {
+                if cf.z_dir.dot(frame.z_dir).abs() < 0.99 { continue }
+                let sa = semi_angle_rad.abs()
+                let pa_deg = 2.0 * sa * 180.0 / std.f64.PI
+                if pa_deg < 100.0 || pa_deg > 155.0 { continue }
+                let tan_sa = std.f64.tan(sa)
+                if tan_sa < 0.2 { continue }
+                let pts_w = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+                if pts_w.len() < 3 { continue }
+                // Use the cone's local origin projected into `frame` for exact axis `(cx, cy)`.
+                let cq = cf.origin.sub_pt(frame.origin)
+                let cx = cq.dot(frame.x_dir)
+                let cy = cq.dot(frame.y_dir)
+                let z_lo = std.f64.INFINITY
+                let z_hi = std.f64.NEG_INFINITY
+                let r_max = 0.0
+                for pw in pts_w {
+                    let q = pw.sub_pt(frame.origin)
+                    let lx = q.dot(frame.x_dir) - cx
+                    let ly = q.dot(frame.y_dir) - cy
+                    let lz = q.dot(frame.z_dir)
+                    let rr = std.f64.hypot(lx, ly)
+                    if rr > r_max { r_max = rr }
+                    if lz < z_lo { z_lo = lz }
+                    if lz > z_hi { z_hi = lz }
+                }
+                if !z_lo.is_finite() || !z_hi.is_finite() || r_max < 0.25 || r_max > 35.0 || z_hi - z_lo < 0.1 {
+                    continue
+                }
+                let z_mid = 0.5 * (z_lo + z_hi)
+                let sum_r_lo = 0.0
+                let cnt_lo = 0u64
+                let sum_r_hi = 0.0
+                let cnt_hi = 0u64
+                for pw in pts_w {
+                    let q = pw.sub_pt(frame.origin)
+                    let lx = q.dot(frame.x_dir) - cx
+                    let ly = q.dot(frame.y_dir) - cy
+                    let lz = q.dot(frame.z_dir)
+                    let rr = std.f64.hypot(lx, ly)
+                    if lz <= z_mid {
+                        sum_r_lo += rr
+                        cnt_lo += 1u64
+                    } else {
+                        sum_r_hi += rr
+                        cnt_hi += 1u64
+                    }
+                }
+                if cnt_lo == 0u64 || cnt_hi == 0u64 { continue }
+                let avg_r_lo = sum_r_lo / cnt_lo.to_f64()
+                let avg_r_hi = sum_r_hi / cnt_hi.to_f64()
+                if (avg_r_hi - avg_r_lo).abs() < 0.05 * r_max { continue }
+                let tip_at_z_max = avg_r_hi < avg_r_lo
+                let z_rim = if tip_at_z_max { z_lo } else { z_hi }
+                let tip_h = r_max / tan_sa
+                let z_apex = if tip_at_z_max { z_rim + tip_h } else { z_rim - tip_h }
+                cones.push(BlindConeTipCand {
+                    cx, cy, r_max, z_rim, z_apex, tip_at_z_max, pa_deg,
+                })
+            }
+            _ => {}
+        }
+    }
+    if cones.is_empty() { return }
+    let is_cyl = stock.kind == "cylinder"
+    let _ = is_cyl
+
+    for si in 0..steps.len() {
+        let opk = steps[si].operator_kind
+        if opk != "inner_loop_delete" && opk != "cavity_envelope_fill" { continue }
+        if steps[si].required_operation_hint != "drill" && !steps[si].geom.is_axial_hole_cavity { continue }
+        let g = steps[si].geom
+        if g.is_through || g.dia_mm < 0.5 || g.dia_mm > 60.0 { continue }
+        if !g.is_axial_hole_cavity {
+            if g.approach_dir.len() < 3 { continue }
+            let ad = d2cnc_brep_core.geom.Vec3.new(g.approach_dir[0], g.approach_dir[1], g.approach_dir[2])
+            if ad.dot(frame.z_dir).abs() < 0.95 { continue }
+        }
+        let h_r = 0.5 * g.dia_mm
+        let h_rpos = std.f64.max(0.5 * g.pattern_bcd_dia_mm, g.radial_pos_mm)
+        let z_min_h = std.f64.min(g.z_start_mm, g.z_end_mm)
+        let z_max_h = std.f64.max(g.z_start_mm, g.z_end_mm)
+        let r_tol = std.f64.max(0.25, 0.12 * g.dia_mm)
+        let pos_tol = std.f64.max(0.5, 0.25 * g.dia_mm)
+        let best_err = std.f64.INFINITY
+        let found = false
+        let best_pa = 0.0
+        let best_apex = 0.0
+        let best_tip_max = false
+        for c in cones {
+            if (c.r_max - h_r).abs() > r_tol { continue }
+            let c_rpos = std.f64.hypot(c.cx, c.cy)
+            if (c_rpos - h_rpos).abs() > pos_tol { continue }
+            if h_rpos > 1.0 {
+                let c_ang = std.f64.rem_euclid(std.f64.atan2(c.cy, c.cx) * 180.0 / std.f64.PI, 360.0)
+                let ang_ok = false
+                if !g.member_angles_deg.is_empty() {
+                    for ma in g.member_angles_deg {
+                        if cv_circ_diff_deg(c_ang, ma).abs() <= 4.0 { ang_ok = true; break }
+                    }
+                } else if steps[si].repeat_count >= 2u32 {
+                    let pitch_h = 360.0 / steps[si].repeat_count.to_u64().to_f64()
+                    let d_m = std.f64.rem_euclid(c_ang - g.start_angle_deg + 0.5 * pitch_h, pitch_h) - 0.5 * pitch_h
+                    if d_m.abs() <= 4.0 { ang_ok = true }
+                } else {
+                    if cv_circ_diff_deg(c_ang, g.start_angle_deg).abs() <= 4.0 { ang_ok = true }
+                }
+                if !ang_ok { continue }
+            }
+            let z_err = if c.tip_at_z_max {
+                (c.z_rim - z_max_h).abs()
+            } else {
+                (c.z_rim - z_min_h).abs()
+            }
+            if z_err <= 0.35 && z_err < best_err {
+                best_err = z_err
+                best_pa = c.pa_deg
+                best_apex = c.z_apex
+                best_tip_max = c.tip_at_z_max
+                found = true
+            }
+        }
+        if found {
+            steps[si].geom.drill_tip_angle_deg = best_pa
+            steps[si].geom.drill_tip_apex_z_mm = best_apex
+            steps[si].geom.drill_tip_at_z_max = best_tip_max
+        }
+    }
 }

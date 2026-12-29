@@ -37,6 +37,7 @@ pub struct PlannedTool {
     pub holder_dia_mm: f64 = 0.0
     pub holder_len_mm: f64 = 0.0
     pub corner_rad_mm: f64 = 0.0
+    pub point_angle_deg: f64 = 0.0
     pub purpose: str = ""
 }
 
@@ -229,6 +230,9 @@ priv struct HoleOpInfo {
     raw_width_mm: f64 = 0.0
     is_countersink: bool = false
     csk_size_mm: f64 = 0.0
+    drill_tip_angle_deg: f64 = 0.0
+    drill_tip_apex_mach: f64 = 0.0
+    drill_tip_at_front: bool = false
 }
 
 @derive(Eq, Show)
@@ -524,8 +528,8 @@ priv fn calc_drill_rpm_feed(mat: MaterialData, dia_mm: f64) -> (f64, f64) {
 priv fn find_tool_idx(tools: [PlannedTool], tool_type: str, key_dia: f64) -> Option<u64> {
     for i in 0..tools.len() {
         let t = tools[i]
-        // Keep dedicated Op 2 and axial slim-holder tools isolated so Op 1 pockets never inflate their holder_dia.
-        if t.dsl_name.starts_with("em_op2_") || t.dsl_name.starts_with("em_ax_") {
+        // Keep dedicated Op 2, axial slim-holder, and point-angle-tipped drill tools isolated.
+        if t.dsl_name.starts_with("em_op2_") || t.dsl_name.starts_with("em_ax_") || t.point_angle_deg > 10.0 {
             continue
         }
         let dia_tol = if tool_type == "twist_drill" { 0.04 } else { 0.15 }
@@ -732,7 +736,11 @@ priv fn render_tool_decl(t: PlannedTool) -> str {
             "  tool ${t.dsl_name} { type: part_off, width: 4mm, max_dia: ${fmt_num(md)}mm }\n"
         }
         "twist_drill" => {
-            "  tool ${t.dsl_name} { type: twist_drill, dia: ${fmt_num(t.dia_mm)}mm, flute_len: ${fmt_num(t.flute_len_mm)}mm, reach: ${fmt_num(t.reach_mm)}mm, max_depth: ${fmt_num(t.max_depth_mm)}mm, holder_dia: ${fmt_num(t.holder_dia_mm)}mm, holder_len: ${fmt_num(t.holder_len_mm)}mm }\n"
+            if t.point_angle_deg >= 60.0 && t.point_angle_deg < 179.0 {
+                "  tool ${t.dsl_name} { type: twist_drill, dia: ${fmt_num(t.dia_mm)}mm, flute_len: ${fmt_num(t.flute_len_mm)}mm, reach: ${fmt_num(t.reach_mm)}mm, max_depth: ${fmt_num(t.max_depth_mm)}mm, holder_dia: ${fmt_num(t.holder_dia_mm)}mm, holder_len: ${fmt_num(t.holder_len_mm)}mm, point_angle: ${fmt_num(t.point_angle_deg)}deg }\n"
+            } else {
+                "  tool ${t.dsl_name} { type: twist_drill, dia: ${fmt_num(t.dia_mm)}mm, flute_len: ${fmt_num(t.flute_len_mm)}mm, reach: ${fmt_num(t.reach_mm)}mm, max_depth: ${fmt_num(t.max_depth_mm)}mm, holder_dia: ${fmt_num(t.holder_dia_mm)}mm, holder_len: ${fmt_num(t.holder_len_mm)}mm }\n"
+            }
         }
         "ball_end_mill" => {
             let gl = std.f64.max(t.reach_mm + t.holder_len_mm + 8.0, 90.0)
@@ -4735,7 +4743,8 @@ priv fn rc_emit_mill_turn(
                 use_sub_spindle && opens_rear_ck && !opens_front_ck
             } else {
                 h.is_axial && use_sub_spindle && (
-                    (h.z_end_mach <= -part_len + 5.0 && h.z_start_mach < -0.5 * part_len)
+                    (h.drill_tip_angle_deg >= 100.0 && h.drill_tip_at_front)
+                    || (h.z_end_mach <= -part_len + 5.0 && h.z_start_mach < -0.5 * part_len)
                     || (h.z_start_mach < -0.5 * part_len && h.z_end_mach < -0.5 * part_len && h.radial_pos_mm + 0.5 * h.dia_mm >= 0.5 * eff_rear_bore_dia - 2.0)
                 )
             }
@@ -4927,7 +4936,9 @@ priv fn rc_emit_mill_turn(
                 } else {
                     h.z_end_mach
                 }
-                let req_reach_d = if h.is_through && !has_coaxial_narrower {
+                let req_reach_d = if h.drill_tip_angle_deg >= 100.0 && !h.drill_tip_at_front && h.drill_tip_apex_mach < z_drill_face {
+                    z_drill_face - h.drill_tip_apex_mach
+                } else if h.is_through && !has_coaxial_narrower {
                     z_drill_face + part_len
                 } else {
                     z_drill_face - eff_z_end_ax
@@ -5977,7 +5988,9 @@ priv fn rc_emit_mill_turn(
                 let h = rear_holes[rhi]
                 let (rpm, feed) = calc_drill_rpm_feed(mat, h.dia_mm)
                 let peck = clamp_f(std.f64.min(h.dia_mm, 0.5 * h.depth_mm), 1.0, h.depth_mm)
-                let safe_depth_raw = if h.is_through && h.z_entry_rear_mach <= -part_len + 0.5 {
+                let safe_depth_raw = if h.drill_tip_angle_deg >= 100.0 && h.drill_tip_at_front && h.drill_tip_apex_mach > h.z_entry_rear_mach {
+                    h.drill_tip_apex_mach - h.z_entry_rear_mach
+                } else if h.is_through && h.z_entry_rear_mach <= -part_len + 0.5 {
                     std.f64.max(h.depth_mm, part_len + 0.5)
                 } else {
                     h.depth_mm
@@ -10369,6 +10382,17 @@ pub fn synthesize_reverse_cam(
                     hub_cone_rz_mach: [],
                     hub_cone_bay_specs_mach: [],
                     cone_valley_specs_mach: [],
+                    drill_tip_angle_deg: g.drill_tip_angle_deg,
+                    drill_tip_apex_mach: if g.drill_tip_angle_deg >= 100.0 {
+                        stock_z_to_mach(g.drill_tip_apex_z_mm, z_min, z_max, flip_z)
+                    } else {
+                        0.0
+                    },
+                    drill_tip_at_front: if g.drill_tip_angle_deg >= 100.0 {
+                        if flip_z { !g.drill_tip_at_z_max } else { g.drill_tip_at_z_max }
+                    } else {
+                        false
+                    },
                 })
                 continue
             }
@@ -10884,6 +10908,17 @@ pub fn synthesize_reverse_cam(
             holes.push(HoleOpInfo {
                 is_countersink: is_csk_h,
                 csk_size_mm: csk_sz_h,
+                drill_tip_angle_deg: if !is_csk_h && is_ax { g.drill_tip_angle_deg } else { 0.0 },
+                drill_tip_apex_mach: if !is_csk_h && is_ax && g.drill_tip_angle_deg >= 100.0 {
+                    stock_z_to_mach(g.drill_tip_apex_z_mm, z_min, z_max, flip_z)
+                } else {
+                    0.0
+                },
+                drill_tip_at_front: if !is_csk_h && is_ax && g.drill_tip_angle_deg >= 100.0 {
+                    if flip_z { !g.drill_tip_at_z_max } else { g.drill_tip_at_z_max }
+                } else {
+                    false
+                },
                 z_top_raw_mm: mut_t_h,
                 source_step: st.step_index,
                 dia_mm: (d_hole * 100.0 + 0.5).floor() / 100.0,
@@ -13243,15 +13278,71 @@ pub fn synthesize_reverse_cam(
                 }
             }
         }
-        let t_name = register_rotary_tool(
-            mut tools,
-            "d",
-            "twist_drill",
-            h_dia,
-            2u32,
-            req_depth,
-            "Drill D${fmt_num(h_dia)}mm holes",
-        )
+        let t_name = if holes[hi].drill_tip_angle_deg >= 100.0 && holes[hi].drill_tip_angle_deg <= 155.0 {
+            let pa_d = (holes[hi].drill_tip_angle_deg * 10.0 + 0.5).floor() / 10.0
+            let tip_req_d = if holes[hi].drill_tip_at_front && holes[hi].drill_tip_apex_mach > holes[hi].z_entry_rear_mach {
+                std.f64.max(req_depth, holes[hi].drill_tip_apex_mach - holes[hi].z_entry_rear_mach + 2.0)
+            } else {
+                let d_f = (holes[hi].z_start_mach - holes[hi].drill_tip_apex_mach).abs()
+                std.f64.max(req_depth, d_f + 2.0)
+            }
+            let found_ti = false
+            let existing_name = ""
+            for ti_p in 0..tools.len() {
+                if tools[ti_p].tool_type == "twist_drill"
+                    && (tools[ti_p].dia_mm - h_dia).abs() <= 0.04
+                    && (tools[ti_p].point_angle_deg - pa_d).abs() <= 0.5
+                {
+                    if tip_req_d + 4.0 > tools[ti_p].flute_len_mm {
+                        tools[ti_p].flute_len_mm = tip_req_d + 4.0
+                    }
+                    if tip_req_d + 12.0 > tools[ti_p].reach_mm {
+                        tools[ti_p].reach_mm = tip_req_d + 12.0
+                    }
+                    if tip_req_d + 4.0 > tools[ti_p].max_depth_mm {
+                        tools[ti_p].max_depth_mm = tip_req_d + 4.0
+                    }
+                    existing_name = tools[ti_p].dsl_name.clone()
+                    found_ti = true
+                    break
+                }
+            }
+            if found_ti {
+                existing_name
+            } else {
+                let dia_c = std.f64.max((h_dia * 100.0 + 0.5).floor() / 100.0, 0.5)
+                let pa_tag = pa_d.floor().to_u64()
+                let tname_pa = "d${sanitize_ident(fmt_num(dia_c))}_pa${pa_tag}"
+                let fl_pa = std.f64.max(tip_req_d + 4.0, std.f64.max(dia_c * 3.0, 10.0))
+                let rc_pa = fl_pa + 8.0
+                let hd_pa = std.f64.max(dia_c + 4.0, 8.0)
+                tools.push(PlannedTool {
+                    dsl_name: tname_pa.clone(),
+                    tool_type: "twist_drill",
+                    dia_mm: dia_c,
+                    flutes: 2u32,
+                    reach_mm: rc_pa,
+                    flute_len_mm: fl_pa,
+                    max_depth_mm: fl_pa,
+                    holder_dia_mm: hd_pa,
+                    holder_len_mm: 40.0,
+                    corner_rad_mm: 0.0,
+                    point_angle_deg: pa_d,
+                    purpose: "Drill D${fmt_num(h_dia)}mm (${fmt_num(pa_d)}deg blind tip)",
+                })
+                tname_pa
+            }
+        } else {
+            register_rotary_tool(
+                mut tools,
+                "d",
+                "twist_drill",
+                h_dia,
+                2u32,
+                req_depth,
+                "Drill D${fmt_num(h_dia)}mm holes",
+            )
+        }
         holes[hi].tool_name = t_name.clone()
         if needs_rear_ext {
             for ti in 0..tools.len() {
