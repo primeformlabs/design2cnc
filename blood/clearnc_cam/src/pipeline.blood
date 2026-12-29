@@ -82,6 +82,7 @@ pub struct StepToNcRequest {
     pub split_lathe_setups: bool = false
     pub auto_tap: bool = false
     pub thread_specs: Vec<str> = []
+    pub body_index: u64 = 0u64
 }
 
 /// Compact classification summary matching ClearNC Studio's `classification_summary` object.
@@ -1186,14 +1187,20 @@ pub fn eval_step_to_nc_json(step_src: str, req_json: str) -> str {
     }
 
     let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
-    let (placed, _, _) = match d2cnc_step_core.step_brep.import_step_bodies(step_src, mut fuel) {
+    let (placed, _, _) = match d2cnc_step_core.step_brep.import_step_bodies_lenient(step_src, mut fuel) {
         .Ok(res) => move res
         .Err(err) => { return error_response_json(part_name, format_cad_error(err)) }
     }
     if placed.is_empty() {
         return error_response_json(part_name, "STEP input contains no solid bodies")
     }
-    let body = placed[0]
+    if req.body_index >= placed.len() {
+        return error_response_json(
+            part_name,
+            "body_index ${req.body_index} out of range (STEP contains ${placed.len()} bodies)",
+        )
+    }
+    let body = placed[req.body_index]
     let model = match d2cnc_mfg_model.model.build_mfg_part_model(body.brep, mut fuel) {
         .Ok(m) => move m
         .Err(err) => { return error_response_json(part_name, format_cad_error(err)) }
