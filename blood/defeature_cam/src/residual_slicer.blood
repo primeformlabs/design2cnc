@@ -2883,37 +2883,49 @@ pub fn compute_upper_envelope_shadow_band(
     for r in k_merged {
         let ccw0 = rs_ensure_winding(r.outer.view_of(), true)
         let simp0 = rs_simplify_closed_outward_ccw(ccw0.view_of(), 0.012, 0.004)
-        let use_lp = if simp0.len() >= 3 && rs_is_simple_loop(simp0.view_of()) {
-            simp0
+        let use_lps: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+        if simp0.len() >= 3 && rs_is_simple_loop(simp0.view_of()) {
+            use_lps.push(simp0)
         } else if rs_is_simple_loop(r.outer.view_of()) {
-            rs_clone_pt2_vec(r.outer.view_of())
+            use_lps.push(rs_clone_pt2_vec(r.outer.view_of()))
         } else {
-            // Self-intersecting keep-out loop -> conservative 4-vert CCW bbox (`0` gouge, `0` self-intersections!).
-            let sbb = rs_pt2_bbox(r.outer.view_of())
-            let bx: Vec<d2cnc_brep_core.geom.Pt2> = [
-                d2cnc_brep_core.geom.Pt2.new(sbb.0, sbb.2),
-                d2cnc_brep_core.geom.Pt2.new(sbb.1, sbb.2),
-                d2cnc_brep_core.geom.Pt2.new(sbb.1, sbb.3),
-                d2cnc_brep_core.geom.Pt2.new(sbb.0, sbb.3),
-            ]
-            bx
+            // Self-intersecting keep-out loop -> tight conservative raster cover (`0` gouge,
+            // `0` self-intersections) instead of a full AABB that seals adjacent open slots.
+            let one: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = [rs_clone_region(r)]
+            let cov = rs_conservative_cell_cover_min(one.view_of(), 128i64, 0.08)
+            if !cov.is_empty() {
+                for cr in cov {
+                    if cr.outer.len() >= 3 { use_lps.push(rs_clone_pt2_vec(cr.outer.view_of())) }
+                }
+            } else {
+                let sbb = rs_pt2_bbox(r.outer.view_of())
+                let bx: Vec<d2cnc_brep_core.geom.Pt2> = [
+                    d2cnc_brep_core.geom.Pt2.new(sbb.0, sbb.2),
+                    d2cnc_brep_core.geom.Pt2.new(sbb.1, sbb.2),
+                    d2cnc_brep_core.geom.Pt2.new(sbb.1, sbb.3),
+                    d2cnc_brep_core.geom.Pt2.new(sbb.0, sbb.3),
+                ]
+                use_lps.push(bx)
+            }
         }
-        if use_lp.len() < 3 { continue }
-        let area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(use_lp.view_of()).abs()
-        if area >= cfg.min_island_area_mm2 {
-            let ccw = rs_strip_concave_spikes_ccw(rs_ensure_winding(use_lp.view_of(), true).view_of())
-            let bb = rs_pt2_bbox(ccw.view_of())
-            k_clean_loops.push(rs_clone_pt2_vec(ccw.view_of()))
-            k_clean_bbs.push(bb)
-            k_clean.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
-                outer: ccw,
-                holes: [],
-            })
-        } else if area > 1e-4 && r.outer.len() >= 3 {
-            // Preserve unmerged sliver triangles rather than silently dropping real bosses/fillets
-            // whose individual facets are `< min_island_area_mm2` (`nist_ftc_06`, `dw_nist_stc_10`!).
-            dropped_sliver_area += area
-            dropped_slivers.push(rs_clone_region(r))
+        for use_lp in use_lps {
+            if use_lp.len() < 3 { continue }
+            let area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(use_lp.view_of()).abs()
+            if area >= cfg.min_island_area_mm2 {
+                let ccw = rs_strip_concave_spikes_ccw(rs_ensure_winding(use_lp.view_of(), true).view_of())
+                let bb = rs_pt2_bbox(ccw.view_of())
+                k_clean_loops.push(rs_clone_pt2_vec(ccw.view_of()))
+                k_clean_bbs.push(bb)
+                k_clean.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                    outer: ccw,
+                    holes: [],
+                })
+            } else if area > 1e-4 && r.outer.len() >= 3 {
+                // Preserve unmerged sliver triangles rather than silently dropping real bosses/fillets
+                // whose individual facets are `< min_island_area_mm2`.
+                dropped_sliver_area += area
+                dropped_slivers.push(rs_clone_region(r))
+            }
         }
     }
     if dropped_sliver_area > 0.25 && !dropped_slivers.is_empty() {
