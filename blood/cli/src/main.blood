@@ -3672,8 +3672,10 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
             .Ok(mp) => mp.volume_mm3.abs(),
             .Err(_) => 0.0,
         }
+        let ua_stock_opt: Option<d2cnc_defeature_cam.surface_graph.StockEnvelope> = .None
         if d2cnc_defeature_cam.surface_graph.detect_stock_envelope(body.brep, 0.0, 0.0, ua_stock_vol) is .Ok(ua_stock) {
             ua_frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(ua_stock)
+            ua_stock_opt = .Some(ua_stock)
         }
         let ua_cfg = d2cnc_defeature_cam.prismatic_analytical.AnalyticalPrismaticConfig {
             stock_margin_xy_mm: opts.radial_allow_mm,
@@ -3714,7 +3716,7 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                 stock_margin_z_mm: opts.axial_allow_mm,
                 enable_3p2_cardinal: !opts.no_3p2,
                 enable_3p2_tilted: !opts.no_3p2 && !opts.no_tilted,
-                enable_op2_flip: ua_res.has_op2,
+                enable_op2_flip: !opts.no_op2,
             }
             let utol = d2cnc_tess_core.mesh.MeshTolerance {
                 linear_deflection_mm: ua_rs_cfg.tess_deflection_mm,
@@ -3867,9 +3869,16 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
             let s2a_slabs: u64 = 0u64
             let s2a_holes: u64 = 0u64
             if !uncut_bbs.is_empty() {
+                let op1_xf16: [f64; 16] = [
+                    1.0, 0.0, 0.0, -ucx,
+                    0.0, 1.0, 0.0, -ucy,
+                    0.0, 0.0, 1.0, -(uz1 + utop),
+                    0.0, 0.0, 0.0, 1.0,
+                ]
                 let s2a_opts = d2cnc_defeature_cam.residual_slicer.CompoundSlicerOptions {
                     prefix: "rs2",
-                    has_custom_frame: false,
+                    has_custom_frame: true,
+                    stock_frame_to_cnc: op1_xf16,
                     stock_dx_mm: ua_res.stock_dx_mm,
                     stock_dy_mm: ua_res.stock_dy_mm,
                     stock_dz_mm: ua_res.stock_dz_mm,
@@ -3877,14 +3886,24 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                     op2_vise_top_z_mm: -(opts.axial_allow_mm + ua_res.part_dz_mm),
                     uncut_face_bboxes_cnc: uncut_bbs,
                 }
-                if d2cnc_defeature_cam.residual_slicer.extract_compound_fragment_from_tris(
-                    utris_rs.view_of(),
-                    ua_res.stock_dx_mm,
-                    ua_res.stock_dy_mm,
-                    ua_res.stock_dz_mm,
-                    ua_rs_cfg,
-                    s2a_opts,
-                ) is .Ok(frag) {
+                let s2a_res = match ua_stock_opt {
+                    .Some(ua_stk) => d2cnc_defeature_cam.residual_slicer.synthesize_residual_slicer_for_targets(
+                        body.brep,
+                        ua_stk,
+                        ua_rs_cfg,
+                        s2a_opts,
+                        mut fuel,
+                    ),
+                    .None => d2cnc_defeature_cam.residual_slicer.extract_compound_fragment_from_tris(
+                        utris_rs.view_of(),
+                        ua_res.stock_dx_mm,
+                        ua_res.stock_dy_mm,
+                        ua_res.stock_dz_mm,
+                        ua_rs_cfg,
+                        s2a_opts,
+                    ),
+                }
+                if s2a_res is .Ok(frag) {
                     s2a_tools = frag.tools_dsl
                     s2a_contours = frag.contours_dsl
                     s2a_op1 = frag.op1_steps_dsl
@@ -3938,12 +3957,24 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
             u_dsl.push("  datum {\n    work_offset: \"G54\"\n    x_zero:      stock_center\n    y_zero:      stock_center\n    z_zero:      stock_top\n  }\n")
             u_dsl.push("  safety {\n    retract_z:            25mm\n    clearance_z:          3mm\n    clearance_sphere_rad: ${d2cnc_defeature_cam.cam_common.fmt_3(safe_sphere)}mm\n  }\n\n")
             u_dsl.push("${ua_res.op1_steps_dsl}${s2a_op1}${s2b_op1}}\n")
-            if ua_res.has_op2 {
+            let emit_op2 = ua_res.has_op2 || (!opts.no_op2 && (!s2a_op2.is_empty() || !s2b_op2.is_empty()))
+            if emit_op2 {
                 u_dsl.push("\nsetup \"Op 2 - Bottom Datum & Underside (Flipped)\" (axis: +Z) {\n")
                 u_dsl.push("  workholding {\n    type:         five_axis_vise\n    from_setup:   1\n    flip:         \"flip_front_to_back\"\n    vise_top_z:   ${d2cnc_defeature_cam.cam_common.fmt_3(-(opts.axial_allow_mm + ua_res.part_dz_mm))}mm\n    riser_height: 25mm\n  }\n")
                 u_dsl.push("  datum {\n    work_offset: \"G55\"\n    x_zero:      stock_center\n    y_zero:      stock_center\n    z_zero:      stock_top\n  }\n")
                 u_dsl.push("  safety {\n    retract_z:            25mm\n    clearance_z:          3mm\n    clearance_sphere_rad: ${d2cnc_defeature_cam.cam_common.fmt_3(safe_sphere)}mm\n  }\n\n")
                 u_dsl.push("${ua_res.op2_steps_dsl}${s2a_op2}${s2b_op2}}\n")
+            }
+            let u_xf_out: Vec<f64> = if emit_op2 && !ua_res.has_op2 && ua_res.stock_frame_to_cnc.len() == 16u64 {
+                let x0 = ua_res.stock_frame_to_cnc
+                [
+                    x0[0u64], x0[1u64], x0[2u64], x0[3u64],
+                    -x0[4u64], -x0[5u64], -x0[6u64], -x0[7u64],
+                    -x0[8u64], -x0[9u64], -x0[10u64], -x0[11u64] - ua_res.stock_dz_mm,
+                    x0[12u64], x0[13u64], x0[14u64], x0[15u64],
+                ]
+            } else {
+                ua_res.stock_frame_to_cnc.clone()
             }
             u_dsl = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns(u_dsl)
             if opts.cnc_only {
@@ -3957,7 +3988,7 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                 stock_dy_mm: ua_res.stock_dy_mm,
                 stock_dz_mm: ua_res.stock_dz_mm,
             }
-            return (0u8, "${std.json.encode(CliResidualCamJson { ok: true, slicer_summary: u_sum, surface_tools: sf_tools_u, surface_patches: sf_patches_u, surface_covered_faces: sf_cov_u, stock_frame_to_cnc: ua_res.stock_frame_to_cnc, clearnc_source: u_dsl })}\n")
+            return (0u8, "${std.json.encode(CliResidualCamJson { ok: true, slicer_summary: u_sum, surface_tools: sf_tools_u, surface_patches: sf_patches_u, surface_covered_faces: sf_cov_u, stock_frame_to_cnc: u_xf_out, clearnc_source: u_dsl })}\n")
         }
     }
     if opts.analytical_first && opts.audit_json.is_empty() {
