@@ -3681,7 +3681,7 @@ priv fn rc_emit_mill_turn(
         for rcb_i in 0..plan.axial_rim_counterbores.len() {
             let rcb = plan.axial_rim_counterbores[rcb_i]
             let is_front_rcb = (rcb.opens_at_z_max && !flip_z) || (!rcb.opens_at_z_max && flip_z)
-            if !is_front_rcb || rcb.cb_rad_mm < 1.5 || rcb.repeat_count < 3u32 { continue }
+            if (!is_front_rcb && !use_sub_spindle) || rcb.cb_rad_mm < 1.5 || rcb.repeat_count < 3u32 { continue }
             let sc_d = (rcb.z_open_mm - rcb.z_scallop_floor_mm).abs()
             let dr_d = (rcb.z_open_mm - rcb.z_drill_floor_mm).abs()
             if sc_d < 1.0 { continue }
@@ -4055,7 +4055,7 @@ priv fn rc_emit_mill_turn(
         for rcb_i in 0..plan.axial_rim_counterbores.len() {
             let rcb = plan.axial_rim_counterbores[rcb_i]
             let is_front_rcb = (rcb.opens_at_z_max && !flip_z) || (!rcb.opens_at_z_max && flip_z)
-            if !is_front_rcb || rcb.cb_rad_mm < 1.5 || rcb.repeat_count < 3u32 { continue }
+            if (!is_front_rcb && !use_sub_spindle) || rcb.cb_rad_mm < 1.5 || rcb.repeat_count < 3u32 { continue }
             let sc_d = (rcb.z_open_mm - rcb.z_scallop_floor_mm).abs()
             if sc_d < 1.0 { continue }
             let td_rcb = clamp_f(((0.7 * 2.0 * rcb.cb_rad_mm * 10.0).round()) * 0.1, 2.0, 4.0)
@@ -4063,7 +4063,54 @@ priv fn rc_emit_mill_turn(
             let r_od = rcb.local_od_r_mm
             let r_c = r_od - r_f
             let fy = rcb.cb_rad_mm + r_f
-            if r_f >= 0.3 && fy < r_c - 0.1 {
+            if r_f >= 0.3 && rcb.lip_is_circ_tangent && r_c > 0.5 {
+                let cos_tf = clamp_f(
+                    (rcb.r_bcd_mm * rcb.r_bcd_mm + r_c * r_c - fy * fy) / (2.0 * rcb.r_bcd_mm * r_c),
+                    -1.0, 1.0,
+                )
+                let tf = std.f64.acos(cos_tf)
+                let fx = r_c * tf.cos()
+                let fy_p = r_c * tf.sin()
+                let pitch_rad = (2.0 * std.f64.PI) / rcb.repeat_count.to_u64().to_f64()
+                let max_ext_rad = std.f64.max(0.0, 0.5 * pitch_rad - tf - (1.5 * std.f64.PI / 180.0))
+                let a_ext = std.f64.min(8.0 * std.f64.PI / 180.0, max_ext_rad)
+                let r_out = r_od + td_rcb + 0.5
+                src.push("contour rcb_slot_${rcb_i + 1} {\n  polygon points: [\n")
+                let first_rcb = true
+                for oi in 0..9u64 {
+                    let a = (-tf - a_ext) + 2.0 * (tf + a_ext) * (oi.to_f64() / 8.0)
+                    if !first_rcb { src.push(",\n") }
+                    first_rcb = false
+                    src.push("    (${fmt_5(r_out * a.cos())}mm, ${fmt_5(r_out * a.sin())}mm)")
+                }
+                for oi in 0..5u64 {
+                    let a = (tf + a_ext) - a_ext * (oi.to_f64() / 4.0)
+                    src.push(",\n    (${fmt_5(r_od * a.cos())}mm, ${fmt_5(r_od * a.sin())}mm)")
+                }
+                let ang_cb_from_fp = std.f64.atan2(-fy_p, rcb.r_bcd_mm - fx)
+                let da_pos = std.f64.rem_euclid(ang_cb_from_fp - tf + std.f64.PI, 2.0 * std.f64.PI) - std.f64.PI
+                for fi_p in 1..13u64 {
+                    let a = tf + da_pos * (fi_p.to_f64() / 12.0)
+                    src.push(",\n    (${fmt_5(fx + r_f * a.cos())}mm, ${fmt_5(fy_p + r_f * a.sin())}mm)")
+                }
+                let ang_cb_pos = std.f64.atan2(fy_p, fx - rcb.r_bcd_mm)
+                let span_cb = (2.0 * std.f64.PI - ang_cb_pos) - ang_cb_pos
+                for ci in 1..20u64 {
+                    let a = ang_cb_pos + span_cb * (ci.to_f64() / 20.0)
+                    src.push(",\n    (${fmt_5(rcb.r_bcd_mm + rcb.cb_rad_mm * a.cos())}mm, ${fmt_5(rcb.cb_rad_mm * a.sin())}mm)")
+                }
+                let ang_cb_from_fn = std.f64.atan2(fy_p, rcb.r_bcd_mm - fx)
+                let da_neg = std.f64.rem_euclid(-tf - ang_cb_from_fn + std.f64.PI, 2.0 * std.f64.PI) - std.f64.PI
+                for fi_n in 0..13u64 {
+                    let a = ang_cb_from_fn + da_neg * (fi_n.to_f64() / 12.0)
+                    src.push(",\n    (${fmt_5(fx + r_f * a.cos())}mm, ${fmt_5(-fy_p + r_f * a.sin())}mm)")
+                }
+                for oi in 1..5u64 {
+                    let a = -tf - a_ext * (oi.to_f64() / 4.0)
+                    src.push(",\n    (${fmt_5(r_od * a.cos())}mm, ${fmt_5(r_od * a.sin())}mm)")
+                }
+                src.push("\n  ]\n}\n\n")
+            } else if r_f >= 0.3 && fy < r_c - 0.1 {
                 let fx = (r_c * r_c - fy * fy).sqrt()
                 let tf = std.f64.atan2(fy, fx)
                 let pitch_rad = (2.0 * std.f64.PI) / rcb.repeat_count.to_u64().to_f64()
@@ -6774,6 +6821,74 @@ priv fn rc_emit_mill_turn(
                     0u32, "op2_rear_boss_valleys", rear_valley_tool_name.clone(), v_cnt, 0.0,
                     "Op 2 B180 ${v_cnt}x valleys R=${fmt_2(v_rmid)} Z=${fmt_2(v_zmid)}", "Clear inter-boss valleys",
                 )
+            }
+            for rcb_i in 0..plan.axial_rim_counterbores.len() {
+                let rcb = plan.axial_rim_counterbores[rcb_i]
+                let is_front_rcb = (rcb.opens_at_z_max && !flip_z) || (!rcb.opens_at_z_max && flip_z)
+                if is_front_rcb || rcb.cb_rad_mm < 1.5 || rcb.repeat_count < 3u32 { continue }
+                let sc_d = (rcb.z_open_mm - rcb.z_scallop_floor_mm).abs()
+                let dr_d = (rcb.z_open_mm - rcb.z_drill_floor_mm).abs()
+                if sc_d < 1.0 { continue }
+                let td_rcb = clamp_f(((0.7 * 2.0 * rcb.cb_rad_mm * 10.0).round()) * 0.1, 2.0, 4.0)
+                let n_rcb = rcb.repeat_count
+                let pitch_rcb = 360.0 / n_rcb.to_u64().to_f64()
+                let sa_raw_rcb = if flip_z { -rcb.start_angle_deg } else { rcb.start_angle_deg }
+                let s_ang_rcb = std.f64.rem_euclid(180.0 + sa_raw_rcb, pitch_rcb)
+                let z_orig_rcb = stock_z_to_mach(rcb.z_open_mm, z_min, z_max, flip_z)
+                let (rpm_rcb, feed_rcb) = calc_mill_rpm_feed(mat, td_rcb, 4u32, false)
+                src.push("\n  step \"Op 2 Rear-Face Open-Rim Scallops ${rcb_i + 1} (${n_rcb}x, D${fmt_num(td_rcb)}mm)\" {\n")
+                src.push("    repeat ${n_rcb} as i {\n")
+                src.push("      work_plane (\n")
+                src.push("        tilt_b:   180deg,\n")
+                src.push("        rotate_c: ${fmt_5(s_ang_rcb)}deg + i * (360deg / ${n_rcb}),\n")
+                src.push("        origin:   (0mm, 0mm, ${fmt_5(z_orig_rcb)}mm)\n")
+                src.push("      ) {\n")
+                src.push("        pocket {\n")
+                src.push("          tool:      em_rcb_${rcb_i + 1}\n")
+                src.push("          boundary:  rcb_slot_${rcb_i + 1}\n")
+                src.push("          z_top:     1mm\n")
+                src.push("          z_bottom:  ${fmt_5(-sc_d)}mm\n")
+                src.push("          step_down: 2.0mm\n")
+                src.push("          step_over: 45%\n")
+                src.push("          entry:     ramp\n")
+                src.push("          speed:     ${fmt_int(rpm_rcb)} rpm\n")
+                src.push("          feed:      ${fmt_int(feed_rcb)} mm/min\n")
+                src.push("          coolant:   flood\n")
+                src.push("        }\n")
+                src.push("      }\n")
+                src.push("    }\n")
+                src.push("  }\n")
+                cum_vol = push_cam_step(
+                    mut cam_steps, cum_vol, total_vol_removed,
+                    0u32, "op2_rear_axial_rim_counterbore", "em_rcb_${rcb_i + 1}", n_rcb, 0.0,
+                    "Op 2 B180 ${n_rcb}x rear open-rim scallop depth=${fmt_2(sc_d)}", "Op 2 rear open-rim axial counterbore scallop",
+                )
+                if dr_d > sc_d + 0.25 {
+                    let d_dia_rcb = 2.0 * rcb.cb_rad_mm
+                    let bcd_rcb = 2.0 * rcb.r_bcd_mm
+                    let local_start_rcb = std.f64.rem_euclid(180.0 - sa_raw_rcb, pitch_rcb)
+                    src.push("\n  step \"Op 2 Rear-Face Counterbore ${rcb_i + 1} (${n_rcb}x D${fmt_num(d_dia_rcb)}mm)\" {\n")
+                    src.push("    work_plane \"Rear_RCB_${rcb_i + 1}\" (tilt_b: 180deg, rotate_c: 0deg, origin: (0mm, 0mm, ${fmt_5(z_orig_rcb)}mm)) {\n")
+                    src.push("      apply bolt_circle(center: (0mm, 0mm), dia: ${fmt_num(bcd_rcb)}mm, count: ${n_rcb}, start_angle: ${fmt_5(local_start_rcb)}deg) {\n")
+                    src.push("        drill {\n")
+                    src.push("          tool:    d_rcb_${rcb_i + 1}\n")
+                    src.push("          at:      [(0mm, 0mm)]\n")
+                    src.push("          z_top:   0mm\n")
+                    src.push("          depth:   ${fmt_5(dr_d)}mm\n")
+                    src.push("          peck:    3mm\n")
+                    src.push("          speed:   3000 rpm\n")
+                    src.push("          feed:    200 mm/min\n")
+                    src.push("          coolant: through_spindle\n")
+                    src.push("        }\n")
+                    src.push("      }\n")
+                    src.push("    }\n")
+                    src.push("  }\n")
+                    cum_vol = push_cam_step(
+                        mut cam_steps, cum_vol, total_vol_removed,
+                        0u32, "op2_rear_axial_rim_counterbore_drill", "d_rcb_${rcb_i + 1}", n_rcb, 0.0,
+                        "Op 2 B180 ${n_rcb}x rear rim counterbore drill depth=${fmt_2(dr_d)}", "Op 2 rear axial rim counterbore drill",
+                    )
+                }
             }
         } else {
             if !rear_bores.is_empty() {

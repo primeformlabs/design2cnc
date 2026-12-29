@@ -378,6 +378,7 @@ pub struct AxialRimCounterboreSpec {
     pub cb_rad_mm: f64 = 0.0
     pub local_od_r_mm: f64 = 0.0
     pub lip_fillet_r_mm: f64 = 0.0
+    pub lip_is_circ_tangent: bool = false
     pub z_open_mm: f64 = 0.0
     pub z_scallop_floor_mm: f64 = 0.0
     pub z_drill_floor_mm: f64 = 0.0
@@ -13911,6 +13912,7 @@ priv struct AxRcbOne {
     cb_rad: f64
     local_od_r: f64
     lip_fillet_r: f64
+    lip_is_circ_tangent: bool
     z_open: f64
     z_scallop_floor: f64
     z_drill_floor: f64
@@ -14093,6 +14095,8 @@ priv fn extract_axial_rim_counterbores(
         let ut_y = ur_x
         let lip_fillet_r: f64 = 0.0
         let lip_hits: u32 = 0u32
+        let lip_circ_hits: u32 = 0u32
+        let lip_straight_hits: u32 = 0u32
         let z_lo_span = if opens_at_z_max { z_scallop_floor } else { z_open }
         let z_hi_span = if opens_at_z_max { z_open } else { z_scallop_floor }
         for fj in 0..nf {
@@ -14110,7 +14114,11 @@ priv fn extract_axial_rim_counterbores(
             if (r_f2 - (local_od_r - r_f)).abs() > 0.15 { continue }
             let lx2 = f2x * ur_x + f2y * ur_y
             let ly2 = (f2x * ut_x + f2y * ut_y).abs()
-            if lx2 < 0.5 * r_bcd || (ly2 - (cb_rad + r_f)).abs() > 0.15 { continue }
+            if lx2 < 0.5 * r_bcd { continue }
+            let is_straight_tan = (ly2 - (cb_rad + r_f)).abs() <= 0.10
+            let dist_cb = std.f64.hypot(lx2 - r_bcd, ly2)
+            let is_circ_tan = (dist_cb - (cb_rad + r_f)).abs() <= 0.10
+            if !is_straight_tan && !is_circ_tan { continue }
             let pts2 = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fj.to_u32())
             if pts2.len() < 2u64 { continue }
             let z2_lo = std.f64.INFINITY; let z2_hi = std.f64.NEG_INFINITY
@@ -14123,9 +14131,12 @@ priv fn extract_axial_rim_counterbores(
             if lip_fillet_r == 0.0 || r_f < lip_fillet_r {
                 lip_fillet_r = r_f
             }
+            if is_straight_tan { lip_straight_hits += 1u32 }
+            if is_circ_tan { lip_circ_hits += 1u32 }
             lip_hits += 1u32
         }
         if lip_hits < 2u32 { lip_fillet_r = 0.0 }
+        let lip_is_circ_tangent = lip_fillet_r > 0.0 && lip_circ_hits > lip_straight_hits
         // Deduplicate split half-cylinder faces belonging to the same counterbore hole.
         let dup = false
         for s_prev in singles {
@@ -14148,6 +14159,7 @@ priv fn extract_axial_rim_counterbores(
             cb_rad,
             local_od_r,
             lip_fillet_r,
+            lip_is_circ_tangent,
             z_open,
             z_scallop_floor,
             z_drill_floor: z_seat,
@@ -14194,6 +14206,7 @@ priv fn extract_axial_rim_counterbores(
             cb_rad_mm: s0.cb_rad,
             local_od_r_mm: s0.local_od_r,
             lip_fillet_r_mm: s0.lip_fillet_r,
+            lip_is_circ_tangent: s0.lip_is_circ_tangent,
             z_open_mm: s0.z_open,
             z_scallop_floor_mm: s0.z_scallop_floor,
             z_drill_floor_mm: s0.z_drill_floor,
