@@ -12,6 +12,9 @@ priv const CAP_AXIAL_TOL_MM: f64 = 0.15
 priv const MIN_SHEET_THICKNESS_MM: f64 = 0.05
 priv const MAX_SHEET_THICKNESS_MM: f64 = 25.0
 priv const THICKNESS_BUCKET_TOL_MM: f64 = 0.08
+priv const POCKET_RAD_TO_DEG: f64 = 57.29577951308232
+priv const POCKET_ENCLOSED_MAX_GAP_DEG: f64 = 178.0
+priv const POCKET_CONFINED_MAX_GAP_DEG: f64 = 200.0
 
 /// Classification of a recognized cylindrical hole feature.
 @derive(Copy, Eq, Hash, Show, std.Json)
@@ -48,6 +51,8 @@ pub struct PocketFeature {
     pub normal: d2cnc_brep_core.geom.Vec3
     pub depth_mm: f64
     pub floor_area_mm2: f64
+    pub width_mm: f64 = 0.0
+    pub length_mm: f64 = 0.0
     pub min_corner_radius_mm: Option<f64>
     pub is_open: bool
     pub is_through_cutout: bool
@@ -500,42 +505,389 @@ priv fn edge_is_concave_between(
     false
 }
 
-priv fn edge_is_convex_between(
-    t0: d2cnc_mfg_model.tier0.Tier0Model,
-    fa_idx: u32,
-    fb_idx: u32,
-) -> bool {
-    let edges = d2cnc_brep_core.adjacency.face_edges(t0.adj, fa_idx)
-    for ei in edges {
-        let efaces = d2cnc_brep_core.adjacency.edge_faces(t0.adj, ei)
-        if efaces.len() < 2 { continue }
-        let has_b = false
-        for ef in efaces {
-            if ef == fb_idx { has_b = true }
+priv fn sort_u32_unique_asc(vals: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(vals.len())
+    for v in vals {
+        if !vec_contains_u32(out.view_of(), v) {
+            out.push(v)
         }
-        if !has_b { continue }
-        if d2cnc_brep_core.eval.classify_edge_convexity(
-            t0.brep.snap,
-            t0.adj,
-            ei,
-            d2cnc_brep_core.eval.TANGENT_ANGLE_RAD,
-        ) is .Ok(intervals) {
-            for iv in intervals {
-                if iv.kind == .Convex {
-                    return true
+    }
+    for i in 1..out.len() {
+        let key = out[i]
+        let j: u64 = i
+        while j > 0 && out[j - 1] > key {
+            out[j] = out[j - 1]
+            j -= 1
+        }
+        out[j] = key
+    }
+    out
+}
+
+priv fn u32_sets_equal(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn u32_set_is_subset(sub: [u32], sup: [u32]) -> bool {
+    if sub.len() > sup.len() {
+        return false
+    }
+    for v in sub {
+        if !vec_contains_u32(sup, v) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn clone_pocket_feature(p: PocketFeature, new_id: u32) -> PocketFeature {
+    let wf: Vec<d2cnc_brep_core.topo.FaceId> = Vec.with_capacity(p.wall_faces.len())
+    for w in p.wall_faces {
+        wf.push(w)
+    }
+    PocketFeature {
+        id: new_id,
+        floor_face: p.floor_face,
+        wall_faces: wf,
+        normal: p.normal,
+        depth_mm: p.depth_mm,
+        floor_area_mm2: p.floor_area_mm2,
+        width_mm: p.width_mm,
+        length_mm: p.length_mm,
+        min_corner_radius_mm: p.min_corner_radius_mm,
+        is_open: p.is_open,
+        is_through_cutout: p.is_through_cutout,
+    }
+}
+
+priv fn pocket_canonical_face_set(p: PocketFeature) -> Vec<u32> {
+    let raw: Vec<u32> = Vec.with_capacity(p.wall_faces.len() + 1)
+    raw.push(p.floor_face.idx)
+    for wf in p.wall_faces {
+        raw.push(wf.idx)
+    }
+    sort_u32_unique_asc(raw.view_of())
+}
+
+priv fn pocket_beats(cand: PocketFeature, best: PocketFeature) -> bool {
+    if !cand.is_open && best.is_open {
+        return true
+    }
+    if cand.is_open && !best.is_open {
+        return false
+    }
+    if cand.floor_area_mm2 > best.floor_area_mm2 + 1e-4 {
+        return true
+    }
+    if best.floor_area_mm2 > cand.floor_area_mm2 + 1e-4 {
+        return false
+    }
+    if cand.depth_mm < best.depth_mm - 1e-4 {
+        return true
+    }
+    if best.depth_mm < cand.depth_mm - 1e-4 {
+        return false
+    }
+    cand.floor_face.idx < best.floor_face.idx
+}
+
+priv fn sample_edge_points_3d(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    edge_id: u32,
+    curved_segments: u64,
+) -> Vec<d2cnc_brep_core.geom.Pt3> {
+    let pts: Vec<d2cnc_brep_core.geom.Pt3> = []
+    let .Some(edge) = snap.get_edge(edge_id.to_u64()) else {
+        return pts
+    }
+    if edge.degenerated {
+        return pts
+    }
+    let ci = edge.curve3_id.to_u64()
+    let is_line = ci < snap.curves3.len() && match snap.curves3[ci] {
+        .Line { .. } => !edge.closed
+        _ => false
+    }
+    if is_line {
+        if snap.vertex_pt3(edge.v_start.to_u64()) is .Some(p0) {
+            pts.push(p0)
+        } else if d2cnc_brep_core.eval.eval_curve3_d2(snap.curves3[ci], edge.t_min) is .Ok(d0) {
+            pts.push(d0.point)
+        }
+        if snap.vertex_pt3(edge.v_end.to_u64()) is .Some(p1) {
+            pts.push(p1)
+        } else if d2cnc_brep_core.eval.eval_curve3_d2(snap.curves3[ci], edge.t_max) is .Ok(d1) {
+            pts.push(d1.point)
+        }
+        return pts
+    }
+    if ci < snap.curves3.len() && edge.t_min.is_finite() && edge.t_max.is_finite() && curved_segments > 0 {
+        let segs = curved_segments
+        for s in 0..(segs + 1) {
+            let frac = s.to_f64() / segs.to_f64()
+            let t = edge.t_min + (edge.t_max - edge.t_min) * frac
+            if d2cnc_brep_core.eval.eval_curve3_d2(snap.curves3[ci], t) is .Ok(deriv) {
+                if deriv.point.is_finite() {
+                    pts.push(deriv.point)
                 }
             }
         }
     }
-    false
+    if pts.is_empty() {
+        if snap.vertex_pt3(edge.v_start.to_u64()) is .Some(p0) { pts.push(p0) }
+        if snap.vertex_pt3(edge.v_end.to_u64()) is .Some(p1) { pts.push(p1) }
+    }
+    pts
 }
 
-/// Identifies recessed planar pockets (with corner fillet radius and open/closed classification)
-/// and non-circular through-cutout closed loops.
+priv fn pt2_cross(
+    o: d2cnc_brep_core.geom.Pt2,
+    a: d2cnc_brep_core.geom.Pt2,
+    b: d2cnc_brep_core.geom.Pt2,
+) -> f64 {
+    (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+}
+
+priv fn convex_hull_2d(pts: [d2cnc_brep_core.geom.Pt2]) -> Vec<d2cnc_brep_core.geom.Pt2> {
+    let sorted: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(pts.len())
+    for p in pts {
+        if p.x.is_finite() && p.y.is_finite() {
+            sorted.push(p)
+        }
+    }
+    let n = sorted.len()
+    if n <= 1 {
+        return sorted
+    }
+    // Insertion sort lexicographically by (x, y).
+    for i in 1..n {
+        let key = sorted[i]
+        let j: u64 = i
+        while j > 0 && (sorted[j - 1].x > key.x || (sorted[j - 1].x == key.x && sorted[j - 1].y > key.y)) {
+            sorted[j] = sorted[j - 1]
+            j -= 1
+        }
+        sorted[j] = key
+    }
+    // Deduplicate near-identical consecutive points.
+    let uniq: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+    for p in sorted {
+        if uniq.is_empty() {
+            uniq.push(p)
+        } else {
+            let prev = uniq[uniq.len() - 1]
+            if std.f64.hypot(p.x - prev.x, p.y - prev.y) > 1e-7 {
+                uniq.push(p)
+            }
+        }
+    }
+    let m = uniq.len()
+    if m <= 2 {
+        return uniq
+    }
+    let lower: Vec<d2cnc_brep_core.geom.Pt2> = []
+    for i in 0..m {
+        let p = uniq[i]
+        while lower.len() >= 2 && pt2_cross(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
+            let _ = lower.pop() ?? p
+        }
+        lower.push(p)
+    }
+    let upper: Vec<d2cnc_brep_core.geom.Pt2> = []
+    for rev in 0..m {
+        let p = uniq[m - 1 - rev]
+        while upper.len() >= 2 && pt2_cross(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
+            let _ = upper.pop() ?? p
+        }
+        upper.push(p)
+    }
+    let dummy = uniq[0]
+    let _ = lower.pop() ?? dummy
+    let _ = upper.pop() ?? dummy
+    for p in upper {
+        lower.push(p)
+    }
+    lower
+}
+
+/// Computes the exact 2D minimum-area oriented bounding box `(minor_span, major_span)`
+/// of a boundary loop projected onto the plane orthogonal to `normal`.
+priv fn loop_obb_spans_2d(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    loop_idx: u64,
+    normal: d2cnc_brep_core.geom.Vec3,
+    fallback_bbox: d2cnc_brep_core.geom.BBox3,
+) -> (f64, f64) {
+    let (u, v) = orthonormal_basis(normal)
+    let pts2: Vec<d2cnc_brep_core.geom.Pt2> = []
+    if loop_idx < snap.loops.len() {
+        let lp = snap.loops[loop_idx]
+        let u0 = lp.use_start.to_u64()
+        let uc = lp.use_count.to_u64()
+        for k in 0..uc {
+            if u0 + k >= snap.edge_uses.len() { continue }
+            let eu = snap.edge_uses[u0 + k]
+            let epts = sample_edge_points_3d(snap, eu.edge_id, 16u64)
+            for p3 in epts {
+                let pv = p3.to_vec()
+                pts2.push(d2cnc_brep_core.geom.Pt2.new(pv.dot(u), pv.dot(v)))
+            }
+        }
+    }
+    if pts2.len() < 2 {
+        let (u0, u1) = d2cnc_mfg_model.tier0.project_bbox(fallback_bbox, u)
+        let (v0, v1) = d2cnc_mfg_model.tier0.project_bbox(fallback_bbox, v)
+        let du = std.f64.max(u1 - u0, 0.0)
+        let dv = std.f64.max(v1 - v0, 0.0)
+        return (std.f64.min(du, dv), std.f64.max(du, dv))
+    }
+    let hull = convex_hull_2d(pts2.view_of())
+    let hlen = hull.len()
+    if hlen < 2 {
+        return (0.0, 0.0)
+    }
+    if hlen == 2 {
+        let span = std.f64.hypot(hull[1].x - hull[0].x, hull[1].y - hull[0].y)
+        return (0.0, span)
+    }
+    let best_area = std.f64.INFINITY
+    let best_w = 0.0
+    let best_l = 0.0
+    for i in 0..hlen {
+        let a = hull[i]
+        let b = hull[(i + 1) % hlen]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let elen = std.f64.hypot(dx, dy)
+        if elen <= 1e-9 { continue }
+        let ax = dx / elen
+        let ay = dy / elen
+        let px = -ay
+        let py = ax
+        let a_lo = std.f64.INFINITY
+        let a_hi = std.f64.NEG_INFINITY
+        let p_lo = std.f64.INFINITY
+        let p_hi = std.f64.NEG_INFINITY
+        for pt in hull {
+            let pa = pt.x * ax + pt.y * ay
+            let pp = pt.x * px + pt.y * py
+            if pa < a_lo { a_lo = pa }
+            if pa > a_hi { a_hi = pa }
+            if pp < p_lo { p_lo = pp }
+            if pp > p_hi { p_hi = pp }
+        }
+        let sa = std.f64.max(a_hi - a_lo, 0.0)
+        let sb = std.f64.max(p_hi - p_lo, 0.0)
+        let area = sa * sb
+        let mn = std.f64.min(sa, sb)
+        let mx = std.f64.max(sa, sb)
+        if area < best_area - 1e-12 || ((area - best_area).abs() <= 1e-12 && mn < best_w) {
+            best_area = area
+            best_w = mn
+            best_l = mx
+        }
+    }
+    (best_w, best_l)
+}
+
+priv fn push_wall_inward_angles(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    edge_id: u32,
+    wf: d2cnc_mfg_model.tier0.FaceSummary,
+    floor_normal: d2cnc_brep_core.geom.Vec3,
+    u: d2cnc_brep_core.geom.Vec3,
+    v: d2cnc_brep_core.geom.Vec3,
+    mut out_angles_deg: Vec<f64>,
+) {
+    if wf.kind == .Plane {
+        let ax = wf.outward_normal.dot(u)
+        let ay = wf.outward_normal.dot(v)
+        if std.f64.hypot(ax, ay) > 1e-6 {
+            let deg = std.f64.rem_euclid(std.f64.atan2(ay, ax) * POCKET_RAD_TO_DEG, 360.0)
+            out_angles_deg.push(deg)
+        }
+        return
+    }
+    if wf.kind == .Cylinder {
+        let pts = sample_edge_points_3d(snap, edge_id, 12u64)
+        for pt in pts {
+            let rel = pt.sub_pt(wf.axis_origin)
+            let rad = rel.sub(floor_normal.scale(rel.dot(floor_normal)))
+            let inward = if wf.is_concave { rad.neg() } else { rad }
+            let ax = inward.dot(u)
+            let ay = inward.dot(v)
+            if std.f64.hypot(ax, ay) > 1e-6 {
+                let deg = std.f64.rem_euclid(std.f64.atan2(ay, ax) * POCKET_RAD_TO_DEG, 360.0)
+                out_angles_deg.push(deg)
+            }
+        }
+    }
+}
+
+priv fn max_cyclic_gap_deg(angles_deg: [f64]) -> f64 {
+    if angles_deg.len() < 2 {
+        return 360.0
+    }
+    let sorted = sort_f64_asc(angles_deg)
+    let n = sorted.len()
+    let max_gap = (sorted[0] + 360.0) - sorted[n - 1]
+    for i in 0..(n - 1) {
+        let g = sorted[i + 1] - sorted[i]
+        if g > max_gap {
+            max_gap = g
+        }
+    }
+    max_gap
+}
+
+priv fn walls_enclose_floor(outer_wall_angles_deg: [f64]) -> bool {
+    outer_wall_angles_deg.len() >= 3 && max_cyclic_gap_deg(outer_wall_angles_deg) < POCKET_ENCLOSED_MAX_GAP_DEG
+}
+
+priv fn walls_confine_pocket(all_wall_angles_deg: [f64]) -> bool {
+    all_wall_angles_deg.len() >= 2 && max_cyclic_gap_deg(all_wall_angles_deg) <= POCKET_CONFINED_MAX_GAP_DEG
+}
+
+priv fn classify_edge_flags(
+    t0: d2cnc_mfg_model.tier0.Tier0Model,
+    edge_id: u32,
+) -> (bool, bool, bool) {
+    let has_concave = false
+    let has_convex = false
+    let has_tangent = false
+    if d2cnc_brep_core.eval.classify_edge_convexity(
+        t0.brep.snap,
+        t0.adj,
+        edge_id,
+        d2cnc_brep_core.eval.TANGENT_ANGLE_RAD,
+    ) is .Ok(intervals) {
+        for iv in intervals {
+            match iv.kind {
+                .Concave => { has_concave = true }
+                .Convex => { has_convex = true }
+                .Tangential => { has_tangent = true }
+                _ => {}
+            }
+        }
+    }
+    (has_concave, has_convex, has_tangent)
+}
+
+/// Identifies recessed planar pockets (with corner fillet radius, true 2D OBB width/length,
+/// and geometrically verified open/closed classification) and non-circular through-cutout loops.
 pub fn extract_pockets(t0: d2cnc_mfg_model.tier0.Tier0Model) -> Vec<PocketFeature> {
     let faces = t0.faces.view_of()
-    let pockets: Vec<PocketFeature> = []
-    let next_id: u32 = 0u32
+    let snap = t0.brep.snap
+    let raw_pockets: Vec<PocketFeature> = []
+    let raw_canon_sets: Vec<Vec<u32>> = []
 
     // 1. Recessed planar floors bordered by concave edges to vertical rising walls.
     for fi in 0..faces.len() {
@@ -546,6 +898,7 @@ pub fn extract_pockets(t0: d2cnc_mfg_model.tier0.Tier0Model) -> Vec<PocketFeatur
         let n = f.outward_normal
         if n.norm() < 0.9 { continue }
         let f_level = f.centroid_mm.to_vec().dot(n)
+        let (u, v) = orthonormal_basis(n)
         let walls: Vec<d2cnc_brep_core.topo.FaceId> = []
         let min_r: Option<f64> = .None
         let max_depth = 0.0
@@ -565,7 +918,6 @@ pub fn extract_pockets(t0: d2cnc_mfg_model.tier0.Tier0Model) -> Vec<PocketFeatur
             if !is_vert { continue }
             let (w_lo, w_hi) = d2cnc_mfg_model.tier0.project_bbox(nf.bbox, n)
             let rise = w_hi - f_level
-            let drop = f_level - w_lo
             if edge_is_concave_between(t0, f.face_id.idx, nf.face_id.idx) && rise > 0.1 {
                 walls.push(nf.face_id)
                 if rise > max_depth { max_depth = rise }
@@ -579,8 +931,6 @@ pub fn extract_pockets(t0: d2cnc_mfg_model.tier0.Tier0Model) -> Vec<PocketFeatur
                 } else {
                     all_walls_cyl = false
                 }
-            } else if edge_is_convex_between(t0, f.face_id.idx, nf.face_id.idx) && drop > 0.1 {
-                has_open_edge = true
             }
         }
 
@@ -588,27 +938,141 @@ pub fn extract_pockets(t0: d2cnc_mfg_model.tier0.Tier0Model) -> Vec<PocketFeatur
         if walls.is_empty() || (all_walls_cyl && cyl_wall_span >= MIN_HOLE_SPAN_DEG) {
             continue
         }
-        // Require at least 2 walls for a pocket/slot (ignores single-wall flange steps with huge area).
+        // Require at least 2 rising walls for a pocket or slot.
         if walls.len() < 2 {
             continue
         }
 
-        pockets.push(PocketFeature {
-            id: next_id,
+        // Collect outer-loop openness (including non-vertical drop-offs like chamfers/fillets)
+        // and outer-boundary vs all-wall inward normal angles for 2D enclosure analysis.
+        let outer_wall_angles: Vec<f64> = []
+        let all_wall_angles: Vec<f64> = []
+        let outer_loop_idx_opt: Option<u64> = match snap.get_face(fi) {
+            .Some(fr) => {
+                let oli = fr.outer_loop.to_u64()
+                if oli < snap.loops.len() { .Some(oli) } else { .None }
+            }
+            .None => .None
+        }
+        let outer_edge_ids: Vec<u32> = []
+        if outer_loop_idx_opt is .Some(oli) {
+            let lp = snap.loops[oli]
+            let u0 = lp.use_start.to_u64()
+            let uc = lp.use_count.to_u64()
+            for k in 0..uc {
+                if u0 + k < snap.edge_uses.len() {
+                    outer_edge_ids.push(snap.edge_uses[u0 + k].edge_id)
+                }
+            }
+        }
+        let all_face_edges = d2cnc_brep_core.adjacency.face_edges(t0.adj, f.face_id.idx)
+        for ei in all_face_edges {
+            let on_outer = outer_edge_ids.is_empty() || vec_contains_u32(outer_edge_ids.view_of(), ei)
+            let efaces = d2cnc_brep_core.adjacency.edge_faces(t0.adj, ei)
+            if efaces.len() < 2 { continue }
+            let (is_ccv, is_cvx, is_tan) = classify_edge_flags(t0, ei)
+            for ef in efaces {
+                if ef == f.face_id.idx || ef.to_u64() >= faces.len() { continue }
+                let nf = faces[ef.to_u64()]
+                let (w_lo, w_hi) = d2cnc_mfg_model.tier0.project_bbox(nf.bbox, n)
+                let rise = w_hi - f_level
+                let drop = f_level - w_lo
+                if on_outer && ((is_cvx && drop > 0.1) || (is_tan && drop > 0.1 && rise <= 0.1)) {
+                    has_open_edge = true
+                }
+                if is_ccv && face_list_contains(walls.view_of(), nf.face_id) {
+                    push_wall_inward_angles(snap, ei, nf, n, u, v, mut all_wall_angles)
+                    if on_outer {
+                        push_wall_inward_angles(snap, ei, nf, n, u, v, mut outer_wall_angles)
+                    }
+                }
+            }
+        }
+
+        // Open 2-wall non-opposing L-corners (and chamfered/filleted 90-deg corner steps whose
+        // rising wall normals all lie within a single narrow sector) are steps, not pockets.
+        if !walls_confine_pocket(all_wall_angles.view_of()) {
+            continue
+        }
+
+        // A planar floor is enclosed (`is_open = false`) only when its outer loop has no open
+        // drop-off edge AND its outer rising walls positively span 360 deg (max cyclic gap < 178 deg).
+        let is_enclosed = !has_open_edge && walls_enclose_floor(outer_wall_angles.view_of())
+        let (width_mm, length_mm) = match outer_loop_idx_opt {
+            .Some(oli) => loop_obb_spans_2d(snap, oli, n, f.bbox)
+            .None => {
+                let (u0, u1) = d2cnc_mfg_model.tier0.project_bbox(f.bbox, u)
+                let (v0, v1) = d2cnc_mfg_model.tier0.project_bbox(f.bbox, v)
+                let du = std.f64.max(u1 - u0, 0.0)
+                let dv = std.f64.max(v1 - v0, 0.0)
+                (std.f64.min(du, dv), std.f64.max(du, dv))
+            }
+        }
+
+        let cand = PocketFeature {
+            id: 0u32,
             floor_face: f.face_id,
             wall_faces: walls,
             normal: n,
             depth_mm: max_depth,
             floor_area_mm2: f.area_mm2,
+            width_mm,
+            length_mm,
             min_corner_radius_mm: min_r,
-            is_open: has_open_edge,
+            is_open: !is_enclosed,
             is_through_cutout: false,
-        })
-        next_id += 1u32
+        }
+        let cset = pocket_canonical_face_set(cand)
+        raw_pockets.push(cand)
+        raw_canon_sets.push(cset)
+    }
+
+    // Deduplicate Step 1 candidates by canonical sorted face-set (prevents permutation duplicates
+    // across mutually adjacent concave faces) and drop open side-wall subsets of closed pockets.
+    let dedup_pockets: Vec<PocketFeature> = []
+    let dedup_sets: Vec<Vec<u32>> = []
+    for i in 0..raw_pockets.len() {
+        let matched: Option<u64> = .None
+        for j in 0..dedup_pockets.len() {
+            if u32_sets_equal(raw_canon_sets[i].view_of(), dedup_sets[j].view_of()) {
+                matched = .Some(j)
+                break
+            }
+        }
+        if matched is .Some(j) {
+            if pocket_beats(raw_pockets[i], dedup_pockets[j]) {
+                dedup_pockets[j] = clone_pocket_feature(raw_pockets[i], 0u32)
+            }
+        } else {
+            dedup_pockets.push(clone_pocket_feature(raw_pockets[i], 0u32))
+            let scopy: Vec<u32> = Vec.with_capacity(raw_canon_sets[i].len())
+            for v in raw_canon_sets[i] { scopy.push(v) }
+            dedup_sets.push(scopy)
+        }
+    }
+
+    let pockets: Vec<PocketFeature> = []
+    let next_id: u32 = 0u32
+    for i in 0..dedup_pockets.len() {
+        let suppressed = false
+        if dedup_pockets[i].is_open {
+            for j in 0..dedup_pockets.len() {
+                if i == j || dedup_pockets[j].is_open {
+                    continue
+                }
+                if u32_set_is_subset(dedup_sets[i].view_of(), dedup_sets[j].view_of()) {
+                    suppressed = true
+                    break
+                }
+            }
+        }
+        if !suppressed {
+            pockets.push(clone_pocket_feature(dedup_pockets[i], next_id))
+            next_id += 1u32
+        }
     }
 
     // 2. Non-circular through-cutouts from inner loops on planar faces.
-    let snap = t0.brep.snap
     let seen_walls: Vec<u32> = []
     let blind_count = pockets.len()
     for fi in 0..faces.len() {
@@ -632,6 +1096,7 @@ pub fn extract_pockets(t0: d2cnc_mfg_model.tier0.Tier0Model) -> Vec<PocketFeatur
             let all_cyl = true
             let total_cyl_span = 0.0
             let max_depth = 0.0
+            let wall_union_bb = d2cnc_brep_core.geom.BBox3.empty()
             let already_seen = false
             for k in 0..uc {
                 if u0 + k >= snap.edge_uses.len() { continue }
@@ -645,6 +1110,7 @@ pub fn extract_pockets(t0: d2cnc_mfg_model.tier0.Tier0Model) -> Vec<PocketFeatur
                             already_seen = true
                         }
                         walls.push(wf.face_id)
+                        wall_union_bb = wall_union_bb.union(wf.bbox)
                         let (w_lo, w_hi) = d2cnc_mfg_model.tier0.project_bbox(wf.bbox, f.outward_normal)
                         let span = w_hi - w_lo
                         if span > max_depth { max_depth = span }
@@ -696,6 +1162,7 @@ pub fn extract_pockets(t0: d2cnc_mfg_model.tier0.Tier0Model) -> Vec<PocketFeatur
             for wf_id in walls {
                 seen_walls.push(wf_id.idx)
             }
+            let (width_mm, length_mm) = loop_obb_spans_2d(snap, li, f.outward_normal, wall_union_bb)
             pockets.push(PocketFeature {
                 id: next_id,
                 floor_face: f.face_id,
@@ -703,6 +1170,8 @@ pub fn extract_pockets(t0: d2cnc_mfg_model.tier0.Tier0Model) -> Vec<PocketFeatur
                 normal: f.outward_normal,
                 depth_mm: max_depth,
                 floor_area_mm2: 0.0,
+                width_mm,
+                length_mm,
                 min_corner_radius_mm: min_r,
                 is_open: true,
                 is_through_cutout: true,

@@ -556,3 +556,118 @@ test "test8_pt16289_coaxial_bores_across_cavity_stay_separate" {
     assert saw_10
     assert saw_5
 }
+
+// ---------------------------------------------------------------------------
+// Regression Tests: 3-Way Concave Corners, 2-Wall Open Steps & True OBB Sizing
+// ---------------------------------------------------------------------------
+
+test "test9_three_way_concave_corner_triad_no_duplicate_micro_pockets" {
+    // Prismatic block with two corner notches forming 3-way mutually perpendicular
+    // concave inside corner triads (one macro corner step and one sub-millimeter sliver corner).
+    let block = make_box_at(0.0, 0.0, 0.0, 60.0, 50.0, 20.0)
+    let macro_notch = make_box_at(48.0, 40.0, 12.0, 14.0, 12.0, 10.0)
+    let micro_notch = make_box_at(-1.0, -1.0, 13.15, 1.68, 1.66, 8.0)
+    let part = bool_op(bool_op(block, macro_notch, .Cut), micro_notch, .Cut)
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(model) = d2cnc_mfg_model.model.build_mfg_part_model(part, mut fuel) else {
+        assert false
+        return
+    }
+    // 2-wall non-opposing L-corners are open steps, never enclosed pockets or 3x face-set duplicates.
+    for p in model.pockets {
+        assert p.is_open
+    }
+    assert model.pockets.is_empty()
+}
+
+test "test10_open_u_pocket_and_through_slot_open_and_deduplicated" {
+    // 1. 3-wall open U-pocket cut into the Y=0 edge: both the +Z floor (30x30) and
+    // the Y=30 back wall (30x10) share the exact same 4-face set and must deduplicate
+    // to a single canonical open pocket anchored on the larger-area +Z floor.
+    let block_u = make_box_at(0.0, 0.0, 0.0, 80.0, 60.0, 20.0)
+    let u_cut = make_box_at(25.0, -2.0, 10.0, 30.0, 32.0, 12.0)
+    let part_u = bool_op(block_u, u_cut, .Cut)
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(model_u) = d2cnc_mfg_model.model.build_mfg_part_model(part_u, mut fuel) else {
+        assert false
+        return
+    }
+    assert model_u.pockets.len() == 1
+    let pu = model_u.pockets[0]
+    assert pu.is_open
+    assert !pu.is_through_cutout
+    assert pu.normal.z > 0.99
+    assert approx(pu.depth_mm, 10.0, 0.05)
+    assert approx(pu.width_mm, 30.0, 0.05)
+    assert approx(pu.length_mm, 30.0, 0.05)
+
+    // 2. 2-wall opposing through-slot (10 x 60 x 8 mm): must be open with exact OBB spans.
+    let block_s = make_box_at(0.0, 0.0, 0.0, 80.0, 60.0, 20.0)
+    let slot_cut = make_box_at(35.0, -2.0, 12.0, 10.0, 64.0, 10.0)
+    let part_s = bool_op(block_s, slot_cut, .Cut)
+
+    let .Ok(model_s) = d2cnc_mfg_model.model.build_mfg_part_model(part_s, mut fuel) else {
+        assert false
+        return
+    }
+    assert model_s.pockets.len() == 1
+    let ps = model_s.pockets[0]
+    assert ps.is_open
+    assert !ps.is_through_cutout
+    assert approx(ps.depth_mm, 8.0, 0.05)
+    assert approx(ps.width_mm, 10.0, 0.05)
+    assert approx(ps.length_mm, 60.0, 0.05)
+}
+
+test "test11_narrow_rectangular_and_rotated_pockets_true_obb_width_length" {
+    // 1. Axis-aligned narrow 4 x 40 mm blind pocket (sqrt(area) = 12.65 mm, true OBB = 4 x 40 mm).
+    // Also verifies its 4 side walls do not emit spurious duplicate open pockets.
+    let block1 = make_box_at(0.0, 0.0, 0.0, 100.0, 60.0, 20.0)
+    let cut1 = make_box_at(30.0, 28.0, 14.0, 40.0, 4.0, 8.0)
+    let part1 = bool_op(block1, cut1, .Cut)
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(m1) = d2cnc_mfg_model.model.build_mfg_part_model(part1, mut fuel) else {
+        assert false
+        return
+    }
+    assert m1.pockets.len() == 1
+    let p1 = m1.pockets[0]
+    assert !p1.is_open
+    assert !p1.is_through_cutout
+    assert approx(p1.depth_mm, 6.0, 0.05)
+    assert approx(p1.width_mm, 4.0, 0.05)
+    assert approx(p1.length_mm, 40.0, 0.05)
+
+    // 2. Rotated narrow 3 x 30 mm blind pocket tilted 35 deg in XY:
+    // true 2D OBB must recover 3 x 30 mm rather than inflated world AABB or sqrt(area) (~9.49 mm).
+    let block2 = make_box_at(0.0, 0.0, 0.0, 100.0, 80.0, 20.0)
+    let ang = 35.0 * (std.f64.PI / 180.0)
+    let ca = ang.cos()
+    let sa = ang.sin()
+    let rot_frame = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(35.0, 30.0, 15.0),
+        x_dir: d2cnc_brep_core.geom.Vec3.new(ca, sa, 0.0),
+        y_dir: d2cnc_brep_core.geom.Vec3.new(-sa, ca, 0.0),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(raw_rot_cut) = d2cnc_brep_core.build.make_box(rot_frame, 30.0, 3.0, 8.0) else {
+        assert false
+        return
+    }
+    let part2 = bool_op(block2, validate_closed(move raw_rot_cut), .Cut)
+
+    let .Ok(m2) = d2cnc_mfg_model.model.build_mfg_part_model(part2, mut fuel) else {
+        assert false
+        return
+    }
+    assert m2.pockets.len() == 1
+    let p2 = m2.pockets[0]
+    assert !p2.is_open
+    assert !p2.is_through_cutout
+    assert approx(p2.depth_mm, 5.0, 0.05)
+    assert approx(p2.width_mm, 3.0, 0.05)
+    assert approx(p2.length_mm, 30.0, 0.05)
+}
