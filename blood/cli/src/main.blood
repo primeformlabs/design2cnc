@@ -1564,6 +1564,162 @@ priv fn cb_has_flat_shoulder_plane(
     false
 }
 
+priv fn cb_find_blind_drill_tip_cone(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+    mesh: d2cnc_tess_core.mesh.MeshOutput,
+    cpos: [d2cnc_brep_core.geom.Pt3],
+    my: f64,
+    mz: f64,
+    bot_pt: d2cnc_brep_core.geom.Pt3,
+    app_dir: d2cnc_brep_core.geom.Vec3,
+    radius: f64,
+) -> Option<(f64, f64)> {
+    let nf = snap.faces.len()
+    let n_pos = cpos.len()
+    let n_tri = mesh.triangles.len()
+    let neg_app = app_dir.neg()
+    let best_pa = 0.0
+    let best_tip_h = 0.0
+    let best_err = std.f64.INFINITY
+    for fr in mesh.face_triangle_ranges {
+        let fi = fr.face_id.idx.to_u64()
+        if fi >= nf { continue }
+        let .Some(frec) = snap.get_face(fi) else { continue }
+        let sid = frec.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        let (cf, semi_ang, _ref_r) = match snap.surfaces[sid] {
+            .Cone { frame: cff, semi_angle_rad: sa, ref_radius: rr } => (cff, sa, rr),
+            _ => { continue }
+        }
+        let ha = semi_ang.abs()
+        let pa_deg = ha * 2.0 * (180.0 / std.f64.PI)
+        if pa_deg < 100.0 || pa_deg > 155.0 { continue }
+        let od = cf.origin.sub_pt(frame.origin)
+        let o_cnc = d2cnc_brep_core.geom.Pt3.new(
+            od.dot(frame.x_dir),
+            od.dot(frame.y_dir) * my,
+            od.dot(frame.z_dir) * mz,
+        )
+        let ax_raw = d2cnc_brep_core.geom.Vec3.new(
+            cf.z_dir.dot(frame.x_dir),
+            cf.z_dir.dot(frame.y_dir) * my,
+            cf.z_dir.dot(frame.z_dir) * mz,
+        )
+        let ax_cnc = match ax_raw.normalize() {
+            .Ok(v) => v,
+            .Err(_) => { continue }
+        }
+        if ax_cnc.dot(app_dir).abs() < 0.99 { continue }
+        let s0 = fr.start.to_u64()
+        let c0 = fr.count.to_u64()
+        let r_min = std.f64.INFINITY
+        let r_max = std.f64.NEG_INFINITY
+        let s_at_rmin = 0.0
+        let s_at_rmax = 0.0
+        let ndr_sum = 0.0
+        let d_perp_ok = true
+        let _ = o_cnc
+        for k in 0..c0 {
+            let ti = s0 + k
+            if ti >= n_tri { continue }
+            let t = mesh.triangles[ti]
+            let i0 = t.v0.to_u64(); let i1 = t.v1.to_u64(); let i2 = t.v2.to_u64()
+            if i0 >= n_pos || i1 >= n_pos || i2 >= n_pos { continue }
+            let p0 = cpos[i0]; let p1 = cpos[i1]; let p2 = cpos[i2]
+            let n_tr = p1.sub_pt(p0).cross(p2.sub_pt(p0))
+            let pc = d2cnc_brep_core.geom.Pt3.new((p0.x + p1.x + p2.x) / 3.0, (p0.y + p1.y + p2.y) / 3.0, (p0.z + p1.z + p2.z) / 3.0)
+            let rel_c = pc.sub_pt(bot_pt)
+            let rad_out = rel_c.sub(neg_app.scale(rel_c.dot(neg_app)))
+            ndr_sum += n_tr.dot(rad_out)
+            let pts3: [d2cnc_brep_core.geom.Pt3; 3] = [p0, p1, p2]
+            for pv in pts3 {
+                let rel = pv.sub_pt(bot_pt)
+                let sv = rel.dot(neg_app)
+                let rv = rel.sub(neg_app.scale(sv)).norm()
+                if rv > radius + 0.12 { d_perp_ok = false; break }
+                if rv < r_min { r_min = rv; s_at_rmin = sv }
+                if rv > r_max { r_max = rv; s_at_rmax = sv }
+            }
+            if !d_perp_ok { break }
+        }
+        if !d_perp_ok || !r_min.is_finite() || !r_max.is_finite() { continue }
+        // Require concave cone wall tapering inward deeper into the part from bot_pt.
+        let is_concave = if ndr_sum.abs() > 1e-9 { ndr_sum < 0.0 } else { !frec.forward }
+        if !is_concave { continue }
+        if r_max < radius - 0.08 || r_max > radius + 0.08 { continue }
+        if r_min > 0.30 * radius { continue }
+        if s_at_rmin <= s_at_rmax + 0.05 { continue }
+        if s_at_rmax.abs() > 0.15 { continue }
+        let tip_h = s_at_rmax + r_max / ha.tan()
+        let dia = 2.0 * radius
+        if tip_h < 0.12 * dia || tip_h > 0.85 * dia { continue }
+        // Verify no non-cone solid face centroid (e.g. a flat bottom plug inside a truncated
+        // cone whose rim vertices are shared with the cone) sits inside the drill-tip cone.
+        // Skip twin split-half .Cone faces sharing the exact same surface id (or same coaxial cone).
+        let apex_blocked = false
+        for fr_a in mesh.face_triangle_ranges {
+            if fr_a.face_id.idx == fr.face_id.idx { continue }
+            let fi_a = fr_a.face_id.idx.to_u64()
+            if fi_a < nf {
+                let .Some(frec_a) = snap.get_face(fi_a) else { continue }
+                let sid_a = frec_a.surf_id.to_u64()
+                if sid_a == sid { continue }
+                if sid_a < snap.surfaces.len() {
+                    let is_twin_cone = match snap.surfaces[sid_a] {
+                        .Cone { frame: cfa, semi_angle_rad: saa, .. } => {
+                            if (saa.abs() - ha).abs() <= 0.03 {
+                                let ax_a_raw = d2cnc_brep_core.geom.Vec3.new(
+                                    cfa.z_dir.dot(frame.x_dir),
+                                    cfa.z_dir.dot(frame.y_dir) * my,
+                                    cfa.z_dir.dot(frame.z_dir) * mz,
+                                )
+                                match ax_a_raw.normalize() {
+                                    .Ok(ax_a) => ax_a.dot(app_dir).abs() >= 0.99,
+                                    .Err(_) => false,
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    }
+                    if is_twin_cone { continue }
+                }
+            }
+            let s0_a = fr_a.start.to_u64()
+            let c0_a = fr_a.count.to_u64()
+            for ka in 0..c0_a {
+                let tia = s0_a + ka
+                if tia >= n_tri { continue }
+                let ta = mesh.triangles[tia]
+                let a0 = ta.v0.to_u64(); let a1 = ta.v1.to_u64(); let a2 = ta.v2.to_u64()
+                if a0 >= n_pos || a1 >= n_pos || a2 >= n_pos { continue }
+                let pa0 = cpos[a0]; let pa1 = cpos[a1]; let pa2 = cpos[a2]
+                let pc_a = d2cnc_brep_core.geom.Pt3.new((pa0.x + pa1.x + pa2.x) / 3.0, (pa0.y + pa1.y + pa2.y) / 3.0, (pa0.z + pa1.z + pa2.z) / 3.0)
+                let rel_a = pc_a.sub_pt(bot_pt)
+                let sa = rel_a.dot(neg_app)
+                if sa <= 0.08 || sa >= tip_h - 0.05 { continue }
+                let ra = rel_a.sub(neg_app.scale(sa)).norm()
+                let r_cone_a = r_max * (1.0 - (sa - s_at_rmax) / (tip_h - s_at_rmax))
+                if ra < r_cone_a - 0.05 {
+                    apex_blocked = true
+                    break
+                }
+            }
+            if apex_blocked { break }
+        }
+        if apex_blocked { continue }
+        let err = (r_max - radius).abs() + s_at_rmax.abs()
+        if err < best_err {
+            best_err = err
+            best_pa = pa_deg
+            best_tip_h = tip_h
+        }
+    }
+    if best_err.is_finite() { .Some((best_pa, best_tip_h)) } else { .None }
+}
+
 priv fn lower_nth_vise_top_z_dsl(cnc: str, target_occ: u64, new_vz: f64) -> str {
     let out = ""
     let occ: u64 = 0u64
@@ -1622,20 +1778,25 @@ priv fn synthesize_missed_cyl_bores_dsl(
         let .Some(frec_m) = snap.get_face(fi_m) else { continue }
         let sid_m = frec_m.surf_id.to_u64()
         if sid_m >= snap.surfaces.len() { continue }
-        let pf_m = match snap.surfaces[sid_m] {
-            .Plane { frame: pff } => pff,
-            _ => { continue }
+        let is_plane_ok = match snap.surfaces[sid_m] {
+            .Plane { frame: pff } => {
+                let n_m_raw = d2cnc_brep_core.geom.Vec3.new(
+                    pff.z_dir.dot(frame.x_dir),
+                    pff.z_dir.dot(frame.y_dir) * my,
+                    pff.z_dir.dot(frame.z_dir) * mz,
+                )
+                match n_m_raw.normalize() {
+                    .Ok(v) => v.z.abs() >= 0.99,
+                    .Err(_) => false,
+                }
+            }
+            .Cone { semi_angle_rad: sa_m, .. } => {
+                let pa_m = sa_m.abs() * 2.0 * (180.0 / std.f64.PI)
+                pa_m >= 100.0 && pa_m <= 155.0
+            }
+            _ => false,
         }
-        let n_m_raw = d2cnc_brep_core.geom.Vec3.new(
-            pf_m.z_dir.dot(frame.x_dir),
-            pf_m.z_dir.dot(frame.y_dir) * my,
-            pf_m.z_dir.dot(frame.z_dir) * mz,
-        )
-        let n_m = match n_m_raw.normalize() {
-            .Ok(v) => v,
-            .Err(_) => { continue }
-        }
-        if n_m.z.abs() < 0.99 { continue }
+        if !is_plane_ok { continue }
         let s0_m = fr_m.start.to_u64()
         let c0_m = fr_m.count.to_u64()
         for k_m in 0..c0_m {
@@ -1869,24 +2030,40 @@ priv fn synthesize_missed_cyl_bores_dsl(
         let s_bot_opp = -(if app_dir.dot(br.axis_cnc) > 0.0 { s_bot } else { -s_bot })
         let tip_clr = cb_bore_axis_clear_tris(br.origin_cnc, app_dir.neg(), br.radius, s_bot_opp - 0.05, s_bot_opp + cone_h + 0.25, s_bot_opp + 0.05, mesh, cpos, br.face_ids.view_of())
         let is_through = clr_hi && clr_lo && tip_clr
-        let has_flat_shoulder = !is_through && cb_has_flat_shoulder_plane(
+        let tip_cone_opt: Option<(f64, f64)> = if !is_through {
+            cb_find_blind_drill_tip_cone(snap, frame, mesh, cpos, my, mz, bot_pt, app_dir, br.radius)
+        } else {
+            .None
+        }
+        let (has_tip_cone, tip_pa_deg, tip_cone_h): (bool, f64, f64) = match tip_cone_opt {
+            .Some((pa_d, th_d)) => (true, pa_d, th_d),
+            .None => (false, 0.0, 0.0),
+        }
+        let has_flat_shoulder = !is_through && !has_tip_cone && cb_has_flat_shoulder_plane(
             snap, frame, mesh, cpos, my, mz, bot_pt, app_dir, br.radius,
         )
         let z_lo_br = std.f64.min(mouth_pt.z, bot_pt.z)
         let split_through_pocket = is_through && dia >= 2.0 && app_dir.z.abs() > 0.95 && z_lo_br < op1_vz + 0.25 + cone_h
-        let is_pocket = dia >= 5.5 || split_through_pocket || has_flat_shoulder
+        let is_pocket = if has_tip_cone { false } else { dia >= 5.5 || split_through_pocket || has_flat_shoulder }
         // Require near-complete circular arc for full 360-deg pocket bores so partial
         // fillets/corner arcs don't gouge surrounding walls.
         let min_cov: u64 = if is_pocket { 24u64 } else { 15u64 }
         if br.ang_cov < min_cov { continue }
         let t_dia_raw = if is_pocket { std.f64.min(dia * 0.65, 12.0) } else { dia }
         let d_tag = (t_dia_raw * 100.0 + 0.5).floor().to_i64()
+        let pa_tag = (tip_pa_deg + 0.5).floor().to_i64()
         let t_dia = d_tag.to_f64() / 100.0
         let max_rigid_cut = if is_pocket { 12.0 * t_dia } else { 15.0 * t_dia }
         let max_cut_d: f64 = 0.0
         let hd = std.f64.max(t_dia + 2.0, 8.0)
         let t_type = if is_pocket { "flat_end_mill" } else { "twist_drill" }
-        let extra = if is_pocket { ", flutes: 3, center_cutting: true" } else { "" }
+        let extra = if is_pocket {
+            ", flutes: 3, center_cutting: true"
+        } else if has_tip_cone {
+            ", point_angle: ${fmt_cb_fixed(tip_pa_deg, 1u32)}deg"
+        } else {
+            ""
+        }
 
         // Vertical Z bores (+Z or -Z): only snap to pure vertical when true axial tilt drift
         // across the full bore depth is <= 0.02mm; otherwise route to exact 3+2 work_plane.
@@ -1910,11 +2087,11 @@ priv fn synthesize_missed_cyl_bores_dsl(
             let op1_zb: f64 = 0.0
             let op1_dc: f64 = 0.0
             let op1_dref: str = "tip"
-            if need_op1 && (z_hi > op1_floor + 0.35 || need_op1_opp) && (z_lo >= op1_z_bot_lim || is_through) {
+            if need_op1 && (z_hi > op1_floor + 0.35 || need_op1_opp) && (z_lo - tip_cone_h >= op1_z_bot_lim || is_through) {
                 let z_top = if need_op1_opp { 0.05 } else { z_hi + 0.05 }
-                let z_bot = std.f64.max(if need_op1_opp { z_hi - 0.5 } else { z_lo }, op1_z_bot_lim)
+                let z_bot = std.f64.max(if need_op1_opp { z_hi - 0.5 } else { z_lo - tip_cone_h }, op1_z_bot_lim)
                 let d_cut = z_top - z_bot
-                let d_ref = if is_through && z_bot - cone_h >= op1_vz + 0.25 { "full_dia" } else { "tip" }
+                let d_ref = if !has_tip_cone && is_through && z_bot - cone_h >= op1_vz + 0.25 { "full_dia" } else { "tip" }
                 let eff_d1 = d_cut + (if !is_pocket && d_ref == "full_dia" { cone_h } else { 0.0 })
                 if d_cut >= 0.35 && eff_d1 <= max_rigid_cut {
                     emit_op1 = true
@@ -1940,11 +2117,11 @@ priv fn synthesize_missed_cyl_bores_dsl(
                 interior_blind_op2_ok = is_five_axis_vise && is_pocket && !is_through && wall_clr_xy >= 2.0 && z2_lo >= min_vise_top_lim + 0.25
                 let op2_floor = if is_pocket { op2_vz + 0.25 } else { op2_vz + 0.25 + (if is_through { cone_h } else { 0.0 }) }
                 let op2_z_bot_lim = if interior_blind_op2_ok { min_vise_top_lim + 0.25 } else { op2_floor }
-                if (z2_hi > op2_floor + 0.35 || need_op2_opp) && (z2_lo >= op2_z_bot_lim || is_through) {
+                if (z2_hi > op2_floor + 0.35 || need_op2_opp) && (z2_lo - tip_cone_h >= op2_z_bot_lim || is_through) {
                     let z2_top = if need_op2_opp { 0.05 } else { z2_hi + 0.05 }
-                    let z2_bot = std.f64.max(if need_op2_opp { z2_hi - 0.5 } else { z2_lo }, op2_z_bot_lim)
+                    let z2_bot = std.f64.max(if need_op2_opp { z2_hi - 0.5 } else { z2_lo - tip_cone_h }, op2_z_bot_lim)
                     let d2_cut = z2_top - z2_bot
-                    let d_ref2 = if is_through && z2_bot - cone_h >= op2_vz + 0.25 { "full_dia" } else { "tip" }
+                    let d_ref2 = if !has_tip_cone && is_through && z2_bot - cone_h >= op2_vz + 0.25 { "full_dia" } else { "tip" }
                     let eff_d2 = d2_cut + (if !is_pocket && d_ref2 == "full_dia" { cone_h } else { 0.0 })
                     if d2_cut >= 0.35 && eff_d2 <= max_rigid_cut {
                         emit_op2 = true
@@ -1959,7 +2136,7 @@ priv fn synthesize_missed_cyl_bores_dsl(
             let emit_mt2 = false
             let mt2_dc: f64 = 0.0
             if has_mt_sub && !has_op2 && app_dir.z < -0.95 {
-                let d_cut_mt = z_hi - z_lo
+                let d_cut_mt = (z_hi - z_lo) + tip_cone_h
                 let eff_mt = d_cut_mt + (if !is_pocket && is_through { cone_h + 0.05 } else { 0.05 })
                 if d_cut_mt >= 0.35 && eff_mt <= max_rigid_cut {
                     emit_mt2 = true
@@ -1973,7 +2150,13 @@ priv fn synthesize_missed_cyl_bores_dsl(
                 let r_bucket = ((req_fl + 4.0) / 20.0).ceil().to_i64() * 20i64
                 let rc = r_bucket.to_f64()
                 let fl = std.f64.max(rc - 4.0, t_dia * 2.0)
-                let t_name = if is_pocket { "em_cb_${d_tag}_r${r_bucket}" } else { "dr_cb_${d_tag}_r${r_bucket}" }
+                let t_name = if is_pocket {
+                    "em_cb_${d_tag}_r${r_bucket}"
+                } else if has_tip_cone {
+                    "dr_cb_${d_tag}_pa${pa_tag}_r${r_bucket}"
+                } else {
+                    "dr_cb_${d_tag}_r${r_bucket}"
+                }
                 let gl = rc + 50.0
                 let tool_line = "  tool ${t_name} { type: ${t_type}, dia: ${fmt_cb_fixed(t_dia, 2u32)}mm${extra}, flute_len: ${fmt_cb_fixed(fl, 2u32)}mm, reach: ${fmt_cb_fixed(rc, 2u32)}mm, shank_dia: ${fmt_cb_fixed(t_dia, 2u32)}mm, holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm, holder_len: 40mm, gauge_len: ${fmt_cb_fixed(gl, 2u32)}mm }\n"
                 tools_dsl.push(tool_line)
@@ -2015,13 +2198,19 @@ priv fn synthesize_missed_cyl_bores_dsl(
                 }
             }
         } else {
-            let eff_3d = dep + (if !is_pocket && is_through { cone_h + 0.05 } else { 0.05 })
+            let eff_3d = dep + tip_cone_h + (if !is_pocket && is_through { cone_h + 0.05 } else { 0.05 })
             if eff_3d > max_rigid_cut { continue }
             let req_fl = std.f64.max(eff_3d + 4.0, t_dia * 2.0)
             let r_bucket = ((req_fl + 4.0) / 20.0).ceil().to_i64() * 20i64
             let rc = r_bucket.to_f64()
             let fl = std.f64.max(rc - 4.0, t_dia * 2.0)
-            let t_name = if is_pocket { "em_cb_${d_tag}_r${r_bucket}" } else { "dr_cb_${d_tag}_r${r_bucket}" }
+            let t_name = if is_pocket {
+                "em_cb_${d_tag}_r${r_bucket}"
+            } else if has_tip_cone {
+                "dr_cb_${d_tag}_pa${pa_tag}_r${r_bucket}"
+            } else {
+                "dr_cb_${d_tag}_r${r_bucket}"
+            }
             let gl = rc + 50.0
             let tool_line = "  tool ${t_name} { type: ${t_type}, dia: ${fmt_cb_fixed(t_dia, 2u32)}mm${extra}, flute_len: ${fmt_cb_fixed(fl, 2u32)}mm, reach: ${fmt_cb_fixed(rc, 2u32)}mm, shank_dia: ${fmt_cb_fixed(t_dia, 2u32)}mm, holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm, holder_len: 40mm, gauge_len: ${fmt_cb_fixed(gl, 2u32)}mm }\n"
             emitted += 1u64
@@ -2039,9 +2228,9 @@ priv fn synthesize_missed_cyl_bores_dsl(
                 contours_dsl.push("contour ${cnm} {\n  circle center: (0mm, 0mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
                 op1_dsl.push("\n  step \"Compound 3+2 Cyl Bore ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CB_WP_${emitted}\" (${wp_ang_s}, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      pocket {\n        tool:      ${t_name}\n        boundary:  ${cnm}\n        z_top:     0.05mm\n        z_bottom:  -${fmt_cb_fixed(dep, 3u32)}mm\n        step_down: ${fmt_cb_fixed(std.f64.clamp(std.f64.min(t_dia * 0.6, dep), 0.5, dep), 3u32)}mm\n        step_over: 50%\n        speed:     6000 rpm\n        feed:      600 mm/min\n        coolant:   flood\n      }\n    }\n  }\n")
             } else {
-                let d_ref = if is_through { "full_dia" } else { "tip" }
+                let d_ref = if !has_tip_cone && is_through { "full_dia" } else { "tip" }
                 let peck = std.f64.clamp(t_dia * 1.5, 1.0, 6.0)
-                op1_dsl.push("\n  step \"Compound 3+2 Cyl Drill ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CB_WP_${emitted}\" (${wp_ang_s}, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      drill {\n        tool:      ${t_name}\n        at:        [(0mm, 0mm)]\n        z_top:     0.05mm\n        depth:     ${fmt_cb_fixed(dep + 0.05, 3u32)}mm\n        depth_ref: ${d_ref}\n        peck:      ${fmt_cb_fixed(peck, 2u32)}mm\n        speed:     6000 rpm\n        feed:      400 mm/min\n        coolant:   flood\n      }\n    }\n  }\n")
+                op1_dsl.push("\n  step \"Compound 3+2 Cyl Drill ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CB_WP_${emitted}\" (${wp_ang_s}, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      drill {\n        tool:      ${t_name}\n        at:        [(0mm, 0mm)]\n        z_top:     0.05mm\n        depth:     ${fmt_cb_fixed(dep + tip_cone_h + 0.05, 3u32)}mm\n        depth_ref: ${d_ref}\n        peck:      ${fmt_cb_fixed(peck, 2u32)}mm\n        speed:     6000 rpm\n        feed:      400 mm/min\n        coolant:   flood\n      }\n    }\n  }\n")
             }
         }
     }
@@ -2382,44 +2571,42 @@ priv fn synthesize_missed_cone_chamfers_dsl(
                 }
             }
             if frustum_blocked { continue }
-            // Also check non-cluster face centroids (catches shared-vertex blind floors & rim lips
-            // whose vertices all sit in own_vids!).
-            if !near_boundary_hit {
-                for fr_nb in mesh.face_triangle_ranges {
-                    let fi_nb = fr_nb.face_id.idx
-                    let is_own_nb = false
-                    for sf_nb in cl.face_ids {
-                        if sf_nb == fi_nb { is_own_nb = true; break }
-                    }
-                    if is_own_nb { continue }
-                    let s0_nb = fr_nb.start.to_u64()
-                    let c0_nb = fr_nb.count.to_u64()
-                    for knb in 0..c0_nb {
-                        let tinb = s0_nb + knb
-                        if tinb >= n_tri { continue }
-                        let tnb = mesh.triangles[tinb]
-                        let a_nb = tnb.v0.to_u64(); let b_nb = tnb.v1.to_u64(); let c_nb = tnb.v2.to_u64()
-                        if a_nb >= n_pos || b_nb >= n_pos || c_nb >= n_pos { continue }
-                        let p_a = cpos[a_nb]; let p_b = cpos[b_nb]; let p_c = cpos[c_nb]
-                        let pc_nb = d2cnc_brep_core.geom.Pt3.new((p_a.x + p_b.x + p_c.x) / 3.0, (p_a.y + p_b.y + p_c.y) / 3.0, (p_a.z + p_b.z + p_c.z) / 3.0)
-                        let rel_nb = pc_nb.sub_pt(mouth_raw)
-                        let d_nb = rel_nb.dot(neg_app)
-                        if d_nb < -0.025 || d_nb > dz_raw + 0.075 { continue }
-                        let r_nb = rel_nb.sub(neg_app.scale(d_nb)).norm()
-                        if r_nb > r_max + 0.075 { continue }
-                        let r_cone_nb = r_min + (dz_raw - d_nb) * tan_ha_cl
-                        if (d_nb > 0.025 && d_nb < dz_raw - 0.02 && r_nb < r_cone_nb - 0.025)
-                            || (d_nb.abs() <= 0.025 && r_nb > r_min + 0.025 && r_nb < r_max - 0.035) {
-                            frustum_blocked = true
-                            break
-                        }
-                        if (d_nb >= dz_raw - 0.025 && d_nb <= dz_raw + 0.075 && r_nb <= r_min + 0.075)
-                            || (d_nb >= -0.025 && d_nb <= 0.075 && r_nb >= r_max - 0.025 && r_nb <= r_max + 0.075) {
-                            near_boundary_hit = true
-                        }
-                    }
-                    if frustum_blocked { break }
+            // Also check non-cluster face centroids (catches shared-vertex overhangs, blind floors
+            // & rim lips whose vertices all sit in own_vids!).
+            for fr_nb in mesh.face_triangle_ranges {
+                let fi_nb = fr_nb.face_id.idx
+                let is_own_nb = false
+                for sf_nb in cl.face_ids {
+                    if sf_nb == fi_nb { is_own_nb = true; break }
                 }
+                if is_own_nb { continue }
+                let s0_nb = fr_nb.start.to_u64()
+                let c0_nb = fr_nb.count.to_u64()
+                for knb in 0..c0_nb {
+                    let tinb = s0_nb + knb
+                    if tinb >= n_tri { continue }
+                    let tnb = mesh.triangles[tinb]
+                    let a_nb = tnb.v0.to_u64(); let b_nb = tnb.v1.to_u64(); let c_nb = tnb.v2.to_u64()
+                    if a_nb >= n_pos || b_nb >= n_pos || c_nb >= n_pos { continue }
+                    let p_a = cpos[a_nb]; let p_b = cpos[b_nb]; let p_c = cpos[c_nb]
+                    let pc_nb = d2cnc_brep_core.geom.Pt3.new((p_a.x + p_b.x + p_c.x) / 3.0, (p_a.y + p_b.y + p_c.y) / 3.0, (p_a.z + p_b.z + p_c.z) / 3.0)
+                    let rel_nb = pc_nb.sub_pt(mouth_raw)
+                    let d_nb = rel_nb.dot(neg_app)
+                    if d_nb < -0.025 || d_nb > dz_raw + 0.075 { continue }
+                    let r_nb = rel_nb.sub(neg_app.scale(d_nb)).norm()
+                    if r_nb > r_max + 0.075 { continue }
+                    let r_cone_nb = r_min + (dz_raw - d_nb) * tan_ha_cl
+                    if (d_nb > 0.025 && d_nb < dz_raw - 0.02 && r_nb < r_cone_nb - 0.025)
+                        || (d_nb.abs() <= 0.025 && r_nb > r_min + 0.025 && r_nb < r_max - 0.035) {
+                        frustum_blocked = true
+                        break
+                    }
+                    if (d_nb >= dz_raw - 0.025 && d_nb <= dz_raw + 0.075 && r_nb <= r_min + 0.075)
+                        || (d_nb >= -0.025 && d_nb <= 0.075 && r_nb >= r_max - 0.025 && r_nb <= r_max + 0.075) {
+                        near_boundary_hit = true
+                    }
+                }
+                if frustum_blocked { break }
             }
             if frustum_blocked { continue }
         }
