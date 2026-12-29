@@ -566,7 +566,10 @@ priv struct FittedConcaveTorus {
     phi_ref: f64 = 0.0
     phi_lo: f64 = 0.0
     phi_hi: f64 = 0.0
+    z_min_local: f64 = 0.0
     z_max_local: f64 = 0.0
+    rho_min_local: f64 = 0.0
+    rho_max_local: f64 = 0.0
     bx0: f64 = 0.0
     bx1: f64 = 0.0
     by0: f64 = 0.0
@@ -637,36 +640,65 @@ priv fn fit_concave_torus(face: UncutFacePacket, is_op2: bool) -> FittedConcaveT
         d2cnc_brep_core.geom.Vec3 { x: 1.0, y: 0.0, z: 0.0 },
         d2cnc_brep_core.geom.Vec3 { x: 0.0, y: 1.0, z: 0.0 },
     ]
+    // Robust median-inlier axis & Kasa circle seeding:
+    // Degenerate zero-area sliver triangles along a torus equator can carry wrong flat-normal
+    // directions (pointing along the axis instead of radially), while their vertex positions
+    // still lie exactly on the torus. Scoring inliers around the median center plane keeps
+    // axis choice & seeding immune to sliver normals; Gauss-Newton + strict `max_err <= 0.008mm`
+    // still verify ALL vertex positions directly.
+    let inlier_tol = max_f(0.08, 0.35 * r)
+    let best_inliers = 0u64
     let best_var = std.f64.INFINITY
     let best_ai = 0u64
-    let mean_n: [f64; 3] = [0.0, 0.0, 0.0]
-    for k in 0..np {
-        let n = face.norms_cnc[k]
-        mean_n = [mean_n[0] + n[0], mean_n[1] + n[1], mean_n[2] + n[2]]
-    }
+    let best_med = 0.0
     for ai in 0..3u64 {
-        let ax = cand_axes[ai]
-        let sum_a = 0.0
+        let ax_c = cand_axes[ai]
+        let vals: Vec<f64> = Vec.with_capacity(np)
         for k in 0..np {
             let p = face.pts_cnc[k]; let n = face.norms_cnc[k]
             let cx = p[0] + r * n[0]; let cy = p[1] + r * n[1]; let cz = p[2] + r * n[2]
-            sum_a += cx * ax.x + cy * ax.y + cz * ax.z
+            vals.push(cx * ax_c.x + cy * ax_c.y + cz * ax_c.z)
         }
-        let ma = sum_a / np.to_f64()
-        let var_a = 0.0
+        for i in 1..np {
+            let key = vals[i]
+            let j = i
+            while j > 0u64 && vals[j - 1u64] > key {
+                vals[j] = vals[j - 1u64]
+                j -= 1u64
+            }
+            vals[j] = key
+        }
+        let med = vals[np / 2u64]
+        let nin = 0u64
+        let var_in = 0.0
         for k in 0..np {
-            let p = face.pts_cnc[k]; let n = face.norms_cnc[k]
-            let cx = p[0] + r * n[0]; let cy = p[1] + r * n[1]; let cz = p[2] + r * n[2]
-            let d = (cx * ax.x + cy * ax.y + cz * ax.z) - ma
-            var_a += d * d
+            let d = vals[k] - med
+            if d.abs() <= inlier_tol {
+                nin += 1u64
+                var_in += d * d
+            }
         }
-        var_a /= np.to_f64()
-        if var_a < best_var { best_var = var_a; best_ai = ai }
+        if nin > 0u64 { var_in /= nin.to_f64() } else { var_in = std.f64.INFINITY }
+        if nin > best_inliers || (nin == best_inliers && var_in < best_var) {
+            best_inliers = nin
+            best_var = var_in
+            best_ai = ai
+            best_med = med
+        }
     }
-    if best_var.sqrt() > max_f(0.08, 0.35 * r) { return off }
+    let min_inliers = if np >= 24u64 { (np + 1u64) / 2u64 } else { 12u64 }
+    if best_inliers < min_inliers || best_var.sqrt() > inlier_tol { return off }
     let ax_raw = cand_axes[best_ai]
-    let mn_dot = mean_n[0] * ax_raw.x + mean_n[1] * ax_raw.y + mean_n[2] * ax_raw.z
-    let ax = if mn_dot < 0.0 {
+    let in_mn = 0.0
+    for k in 0..np {
+        let p = face.pts_cnc[k]; let n = face.norms_cnc[k]
+        let cx = p[0] + r * n[0]; let cy = p[1] + r * n[1]; let cz = p[2] + r * n[2]
+        let av = cx * ax_raw.x + cy * ax_raw.y + cz * ax_raw.z
+        if (av - best_med).abs() <= inlier_tol {
+            in_mn += n[0] * ax_raw.x + n[1] * ax_raw.y + n[2] * ax_raw.z
+        }
+    }
+    let ax = if in_mn < 0.0 {
         d2cnc_brep_core.geom.Vec3 { x: -ax_raw.x, y: -ax_raw.y, z: -ax_raw.z }
     } else {
         ax_raw
@@ -687,17 +719,22 @@ priv fn fit_concave_torus(face: UncutFacePacket, is_op2: bool) -> FittedConcaveT
     let ka11 = 0.0; let ka12 = 0.0; let ka22: f64 = 0.0
     let kb0 = 0.0; let kb1 = 0.0; let kb2 = 0.0
     let sum_az = 0.0
+    let n_seed = 0u64
     for k in 0..np {
         let p = face.pts_cnc[k]; let n = face.norms_cnc[k]
         let cx = p[0] + r * n[0]; let cy = p[1] + r * n[1]; let cz = p[2] + r * n[2]
+        let av_raw = cx * ax_raw.x + cy * ax_raw.y + cz * ax_raw.z
+        if (av_raw - best_med).abs() > inlier_tol { continue }
         let ux = cx * tx.x + cy * tx.y + cz * tx.z
         let vy = cx * ty.x + cy * ty.y + cz * ty.z
         sum_az += cx * ax.x + cy * ax.y + cz * ax.z
+        n_seed += 1u64
         let rhs = ux * ux + vy * vy
         ka00 += 4.0 * ux * ux; ka01 += 4.0 * ux * vy; ka02 += 2.0 * ux
         ka11 += 4.0 * vy * vy; ka12 += 2.0 * vy; ka22 = ka22 + 1.0
         kb0 += 2.0 * ux * rhs; kb1 += 2.0 * vy * rhs; kb2 += rhs
     }
+    if n_seed < 6u64 { return off }
     let kmat: [[f64; 4]; 3] = [
         [ka00, ka01, ka02, kb0],
         [ka01, ka11, ka12, kb1],
@@ -708,7 +745,7 @@ priv fn fit_concave_torus(face: UncutFacePacket, is_op2: bool) -> FittedConcaveT
     let rm2 = seed[2] + cu * cu + cv * cv
     if rm2 <= 0.0 { return off }
     let rm = rm2.sqrt()
-    let ca = sum_az / np.to_f64()
+    let ca = sum_az / n_seed.to_f64()
     if rm < r * 1.5 || rm > 250.0 { return off }
 
     for _it in 0..10u64 {
@@ -754,7 +791,10 @@ priv fn fit_concave_torus(face: UncutFacePacket, is_op2: bool) -> FittedConcaveT
     let max_err = 0.0
     let phi_ref = 0.0
     let phi_lo = std.f64.INFINITY; let phi_hi = std.f64.NEG_INFINITY
+    let z_min_loc = std.f64.INFINITY
     let z_max_loc = std.f64.NEG_INFINITY
+    let rho_min_loc = std.f64.INFINITY
+    let rho_max_loc = std.f64.NEG_INFINITY
     let bx0 = std.f64.INFINITY; let bx1 = std.f64.NEG_INFINITY
     let by0 = std.f64.INFINITY; let by1 = std.f64.NEG_INFINITY
     let bz0 = std.f64.INFINITY; let bz1 = std.f64.NEG_INFINITY
@@ -775,7 +815,10 @@ priv fn fit_concave_torus(face: UncutFacePacket, is_op2: bool) -> FittedConcaveT
         let pw = wrap_angle_near(ph, phi_ref)
         if pw < phi_lo { phi_lo = pw }
         if pw > phi_hi { phi_hi = pw }
+        if dz < z_min_loc { z_min_loc = dz }
         if dz > z_max_loc { z_max_loc = dz }
+        if rho < rho_min_loc { rho_min_loc = rho }
+        if rho > rho_max_loc { rho_max_loc = rho }
     }
     if max_err > 0.008 || z_max_loc > 0.08 * r || (phi_hi - phi_lo) < 0.15 || rm > 100.0 { return off }
     let pad = r * 0.5
@@ -792,7 +835,10 @@ priv fn fit_concave_torus(face: UncutFacePacket, is_op2: bool) -> FittedConcaveT
         minor_r: r,
         phi_ref,
         phi_lo, phi_hi,
+        z_min_local: z_min_loc,
         z_max_local: z_max_loc,
+        rho_min_local: rho_min_loc,
+        rho_max_local: rho_max_loc,
         bx0: bx0 - pad, bx1: bx1 + pad,
         by0: by0 - pad, by1: by1 + pad,
         bz0: bz0 - pad, bz1: bz1 + pad,
@@ -818,20 +864,56 @@ priv fn ray_concave_torus_max_w(
     let za0 = ox * tor.ax.x + oy * tor.ax.y + oz * tor.ax.z
     let daz = ax_w.x * tor.ax.x + ax_w.y * tor.ax.y + ax_w.z * tor.ax.z
     let z_lim = r * 1.05
-    if daz.abs() < 0.35 { return .None }
-    let ta = (-z_lim - za0) / daz
-    let tb = (z_lim - za0) / daz
-    let t0 = min_f(ta, tb)
-    let t1 = max_f(ta, tb)
-    let tm = 0.5 * (t0 + t1)
-    let mx_r = ox + tm * ax_w.x; let my_r = oy + tm * ax_w.y; let mz_r = oz + tm * ax_w.z
-    let mu_r = mx_r * tor.tx.x + my_r * tor.tx.y + mz_r * tor.tx.z
-    let mv_r = mx_r * tor.ty.x + my_r * tor.ty.y + mz_r * tor.ty.z
-    let half_xy = 0.5 * (t1 - t0) * max_f(0.0, 1.0 - daz * daz).sqrt()
-    let rho_m = (mu_r * mu_r + mv_r * mv_r).sqrt()
-    if (rho_m - rm).abs() > r + half_xy + 0.05 { return .None }
     let phi_pad = max_f(0.02, 0.06 / rm)
-    let steps = 48u64
+    let is_radial = daz.abs() < 0.35
+    let t0 = 0.0
+    let t1 = 0.0
+    let steps: u64 = 48u64
+    if !is_radial {
+        let ta = (-z_lim - za0) / daz
+        let tb = (z_lim - za0) / daz
+        t0 = min_f(ta, tb)
+        t1 = max_f(ta, tb)
+        let tm = 0.5 * (t0 + t1)
+        let mx_r = ox + tm * ax_w.x; let my_r = oy + tm * ax_w.y; let mz_r = oz + tm * ax_w.z
+        let mu_r = mx_r * tor.tx.x + my_r * tor.tx.y + mz_r * tor.tx.z
+        let mv_r = mx_r * tor.ty.x + my_r * tor.ty.y + mz_r * tor.ty.z
+        let half_xy = 0.5 * (t1 - t0) * max_f(0.0, 1.0 - daz * daz).sqrt()
+        let rho_m = (mu_r * mu_r + mv_r * mv_r).sqrt()
+        if (rho_m - rm).abs() > r + half_xy + 0.05 { return .None }
+    } else {
+        let z_pad_r = r * 0.06
+        let z_lo_r = tor.z_min_local - z_pad_r
+        let z_hi_r = tor.z_max_local + z_pad_r
+        let ou = ox * tor.tx.x + oy * tor.tx.y + oz * tor.tx.z
+        let ov = ox * tor.ty.x + oy * tor.ty.y + oz * tor.ty.z
+        let du_d = ax_w.x * tor.tx.x + ax_w.y * tor.tx.y + ax_w.z * tor.tx.z
+        let dv_d = ax_w.x * tor.ty.x + ax_w.y * tor.ty.y + ax_w.z * tor.ty.z
+        let qa = du_d * du_d + dv_d * dv_d
+        if qa < 1e-6 { return .None }
+        let r_out = min_f(rm + r + 0.05, tor.rho_max_local + 0.08 * r)
+        let qb = ou * du_d + ov * dv_d
+        let qc = ou * ou + ov * ov - r_out * r_out
+        let disc = qb * qb - qa * qc
+        if disc <= 0.0 { return .None }
+        let sd = disc.sqrt()
+        t0 = (-qb - sd) / qa
+        t1 = (-qb + sd) / qa
+        if daz.abs() > 1e-6 {
+            let ta = (z_lo_r - za0) / daz
+            let tb = (z_hi_r - za0) / daz
+            let az0 = min_f(ta, tb)
+            let az1 = max_f(ta, tb)
+            if az0 > t0 { t0 = az0 }
+            if az1 < t1 { t1 = az1 }
+        } else if za0 < z_lo_r || za0 > z_hi_r {
+            return .None
+        }
+        if t1 <= t0 + 1e-6 { return .None }
+        let span = t1 - t0
+        let est_s = (span / max_f(0.04 * r, 0.015)).ceil()
+        steps = d2cnc_defeature_cam.cam_common.clamp_f64(est_s, 48.0, 128.0).to_u64()
+    }
     let dt = (t1 - t0) / steps.to_f64()
     if dt <= 1e-6 { return .None }
     let prev_t = t1
@@ -872,7 +954,16 @@ priv fn ray_concave_torus_max_w(
             let hv = hx * tor.ty.x + hy * tor.ty.y + hz * tor.ty.z
             let ha = hx * tor.ax.x + hy * tor.ax.y + hz * tor.ax.z
             let pw = wrap_angle_near(hv.atan2(hu), tor.phi_ref)
-            if ha <= tor.z_max_local + 0.04 * r && pw >= tor.phi_lo - phi_pad && pw <= tor.phi_hi + phi_pad {
+            let h_rho = (hu * hu + hv * hv).sqrt()
+            let band_ok = if !is_radial {
+                ha <= tor.z_max_local + 0.04 * r
+            } else {
+                ha >= tor.z_min_local - 0.05 * r
+                    && ha <= tor.z_max_local + 0.05 * r
+                    && h_rho >= tor.rho_min_local - 0.05 * r
+                    && h_rho <= tor.rho_max_local + 0.05 * r
+            }
+            if band_ok && pw >= tor.phi_lo - phi_pad && pw <= tor.phi_hi + phi_pad {
                 return .Some(ht)
             }
         }
@@ -5358,4 +5449,56 @@ test "residual_surface splits 180deg half-cylinder ring with m_len>0.55 and min_
     }
     let parts = split_wide_arc_faces([half_ring])
     assert parts.len() >= 2u64
+}
+
+
+test "residual_surface fits concave torus with sliver equator normals and radial rays" {
+    let pts: Vec<[f64; 3]> = []
+    let norms: Vec<[f64; 3]> = []
+    let rm = 1.5
+    let r = 0.5
+    // Quarter-arc Z-axis saddle/fillet torus at z in [-0.5, 0.0], rho in [1.0, 1.5].
+    for ai in 0..8u64 {
+        let phi = (ai.to_f64() / 7.0) * 1.2
+        let cp = phi.cos()
+        let sp = phi.sin()
+        for bi in 0..5u64 {
+            let psi = (bi.to_f64() / 4.0) * (std.f64.PI * 0.48)
+            let rho = rm - r * psi.cos()
+            let z = -r * psi.sin()
+            pts.push([rho * cp, rho * sp, z])
+            // Corrupt equator samples (bi == 0) with degenerate axial normals [0, 0, +-1].
+            if bi == 0u64 {
+                let sz = if ai % 2u64 == 0u64 { 1.0 } else { -1.0 }
+                norms.push([0.0, 0.0, sz])
+            } else {
+                norms.push([psi.cos() * cp, psi.cos() * sp, psi.sin()])
+            }
+        }
+    }
+    let pkt = UncutFacePacket {
+        face_id: 902u32,
+        is_curved_or_tilted: true,
+        is_concave: true,
+        min_concave_r_mm: r,
+        pts_cnc: pts,
+        norms_cnc: norms,
+    }
+    let tor = fit_concave_torus(pkt, false)
+    assert tor.active
+    assert (tor.major_r - rm).abs() < 0.005
+    assert (tor.minor_r - r).abs() < 0.005
+    // Radial ray along -X (perpendicular to Z torus axis) should hit inner waist (rho <= rm),
+    // NOT the virtual outer tube wall (rho > rm).
+    let ax_u = d2cnc_brep_core.geom.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let ax_v = d2cnc_brep_core.geom.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    let ax_w = d2cnc_brep_core.geom.Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    let gv = -0.3
+    let gu = 0.25
+    let expect_rho = rm - (r * r - gv * gv).sqrt()
+    let expect_x = (expect_rho * expect_rho - gu * gu).sqrt()
+    match ray_concave_torus_max_w(gu, gv, ax_u, ax_v, ax_w, tor) {
+        .Some(hx) => assert (hx - expect_x).abs() < 0.005
+        .None => assert false
+    }
 }
