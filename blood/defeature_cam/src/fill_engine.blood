@@ -6207,21 +6207,63 @@ priv fn extract_internal_axial_gear(
     if raw_g.len() < 4u64 {
         return (false, 0u32, 0.0, 0.0, 0.0, 0.0, [])
     }
-    // Sort by `y_tan` ascending.
-    for i in 1..raw_g.len() {
-        let k = raw_g[i]
+    // Order gullet contour monotonically without bow-tie swaps on undercut or vertical root corners:
+    //   1. negative flank (`y < 0`, `r < r_rt_lim`) sorted by `r` ascending (tip -> root),
+    //   2. root arc (`r >= r_rt_lim`) sorted by polar angle `atan2(y, x)` ascending (-theta -> +theta),
+    //   3. positive flank (`y >= 0`, `r < r_rt_lim`) sorted by `r` descending (root -> tip).
+    let r_rt_lim = r_root - std.f64.min(0.08, std.f64.max(0.02, 0.02 * tooth_h))
+    let fl_neg: Vec<(f64, f64)> = []
+    let rt_arc: Vec<(f64, f64)> = []
+    let fl_pos: Vec<(f64, f64)> = []
+    for p in raw_g {
+        let pr = std.f64.hypot(p.0, p.1)
+        if pr >= r_rt_lim {
+            rt_arc.push(p)
+        } else if p.1 < 0.0 {
+            fl_neg.push(p)
+        } else {
+            fl_pos.push(p)
+        }
+    }
+    for i in 1..fl_neg.len() {
+        let k = fl_neg[i]
+        let kr = std.f64.hypot(k.0, k.1)
         let j = i
-        while j > 0u64 && raw_g[j - 1u64].1 > k.1 {
-            raw_g[j] = raw_g[j - 1u64]
+        while j > 0u64 && std.f64.hypot(fl_neg[j - 1u64].0, fl_neg[j - 1u64].1) > kr {
+            fl_neg[j] = fl_neg[j - 1u64]
             j -= 1u64
         }
-        raw_g[j] = k
+        fl_neg[j] = k
     }
+    for i in 1..rt_arc.len() {
+        let k = rt_arc[i]
+        let ka = std.f64.atan2(k.1, k.0)
+        let j = i
+        while j > 0u64 && std.f64.atan2(rt_arc[j - 1u64].1, rt_arc[j - 1u64].0) > ka {
+            rt_arc[j] = rt_arc[j - 1u64]
+            j -= 1u64
+        }
+        rt_arc[j] = k
+    }
+    for i in 1..fl_pos.len() {
+        let k = fl_pos[i]
+        let kr = std.f64.hypot(k.0, k.1)
+        let j = i
+        while j > 0u64 && std.f64.hypot(fl_pos[j - 1u64].0, fl_pos[j - 1u64].1) < kr {
+            fl_pos[j] = fl_pos[j - 1u64]
+            j -= 1u64
+        }
+        fl_pos[j] = k
+    }
+    let ord_g: Vec<(f64, f64)> = []
+    for p in fl_neg { ord_g.push(p) }
+    for p in rt_arc { ord_g.push(p) }
+    for p in fl_pos { ord_g.push(p) }
     let eps_y = std.f64.min(0.02, std.f64.max(0.003, 0.015 * pitch_mm))
     let d_sum_x: Vec<f64> = []
     let d_sum_y: Vec<f64> = []
     let d_cnt: Vec<u64> = []
-    for p in raw_g {
+    for p in ord_g {
         if dedup.is_empty() {
             dedup.push(p)
             d_sum_x.push(p.0)
@@ -6230,7 +6272,7 @@ priv fn extract_internal_axial_gear(
         } else {
             let li = dedup.len() - 1u64
             let last = dedup[li]
-            if (p.1 - last.1).abs() < eps_y {
+            if std.f64.hypot(p.0 - last.0, p.1 - last.1) < eps_y {
                 let nc = d_cnt[li] + 1u64
                 let nx = d_sum_x[li] + p.0
                 let ny = d_sum_y[li] + p.1
@@ -6334,9 +6376,9 @@ priv fn extract_internal_axial_gear(
     }
     } // end if !used_chain
 
-    // Simplify nearly-collinear flank/root runs (perp error <= 0.004mm, chord <= 1.2mm) to avoid
-    // excessive segment counts downstream while keeping exact tooth geometry.
-    if dedup.len() > 10u64 {
+    // Simplify nearly-collinear flank/root runs only on dense contours (> 64 pts) so exact
+    // B-Rep root-corner transition vertices stay intact for crisp pocket corner offsets.
+    if dedup.len() > 64u64 {
         let simp: Vec<(f64, f64)> = [dedup[0u64]]
         let si: u64 = 1u64
         while si + 1u64 < dedup.len() {
