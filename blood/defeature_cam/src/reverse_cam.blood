@@ -3804,6 +3804,20 @@ priv fn rc_emit_mill_turn(
             let gl_a = std.f64.max(rc_a + 48.0, 90.0)
             src.push("  tool em_acb_${acb_i + 1} { type: flat_end_mill, dia: ${fmt_num(td_a)}mm, flutes: 4, flute_len: ${fmt_2(fl_a)}mm, reach: ${fmt_2(rc_a)}mm, shank_dia: ${fmt_2(td_a)}mm, holder_dia: ${fmt_2(hd_a)}mm, holder_len: 40mm, gauge_len: ${fmt_2(gl_a)}mm, center_cutting: true }\n")
         }
+        for ars_i in 0..plan.axial_rect_slots.len() {
+            let ars = plan.axial_rect_slots[ars_i]
+            let is_front_s = (ars.opens_at_z_max && !flip_z) || (!ars.opens_at_z_max && flip_z)
+            if !is_front_s && !use_sub_spindle { continue }
+            let ars_d = (ars.z_open_mm - ars.z_floor_mm).abs()
+            let ars_w = (ars.v_max_mm - ars.v_min_mm).abs()
+            if ars_d < 0.8 || ars_w < 1.5 { continue }
+            let td_s = pick_axial_poly_tool_dia(ars_w, ars_d)
+            if td_s <= 0.0 { continue }
+            let (fl_s, rc_s) = law3_clamp_flute_reach(td_s, std.f64.min(ars_d + 2.0, 5.0 * td_s), std.f64.min(ars_d + 4.0, 8.0 * td_s))
+            let hd_s = std.f64.max(td_s + 4.0, 6.0)
+            let gl_s = std.f64.max(rc_s + 48.0, 90.0)
+            src.push("  tool em_ars_${ars_i + 1} { type: flat_end_mill, dia: ${fmt_num(td_s)}mm, flutes: 4, flute_len: ${fmt_2(fl_s)}mm, reach: ${fmt_2(rc_s)}mm, shank_dia: ${fmt_2(td_s)}mm, holder_dia: ${fmt_2(hd_s)}mm, holder_len: 40mm, gauge_len: ${fmt_2(gl_s)}mm, center_cutting: true }\n")
+        }
         src.push("}\n\n")
 
         // Profiles (with real tapers & matched chamfer attributes!)
@@ -4331,6 +4345,25 @@ priv fn rc_emit_mill_turn(
             let td_a = pick_axial_poly_tool_dia(2.0 * acb.cb_rad_mm, acb_d)
             if td_a <= 0.0 { continue }
             src.push("contour acb_circ_${acb_i + 1} {\n  circle center: (${fmt_5(acb.r_bcd_mm)}mm, 0mm), dia: ${fmt_5(2.0 * acb.cb_rad_mm)}mm\n}\n\n")
+        }
+        for ars_i in 0..plan.axial_rect_slots.len() {
+            let ars = plan.axial_rect_slots[ars_i]
+            let is_front_s = (ars.opens_at_z_max && !flip_z) || (!ars.opens_at_z_max && flip_z)
+            if !is_front_s && !use_sub_spindle { continue }
+            let ars_d = (ars.z_open_mm - ars.z_floor_mm).abs()
+            let ars_w = (ars.v_max_mm - ars.v_min_mm).abs()
+            if ars_d < 0.8 || ars_w < 1.5 { continue }
+            let td_s = pick_axial_poly_tool_dia(ars_w, ars_d)
+            if td_s <= 0.0 { continue }
+            let r_in_e = if ars.is_bore_opening { std.f64.max(ars.r_in_mm - 0.5, 0.5) } else { ars.r_in_mm }
+            let r_out_e = ars.r_out_mm
+            let sx = r_out_e - r_in_e
+            let sy = ars.v_max_mm - ars.v_min_mm
+            let cx_r = 0.5 * (r_in_e + r_out_e)
+            let cy_r = 0.5 * (ars.v_min_mm + ars.v_max_mm)
+            let neg_y_s = if is_front_s { flip_z } else { !flip_z }
+            let cy_m = if neg_y_s { -cy_r } else { cy_r }
+            src.push("contour ars_rect_${ars_i + 1} {\n  rect center: (${fmt_5(cx_r)}mm, ${fmt_5(cy_m)}mm), size: (${fmt_5(sx)}mm, ${fmt_5(sy)}mm), corner_rad: 0mm\n}\n\n")
         }
         for ob_i in 0..plan.radial_obround_slots.len() {
             let rs_o = plan.radial_obround_slots[ob_i]
@@ -6245,6 +6278,46 @@ priv fn rc_emit_mill_turn(
                 "B0 ${n_a}x axial bolt counterbore D${fmt_num(2.0 * acb.cb_rad_mm)} depth=${fmt_2(acb_d)}", "Closed flat-bottom bolt-circle counterbore",
             )
         }
+        // Pure B-Rep rectangular axial slots / bore-opening keyslots (Op 1 B0).
+        for ars_i in 0..plan.axial_rect_slots.len() {
+            let ars = plan.axial_rect_slots[ars_i]
+            let is_front_s = (ars.opens_at_z_max && !flip_z) || (!ars.opens_at_z_max && flip_z)
+            if !is_front_s { continue }
+            let ars_d = (ars.z_open_mm - ars.z_floor_mm).abs()
+            let ars_w = (ars.v_max_mm - ars.v_min_mm).abs()
+            if ars_d < 0.8 || ars_w < 1.5 { continue }
+            let td_s = pick_axial_poly_tool_dia(ars_w, ars_d)
+            if td_s <= 0.0 { continue }
+            let ang_raw = if flip_z { -ars.angle_deg } else { ars.angle_deg }
+            let ang_w = std.f64.rem_euclid(ang_raw + 180.0, 360.0) - 180.0
+            let sd_s = clamp_f(std.f64.min(td_s * 0.8, 5.0 * td_s), 0.25, ars_d)
+            let (rpm_s, feed_s) = calc_mill_rpm_feed(mat, td_s, 4u32, false)
+            src.push("\n  step \"B0 Axial Rect Slot ${ars_i + 1} (D${fmt_num(td_s)}mm, W${fmt_2(ars_w)}mm)\" {\n")
+            src.push("    work_plane (\n")
+            src.push("      tilt_b:   0deg,\n")
+            src.push("      rotate_c: ${fmt_5(ang_w)}deg,\n")
+            src.push("      origin:   (0mm, 0mm, 0mm)\n")
+            src.push("    ) {\n")
+            src.push("      pocket {\n")
+            src.push("        tool:      em_ars_${ars_i + 1}\n")
+            src.push("        boundary:  ars_rect_${ars_i + 1}\n")
+            src.push("        z_top:     1mm\n")
+            src.push("        z_bottom:  ${fmt_5(-ars_d)}mm\n")
+            src.push("        step_down: ${fmt_2(sd_s)}mm\n")
+            src.push("        step_over: 45%\n")
+            src.push("        entry:     ramp\n")
+            src.push("        speed:     ${fmt_int(rpm_s)} rpm\n")
+            src.push("        feed:      ${fmt_int(feed_s)} mm/min\n")
+            src.push("        coolant:   flood\n")
+            src.push("      }\n")
+            src.push("    }\n")
+            src.push("  }\n")
+            cum_vol = push_cam_step(
+                mut cam_steps, cum_vol, total_vol_removed,
+                0u32, "axial_rect_slot", "em_ars_${ars_i + 1}", 1u32, 0.0,
+                "B0 axial rect slot W${fmt_2(ars_w)} depth=${fmt_2(ars_d)}", "Flat-bottom axial rectangular slot",
+            )
+        }
         for pp_i in 0..plan.axial_poly_pockets.len() {
             let pp = plan.axial_poly_pockets[pp_i]
             let is_front_pp = (pp.opens_at_z_max && !flip_z) || (!pp.opens_at_z_max && flip_z)
@@ -7241,6 +7314,46 @@ priv fn rc_emit_mill_turn(
                     mut cam_steps, cum_vol, total_vol_removed,
                     0u32, "op2_axial_bolt_counterbore", "em_acb_${acb_i + 1}", n_a, 0.0,
                     "Op 2 B180 ${n_a}x axial bolt counterbore D${fmt_num(2.0 * acb.cb_rad_mm)} depth=${fmt_2(acb_d)}", "Op 2 closed flat-bottom bolt-circle counterbore",
+                )
+            }
+            // Pure B-Rep rectangular axial slots / bore-opening keyslots (Op 2 B180).
+            for ars_i in 0..plan.axial_rect_slots.len() {
+                let ars = plan.axial_rect_slots[ars_i]
+                let is_front_s = (ars.opens_at_z_max && !flip_z) || (!ars.opens_at_z_max && flip_z)
+                if is_front_s { continue }
+                let ars_d = (ars.z_open_mm - ars.z_floor_mm).abs()
+                let ars_w = (ars.v_max_mm - ars.v_min_mm).abs()
+                if ars_d < 0.8 || ars_w < 1.5 { continue }
+                let td_s = pick_axial_poly_tool_dia(ars_w, ars_d)
+                if td_s <= 0.0 { continue }
+                let ang_raw = if flip_z { -ars.angle_deg } else { ars.angle_deg }
+                let ang_w = std.f64.rem_euclid(ang_raw + 180.0 + 180.0, 360.0) - 180.0
+                let sd_s = clamp_f(std.f64.min(td_s * 0.8, 5.0 * td_s), 0.25, ars_d)
+                let (rpm_s, feed_s) = calc_mill_rpm_feed(mat, td_s, 4u32, false)
+                src.push("\n  step \"Op 2 Rear-Face Axial Rect Slot ${ars_i + 1} (D${fmt_num(td_s)}mm, W${fmt_2(ars_w)}mm)\" {\n")
+                src.push("    work_plane (\n")
+                src.push("      tilt_b:   180deg,\n")
+                src.push("      rotate_c: ${fmt_5(ang_w)}deg,\n")
+                src.push("      origin:   (0mm, 0mm, ${fmt_5(-part_len)}mm)\n")
+                src.push("    ) {\n")
+                src.push("      pocket {\n")
+                src.push("        tool:      em_ars_${ars_i + 1}\n")
+                src.push("        boundary:  ars_rect_${ars_i + 1}\n")
+                src.push("        z_top:     1mm\n")
+                src.push("        z_bottom:  ${fmt_5(-ars_d)}mm\n")
+                src.push("        step_down: ${fmt_2(sd_s)}mm\n")
+                src.push("        step_over: 45%\n")
+                src.push("        entry:     ramp\n")
+                src.push("        speed:     ${fmt_int(rpm_s)} rpm\n")
+                src.push("        feed:      ${fmt_int(feed_s)} mm/min\n")
+                src.push("        coolant:   flood\n")
+                src.push("      }\n")
+                src.push("    }\n")
+                src.push("  }\n")
+                cum_vol = push_cam_step(
+                    mut cam_steps, cum_vol, total_vol_removed,
+                    0u32, "op2_axial_rect_slot", "em_ars_${ars_i + 1}", 1u32, 0.0,
+                    "Op 2 B180 axial rect slot W${fmt_2(ars_w)} depth=${fmt_2(ars_d)}", "Op 2 flat-bottom axial rectangular slot",
                 )
             }
             // Pure B-Rep closed-wall axial polygonal pockets (Op 2 B180).
@@ -12773,7 +12886,21 @@ pub fn synthesize_reverse_cam(
             }
         }
     }
-    let use_sub_spindle = flavor == "mill_turn" && (!rear_bores.is_empty() || has_rear_internal_notch || has_rear_csk || has_rear_od_crown || has_rear_rcb || has_rear_poly_pkt || has_rear_acb) && part_len <= 400.0
+    let has_rear_ars = false
+    if flavor == "mill_turn" && is_cyl {
+        for ars_chk in plan.axial_rect_slots {
+            let is_fr_s = (ars_chk.opens_at_z_max && !flip_z) || (!ars_chk.opens_at_z_max && flip_z)
+            let ars_d_chk = (ars_chk.z_open_mm - ars_chk.z_floor_mm).abs()
+            let ars_w_chk = (ars_chk.v_max_mm - ars_chk.v_min_mm).abs()
+            if !is_fr_s && ars_d_chk >= 0.8 && ars_w_chk >= 1.5
+                && pick_axial_poly_tool_dia(ars_w_chk, ars_d_chk) > 0.0
+            {
+                has_rear_ars = true
+                break
+            }
+        }
+    }
+    let use_sub_spindle = flavor == "mill_turn" && (!rear_bores.is_empty() || has_rear_internal_notch || has_rear_csk || has_rear_od_crown || has_rear_rcb || has_rear_poly_pkt || has_rear_acb || has_rear_ars) && part_len <= 400.0
 
     // Bridge axial gaps between deep coaxial front_bore and Op 2 rear_bore (<= 12mm generally,
     // or <= 35mm when matching diameters indicate a split through-bore truncated by a rear shelf)

@@ -413,6 +413,22 @@ pub struct AxialPolyPocketSpec {
     pub poly_xy: Vec<Vec<f64>> = []
 }
 
+/// Pure analytical B-Rep descriptor for a flat-bottom rectangular axial slot (either 4-wall
+/// closed pocket or 3-wall slot opening radially into a coaxial inner bore) opening straight
+/// onto `z_max` or `z_min` with zero overhang. Non-uniform angles and widths supported.
+@derive(Default, Eq, Show, std.Json)
+pub struct AxialRectSlotSpec {
+    pub opens_at_z_max: bool = true
+    pub is_bore_opening: bool = false
+    pub z_open_mm: f64 = 0.0
+    pub z_floor_mm: f64 = 0.0
+    pub angle_deg: f64 = 0.0
+    pub r_in_mm: f64 = 0.0
+    pub r_out_mm: f64 = 0.0
+    pub v_min_mm: f64 = 0.0
+    pub v_max_mm: f64 = 0.0
+}
+
 /// Pure analytical B-Rep descriptor for a radial crown V-tooth coupling (e.g. Hirth face teeth).
 @derive(Default, Eq, Show, std.Json)
 pub struct CrownVCouplingSpec {
@@ -515,6 +531,7 @@ pub struct DefeaturePlan {
     pub axial_poly_pockets: Vec<AxialPolyPocketSpec> = []
     /// Exact pure B-Rep polar patterns of closed flat-bottom axial bolt-circle counterbores.
     pub axial_bolt_counterbores: Vec<AxialBoltCounterboreSpec> = []
+    pub axial_rect_slots: Vec<AxialRectSlotSpec> = []
 }
 
 // ---------------------------------------------------------------------------
@@ -12934,6 +12951,7 @@ pub fn plan_defeature_to_stock(
     let axial_rim_counterbores = extract_axial_rim_counterbores(init_snap, frame, stock)
     let axial_poly_pockets = extract_axial_poly_pockets(init_snap, frame, stock)
     let axial_bolt_counterbores = extract_axial_bolt_counterbores(init_snap, frame, stock, axial_rim_counterbores.view_of())
+    let axial_rect_slots = extract_axial_rect_slots(init_snap, frame, stock)
 
     .Ok(DefeaturePlan {
         stock,
@@ -12984,6 +13002,7 @@ pub fn plan_defeature_to_stock(
         axial_rim_counterbores,
         axial_poly_pockets,
         axial_bolt_counterbores,
+        axial_rect_slots,
     })
 }
 
@@ -15089,6 +15108,279 @@ priv fn extract_axial_bolt_counterbores(
             cb_rad_mm: s0.cb_rad,
             repeat_count: n_rep.to_u32(),
             start_angle_deg: std.f64.rem_euclid(s0.ang_deg, pitch),
+        })
+    }
+    out
+}
+
+priv struct ArsWall {
+    px: f64
+    py: f64
+    nx: f64
+    ny: f64
+    zlo: f64
+    zhi: f64
+}
+
+priv struct ArsBore {
+    r: f64
+    zlo: f64
+    zhi: f64
+}
+
+/// Pure B-Rep detector for flat-bottom rectangular axial slots seated inside an end face,
+/// with parallel vertical side walls, a flat outer back wall facing the part axis, and either
+/// a flat inner closing wall (4-wall pocket) or an opening directly into a coaxial inner bore
+/// (3-wall keyslot). Strictly generic: zero part names or magic dimensions.
+priv fn extract_axial_rect_slots(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+    stock: d2cnc_defeature_cam.surface_graph.StockEnvelope,
+) -> Vec<AxialRectSlotSpec> {
+    let out: Vec<AxialRectSlotSpec> = []
+    if stock.kind != "cylinder" || stock.part_dia_mm < 16.0 || stock.part_length_mm < 4.0 {
+        return out
+    }
+    let part_r = 0.5 * stock.part_dia_mm
+    let z_min_s = stock.z_min_mm
+    let z_max_s = stock.z_max_mm
+    let nf = snap.face_count()
+
+    let walls: Vec<ArsWall> = []
+    let bores: Vec<ArsBore> = []
+    for fi in 0..nf {
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        let sid = fr.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        match snap.surfaces[sid] {
+            .Plane { frame: pf } => {
+                let nw = if fr.forward { pf.z_dir } else { pf.z_dir.scale(-1.0) }
+                if nw.dot(frame.z_dir).abs() > 0.05 { continue }
+                let pts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+                if pts.len() < 2u64 { continue }
+                let zlo = std.f64.INFINITY; let zhi = std.f64.NEG_INFINITY
+                for pw in pts {
+                    let lz = pw.sub_pt(frame.origin).dot(frame.z_dir)
+                    if lz < zlo { zlo = lz }
+                    if lz > zhi { zhi = lz }
+                }
+                if zhi - zlo < 1.0 { continue }
+                let pq = pf.origin.sub_pt(frame.origin)
+                walls.push(ArsWall {
+                    px: pq.dot(frame.x_dir),
+                    py: pq.dot(frame.y_dir),
+                    nx: nw.dot(frame.x_dir),
+                    ny: nw.dot(frame.y_dir),
+                    zlo,
+                    zhi,
+                })
+            }
+            .Cylinder { frame: cf, radius: rad } => {
+                if fr.forward { continue }
+                if cf.z_dir.dot(frame.z_dir).abs() < 0.99 { continue }
+                let cq = cf.origin.sub_pt(frame.origin)
+                let dr = std.f64.hypot(cq.dot(frame.x_dir), cq.dot(frame.y_dir))
+                if dr > 0.25 || rad < 3.0 || rad > part_r - 2.0 { continue }
+                let pts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+                if pts.len() < 2u64 { continue }
+                let zlo = std.f64.INFINITY; let zhi = std.f64.NEG_INFINITY
+                for pw in pts {
+                    let lz = pw.sub_pt(frame.origin).dot(frame.z_dir)
+                    if lz < zlo { zlo = lz }
+                    if lz > zhi { zhi = lz }
+                }
+                if zhi - zlo < 1.0 { continue }
+                bores.push(ArsBore { r: rad, zlo, zhi })
+            }
+            _ => {}
+        }
+    }
+    if walls.len() < 3u64 { return out }
+
+    for fi in 0..nf {
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        let sid = fr.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        let .Plane { frame: pf } = snap.surfaces[sid] else { continue }
+        let n_s = if fr.forward { pf.z_dir } else { pf.z_dir.scale(-1.0) }
+        let nz = n_s.dot(frame.z_dir)
+        if nz.abs() < 0.98 { continue }
+        let opens_at_z_max = nz > 0.0
+        let z_seat = pf.origin.sub_pt(frame.origin).dot(frame.z_dir)
+        let z_open = if opens_at_z_max { z_max_s } else { z_min_s }
+        let depth = (z_open - z_seat).abs()
+        if depth < 1.0 || depth > 28.0 { continue }
+        if z_seat <= z_min_s + 0.5 || z_seat >= z_max_s - 0.5 { continue }
+
+        let pts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+        if pts.len() < 3u64 { continue }
+        let cx = 0.0; let cy = 0.0
+        let fxy: Vec<(f64, f64)> = []
+        for pw in pts {
+            let q = pw.sub_pt(frame.origin)
+            let lx = q.dot(frame.x_dir); let ly = q.dot(frame.y_dir)
+            cx += lx; cy += ly
+            fxy.push((lx, ly))
+        }
+        cx /= fxy.len().to_f64(); cy /= fxy.len().to_f64()
+        let r_c = std.f64.hypot(cx, cy)
+        if r_c < 3.0 || r_c > part_r - 0.2 { continue }
+        let crx = cx / r_c; let cry = cy / r_c
+        let z_lo_s = if opens_at_z_max { z_seat } else { z_open }
+        let z_hi_s = if opens_at_z_max { z_open } else { z_seat }
+
+        // Find the closest vertical outer back wall facing inward toward the part axis and face centroid.
+        let found_back = false
+        let b_ux = 0.0; let b_uy = 0.0
+        let r_back = 0.0
+        let best_du = std.f64.INFINITY
+        for w in walls {
+            // Wall must span most of the slot depth without blocking the opening end.
+            if w.zhi < z_lo_s + 0.5 || w.zlo > z_hi_s - 0.5 { continue }
+            if opens_at_z_max {
+                if w.zlo > z_seat + 2.0 || w.zhi < z_open - 2.0 { continue }
+            } else {
+                if w.zhi < z_seat - 2.0 || w.zlo > z_open + 2.0 { continue }
+            }
+            // Inward normal must oppose outward radial direction through the face centroid.
+            let ux = -w.nx; let uy = -w.ny
+            if ux * crx + uy * cry < 0.94 { continue }
+            let u_w = w.px * ux + w.py * uy
+            if u_w < 3.0 || u_w > part_r - 0.2 { continue }
+            let u_max = std.f64.NEG_INFINITY
+            let v_lo_f = std.f64.INFINITY; let v_hi_f = std.f64.NEG_INFINITY
+            let vx = -uy; let vy = ux
+            for p in fxy {
+                let u = p.0 * ux + p.1 * uy
+                let v = p.0 * vx + p.1 * vy
+                if u > u_max { u_max = u }
+                if v < v_lo_f { v_lo_f = v }
+                if v > v_hi_f { v_hi_f = v }
+            }
+            if u_max > u_w + 0.35 || u_w - u_max > 2.2 { continue }
+            let w_v = w.px * vx + w.py * vy
+            if (w_v - 0.5 * (v_lo_f + v_hi_f)).abs() > 0.5 * (v_hi_f - v_lo_f) + 3.0 { continue }
+            let du = (u_w - u_max).abs()
+            if du < best_du {
+                best_du = du
+                found_back = true
+                b_ux = ux; b_uy = uy
+                r_back = u_w
+            }
+        }
+        if !found_back { continue }
+
+        let vx = -b_uy; let vy = b_ux
+        let u_min = std.f64.INFINITY; let u_max = std.f64.NEG_INFINITY
+        let v_min = std.f64.INFINITY; let v_max = std.f64.NEG_INFINITY
+        for p in fxy {
+            let u = p.0 * b_ux + p.1 * b_uy
+            let v = p.0 * vx + p.1 * vy
+            if u < u_min { u_min = u }
+            if u > u_max { u_max = u }
+            if v < v_min { v_min = v }
+            if v > v_max { v_max = v }
+        }
+        let u_mid = 0.5 * (u_min + u_max)
+        let v_mid = 0.5 * (v_min + v_max)
+        let cu = cx * b_ux + cy * b_uy
+        let cv = cx * vx + cy * vy
+
+        // Find parallel left (+v normal) and right (-v normal) vertical side walls spanning depth.
+        let found_l = false; let v_l = 0.0; let best_dl = std.f64.INFINITY
+        let found_r = false; let v_r = 0.0; let best_dr = std.f64.INFINITY
+        let found_f = false; let u_f = 0.0; let best_df = std.f64.INFINITY
+        for w in walls {
+            if opens_at_z_max {
+                if w.zlo > z_seat + 2.8 || w.zhi < z_open - 2.0 { continue }
+            } else {
+                if w.zhi < z_seat - 2.8 || w.zlo > z_open + 2.0 { continue }
+            }
+            let d_v = w.nx * vx + w.ny * vy
+            let d_u = w.nx * b_ux + w.ny * b_uy
+            let w_u = w.px * b_ux + w.py * b_uy
+            let w_v = w.px * vx + w.py * vy
+            if d_v >= 0.98 {
+                if (w_u - u_mid).abs() <= 0.5 * (u_max - u_min) + 3.0
+                    && w_v <= v_min + 0.35 && v_min - w_v <= 2.2
+                {
+                    let dl = (v_min - w_v).abs()
+                    if dl < best_dl { best_dl = dl; found_l = true; v_l = w_v }
+                }
+            } else if d_v <= -0.98 {
+                if (w_u - u_mid).abs() <= 0.5 * (u_max - u_min) + 3.0
+                    && w_v >= v_max - 0.35 && w_v - v_max <= 2.2
+                {
+                    let dr = (w_v - v_max).abs()
+                    if dr < best_dr { best_dr = dr; found_r = true; v_r = w_v }
+                }
+            } else if d_u >= 0.98 {
+                if (w_v - v_mid).abs() <= 0.5 * (v_max - v_min) + 3.0
+                    && w_u <= u_min + 0.35 && u_min - w_u <= 2.5
+                {
+                    let df = (u_min - w_u).abs()
+                    if df < best_df { best_df = df; found_f = true; u_f = w_u }
+                }
+            }
+        }
+        if !found_l || !found_r { continue }
+        let slot_w = v_r - v_l
+        if slot_w < 1.5 || slot_w > 35.0 { continue }
+
+        let r_in = 0.0
+        let is_bore_opening = false
+        if found_f {
+            r_in = u_f
+            is_bore_opening = false
+        } else {
+            // Check whether inner end opens directly into a coaxial inner bore spanning depth.
+            let found_b = false
+            let best_br = 0.0
+            for b in bores {
+                if b.zlo <= z_lo_s + 1.5 && b.zhi >= z_hi_s - 1.5 {
+                    if b.r <= u_min + 0.5 && u_min - b.r <= 2.5 {
+                        if !found_b || b.r > best_br {
+                            found_b = true
+                            best_br = b.r
+                        }
+                    }
+                }
+            }
+            if !found_b { continue }
+            r_in = best_br
+            is_bore_opening = true
+        }
+        let slot_len = r_back - r_in
+        if slot_len < 1.0 || slot_len > 40.0 { continue }
+        if cu < r_in - 0.5 || cu > r_back + 0.2 || cv < v_l - 0.2 || cv > v_r + 0.2 { continue }
+
+        let ang_deg = std.f64.rem_euclid(std.f64.atan2(b_uy, b_ux) * (180.0 / std.f64.PI), 360.0)
+        let dup = false
+        for p in out {
+            let da = (p.angle_deg - ang_deg).abs()
+            let da_w = if da > 180.0 { 360.0 - da } else { da }
+            if p.opens_at_z_max == opens_at_z_max
+                && (p.z_floor_mm - z_seat).abs() <= 0.25
+                && da_w <= 2.0
+                && (p.r_out_mm - r_back).abs() <= 0.3
+                && (p.v_min_mm - v_l).abs() <= 0.3
+                && (p.v_max_mm - v_r).abs() <= 0.3
+            {
+                dup = true
+                break
+            }
+        }
+        if dup { continue }
+        out.push(AxialRectSlotSpec {
+            opens_at_z_max,
+            is_bore_opening,
+            z_open_mm: z_open,
+            z_floor_mm: z_seat,
+            angle_deg: ang_deg,
+            r_in_mm: r_in,
+            r_out_mm: r_back,
+            v_min_mm: v_l,
+            v_max_mm: v_r,
         })
     }
     out
