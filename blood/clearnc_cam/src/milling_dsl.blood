@@ -225,7 +225,9 @@ pub fn render_milling_clearnc_with_crib(
 
     for st in plan.setups {
         for op in st.ops {
-            let depth = std.f64.max((op.z_top_mm - op.z_bottom_mm).abs(), 0.5)
+            let local_depth = (op.z_top_mm - op.z_bottom_mm).abs()
+            let reach_depth = if op.z_bottom_mm < 0.0 { -op.z_bottom_mm } else { 0.0 }
+            let depth = std.f64.max(std.f64.max(local_depth, reach_depth), 0.5)
             match find_str_index(tool_keys.view_of(), op.tool_id) {
                 .Some(idx) => {
                     if depth > tool_max_depths[idx] {
@@ -379,17 +381,66 @@ pub fn render_milling_clearnc_with_crib(
         }
     }
 
-    // 4. Emit ordered setups (G54 +Z, optional G55 -Z flip)
-    let part_h = std.f64.max(sz - plan.stock.top_allowance_mm - plan.stock.bottom_grip_mm, 1.0)
+    // 4. Emit ordered setups across all 6 canonical axes (+Z, -Z, +X, -X, +Y, -Y)
+    let part_x = std.f64.max(sx - 2.0 * plan.stock.side_allowance_mm, 1.0)
+    let part_y = std.f64.max(sy - 2.0 * plan.stock.side_allowance_mm, 1.0)
+    let part_z = std.f64.max(sz - plan.stock.top_allowance_mm - plan.stock.bottom_grip_mm, 1.0)
     for si in 0..plan.setups.len() {
         let st = plan.setups[si]
-        let is_flip = st.access_dir.z < 0.0 || si > 0
-        let axis_tok = if is_flip { "-Z" } else { "+Z" }
-        let setup_title = if is_flip {
+        let ad = st.access_dir
+        let is_pos_x = ad.x > 0.5
+        let is_neg_x = ad.x < -0.5
+        let is_pos_y = ad.y > 0.5
+        let is_neg_y = ad.y < -0.5
+        let is_side = is_pos_x || is_neg_x || is_pos_y || is_neg_y
+        let is_neg_z = !is_side && (ad.z < -0.5 || si > 0)
+        let is_flip = is_neg_z || is_side
+
+        let axis_tok = if is_pos_x {
+            "+X"
+        } else if is_neg_x {
+            "-X"
+        } else if is_pos_y {
+            "+Y"
+        } else if is_neg_y {
+            "-Y"
+        } else if is_neg_z {
+            "-Z"
+        } else {
+            "+Z"
+        }
+        let flip_tok = if is_pos_x {
+            "stand_right_up"
+        } else if is_neg_x {
+            "stand_left_up"
+        } else if is_pos_y {
+            "stand_back_up"
+        } else if is_neg_y {
+            "stand_front_up"
+        } else {
+            "180deg_about_x"
+        }
+        let setup_title = if is_pos_x {
+            "Op ${si + 1} - +X Side (${st.datum_code})"
+        } else if is_neg_x {
+            "Op ${si + 1} - -X Side (${st.datum_code})"
+        } else if is_pos_y {
+            "Op ${si + 1} - +Y Side (${st.datum_code})"
+        } else if is_neg_y {
+            "Op ${si + 1} - -Y Side (${st.datum_code})"
+        } else if is_neg_z {
             "Op ${si + 1} - Flipped (${st.datum_code})"
         } else {
             "Op ${si + 1} - Primary (${st.datum_code})"
         }
+        let part_h = if is_pos_x || is_neg_x {
+            part_x
+        } else if is_pos_y || is_neg_y {
+            part_y
+        } else {
+            part_z
+        }
+
         let min_cut_z: f64 = 0.0
         let min_drill_dia: f64 = 1000.0
         let has_pocket_finish = false
@@ -399,8 +450,14 @@ pub fn render_milling_clearnc_with_crib(
                 .OuterProfile | .LevelRough => true
                 _ => false
             }
-            if is_perimeter_op && op.z_bottom_mm < min_cut_z {
-                min_cut_z = op.z_bottom_mm
+            let tip_extra = match op.kind {
+                .Drill | .PeckDrill => std.f64.max(op.tool_diameter_mm * 0.35, 0.5)
+                .SpotDrill => std.f64.max(op.tool_diameter_mm * 0.15, 0.3)
+                _ => 0.0
+            }
+            let effective_bot = op.z_bottom_mm - tip_extra
+            if (is_perimeter_op || is_side) && effective_bot < min_cut_z {
+                min_cut_z = effective_bot
             }
             if op.kind == .PocketFinish {
                 has_pocket_finish = true
@@ -425,7 +482,13 @@ pub fn render_milling_clearnc_with_crib(
         let grip_z = std.f64.max(st.workholding.grip_height_mm, 3.0)
         let thin_part = part_h < 5.0
         let max_jaw_top = -std.f64.min(std.f64.max(part_h * 0.35, 1.5), 4.0)
-        let jaw_top_z = if is_flip {
+        let jaw_top_z = if is_side {
+            let safe_jaw_top = -(-min_cut_z + 2.5)
+            let j = std.f64.min(max_jaw_top, safe_jaw_top)
+            let min_jaw_top = -std.f64.max(part_h - 3.0, std.f64.min(part_h * 0.75, 2.0))
+            let clamped = if j < min_jaw_top { min_jaw_top } else { j }
+            std.f64.min(clamped, -1.5)
+        } else if is_neg_z {
             let safe_jaw_top = -(-min_cut_z + 2.0)
             let j = std.f64.min(max_jaw_top, safe_jaw_top)
             let min_jaw_top = -std.f64.max(part_h - 3.0, std.f64.min(part_h * 0.65, 2.0))
@@ -438,7 +501,7 @@ pub fn render_milling_clearnc_with_crib(
             std.f64.min(j, max_jaw_top)
         }
         let eff_grip_z = if is_flip {
-            std.f64.max(part_h + jaw_top_z, 4.0)
+            std.f64.max(part_h + jaw_top_z, 3.0)
         } else {
             grip_z
         }
@@ -447,7 +510,13 @@ pub fn render_milling_clearnc_with_crib(
 
         out.push("\nsetup \"${setup_title}\" (axis: ${axis_tok}) {\n")
         out.push("  workholding {\n")
-        if thin_part || st.workholding.kind == .StrapClamps {
+        if is_side {
+            out.push("    type:       vise\n")
+            out.push("    from_setup: 1\n")
+            out.push("    flip:       \"${flip_tok}\"\n")
+            out.push("    grip_z:     ${fmt_num(eff_grip_z)}mm\n")
+            out.push("    jaw_top_z:  ${fmt_num(jaw_top_z)}mm\n")
+        } else if thin_part || st.workholding.kind == .StrapClamps {
             out.push("    type:      strap_clamps\n")
             out.push("    jaw_top_z: ${fmt_num(jaw_top_z)}mm\n")
         } else {
@@ -457,10 +526,10 @@ pub fn render_milling_clearnc_with_crib(
                     out.push("    jaw_top_z: ${fmt_num(jaw_top_z)}mm\n")
                 }
                 .SoftJaws => {
-                    if is_flip {
+                    if is_neg_z {
                         out.push("    type:            vise\n")
                         out.push("    from_setup:      1\n")
-                        out.push("    flip:            \"180deg_about_x\"\n")
+                        out.push("    flip:            \"${flip_tok}\"\n")
                         if !has_through_drill {
                             out.push("    parallels_top_z: ${fmt_num(-part_h)}mm\n")
                         }
@@ -473,10 +542,10 @@ pub fn render_milling_clearnc_with_crib(
                     }
                 }
                 .HardJaws => {
-                    if is_flip {
+                    if is_neg_z {
                         out.push("    type:            vise\n")
                         out.push("    from_setup:      1\n")
-                        out.push("    flip:            \"180deg_about_x\"\n")
+                        out.push("    flip:            \"${flip_tok}\"\n")
                         if !has_through_drill {
                             out.push("    parallels_top_z: ${fmt_num(-part_h)}mm\n")
                         }
@@ -494,7 +563,7 @@ pub fn render_milling_clearnc_with_crib(
 
         out.push("  datum {\n")
         out.push("    work_offset: \"${st.datum_code}\"\n")
-        if is_flip {
+        if is_neg_z {
             out.push("    part_thickness: ${fmt_num(part_h)}mm\n")
         }
         out.push("    x_zero:      stock_center\n")
@@ -711,7 +780,7 @@ pub fn render_milling_clearnc_with_crib(
                     out.push("    countersink {\n")
                     out.push("      tool:     ${t_name}\n")
                     out.push("      at:       ${pts_s}\n")
-                    out.push("      z_top:    0mm\n")
+                    out.push("      z_top:    ${fmt_num(z_top)}mm\n")
                     out.push("      dia:      ${fmt_num(cs_dia)}mm\n")
                     out.push("      hole_dia: ${fmt_num(h_dia)}mm\n")
                     out.push("      speed:    ${rpm_s} rpm\n")
