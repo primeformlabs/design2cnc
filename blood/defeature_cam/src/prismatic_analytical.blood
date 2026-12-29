@@ -133,6 +133,7 @@ priv struct OuterTierOp {
     pub tool_dia: f64 = 12.0
     pub tool_name: str = ""
     pub cname: str = ""
+    pub op2_only: bool = false
     pub covered_faces: Vec<u32> = []
 }
 
@@ -1088,11 +1089,12 @@ pub fn synthesize_analytical_prismatic(
     let axes = pa_cardinal_axes()
     let tools: Vec<d2cnc_defeature_cam.cam_common.RigidToolSpec> = []
 
-    // Build watertight Op 1 triangle mesh once (0.008mm linear / 0.06rad angular sagitta
-    // keeps outer-tier chords < 0.02mm AND powers fast, exact 3D non-gouge raycasting;
-    // Kåsa least-squares circle fit recovers exact analytical `circle` contours!).
+    // Build watertight Op 1 triangle mesh once (adaptive sagitta on large multi-hundred-face
+    // assemblies prevents timeout while keeping normal parts <=200f at exact 0.008mm / 0.06rad!).
     let bb_diag = (part_dx * part_dx + part_dy * part_dy + part_dz * part_dz).sqrt()
-    let op1_tris = pa_build_op1_tris(snap, stock_to_op1, bb_diag, 0.008)
+    let op1_defl = if nf > 500u64 { 0.020 } else if nf > 200u64 { 0.012 } else { 0.008 }
+    let op1_ang = if nf > 500u64 { 0.14 } else if nf > 200u64 { 0.10 } else { 0.06 }
+    let op1_tris = pa_build_op1_tris(snap, stock_to_op1, bb_diag, op1_defl, op1_ang)
 
     // Refine bbox from the exact tessellated mesh so curved/filleted/bulged surfaces outside
     // vertices and `Circle` edges never shrink stock or shift `stock_frame_to_cnc`.
@@ -1243,7 +1245,7 @@ pub fn synthesize_analytical_prismatic(
         mut covered, mut tools,
     )
     pa_stage_emit_dsl(
-        snap, frame, stock_to_op1, cfg, axes.view_of(),
+        snap, frame, stock_to_op1, cfg, axes.view_of(), op1_tris.view_of(),
         part_dx, part_dy, part_dz, stock_dx, stock_dy, stock_dz,
         mid_x, mid_y, mnz, mxz, mz_s, op1_z_top, op1_z_bot,
         top_plane_faces.view_of(), bot_plane_faces.view_of(),
@@ -1665,19 +1667,27 @@ priv fn pa_stage_outer_tiers(
             let guard_tol = 0.05
             let eps_b = (h_b * 0.25).min(0.15).max(0.06)
             // Guardrail #1 (`#2706`): verify the FULL vertical tool-approach column against
-            // exact tessellated `op1_tris` vertices (top-down `[zb + eps_b, +inf]` for Op 1 tiers;
-            // bottom-up `[-inf, zt - eps_b]` ONLY for a bottom-most tier seated at `op1_z_bot`
-            // that Op 2 machines from `-Z`) so overhanging arms/flanges are never gouged.
-            let is_bot_op2 = cfg.emit_op2_flip && band_polys.len() >= 2 && (zb - op1_z_bot).abs() <= 0.15
+            // exact tessellated `op1_tris` vertices. First test top-down `+Z` (`[zb + eps_b, +inf]`);
+            // ONLY if top-down is blocked AND this tier sits on `op1_z_bot` with Op 2 enabled, test
+            // bottom-up `-Z` (`[-inf, zt - eps_b]`) and mark `tier_op2_only = true` so it can NEVER
+            // be emitted top-down in Op 1 if `outer_tiers.len() == 1`!
+            let can_bot_op2 = cfg.emit_op2_flip && (zb - op1_z_bot).abs() <= 0.15
             let tris_lps: Vec<d2cnc_defeature_cam.cam_common.Loop2Cam> = Vec.with_capacity(blist.len())
             for ply in blist { tris_lps.push(pa_poly_to_loop2d(ply.view_of())) }
-            let tri_blocked = false
+            let tri_blocked_top = false
+            let tri_blocked_bot = !can_bot_op2
             for tr_g in op1_tris {
                 for tp in [tr_g.a, tr_g.b, tr_g.c] {
-                    let in_col = if is_bot_op2 { tp.z <= zt - eps_b } else { tp.z >= zb + eps_b }
-                    if !in_col { continue }
+                    let need_top = !tri_blocked_top && tp.z >= zb + eps_b
+                    let need_bot = !tri_blocked_bot && tp.z <= zt - eps_b
+                    if !need_top && !need_bot { continue }
                     let ok_t = false
                     for lp in tris_lps {
+                        if tp.x < lp.min_x - guard_tol || tp.x > lp.max_x + guard_tol
+                            || tp.y < lp.min_y - guard_tol || tp.y > lp.max_y + guard_tol
+                        {
+                            continue
+                        }
                         if d2cnc_defeature_cam.cam_common.loop2_contains_pt(lp, tp.x, tp.y)
                             || d2cnc_defeature_cam.cam_common.loop2_boundary_dist(lp, tp.x, tp.y) <= guard_tol
                         {
@@ -1685,11 +1695,15 @@ priv fn pa_stage_outer_tiers(
                             break
                         }
                     }
-                    if !ok_t { tri_blocked = true; break }
+                    if !ok_t {
+                        if need_top { tri_blocked_top = true }
+                        if need_bot { tri_blocked_bot = true }
+                    }
                 }
-                if tri_blocked { break }
+                if tri_blocked_top && tri_blocked_bot { break }
             }
-            if tri_blocked { continue }
+            if tri_blocked_top && tri_blocked_bot { continue }
+            let tier_op2_only = tri_blocked_top && !tri_blocked_bot
             if h_b > 0.14 {
                 if blist.len() == 1 {
                     let cand_lp = pa_poly_to_loop2d(blist[0].view_of())
@@ -1814,6 +1828,7 @@ priv fn pa_stage_outer_tiers(
                 tool_dia: td,
                 tool_name: tn,
                 cname: "pa_outer_${bi + 1}",
+                op2_only: tier_op2_only,
                 covered_faces: cov_3b,
             })
         }
@@ -2030,6 +2045,7 @@ priv fn pa_tris_hit_cyl_shaft(
     let r_lim = rad - r_tol
     if r_lim <= 0.05 || w_hi <= w_lo { return false }
     let r2_lim = r_lim * r_lim
+    let w_mid = 0.5 * (w_lo + w_hi)
     for t in tris {
         let aw = t.a.x * w.x + t.a.y * w.y + t.a.z * w.z
         let bw = t.b.x * w.x + t.b.y * w.y + t.b.z * w.z
@@ -2053,6 +2069,33 @@ priv fn pa_tris_hit_cyl_shaft(
         for s in samples {
             if s.2 > w_lo && s.2 < w_hi && s.0 * s.0 + s.1 * s.1 < r2_lim {
                 return true
+            }
+        }
+        // Intersect any triangle edge straddling `w_mid` (catches tall vertical bosses/shafts/walls
+        // passing cleanly through shallow counterbores with zero vertices inside `(w_lo, w_hi)`!).
+        let segs_e = [
+            (au, av, aw, bu, bv, bw),
+            (bu, bv, bw, du, dv, cw),
+            (du, dv, cw, au, av, aw),
+        ]
+        let hit_u0 = 0.0; let hit_v0 = 0.0; let hit_n: u64 = 0u64
+        for e in segs_e {
+            if (e.2 <= w_mid && e.5 >= w_mid) || (e.5 <= w_mid && e.2 >= w_mid) {
+                let dw_e = e.5 - e.2
+                if dw_e.abs() > 1e-9 {
+                    let frac = (w_mid - e.2) / dw_e
+                    let hu = e.0 + (e.3 - e.0) * frac
+                    let hv = e.1 + (e.4 - e.1) * frac
+                    if hu * hu + hv * hv < r2_lim { return true }
+                    if hit_n == 0u64 {
+                        hit_u0 = hu; hit_v0 = hv; hit_n = 1u64
+                    } else if hit_n == 1u64 {
+                        // Also check midpoint of the triangle's slice chord across `w_mid`!
+                        let mu = 0.5 * (hit_u0 + hu); let mv = 0.5 * (hit_v0 + hv)
+                        if mu * mu + mv * mv < r2_lim { return true }
+                        hit_n = 2u64
+                    }
+                }
             }
         }
     }
@@ -2189,6 +2232,66 @@ priv fn pa_stage_cyl_holes(
         let s0 = h.s_min
         let s1 = h.s_max
 
+        // Require true cylindrical bore coverage (> 180° around axis, >= 13 of 24 angular 15° bins)
+        // so 90°/180° concave corner fillets on side walls are never emitted as full 360° holes!
+        let ref_v = if (ax_d.z).abs() < 0.9 {
+            d2cnc_brep_core.geom.Vec3.unit_z()
+        } else {
+            d2cnc_brep_core.geom.Vec3.unit_x()
+        }
+        let u_ang = pa_unit((ax_d).cross(ref_v))
+        let v_ang = pa_unit((ax_d).cross(u_ang))
+        let ang_bins: Vec<bool> = Vec.with_capacity(24u64)
+        for _ in 0..24u64 { ang_bins.push(false) }
+        for f_u32 in h.faces {
+            let fi_a = f_u32.to_u64()
+            let fpts_a = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, f_u32)
+            for pw_a in fpts_a {
+                let pa_a = pa_world_to_frame_pt(stock_to_op1, pw_a)
+                let rv_a = (pa_a).sub_pt(cx_s)
+                let du_a = (rv_a).dot(u_ang); let dv_a = (rv_a).dot(v_ang)
+                if du_a * du_a + dv_a * dv_a > 1e-6 {
+                    let ang = dv_a.atan2(du_a) + std.f64.PI
+                    let bi_a = ((ang / (2.0 * std.f64.PI)) * 24.0).floor().to_i64()
+                    let bi_u = if bi_a < 0i64 { 0u64 } else if bi_a >= 24i64 { 23u64 } else { bi_a.to_u64() }
+                    ang_bins[bi_u] = true
+                }
+            }
+            if snap.get_face(fi_a) is .Some(fr_a) {
+                let ls_a = fr_a.loop_start.to_u64()
+                let lc_a = fr_a.loop_count.to_u64()
+                for li_a in 0..lc_a {
+                    if ls_a + li_a >= snap.loops.len() { break }
+                    let lp_a = snap.loops[ls_a + li_a]
+                    let us_a = lp_a.use_start.to_u64()
+                    let uc_a = lp_a.use_count.to_u64()
+                    for ki_a in 0..uc_a {
+                        if us_a + ki_a >= snap.edge_uses.len() { break }
+                        let eu_a = snap.edge_uses[us_a + ki_a]
+                        let .Some(er_a) = snap.get_edge(eu_a.edge_id.to_u64()) else { continue }
+                        let cid_a = er_a.curve3_id.to_u64()
+                        if cid_a >= snap.curves3.len() { continue }
+                        let cv_a = snap.curves3[cid_a]
+                        for st_a in 0..=8 {
+                            let ta = er_a.t_min + (er_a.t_max - er_a.t_min) * (st_a.to_f64() * 0.125)
+                            let pa_a = pa_world_to_frame_pt(stock_to_op1, pa_eval_curve3_pt(cv_a, ta))
+                            let rv_a = (pa_a).sub_pt(cx_s)
+                            let du_a = (rv_a).dot(u_ang); let dv_a = (rv_a).dot(v_ang)
+                            if du_a * du_a + dv_a * dv_a > 1e-6 {
+                                let ang = dv_a.atan2(du_a) + std.f64.PI
+                                let bi_a = ((ang / (2.0 * std.f64.PI)) * 24.0).floor().to_i64()
+                                let bi_u = if bi_a < 0i64 { 0u64 } else if bi_a >= 24i64 { 23u64 } else { bi_a.to_u64() }
+                                ang_bins[bi_u] = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let n_bins: u64 = 0u64
+        for b_ok in ang_bins { if b_ok { n_bins += 1u64 } }
+        if n_bins < 13u64 { continue }
+
         // Find perpendicular planar cap faces at s0 (normal along +ax_d) or s1 (normal along -ax_d)
         let cap_min_fs: Vec<u32> = []
         let cap_max_fs: Vec<u32> = []
@@ -2309,7 +2412,7 @@ priv fn pa_stage_cyl_holes(
         // Law 2 clear-sky approach check: if the chosen side's entry shaft `[z_top_c, w_ext]`
         // is blocked by solid material, try the opposite end along the same axis!
         if !op1_tris.is_empty() {
-            let r_app_tol = (rad * 0.05).max(0.15).min(0.8)
+            let r_app_tol = (rad * 0.015).max(0.05).min(0.12)
             let w_ext_c = if (ca.w.z).abs() > 0.9 {
                 if ca.w.z > 0.0 { op1_z_top } else { -op1_z_bot }
             } else if (ca.w.x).abs() > 0.9 { stock_half_x } else { stock_half_y }
@@ -2354,15 +2457,18 @@ priv fn pa_stage_cyl_holes(
         }
 
         // Exact 3D watertight non-gouge check: skip any concave cylinder whose interior
-        // [w_orig_lo + 0.10, w_orig_hi - 0.10] strictly contains solid mesh triangles
-        // (e.g., an annular counterbore surrounding an inner solid boss/step!).
-        // Margin scales safely past saddle rims of intersecting radial cross-holes:
-        // sqrt(R^2 - r_cross^2) sits just inside R (~0.05..0.15mm), whereas real inner
-        // bosses/steps protrude deeply inside the bore!
+        // `[w_orig_lo + 0.06, w_orig_hi - 0.06]` strictly contains solid mesh triangles
+        // (e.g., internal gear teeth, splines, ribs, or an annular counterbore surrounding
+        // an inner solid boss!). Uses both sparse-slice `tris_block_cylinder` AND exact
+        // triangle-vertex/edge-midpoint/centroid `pa_tris_hit_cyl_shaft`.
         let w_orig_lo = z_bot_c
         let w_orig_hi = z_top_c
-        let r_tol = (rad * 0.05).max(0.25).min(1.5)
-        if d2cnc_defeature_cam.cam_common.tris_block_cylinder(op1_tris, ca.u, ca.v, ca.w, p_lo.x * ca.u.x + p_lo.y * ca.u.y + p_lo.z * ca.u.z, p_lo.x * ca.v.x + p_lo.y * ca.v.y + p_lo.z * ca.v.z, rad, w_orig_lo, w_orig_hi, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: r_tol }) {
+        let uc_in = p_lo.x * ca.u.x + p_lo.y * ca.u.y + p_lo.z * ca.u.z
+        let vc_in = p_lo.x * ca.v.x + p_lo.y * ca.v.y + p_lo.z * ca.v.z
+        let r_tol = (rad * 0.015).max(0.06).min(0.12)
+        if d2cnc_defeature_cam.cam_common.tris_block_cylinder(op1_tris, ca.u, ca.v, ca.w, uc_in, vc_in, rad, w_orig_lo, w_orig_hi, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: r_tol })
+            || pa_tris_hit_cyl_shaft(op1_tris, ca.u, ca.v, ca.w, uc_in, vc_in, rad, w_orig_lo + 0.06, w_orig_hi - 0.06, r_tol)
+        {
             continue
         }
 
@@ -2448,7 +2554,8 @@ priv fn pa_stage_cone_csinks(
         if sid >= snap.surfaces.len() { continue }
         let .Cone { frame: cf, semi_angle_rad, .. } = snap.surfaces[sid] else { continue }
         let half_deg = semi_angle_rad.abs() * 180.0 / std.f64.PI
-        if half_deg < 15.0 || half_deg > 75.0 { continue }
+        // Match standard 45° (90° included) chamfers compatible with `chamfer_pa { angle: 90deg }`.
+        if half_deg < 42.0 || half_deg > 48.0 { continue }
         let ax_op1 = pa_unit(pa_world_to_frame_vec(stock_to_op1, cf.z_dir))
         let is_z = (ax_op1.z).abs() >= cfg.axis_cos_tol
         let is_x = (ax_op1.x).abs() >= cfg.axis_cos_tol
@@ -2503,30 +2610,41 @@ priv fn pa_stage_cone_csinks(
             continue
         }
         // Guardrail #1 (`#2706`): verify the full 360° swept frustum + overhead approach cylinder
-        // against `op1_tris` so partial/interrupted cones next to curved walls never gouge neighbors.
+        // against `op1_tris` so partial/interrupted cones next to curved walls never gouge neighbors,
+        // and detect blind floors/rim lips inside ClearNC's 0.05mm `edge_break` CSG eps.
         let cs_depth = (s_at_rmax - s_at_rmin).abs().max(0.05)
         let cs_blocked = false
+        let near_lip = false
         for tr_c in op1_tris {
             for tp in [tr_c.a, tr_c.b, tr_c.c] {
                 let tw = tp.x * ca.w.x + tp.y * ca.w.y + tp.z * ca.w.z
-                if tw < z_f - cs_depth + 0.03 { continue }
+                if tw < z_f - cs_depth - 0.08 { continue }
                 let tu = tp.x * ca.u.x + tp.y * ca.u.y + tp.z * ca.u.z
                 let tv = tp.x * ca.v.x + tp.y * ca.v.y + tp.z * ca.v.z
                 let dr = ((tu - u_c) * (tu - u_c) + (tv - v_c) * (tv - v_c)).sqrt()
-                let r_allow = if tw >= z_f {
-                    r_max
-                } else {
-                    let frac = ((tw - (z_f - cs_depth)) / cs_depth).max(0.0).min(1.0)
-                    r_min + (r_max - r_min) * frac
+                if tw >= z_f - cs_depth + 0.03 {
+                    let r_allow = if tw >= z_f {
+                        r_max
+                    } else {
+                        let frac = ((tw - (z_f - cs_depth)) / cs_depth).max(0.0).min(1.0)
+                        r_min + (r_max - r_min) * frac
+                    }
+                    if dr < r_allow - 0.035 {
+                        cs_blocked = true
+                        break
+                    }
                 }
-                if dr < r_allow - 0.035 {
-                    cs_blocked = true
-                    break
+                if (tw >= z_f - cs_depth - 0.08 && tw <= z_f - cs_depth + 0.04 && dr <= r_min + 0.08)
+                    || (tw >= z_f - 0.04 && tw <= z_f + 0.08 && dr >= r_max - 0.04 && dr <= r_max + 0.08)
+                {
+                    near_lip = true
                 }
             }
             if cs_blocked { break }
         }
         if cs_blocked { continue }
+        let backoff_cs = if near_lip && sz >= 0.14 { 0.055 } else if sz >= 0.08 { 0.015 } else { 0.0 }
+        let sz_emit = sz - backoff_cs
         // Deduplicate coaxial same-face split cone patches (keep largest size).
         let dup_idx: i64 = -1
         for ci in 0..csinks.len() {
@@ -2542,7 +2660,7 @@ priv fn pa_stage_cone_csinks(
         }
         if dup_idx >= 0 {
             let di = dup_idx.to_u64()
-            if sz > csinks[di].size { csinks[di].size = sz }
+            if sz_emit > csinks[di].size { csinks[di].size = sz_emit }
             covered[fi] = true
             continue
         }
@@ -2553,7 +2671,7 @@ priv fn pa_stage_cone_csinks(
             cut_v: v_c,
             z_face: z_f,
             r_inner: r_min,
-            size: sz,
+            size: sz_emit,
             angle_deg: half_deg * 2.0,
             cname: "pa_csink_${csinks.len() + 1}",
         })
@@ -3025,12 +3143,15 @@ priv fn pa_stage_thru_and_open_pockets(
                 }
             }
             if w_bot_s >= w_face - 0.15 { continue }
-            // Hard double-check zero gouging across the full slot cut depth.
+            // Hard double-check zero gouging across the full slot cut depth (both B-Rep edges AND watertight `op1_tris`!).
+            let z_top_s = w_ext_s.max(w_face + 0.02)
+            let z_bot_s = w_bot_s
             if pa_has_material_above_loop(snap, stock_to_op1, slp, [], ca_s.u, ca_s.v, ca_s.w, w_bot_s, w_face, 0.05) {
                 continue
             }
-            let z_top_s = w_ext_s.max(w_face + 0.02)
-            let z_bot_s = w_bot_s
+            if !op1_tris.is_empty() && d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, slp, [], ca_s.u, ca_s.v, ca_s.w, z_bot_s + 0.03, z_top_s - 0.03, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.03 }) {
+                continue
+            }
             let span_s = (slp.max_x - slp.min_x).min(slp.max_y - slp.min_y)
             let min_rs = span_s * 0.45
             for s_a in slp.segs {
@@ -3607,6 +3728,7 @@ priv fn pa_stage_oblique_bevels(
 priv fn pa_detect_outer_chamfer(
     snap: d2cnc_brep_core.topo.BrepSnapshot,
     stock_to_op1: d2cnc_brep_core.geom.Frame3,
+    op1_tris: [d2cnc_defeature_cam.cam_common.Tri3Cam],
     z_face: f64,
     is_op2: bool,
     cfg: AnalyticalPrismaticConfig,
@@ -3622,7 +3744,8 @@ priv fn pa_detect_outer_chamfer(
         if sid >= snap.surfaces.len() { continue }
         let .Cone { frame: cf, semi_angle_rad, .. } = snap.surfaces[sid] else { continue }
         let half_deg = semi_angle_rad.abs() * 180.0 / std.f64.PI
-        if half_deg < 15.0 || half_deg > 75.0 { continue }
+        // Match standard 45° (90° included) chamfers compatible with `chamfer_pa { angle: 90deg }`.
+        if half_deg < 42.0 || half_deg > 48.0 { continue }
         let ax_op1 = pa_unit(pa_world_to_frame_vec(stock_to_op1, cf.z_dir))
         if (ax_op1.z).abs() < cfg.axis_cos_tol { continue }
         let fpts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
@@ -3730,6 +3853,44 @@ priv fn pa_detect_outer_chamfer(
         }
         if intrudes { return (0.0, 0.0) }
     }
+    // Hard 3D `op1_tris` non-gouge guard: verify NO solid mesh vertex OR edge straddling the
+    // chamfer mid-plane `z_mid` (catches tall vertical knurls/ribs/flutes with zero interior vertices!)
+    // protrudes into the swept perimeter chamfer triangle `(dz_from_face, inset)`.
+    let z_mid_ch = if is_op2 { z_face + 0.5 * best_h } else { z_face - 0.5 * best_h }
+    let req_mid_in = best_sz * 0.5
+    for tr_ch in op1_tris {
+        for tp in [tr_ch.a, tr_ch.b, tr_ch.c] {
+            let dz_f = if is_op2 { tp.z - z_face } else { z_face - tp.z }
+            if dz_f < 0.04 || dz_f > best_h - 0.04 { continue }
+            let req_in = best_sz * (1.0 - dz_f / best_h)
+            if req_in <= 0.05 { continue }
+            if !d2cnc_defeature_cam.cam_common.loop2_contains_pt(tier_lp, tp.x, tp.y) {
+                return (0.0, 0.0)
+            }
+            if d2cnc_defeature_cam.cam_common.loop2_boundary_dist(tier_lp, tp.x, tp.y) < req_in - 0.04 {
+                return (0.0, 0.0)
+            }
+        }
+        if req_mid_in > 0.05 {
+            let edges_ch = [(tr_ch.a, tr_ch.b), (tr_ch.b, tr_ch.c), (tr_ch.c, tr_ch.a)]
+            for ec in edges_ch {
+                let pa = ec.0; let pb = ec.1
+                if (pa.z <= z_mid_ch && pb.z >= z_mid_ch) || (pb.z <= z_mid_ch && pa.z >= z_mid_ch) {
+                    let dz_e = pb.z - pa.z
+                    if dz_e.abs() > 1e-9 {
+                        let f = (z_mid_ch - pa.z) / dz_e
+                        let hx = pa.x + (pb.x - pa.x) * f
+                        let hy = pa.y + (pb.y - pa.y) * f
+                        if !d2cnc_defeature_cam.cam_common.loop2_contains_pt(tier_lp, hx, hy)
+                            || d2cnc_defeature_cam.cam_common.loop2_boundary_dist(tier_lp, hx, hy) < req_mid_in - 0.04
+                        {
+                            return (0.0, 0.0)
+                        }
+                    }
+                }
+            }
+        }
+    }
     (best_sz, best_ang)
 }
 
@@ -3739,6 +3900,7 @@ priv fn pa_stage_emit_dsl(
     stock_to_op1: d2cnc_brep_core.geom.Frame3,
     cfg: AnalyticalPrismaticConfig,
     axes: [CardAxis],
+    op1_tris: [d2cnc_defeature_cam.cam_common.Tri3Cam],
     part_dx: f64,
     part_dy: f64,
     part_dz: f64,
@@ -3771,6 +3933,9 @@ priv fn pa_stage_emit_dsl(
     }
     let has_op2 = cfg.emit_op2_flip && (!bot_plane_faces.is_empty() || {
         let any_nz = false
+        for t_o2 in outer_tiers {
+            if t_o2.op2_only { any_nz = true }
+        }
         for h in holes {
             if h.emitted && h.chosen_axis == 1u8 { any_nz = true }
         }
@@ -3823,26 +3988,27 @@ priv fn pa_stage_emit_dsl(
     // on Op 1 (+Z) and Op 2 (-Z) outer contours (exact zero-gouge B-Rep wall-clearance check).
     let top_och_sz = 0.0
     let top_och_ang = 90.0
-    if !outer_tiers.is_empty() && !(outer_tiers.len() == 1 && has_op2 && !outer_tiers[0].poly_pts.is_empty() && outer_tiers[0].z_top < op1_z_top - 0.1) {
+    if !outer_tiers.is_empty() && !outer_tiers[0].op2_only && !(outer_tiers.len() == 1 && has_op2 && !outer_tiers[0].poly_pts.is_empty() && outer_tiers[0].z_top < op1_z_top - 0.1) {
         let lp0 = if !outer_tiers[0].poly_pts.is_empty() {
             pa_poly_to_loop2d(outer_tiers[0].poly_pts.view_of())
         } else {
             outer_tiers[0].loop2d.clone()
         }
-        let (sz1, ang1) = pa_detect_outer_chamfer(snap, stock_to_op1, op1_z_top, false, cfg, lp0)
+        let (sz1, ang1) = pa_detect_outer_chamfer(snap, stock_to_op1, op1_tris, op1_z_top, false, cfg, lp0)
         top_och_sz = sz1
         top_och_ang = ang1
     }
     let bot_och_sz = 0.0
     let bot_och_ang = 90.0
     let bot_och_use_prev = false
-    let last_tier_in_op2_pre = has_op2 && outer_tiers.len() >= 2
+    let last_tier_in_op2_pre = has_op2 && !outer_tiers.is_empty()
         && !outer_tiers[outer_tiers.len() - 1].poly_pts.is_empty()
         && (outer_tiers[outer_tiers.len() - 1].z_bot - op1_z_bot).abs() <= 0.15
+        && (outer_tiers.len() >= 2 || outer_tiers[outer_tiers.len() - 1].op2_only)
     if last_tier_in_op2_pre {
         let lt_i = outer_tiers.len() - 1
         let lpb = pa_poly_to_loop2d(outer_tiers[lt_i].poly_pts.view_of())
-        let (sz2, ang2) = pa_detect_outer_chamfer(snap, stock_to_op1, op1_z_bot, true, cfg, lpb)
+        let (sz2, ang2) = pa_detect_outer_chamfer(snap, stock_to_op1, op1_tris, op1_z_bot, true, cfg, lpb)
         bot_och_sz = sz2
         bot_och_ang = ang2
         if bot_och_sz > 0.0 && lt_i >= 1 && !outer_tiers[lt_i - 1].poly_pts.is_empty() {
@@ -3917,11 +4083,12 @@ priv fn pa_stage_emit_dsl(
         contours_dsl.push("  rect center: (0mm, 0mm), size: (${d2cnc_defeature_cam.cam_common.fmt_3(pad_x)}mm, ${d2cnc_defeature_cam.cam_common.fmt_3(pad_y)}mm), corner_rad: 0mm\n")
         contours_dsl.push("}\n\n")
     }
-    // Route bottom-most multi-tier outer band seated at `op1_z_bot` to Op 2 (`flip_front_to_back`,
-    // `z_top` starts at flipped stock top so ClearNC's `z_pad` points harmlessly into open air!).
-    let last_tier_in_op2 = has_op2 && outer_tiers.len() >= 2
+    // Route bottom-most multi-tier outer band seated at `op1_z_bot` (or any `op2_only` bottom tier)
+    // to Op 2 (`flip_front_to_back`, `z_top` starts at flipped stock top!).
+    let last_tier_in_op2 = has_op2 && !outer_tiers.is_empty()
         && !outer_tiers[outer_tiers.len() - 1].poly_pts.is_empty()
         && (outer_tiers[outer_tiers.len() - 1].z_bot - op1_z_bot).abs() <= 0.15
+        && (outer_tiers.len() >= 2 || outer_tiers[outer_tiers.len() - 1].op2_only)
     let last_tier_idx = if outer_tiers.len() > 0 { outer_tiers.len() - 1 } else { 0 }
 
     // Collect exact vertical B-Rep `Cylinder` axes/radii in Op 1 (and Y-mirrored Op 2) coordinates
@@ -3937,22 +4104,22 @@ priv fn pa_stage_emit_dsl(
         if !tier.poly_pts.is_empty() {
             if last_tier_in_op2 && ti == last_tier_idx {
                 let fp = pa_flip_poly_y_ccw(tier.poly_pts.view_of())
-                contours_dsl.push(pa_emit_poly_contour("${tier.cname}_o2", fp.view_of(), brep_cyls_op2.view_of()))
+                contours_dsl.push(pa_emit_poly_contour("${tier.cname}_o2", fp.view_of(), brep_cyls_op2.view_of(), true))
                 for ei in 0..tier.extra_islands.len() {
                     let fe = pa_flip_poly_y_ccw(tier.extra_islands[ei].view_of())
-                    contours_dsl.push(pa_emit_poly_contour("${tier.cname}_o2_i${ei + 1}", fe.view_of(), brep_cyls_op2.view_of()))
+                    contours_dsl.push(pa_emit_poly_contour("${tier.cname}_o2_i${ei + 1}", fe.view_of(), brep_cyls_op2.view_of(), true))
                 }
-            } else {
-                contours_dsl.push(pa_emit_poly_contour(tier.cname, tier.poly_pts.view_of(), brep_cyls_op1.view_of()))
+            } else if !tier.op2_only {
+                contours_dsl.push(pa_emit_poly_contour(tier.cname, tier.poly_pts.view_of(), brep_cyls_op1.view_of(), true))
                 for ei in 0..tier.extra_islands.len() {
-                    contours_dsl.push(pa_emit_poly_contour("${tier.cname}_i${ei + 1}", tier.extra_islands[ei].view_of(), brep_cyls_op1.view_of()))
+                    contours_dsl.push(pa_emit_poly_contour("${tier.cname}_i${ei + 1}", tier.extra_islands[ei].view_of(), brep_cyls_op1.view_of(), true))
                 }
             }
             if bot_och_use_prev && ti + 1 == last_tier_idx {
                 let fp_p = pa_flip_poly_y_ccw(tier.poly_pts.view_of())
-                contours_dsl.push(pa_emit_poly_contour("${outer_tiers[last_tier_idx].cname}_o2_rim", fp_p.view_of(), brep_cyls_op2.view_of()))
+                contours_dsl.push(pa_emit_poly_contour("${outer_tiers[last_tier_idx].cname}_o2_rim", fp_p.view_of(), brep_cyls_op2.view_of(), true))
             }
-        } else {
+        } else if !tier.op2_only {
             contours_dsl.push(pa_emit_loop_contour(tier.cname, tier.loop2d))
         }
     }
@@ -4022,6 +4189,7 @@ priv fn pa_stage_emit_dsl(
     for ti in 0..outer_tiers.len() {
         if last_tier_in_op2 && ti == last_tier_idx { continue }
         let tier = outer_tiers[ti]
+        if tier.op2_only { continue }
         op_count += 1
         let sd = ((tier.z_top - tier.z_bot).abs() * 0.5).max(0.5).min(tier.tool_dia)
         if !tier.poly_pts.is_empty() || !tier.extra_islands.is_empty() {
@@ -4572,8 +4740,9 @@ priv fn pa_poly_to_analytical_segs(pts: [d2cnc_brep_core.geom.Pt2], brep_cyls: [
                 if ang0 < 0.002 || ang0 > 0.65 { start_ok = false }
             }
             if start_ok {
+                let max_span: u64 = if n > 600u64 { 48u64 } else { 200u64 }
                 let max_end = n
-                if max_end - i > 200u64 { max_end = i + 200u64 }
+                if max_end - i > max_span { max_end = i + max_span }
                 let cur_pts: Vec<d2cnc_brep_core.geom.Pt2> = [rot[i], rot[i + 1], rot[i + 2]]
                 let j = i + 3
                 while j <= max_end {
@@ -4736,23 +4905,26 @@ pub fn render_analytical_contour_dsl(
     pts_in: [d2cnc_brep_core.geom.Pt2],
     brep_cyls: [BrepCyl2D],
 ) -> str {
-    pa_emit_poly_contour(cname, pts_in, brep_cyls)
+    pa_emit_poly_contour(cname, pts_in, brep_cyls, false)
 }
 
-priv fn pa_snap_circle_to_brep(cx: f64, cy: f64, r: f64, cyls: [BrepCyl2D]) -> (f64, f64, f64, bool) {
+priv fn pa_snap_circle_to_brep(cx: f64, cy: f64, r: f64, cyls: [BrepCyl2D], is_island: bool) -> (f64, f64, f64, bool) {
     let best_d = 1e30
     let best_cx = cx
     let best_cy = cy
     let best_r = r
     let hit = false
+    let max_grow: f64 = if is_island { 0.045 } else { 0.010 }
+    let max_dc: f64 = if is_island { 0.020 } else { 0.010 }
     for c in cyls {
         let dc = ((cx - c.cx) * (cx - c.cx) + (cy - c.cy) * (cy - c.cy)).sqrt()
-        // Asymmetric 0-gouge snap: allow snapping inscribed mesh chords outward onto exact B-Rep
-        // cylinder radius (`c.r >= r` up to 0.045mm), but NEVER shrink a padded contour inward
-        // by more than 0.010mm (`r - c.r <= 0.010mm`).
+        // Asymmetric 0-gouge snap on outer islands (`is_island == true`): allow snapping inscribed
+        // mesh chords outward onto exact B-Rep cylinder radius (`c.r >= r` up to 0.045mm), while
+        // NEVER shrinking a padded island inward (`r - c.r <= 0.010mm`) and keeping internal
+        // hole/pocket boundaries strictly symmetric (`<= 0.010mm`) so holes never grow into counterbores.
         let shrink = r - c.r
         let grow = c.r - r
-        if dc <= 0.020 && shrink <= 0.010 && grow <= 0.045 {
+        if dc <= max_dc && shrink <= 0.010 && grow <= max_grow {
             let sc = dc + shrink.abs()
             if sc < best_d {
                 best_d = sc
@@ -5026,11 +5198,12 @@ priv fn pa_dedup_micro_pts(pts: [d2cnc_brep_core.geom.Pt2], min_step_mm: f64) ->
     }
 }
 
-priv fn pa_emit_poly_contour(cname: str, pts_in: [d2cnc_brep_core.geom.Pt2], brep_cyls: [BrepCyl2D]) -> str {
+priv fn pa_emit_poly_contour(cname: str, pts_in: [d2cnc_brep_core.geom.Pt2], brep_cyls: [BrepCyl2D], is_island: bool) -> str {
     let clean_pts = pa_dedup_micro_pts(pts_in, 0.02)
     let pts = clean_pts.view_of()
-    if pa_fit_circle_to_poly(pts, 0.030) is .Some((cx, cy, r)) {
-        let (scx, scy, sr, hit_bc) = pa_snap_circle_to_brep(cx, cy, r, brep_cyls)
+    let fit_tol_c: f64 = if is_island { 0.030 } else { 0.010 }
+    if pa_fit_circle_to_poly(pts, fit_tol_c) is .Some((cx, cy, r)) {
+        let (scx, scy, sr, hit_bc) = pa_snap_circle_to_brep(cx, cy, r, brep_cyls, is_island)
         // If not backed by an exact B-Rep cylinder, require tighter fit (`0.010mm`) so
         // non-circular/padded polygons stay accurate without chord gouges.
         let non_brep_ok = hit_bc || pa_fit_circle_to_poly(pts, 0.010) is .Some(_)
@@ -5048,7 +5221,7 @@ priv fn pa_emit_poly_contour(cname: str, pts_in: [d2cnc_brep_core.geom.Pt2], bre
         for _ in 0..n_s { is_snapped.push(false) }
         for si in 0..n_s {
             if !asegs[si].is_arc { continue }
-            let (scx, scy, sr, hit) = pa_snap_circle_to_brep(asegs[si].cx, asegs[si].cy, asegs[si].rad, brep_cyls)
+            let (scx, scy, sr, hit) = pa_snap_circle_to_brep(asegs[si].cx, asegs[si].cy, asegs[si].rad, brep_cyls, is_island)
             if !hit { continue }
             let sr_tol = (sr * 0.0015).max(0.010).min(0.015)
             let (_x0, _y0, ok0) = pa_snap_pt_to_circle(asegs[si].x0, asegs[si].y0, scx, scy, sr, sr_tol)
@@ -5432,6 +5605,7 @@ priv fn pa_build_op1_tris(
     stock_to_op1: d2cnc_brep_core.geom.Frame3,
     bb_diag: f64,
     defl: f64,
+    ang_rad: f64,
 ) -> Vec<d2cnc_defeature_cam.cam_common.Tri3Cam> {
     let vb = d2cnc_brep_core.validate.ValidatedBrep {
         snap: snap.clone(),
@@ -5441,7 +5615,7 @@ priv fn pa_build_op1_tris(
     }
     let tol = d2cnc_tess_core.mesh.MeshTolerance {
         linear_deflection_mm: defl,
-        angular_deflection_rad: 0.06,
+        angular_deflection_rad: ang_rad,
         relative: false,
     }
     let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
@@ -5528,9 +5702,27 @@ priv fn pa_slice_tris_outer_polys_at_z(
     }
     let ns = seg_p0.len()
     if ns < 3 { return [] }
-    // Chain segments by endpoint proximity (tight 0.002mm snap for exact watertight edge pairs).
+    // Chain segments by endpoint proximity via O(ns) 2D spatial hash grid (0.01mm cells,
+    // 3x3 neighborhood probe; eliminates O(ns^2) stalls on dense spline/cycloidal slices!).
     let used: Vec<bool> = Vec.with_capacity(ns)
     for _ in 0..ns { used.push(false) }
+    let g_cap: u64 = 64u64
+    while g_cap < ns * 2u64 { g_cap = g_cap * 2u64 }
+    let g_mask: u64 = g_cap - 1u64
+    let g_head: Vec<i64> = Vec.with_capacity(g_cap)
+    for _ in 0..g_cap { g_head.push(-1i64) }
+    let g_next: Vec<i64> = Vec.with_capacity(ns)
+    for j in 0..ns {
+        let ix = (seg_p0[j].x * 100.0).floor().to_i64()
+        let iy = (seg_p0[j].y * 100.0).floor().to_i64()
+        let ix_s = ix + 10000000i64
+        let iy_s = iy + 10000000i64
+        let ux = if ix_s > 0i64 { ix_s.to_u64() } else { 0u64 }
+        let uy = if iy_s > 0i64 { iy_s.to_u64() } else { 0u64 }
+        let h = ((ux * 73856093u64) ^ (uy * 19349663u64)) & g_mask
+        g_next.push(g_head[h])
+        g_head[h] = j.to_i64()
+    }
     let ccw_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
     let snap_d2 = 0.002 * 0.002
     for start_i in 0..ns {
@@ -5549,13 +5741,28 @@ priv fn pa_slice_tris_outer_polys_at_z(
             }
             let best_j: i64 = -1
             let best_d2: f64 = snap_d2
-            for j in 0..ns {
-                if used[j] { continue }
-                let q = seg_p0[j]
-                let d2 = (q.x - cur.x) * (q.x - cur.x) + (q.y - cur.y) * (q.y - cur.y)
-                if d2 <= best_d2 {
-                    best_d2 = d2
-                    best_j = j.to_i64()
+            let cx_i = (cur.x * 100.0).floor().to_i64()
+            let cy_i = (cur.y * 100.0).floor().to_i64()
+            for dx_c in [-1i64, 0i64, 1i64] {
+                for dy_c in [-1i64, 0i64, 1i64] {
+                    let ix_s = cx_i + dx_c + 10000000i64
+                    let iy_s = cy_i + dy_c + 10000000i64
+                    let ux = if ix_s > 0i64 { ix_s.to_u64() } else { 0u64 }
+                    let uy = if iy_s > 0i64 { iy_s.to_u64() } else { 0u64 }
+                    let h = ((ux * 73856093u64) ^ (uy * 19349663u64)) & g_mask
+                    let cur_j = g_head[h]
+                    while cur_j >= 0i64 {
+                        let ju = cur_j.to_u64()
+                        if !used[ju] {
+                            let q = seg_p0[ju]
+                            let d2 = (q.x - cur.x) * (q.x - cur.x) + (q.y - cur.y) * (q.y - cur.y)
+                            if d2 <= best_d2 {
+                                best_d2 = d2
+                                best_j = cur_j
+                            }
+                        }
+                        cur_j = g_next[ju]
+                    }
                 }
             }
             if best_j < 0 { break }
