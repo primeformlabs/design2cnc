@@ -1290,6 +1290,77 @@ pub fn extract_critical_w_levels(
     out
 }
 
+/// Extracts genuine upward-facing planar interior shelf levels (`dot(n, +w) > 0.995`,
+/// clustered area `>= 1.0mm²`) strictly inside `(w_lo, w_hi - min_slab_depth_mm)`.
+/// Unlike `extract_critical_w_levels`, returns `[]` when no interior shelves exist (never
+/// appends a dummy `w_lo` floor), enabling zero-bloat deep reach past midplane `w = 0` on
+/// U-brackets, C-channels, and open housings.
+pub fn extract_interior_shelf_w_levels(
+    tris: [Tri3],
+    w_hi: f64,
+    w_lo: f64,
+    max_shelves: u64,
+    cfg: ResidualSlicerConfig,
+) -> Vec<f64> {
+    if max_shelves == 0u64 || w_hi - w_lo <= cfg.min_slab_depth_mm { return [] }
+    let raw_w: Vec<f64> = []
+    let raw_a: Vec<f64> = []
+    for t in tris {
+        if !t.is_planar || t.area < 0.05 || t.normal.z <= 0.995 { continue }
+        let wz = (t.a.z + t.b.z + t.c.z) / 3.0
+        if wz <= w_lo || wz >= w_hi - cfg.min_slab_depth_mm { continue }
+        let merged = false
+        for i in 0..raw_w.len() {
+            if (raw_w[i] - wz).abs() <= cfg.floor_z_cluster_tol_mm {
+                let na = raw_a[i] + t.area
+                raw_w[i] = (raw_w[i] * raw_a[i] + wz * t.area) / na
+                raw_a[i] = na
+                merged = true
+                break
+            }
+        }
+        if !merged {
+            raw_w.push(wz)
+            raw_a.push(t.area)
+        }
+    }
+    let cand_w: Vec<f64> = []
+    let cand_a: Vec<f64> = []
+    for i in 0..raw_w.len() {
+        if raw_a[i] >= 1.0 {
+            cand_w.push(raw_w[i])
+            cand_a.push(raw_a[i])
+        }
+    }
+    let nc = cand_w.len()
+    if nc == 0u64 { return [] }
+    let order: Vec<u64> = Vec.with_capacity(nc)
+    for i in 0..nc { order.push(i) }
+    for i in 1..nc {
+        let key = order[i]
+        let j = i
+        while j > 0u64 && cand_a[order[j - 1u64]] < cand_a[key] {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = key
+    }
+    let kept: Vec<f64> = []
+    for k in 0..nc {
+        if kept.len() >= max_shelves { break }
+        let wc = cand_w[order[k]]
+        let too_close = false
+        for e in kept {
+            if (e - wc).abs() < cfg.min_slab_depth_mm {
+                too_close = true
+                break
+            }
+        }
+        if !too_close { kept.push(wc) }
+    }
+    rs_sort_f64_desc(kept.view_of())
+}
+
 /// Exact analytical oblique `3+2` planar-face clearing op (zero 14-slab re-slicing bloat!).
 @derive(Eq, Show)
 pub struct ObliquePlanarOp {
@@ -1664,8 +1735,8 @@ pub fn extract_oblique_planar_ops(
     for k in 0..m {
         if out.len() >= max_faces { break }
         let ci = order[k]
-        if areas[ci] < 0.25 { break }
-        if tri_lists[ci].len() < 2u64 && areas[ci] < 1.0 { continue }
+        if areas[ci] < 0.10 { break }
+        if tri_lists[ci].len() < 2u64 && areas[ci] < 0.35 { continue }
         let ax = build_work_axis("${pfx}_${out.len() + 1}", dirs[ci], is_op2, false, true)
         if ax.tilt_a_deg > 93.0 { continue }
         let bb = axis_stock_bbox(stock_dx, stock_dy, stock_dz, wp_origin, ax)
@@ -1704,7 +1775,7 @@ pub fn extract_oblique_planar_ops(
         let face_regs = union_regions_with_holes(c_regs.view_of())
         if face_regs.is_empty() { continue }
 
-        // Check vise-jaw clearance across the oblique face bbox at `w_face`.
+        // Compute cluster bbox for shadow filtering (vise-jaw clearance is checked per-region below).
         let fx0 = std.f64.INFINITY; let fx1 = std.f64.NEG_INFINITY
         let fy0 = std.f64.INFINITY; let fy1 = std.f64.NEG_INFINITY
         for r in face_regs {
@@ -1714,9 +1785,6 @@ pub fn extract_oblique_planar_ops(
             if rbb.2 < fy0 { fy0 = rbb.2 }
             if rbb.3 > fy1 { fy1 = rbb.3 }
         }
-        let z_lo = wp_origin.z + fy0 * ax.v_dir.z + w_face * ax.w_dir.z
-        let z_hi = wp_origin.z + fy1 * ax.v_dir.z + w_face * ax.w_dir.z
-        if std.f64.min(z_lo, z_hi) < vise_z + 0.25 { continue }
 
         // Strict `0`-gouge upper shadow: subtract ALL mesh geometry above `w_face + 0.008mm`.
         let w_clip = w_face + 0.008
@@ -1849,6 +1917,9 @@ pub fn extract_oblique_planar_ops(
             let fa = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of()).abs()
             if fa < 0.08 { continue }
             let rbb = rs_pt2_bbox(simp.view_of())
+            let rz_lo = wp_origin.z + rbb.2 * ax.v_dir.z + w_face * ax.w_dir.z
+            let rz_hi = wp_origin.z + rbb.3 * ax.v_dir.z + w_face * ax.w_dir.z
+            if std.f64.min(rz_lo, rz_hi) < vise_z + 0.25 { continue }
             let h_span = rs_loop_min_span(simp.view_of())
             let dia = if fa >= 0.35 {
                 pick_standard_end_mill_dia(h_span, std.f64.max(cfg.min_tool_dia_mm, 0.5))
@@ -4784,6 +4855,7 @@ pub fn coalesce_axis_outer_slabs(slabs: [SlabPlan], max_depth_mm: f64) -> Vec<Sl
         let j = i + 1u64
         while j < slabs.len() {
             if (cur.w_bot - slabs[j].w_top).abs() > 0.05 { break }
+            if cur.w_top > 0.05 && slabs[j].w_bot < -0.05 { break }
             let new_depth = cur.w_top - slabs[j].w_bot
             if max_depth_mm > 0.0 && new_depth > max_depth_mm { break }
             if !rs_outer_slabs_match(cur.outer_islands.view_of(), slabs[j].outer_islands.view_of()) {
@@ -4823,7 +4895,7 @@ pub fn extract_concave_corner_rest_windows(
     req_reach: f64,
     max_ops: u64,
 ) -> Vec<RestCornerWindow> {
-    if max_ops == 0u64 || rough_dia < 5.0 || islands.is_empty() { return [] }
+    if max_ops == 0u64 || rough_dia < 1.2 || islands.is_empty() { return [] }
     let r_rough = 0.5 * rough_dia
     let half = r_rough * 1.15
     let raw: Vec<RestCornerWindow> = []
@@ -4856,30 +4928,41 @@ pub fn extract_concave_corner_rest_windows(
                 else if local_span < 6.0 { 1.5 }
                 else if local_span < 10.0 { 3.0 }
                 else { 6.0 }
-            } else {
+            } else if rough_dia >= 4.5 {
                 if local_span < 3.0 { 1.0 }
                 else if local_span < 6.0 { 1.5 }
                 else { 3.0 }
+            } else if rough_dia >= 2.2 {
+                if local_span < 2.5 { 0.8 }
+                else { 1.0 }
+            } else {
+                0.5
             }
             // Enforce strict Law 3 physical stickout ratio (`reach <= 8×D`).
             let rest_dia: f64 = if want_dia * 7.75 >= req_reach {
                 want_dia
-            } else if 1.5 < rough_dia - 0.5 && 1.5 * 7.75 >= req_reach {
+            } else if 0.8 < rough_dia - 0.35 && 0.8 * 7.75 >= req_reach {
+                0.8
+            } else if 1.0 < rough_dia - 0.35 && 1.0 * 7.75 >= req_reach {
+                1.0
+            } else if 1.5 < rough_dia - 0.35 && 1.5 * 7.75 >= req_reach {
                 1.5
-            } else if 3.0 < rough_dia - 0.5 && 3.0 * 7.75 >= req_reach {
+            } else if 2.0 < rough_dia - 0.35 && 2.0 * 7.75 >= req_reach {
+                2.0
+            } else if 3.0 < rough_dia - 0.35 && 3.0 * 7.75 >= req_reach {
                 3.0
-            } else if 4.0 < rough_dia - 0.5 && 4.0 * 7.75 >= req_reach {
+            } else if 4.0 < rough_dia - 0.35 && 4.0 * 7.75 >= req_reach {
                 4.0
-            } else if 6.0 < rough_dia - 0.5 && 6.0 * 7.75 >= req_reach {
+            } else if 6.0 < rough_dia - 0.35 && 6.0 * 7.75 >= req_reach {
                 6.0
-            } else if 8.0 < rough_dia - 0.5 && 8.0 * 7.75 >= req_reach {
+            } else if 8.0 < rough_dia - 0.35 && 8.0 * 7.75 >= req_reach {
                 8.0
-            } else if 10.0 < rough_dia - 0.5 && 10.0 * 7.75 >= req_reach {
+            } else if 10.0 < rough_dia - 0.35 && 10.0 * 7.75 >= req_reach {
                 10.0
             } else {
                 0.0
             }
-            if rest_dia <= 0.0 || rest_dia >= rough_dia - 0.5 { continue }
+            if rest_dia <= 0.0 || rest_dia >= rough_dia - 0.35 { continue }
             raw.push(RestCornerWindow {
                 x0: p_cur.x - half,
                 x1: p_cur.x + half,
@@ -5242,7 +5325,7 @@ priv fn rs_emit_slab_rest_ops(
                 }
                 steps_out.push("  }\n")
             }
-            if f_dia <= cfg.min_tool_dia_mm + 0.25 || f_dia < 2.0 {
+            if f_dia <= cfg.min_tool_dia_mm + 0.25 || f_dia < 1.2 {
                 return
             }
         }
@@ -5468,8 +5551,47 @@ priv fn synthesize_residual_slicer_from_tris_impl(
     for ax in side_axes {
         let ax_tris = transform_tris_to_axis(op1_tris, wp_origin, ax)
         let bb = axis_stock_bbox(stock_dx, stock_dy, stock_dz, wp_origin, ax)
-        // Cut from stock exterior down to center plane `w = 0` so opposite sides stay decoupled.
-        let slabs = build_slabs_for_axis(ax_tris.view_of(), bb.5, 0.0, cfg)
+        // Cut from stock exterior down to center plane `w = 0`, then continue past `w = 0` ONLY
+        // to genuine interior planar shelves (`area >= 1.0mm²`, up to `bb.4 + 2.0`) using ONE
+        // monotonic raw-`prev_k` upper-envelope loop (never passing filtered `outer_islands` back
+        // into `prev_k`!) so U-brackets, C-channels, and open housings finish far-side interior
+        // walls cleanly with zero upper-island drops and zero duplicate far-side holes.
+        let ax_levels = extract_critical_w_levels(ax_tris.view_of(), bb.5, 0.0, cfg)
+        if !ax.is_tilted {
+            let deep_ws = extract_interior_shelf_w_levels(ax_tris.view_of(), 0.0, bb.4 + 2.0, 6u64, cfg)
+            for dw in deep_ws { ax_levels.push(dw) }
+        }
+        let slabs: Vec<SlabPlan> = []
+        let prev_w = bb.5
+        let prev_k: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+        for w_bot in ax_levels {
+            let depth = prev_w - w_bot
+            if depth < 0.08 { continue }
+            let (k_outer, free_holes) = compute_upper_envelope_shadow_band(
+                ax_tris.view_of(),
+                w_bot,
+                prev_w + cfg.slice_offset_mm,
+                prev_k.view_of(),
+                cfg,
+            )
+            prev_k = rs_clone_regions(k_outer.view_of())
+            let kept_outer = keep_largest_regions(k_outer.view_of(), cfg.max_islands_per_slab)
+            // Keep enclosed hole pockets strictly on the near half (`w_bot >= -0.05`); far-side
+            // enclosed holes are cut at shorter rigid reach by the opposite cardinal axis.
+            let kept_holes: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = if w_bot >= -0.05 {
+                free_holes
+            } else {
+                []
+            }
+            slabs.push(SlabPlan {
+                w_top: prev_w,
+                w_bot,
+                depth,
+                outer_islands: kept_outer,
+                free_holes: kept_holes,
+            })
+            prev_w = w_bot
+        }
         if ax.is_tilted { mut_summary.tilted_slabs += slabs.len() } else { mut_summary.side_slabs += slabs.len() }
         side_slabs_all.push(move slabs)
         side_bbs_all.push(bb)
