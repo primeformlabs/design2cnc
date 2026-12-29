@@ -338,6 +338,18 @@ pub struct OdTorusCrownSpec {
     pub r_outer_mm: f64 = 0.0
 }
 
+/// One vertex/segment of an exact analytical coaxial `.Cylinder` + `.Torus` OD meridian
+/// in stock-frame `(dia_mm, z_mm)` coordinates ordered ascending in stock Z.
+@derive(Default, Eq, Show, std.Json)
+pub struct OdRevolvedSeg {
+    pub dia_mm: f64 = 0.0
+    pub z_mm: f64 = 0.0
+    /// When `> 0.0`, the span from the previous vertex to this vertex is an exact circular arc.
+    pub arc_rad_mm: f64 = 0.0
+    /// Concave OD arc (`r_mid < major_r`) emits `cw` when traveling in decreasing machine Z; convex emits `ccw`.
+    pub arc_concave: bool = false
+}
+
 /// Pure analytical B-Rep descriptor for a radial crown V-tooth coupling (e.g. Hirth face teeth).
 @derive(Default, Eq, Show, std.Json)
 pub struct CrownVCouplingSpec {
@@ -424,6 +436,8 @@ pub struct DefeaturePlan {
     pub crown_v_coupling: Option<CrownVCouplingSpec> = .None
     /// Exact coaxial convex `.Torus` crown arcs on turned OD shoulders (e.g. sprockets/crowned pulleys).
     pub od_torus_crowns: Vec<OdTorusCrownSpec> = []
+    /// Exact analytical coaxial `.Cylinder` + `.Torus` OD turning meridian when continuous full-360° coverage exists.
+    pub od_revolved_meridian: Vec<OdRevolvedSeg> = []
 }
 
 // ---------------------------------------------------------------------------
@@ -12522,6 +12536,7 @@ pub fn plan_defeature_to_stock(
 
     let crown_v_coupling = extract_radial_crown_v_coupling(init_snap, frame, stock)
     let od_torus_crowns = extract_od_torus_crowns(init_snap, frame, stock)
+    let od_revolved_meridian = extract_od_revolved_meridian(init_snap, frame, stock)
 
     .Ok(DefeaturePlan {
         stock,
@@ -12566,6 +12581,7 @@ pub fn plan_defeature_to_stock(
         exact_od_z_stations_mm,
         crown_v_coupling,
         od_torus_crowns,
+        od_revolved_meridian,
     })
 }
 
@@ -13048,6 +13064,262 @@ priv fn extract_od_torus_crowns(
         }
     }
     filtered
+}
+
+priv struct RevOdCand {
+    is_arc: bool
+    r_cyl: f64
+    r_maj: f64
+    r_min: f64
+    z_c: f64
+    z_lo: f64
+    z_hi: f64
+    is_concave: bool
+}
+
+priv fn rev_od_sort_f64(mut vals: Vec<f64>) {
+    let n = vals.len()
+    for i in 1..n {
+        let k = vals[i]
+        let j = i
+        while j > 0u64 && vals[j - 1u64] > k {
+            vals[j] = vals[j - 1u64]
+            j -= 1u64
+        }
+        vals[j] = k
+    }
+}
+
+priv fn rev_od_join_pair(a: RevOdCand, b: RevOdCand) -> Option<(f64, f64)> {
+    let z_mid_gap = 0.5 * (a.z_hi + b.z_lo)
+    if !a.is_arc && !b.is_arc {
+        return .None
+    }
+    if !a.is_arc && b.is_arc {
+        let dr = a.r_cyl - b.r_maj
+        if dr.abs() > b.r_min + 0.15 { return .None }
+        let dz = if dr.abs() >= b.r_min { 0.0 } else { std.f64.sqrt(b.r_min * b.r_min - dr * dr) }
+        let z1 = b.z_c - dz
+        let z2 = b.z_c + dz
+        let z_j = if (z1 - z_mid_gap).abs() <= (z2 - z_mid_gap).abs() { z1 } else { z2 }
+        return .Some((a.r_cyl, z_j))
+    }
+    if a.is_arc && !b.is_arc {
+        let dr = b.r_cyl - a.r_maj
+        if dr.abs() > a.r_min + 0.15 { return .None }
+        let dz = if dr.abs() >= a.r_min { 0.0 } else { std.f64.sqrt(a.r_min * a.r_min - dr * dr) }
+        let z1 = a.z_c - dz
+        let z2 = a.z_c + dz
+        let z_j = if (z1 - z_mid_gap).abs() <= (z2 - z_mid_gap).abs() { z1 } else { z2 }
+        return .Some((b.r_cyl, z_j))
+    }
+    // Circle-circle intersection in (r, z) meridian plane.
+    let dr = b.r_maj - a.r_maj
+    let dz = b.z_c - a.z_c
+    let d = std.f64.hypot(dr, dz)
+    if d < 1e-6 { return .None }
+    let r_sum = a.r_min + b.r_min
+    let r_dif = (a.r_min - b.r_min).abs()
+    if (d - r_sum).abs() <= 0.15 {
+        let t = a.r_min / r_sum
+        return .Some((a.r_maj + t * dr, a.z_c + t * dz))
+    }
+    if d >= r_sum || d <= r_dif {
+        return .None
+    }
+    let aa = (a.r_min * a.r_min - b.r_min * b.r_min + d * d) / (2.0 * d)
+    let h_sq = a.r_min * a.r_min - aa * aa
+    if h_sq < 0.0 { return .None }
+    let hh = std.f64.sqrt(h_sq)
+    let mr = a.r_maj + aa * dr / d
+    let mz = a.z_c + aa * dz / d
+    let pr = -dz / d
+    let pz = dr / d
+    let r1 = mr + hh * pr
+    let z1 = mz + hh * pz
+    let r2 = mr - hh * pr
+    let z2 = mz - hh * pz
+    if (z1 - z_mid_gap).abs() <= (z2 - z_mid_gap).abs() {
+        .Some((r1, z1))
+    } else {
+        .Some((r2, z2))
+    }
+}
+
+/// Extracts a continuous, exact analytical coaxial `.Cylinder` + `.Torus` OD turning meridian
+/// (including concave fillets/grooves and convex crowns) when full-360° segments cover the part length.
+priv fn extract_od_revolved_meridian(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+    stock: d2cnc_defeature_cam.surface_graph.StockEnvelope,
+) -> Vec<OdRevolvedSeg> {
+    let empty: Vec<OdRevolvedSeg> = []
+    if stock.kind != "cylinder" || stock.part_dia_mm < 4.0 || stock.part_length_mm < 4.0 {
+        return empty
+    }
+    let part_r = 0.5 * stock.part_dia_mm
+    let cands: Vec<RevOdCand> = []
+    let torus_cnt: u32 = 0u32
+    for fi in 0..snap.faces.len() {
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        let sid = fr.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        let cand_opt: Option<RevOdCand> = match snap.surfaces[sid] {
+            .Cylinder { frame: cf, radius } => {
+                if !fr.forward || cf.z_dir.dot(frame.z_dir).abs() < 0.99 { continue }
+                let cq = cf.origin.sub_pt(frame.origin)
+                if std.f64.hypot(cq.dot(frame.x_dir), cq.dot(frame.y_dir)) > 0.05 { continue }
+                if radius < 0.70 * part_r || radius > part_r + 0.15 { continue }
+                .Some(RevOdCand {
+                    is_arc: false, r_cyl: radius, r_maj: 0.0, r_min: 0.0, z_c: 0.0,
+                    z_lo: 0.0, z_hi: 0.0, is_concave: false,
+                })
+            }
+            .Torus { frame: tf, major_r, minor_r } => {
+                if tf.z_dir.dot(frame.z_dir).abs() < 0.99 { continue }
+                let tq = tf.origin.sub_pt(frame.origin)
+                if std.f64.hypot(tq.dot(frame.x_dir), tq.dot(frame.y_dir)) > 0.05 { continue }
+                if minor_r < 1.0 || major_r < 0.50 * part_r { continue }
+                let z_c = tq.dot(frame.z_dir)
+                .Some(RevOdCand {
+                    is_arc: true, r_cyl: 0.0, r_maj: major_r, r_min: minor_r, z_c,
+                    z_lo: 0.0, z_hi: 0.0, is_concave: false,
+                })
+            }
+            _ => .None,
+        }
+        let .Some(c_rec_in) = cand_opt else { continue }
+        let c_rec = c_rec_in.clone()
+        let pts_w = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+        if pts_w.len() < 8u64 { continue }
+        let angs: Vec<f64> = []
+        let r_lo = std.f64.INFINITY
+        let r_hi = std.f64.NEG_INFINITY
+        let z_lo = std.f64.INFINITY
+        let z_hi = std.f64.NEG_INFINITY
+        for pw in pts_w {
+            let q = pw.sub_pt(frame.origin)
+            let lx = q.dot(frame.x_dir)
+            let ly = q.dot(frame.y_dir)
+            let lz = q.dot(frame.z_dir)
+            let rr = std.f64.hypot(lx, ly)
+            if rr < r_lo { r_lo = rr }
+            if rr > r_hi { r_hi = rr }
+            if lz < z_lo { z_lo = lz }
+            if lz > z_hi { z_hi = lz }
+            angs.push(std.f64.atan2(ly, lx))
+        }
+        if r_lo < 0.70 * part_r || r_hi > part_r + 0.15 { continue }
+        if c_rec.is_arc {
+            if z_hi - z_lo < 0.15 { continue }
+            c_rec.is_concave = 0.5 * (r_lo + r_hi) < c_rec.r_maj
+        } else if z_hi - z_lo < 0.02 {
+            continue
+        }
+        // Require full 360° coverage (largest angular gap <= 65°).
+        rev_od_sort_f64(mut angs)
+        let max_gap = (angs[0] + 2.0 * std.f64.PI) - angs[angs.len() - 1u64]
+        for ai in 1..angs.len() {
+            let gp = angs[ai] - angs[ai - 1u64]
+            if gp > max_gap { max_gap = gp }
+        }
+        if max_gap > 1.135 { continue }
+        c_rec.z_lo = z_lo
+        c_rec.z_hi = z_hi
+        // Deduplicate identical segments (merge Z span).
+        let dup = false
+        for ci in 0..cands.len() {
+            let oc = cands[ci]
+            if oc.is_arc == c_rec.is_arc {
+                let same = if c_rec.is_arc {
+                    (oc.r_maj - c_rec.r_maj).abs() <= 0.05
+                        && (oc.r_min - c_rec.r_min).abs() <= 0.05
+                        && (oc.z_c - c_rec.z_c).abs() <= 0.05
+                } else {
+                    (oc.r_cyl - c_rec.r_cyl).abs() <= 0.05
+                        && (oc.z_lo - c_rec.z_hi).abs() <= 0.25
+                        || ((oc.r_cyl - c_rec.r_cyl).abs() <= 0.05 && (c_rec.z_lo - oc.z_hi).abs() <= 0.25)
+                        || ((oc.r_cyl - c_rec.r_cyl).abs() <= 0.05 && oc.z_lo <= c_rec.z_hi && c_rec.z_lo <= oc.z_hi)
+                }
+                if same {
+                    if c_rec.z_lo < cands[ci].z_lo { cands[ci].z_lo = c_rec.z_lo }
+                    if c_rec.z_hi > cands[ci].z_hi { cands[ci].z_hi = c_rec.z_hi }
+                    dup = true
+                    break
+                }
+            }
+        }
+        if !dup {
+            if c_rec.is_arc { torus_cnt += 1u32 }
+            cands.push(c_rec)
+        }
+    }
+    if torus_cnt == 0u32 || cands.len() < 3u64 {
+        return empty
+    }
+    // Sort ascending by segment midpoint Z.
+    for i in 1..cands.len() {
+        let kc = cands[i].clone()
+        let km = 0.5 * (kc.z_lo + kc.z_hi)
+        let j = i
+        while j > 0u64 && 0.5 * (cands[j - 1u64].z_lo + cands[j - 1u64].z_hi) > km {
+            cands[j] = cands[j - 1u64].clone()
+            j -= 1u64
+        }
+        cands[j] = kc
+    }
+    // Check axial coverage & continuity (allow <= 1.5mm end chamfers / gaps between adjacent sample rings).
+    let z_min_s = stock.z_min_mm
+    let z_max_s = stock.z_max_mm
+    if cands[0].z_lo > z_min_s + 1.5 || cands[cands.len() - 1u64].z_hi < z_max_s - 1.5 {
+        return empty
+    }
+    for i in 1..cands.len() {
+        if cands[i].z_lo - cands[i - 1u64].z_hi > 1.5 {
+            return empty
+        }
+    }
+    let joins_r: Vec<f64> = []
+    let joins_z: Vec<f64> = []
+    for i in 0..(cands.len() - 1u64) {
+        let .Some((rj, zj)) = rev_od_join_pair(cands[i], cands[i + 1u64]) else {
+            return empty
+        }
+        if rj < 0.65 * part_r || rj > part_r + 0.15 { return empty }
+        joins_r.push(rj)
+        joins_z.push(zj)
+    }
+    // Enforce strictly ascending Z order across joins.
+    if joins_z[0] <= z_min_s + 0.01 || joins_z[joins_z.len() - 1u64] >= z_max_s - 0.01 {
+        return empty
+    }
+    for i in 1..joins_z.len() {
+        if joins_z[i] <= joins_z[i - 1u64] + 0.01 {
+            return empty
+        }
+    }
+    let r_start = if cands[0].is_arc { joins_r[0] } else { cands[0].r_cyl }
+    let r_end = if cands[cands.len() - 1u64].is_arc { joins_r[joins_r.len() - 1u64] } else { cands[cands.len() - 1u64].r_cyl }
+    let out: Vec<OdRevolvedSeg> = [
+        OdRevolvedSeg { dia_mm: 2.0 * r_start, z_mm: z_min_s, arc_rad_mm: 0.0, arc_concave: false },
+    ]
+    for i in 0..joins_r.len() {
+        let seg = cands[i]
+        out.push(OdRevolvedSeg {
+            dia_mm: 2.0 * joins_r[i],
+            z_mm: joins_z[i],
+            arc_rad_mm: if seg.is_arc { seg.r_min } else { 0.0 },
+            arc_concave: seg.is_concave,
+        })
+    }
+    let last_seg = cands[cands.len() - 1u64]
+    out.push(OdRevolvedSeg {
+        dia_mm: 2.0 * r_end,
+        z_mm: z_max_s,
+        arc_rad_mm: if last_seg.is_arc { last_seg.r_min } else { 0.0 },
+        arc_concave: last_seg.is_concave,
+    })
+    out
 }
 
 priv struct BlindConeTipCand {

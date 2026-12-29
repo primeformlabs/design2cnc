@@ -2658,9 +2658,9 @@ priv fn render_profile_block(name: str, side: str, pts: [ProfilePt]) -> str {
     }
     for i in 1..pts.len() {
         let p = pts[i]
-        if p.arc_rad_mm >= 2.0 {
+        if p.arc_rad_mm >= 1.0 {
             let dir_s = if p.arc_cw { "cw" } else { "ccw" }
-            out.push("  arc   dia ${fmt_2(p.dia_mm)}mm, z ${fmt_2(p.z_mm)}mm, rad ${fmt_2(p.arc_rad_mm)}mm, ${dir_s}\n")
+            out.push("  arc   dia ${fmt_5(p.dia_mm)}mm, z ${fmt_5(p.z_mm)}mm, rad ${fmt_5(p.arc_rad_mm)}mm, ${dir_s}\n")
         } else {
             let attr = if p.chamfer_mm >= 0.3 {
                 ", chamfer ${fmt_2(p.chamfer_mm)}mm"
@@ -3679,7 +3679,52 @@ priv fn rc_emit_mill_turn(
         let od_snap_tol = std.f64.max(1.65 * part_len / N_STOCK_BINS.to_f64(), 0.30)
         snap_profile_shoulders_to_exact_zs(mut od_pts, exact_od_step_zs.view_of(), od_snap_tol)
         // Apply exact coaxial convex `.Torus` crown arcs (e.g. ISO sprocket tooth crowns) to front OD shoulders.
-        if is_cyl && !plan.od_torus_crowns.is_empty() {
+        if is_cyl && !cv_has_cone && plan.od_revolved_meridian.len() >= 4u64 {
+            let m_pts = plan.od_revolved_meridian.view_of()
+            let nm = m_pts.len()
+            let rev_od: Vec<ProfilePt> = []
+            if flip_z {
+                for mi in 0..nm {
+                    let mp = m_pts[mi]
+                    let zm = stock_z_to_mach(mp.z_mm, z_min, z_max, flip_z)
+                    rev_od.push(ProfilePt {
+                        dia_mm: mp.dia_mm,
+                        z_mm: zm,
+                        chamfer_mm: 0.0,
+                        fillet_mm: 0.0,
+                        arc_rad_mm: if mi > 0u64 { mp.arc_rad_mm } else { 0.0 },
+                        arc_cw: mp.arc_concave,
+                    })
+                }
+            } else {
+                let mp0 = m_pts[nm - 1u64]
+                rev_od.push(ProfilePt {
+                    dia_mm: mp0.dia_mm,
+                    z_mm: stock_z_to_mach(mp0.z_mm, z_min, z_max, flip_z),
+                    chamfer_mm: 0.0,
+                    fillet_mm: 0.0,
+                    arc_rad_mm: 0.0,
+                    arc_cw: false,
+                })
+                for mi in 1..nm {
+                    let src_dst = m_pts[nm - 1u64 - mi]
+                    let src_span = m_pts[nm - mi]
+                    rev_od.push(ProfilePt {
+                        dia_mm: src_dst.dia_mm,
+                        z_mm: stock_z_to_mach(src_dst.z_mm, z_min, z_max, flip_z),
+                        chamfer_mm: 0.0,
+                        fillet_mm: 0.0,
+                        arc_rad_mm: src_span.arc_rad_mm,
+                        arc_cw: src_span.arc_concave,
+                    })
+                }
+            }
+            if rev_od.len() >= 2u64 && rev_od[rev_od.len() - 1u64].arc_rad_mm <= 0.0 {
+                let li = rev_od.len() - 1u64
+                rev_od[li].z_mm = rev_od[li].z_mm - 0.5
+            }
+            od_pts = rev_od
+        } else if is_cyl && !plan.od_torus_crowns.is_empty() {
             for tc_f in plan.od_torus_crowns {
                 let z_sh_f = stock_z_to_mach(tc_f.z_shoulder_mm, z_min, z_max, flip_z)
                 let z_rim_f = stock_z_to_mach(tc_f.z_rim_mm, z_min, z_max, flip_z)
@@ -4025,8 +4070,25 @@ priv fn rc_emit_mill_turn(
         // Stage 3: OD Grooves (both explicit `od_groove_fill` and auto-derived recess plateaus)
         for gi in 0..grooves.len() {
             let gr = grooves[gi]
-            let z_s = clamp_f(gr.z_start_mach, jaw_face_z + jaw_margin + gr.width_mm + 4.0, -2.0)
-            let z_e = z_s - gr.width_mm
+            let z_s_raw = gr.z_start_mach
+            let z_e_raw = z_s_raw - gr.width_mm
+            let best_ez = z_s_raw
+            let best_ez_err = od_snap_tol + 1e-6
+            for ez in exact_od_step_zs {
+                let err_g = (ez - z_s_raw).abs()
+                if err_g <= od_snap_tol && err_g < best_ez_err {
+                    best_ez_err = err_g
+                    best_ez = ez
+                }
+            }
+            let z_s_snapped = z_s_raw
+            let gr_w_eff = gr.width_mm
+            if best_ez_err <= od_snap_tol && (best_ez - z_e_raw) >= 1.5 {
+                z_s_snapped = best_ez
+                gr_w_eff = best_ez - z_e_raw
+            }
+            let z_s = clamp_f(z_s_snapped, jaw_face_z + jaw_margin + gr_w_eff + 4.0, -2.0)
+            let z_e = z_s - gr_w_eff
             let local_od = max_od_in_z_range(od_bins.view_of(), part_len, z_e, z_s, part_dia)
             let to_d = clamp_f(gr.root_dia_mm, 4.0, std.f64.max(local_od - 1.0, 4.0))
             // Never let an external OD groove plunge straight into the internal coaxial front bore!
@@ -4066,7 +4128,7 @@ priv fn rc_emit_mill_turn(
                 src.push("    groove {\n")
                 src.push("      tool:    ${od_groove_name}\n")
                 src.push("      z_start: ${fmt_2(z_s)}mm\n")
-                src.push("      width:   ${fmt_2(gr.width_mm)}mm\n")
+                src.push("      width:   ${fmt_2(gr_w_eff)}mm\n")
                 src.push("      to_dia:  dia ${fmt_2(to_d)}mm\n")
                 src.push("      peck:    1.5mm\n")
                 src.push("      speed:   ${fmt_int(mat.groove_vc)} m/min\n")
