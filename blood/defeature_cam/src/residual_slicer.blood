@@ -3184,12 +3184,12 @@ priv fn rs_calc_rpm_feed(dia: f64) -> (i64, i64) {
 // 4. Mesh Extraction from `BrepSnapshot` (CNC Stock-Top Coordinates)
 // ---------------------------------------------------------------------------
 
-priv fn extract_cnc_triangles(
+priv fn extract_cnc_triangles_and_cyls(
     brep: d2cnc_brep_core.validate.ValidatedBrep,
     stock: d2cnc_defeature_cam.surface_graph.StockEnvelope,
     cfg: ResidualSlicerConfig,
     mut fuel: d2cnc_brep_core.error.CancelToken,
-) -> Result<(Vec<Tri3>, f64, f64, f64, f64, bool), str> {
+) -> Result<(Vec<Tri3>, f64, f64, f64, f64, bool, d2cnc_brep_core.geom.Frame3), str> {
     let bb0 = d2cnc_defeature_cam.surface_graph.fast_part_bbox(brep.snap)
     let body_diag = std.f64.max(bb0.diagonal(), 10.0)
     let tol = d2cnc_tess_core.mesh.MeshTolerance {
@@ -3285,7 +3285,38 @@ priv fn extract_cnc_triangles(
         }
         tris.push(Tri3 { a, b, c, normal: cr.scale(1.0 / len), area: 0.5 * len, is_planar: is_pl })
     }
-    .Ok((tris, stock_dx, stock_dy, stock_dz, part_dz, used_preview))
+    let op1_origin = d2cnc_brep_core.geom.Pt3.new(
+        frame.origin.x + frame.x_dir.x * cx + frame.y_dir.x * cy + frame.z_dir.x * (z1 + top_off),
+        frame.origin.y + frame.x_dir.y * cx + frame.y_dir.y * cy + frame.z_dir.y * (z1 + top_off),
+        frame.origin.z + frame.x_dir.z * cx + frame.y_dir.z * cy + frame.z_dir.z * (z1 + top_off),
+    )
+    let op1_cnc_frame = d2cnc_brep_core.geom.Frame3 {
+        origin: op1_origin,
+        x_dir: frame.x_dir,
+        y_dir: frame.y_dir,
+        z_dir: frame.z_dir,
+    }
+    .Ok((tris, stock_dx, stock_dy, stock_dz, part_dz, used_preview, op1_cnc_frame))
+}
+
+priv fn rs_mirror_cyls_op2(
+    cyls: [d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D],
+) -> Vec<d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D> {
+    let out: Vec<d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D> = Vec.with_capacity(cyls.len())
+    for c in cyls {
+        out.push(d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D { cx: c.cx, cy: -c.cy, r: c.r })
+    }
+    out
+}
+
+priv fn extract_cnc_triangles(
+    brep: d2cnc_brep_core.validate.ValidatedBrep,
+    stock: d2cnc_defeature_cam.surface_graph.StockEnvelope,
+    cfg: ResidualSlicerConfig,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<(Vec<Tri3>, f64, f64, f64, f64, bool), str> {
+    let (ts, sdx, sdy, sdz, pdz, up, _fr) = extract_cnc_triangles_and_cyls(brep, stock, cfg, mut fuel)?
+    .Ok((ts, sdx, sdy, sdz, pdz, up))
 }
 
 // ---------------------------------------------------------------------------
@@ -3431,7 +3462,7 @@ priv fn rs_fit_kasa_circle_run(
     if det.abs() <= 1e-12 { return (false, 0.0, 0.0, 0.0, 1e9) }
     let ux = 0.5 * (syy * sxz - sxy * syz) / det
     let uy = 0.5 * (sxx * syz - sxy * sxz) / det
-    let r2 = ux * ux + uy * uy + (sz - 2.0 * ux * 0.0 - 2.0 * uy * 0.0) * inv_c
+    let r2 = ux * ux + uy * uy + sz * inv_c
     if r2 <= 0.04 { return (false, 0.0, 0.0, 0.0, 1e9) }
     let r = r2.sqrt()
     if !r.is_finite() || r < 0.20 || r > 500.0 { return (false, 0.0, 0.0, 0.0, 1e9) }
@@ -3535,6 +3566,8 @@ pub fn rs_fit_line_arc_segments(
         let best_sweep: f64 = 0.0
         if pos + 3u64 <= n && is_smooth[i1] {
             let sgn = turn_sign[i1]
+            let i2_init = (start_i + pos + 2u64) % n
+            if is_smooth[i2_init] && turn_sign[i2_init] == sgn {
             let max_k: u64 = n - pos
             if max_k > 64u64 { max_k = 64u64 }
             let k: u64 = 3u64
@@ -3561,15 +3594,18 @@ pub fn rs_fit_line_arc_segments(
                     sw += da.abs()
                 }
                 if !mono || sw > 5.8 { break }
-                // Also verify midpoint chord sagitta stays within `tol_mm`.
+                // Verify chord midpoint sagitta on the fitted arc stays bounded by `tol_mm`.
                 let pa0 = pts[i0]
                 let pb0 = pts[vi]
-                if pa0.distance(pb0) >= 0.05 || sw >= 0.14 {
+                let p_mid_idx = (i0 + k / 2u64) % n
+                let pm_err = (std.f64.hypot(pts[p_mid_idx].x - cx, pts[p_mid_idx].y - cy) - r).abs()
+                if pm_err <= tol_mm && (pa0.distance(pb0) >= 0.05 || sw >= 0.14) {
                     best_k = k
                     best_cx = cx; best_cy = cy; best_r = r
                     best_sweep = sw
                 }
                 k += 1u64
+            }
             }
         }
         if best_k >= 3u64 && best_sweep >= 0.14 {
@@ -3630,16 +3666,71 @@ priv fn emit_segs_contour_decl(
     out.push("}\n\n")
 }
 
-/// Emits a CCW outer keep-out island contour: prefers exact analytical `circle` or `line+arc`
-/// ClearNC contours when geometry fits within tight residual (`0.012mm` / `0.008mm`), otherwise
-/// falls back to single-pass non-compounding chord-sag compensated polygon points.
-priv fn emit_island_contour_decl(mut out: str, name: str, pts: [d2cnc_brep_core.geom.Pt2]) {
+priv fn rs_snap_circle_to_brep(
+    cx: f64,
+    cy: f64,
+    r: f64,
+    cyls: [d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D],
+) -> (f64, f64, f64, bool) {
+    let best_d = 1e30
+    let best_cx = cx; let best_cy = cy; let best_r = r
+    let hit = false
+    for c in cyls {
+        let dc = std.f64.hypot(cx - c.cx, cy - c.cy)
+        let dr = (r - c.r).abs()
+        if dc <= 0.025 && dr <= 0.045 {
+            let sc = dc + dr
+            if sc < best_d {
+                best_d = sc; best_cx = c.cx; best_cy = c.cy; best_r = c.r; hit = true
+            }
+        }
+    }
+    (best_cx, best_cy, best_r, hit)
+}
+
+priv fn rs_dsl_is_polygon_fallback(dsl: str) -> bool {
+    let bs = std.bytes.of_str(dsl)
+    if bs.len() < 7u64 { return true }
+    let i: u64 = 0u64
+    let lim = bs.len() - 7u64
+    while i <= lim {
+        if bs[i] == 112u8 && bs[i + 1u64] == 111u8 && bs[i + 2u64] == 108u8 &&
+           bs[i + 3u64] == 121u8 && bs[i + 4u64] == 103u8 && bs[i + 5u64] == 111u8 &&
+           bs[i + 6u64] == 110u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Emits a CCW outer keep-out island contour: prefers exact B-Rep-snapped `circle` / `line+arc`
+/// contours via `prismatic_analytical.render_analytical_contour_dsl`, then Kasa `circle`/`line+arc`
+/// fallback, and finally single-pass non-compounding chord-sag compensated polygon points.
+priv fn emit_island_contour_decl_cyls(
+    mut out: str,
+    name: str,
+    pts: [d2cnc_brep_core.geom.Pt2],
+    brep_cyls: [d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D],
+) {
     let (is_circ, cx, cy, r) = rs_try_fit_full_circle(pts, 0.012, true)
     if is_circ {
+        let (scx, scy, sr, _sn) = if !brep_cyls.is_empty() {
+            rs_snap_circle_to_brep(cx, cy, r, brep_cyls)
+        } else {
+            (cx, cy, r, false)
+        }
         out.push("contour ${name} {\n")
-        out.push("  circle center: (${rs_fmt_4(cx)}mm, ${rs_fmt_4(cy)}mm), dia: ${rs_fmt_4(r * 2.0)}mm\n")
+        out.push("  circle center: (${rs_fmt_4(scx)}mm, ${rs_fmt_4(scy)}mm), dia: ${rs_fmt_4(sr * 2.0)}mm\n")
         out.push("}\n\n")
         return
+    }
+    if !brep_cyls.is_empty() {
+        let snapped_dsl = d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(name.clone(), pts, brep_cyls)
+        if !rs_dsl_is_polygon_fallback(snapped_dsl.clone()) {
+            out.push(snapped_dsl)
+            return
+        }
     }
     let segs = rs_fit_line_arc_segments(pts, 0.008)
     if !segs.is_empty() {
@@ -3650,13 +3741,34 @@ priv fn emit_island_contour_decl(mut out: str, name: str, pts: [d2cnc_brep_core.
     emit_poly_contour_decl(mut out, name, padded.view_of())
 }
 
-priv fn emit_contour_decl(mut out: str, name: str, pts: [d2cnc_brep_core.geom.Pt2]) {
+priv fn emit_island_contour_decl(mut out: str, name: str, pts: [d2cnc_brep_core.geom.Pt2]) {
+    emit_island_contour_decl_cyls(mut out, name, pts, [])
+}
+
+priv fn emit_contour_decl_cyls(
+    mut out: str,
+    name: str,
+    pts: [d2cnc_brep_core.geom.Pt2],
+    brep_cyls: [d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D],
+) {
     let (is_circ, cx, cy, r) = rs_try_fit_full_circle(pts, 0.012, false)
     if is_circ {
+        let (scx, scy, sr, _sn) = if !brep_cyls.is_empty() {
+            rs_snap_circle_to_brep(cx, cy, r, brep_cyls)
+        } else {
+            (cx, cy, r, false)
+        }
         out.push("contour ${name} {\n")
-        out.push("  circle center: (${rs_fmt_4(cx)}mm, ${rs_fmt_4(cy)}mm), dia: ${rs_fmt_4(r * 2.0)}mm\n")
+        out.push("  circle center: (${rs_fmt_4(scx)}mm, ${rs_fmt_4(scy)}mm), dia: ${rs_fmt_4(sr * 2.0)}mm\n")
         out.push("}\n\n")
         return
+    }
+    if !brep_cyls.is_empty() {
+        let snapped_dsl = d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(name.clone(), pts, brep_cyls)
+        if !rs_dsl_is_polygon_fallback(snapped_dsl.clone()) {
+            out.push(snapped_dsl)
+            return
+        }
     }
     let segs = rs_fit_line_arc_segments(pts, 0.008)
     if !segs.is_empty() {
@@ -3664,6 +3776,10 @@ priv fn emit_contour_decl(mut out: str, name: str, pts: [d2cnc_brep_core.geom.Pt
         return
     }
     emit_poly_contour_decl(mut out, name, pts)
+}
+
+priv fn emit_contour_decl(mut out: str, name: str, pts: [d2cnc_brep_core.geom.Pt2]) {
+    emit_contour_decl_cyls(mut out, name, pts, [])
 }
 
 priv fn emit_poly_contour_decl(mut out: str, name: str, pts: [d2cnc_brep_core.geom.Pt2]) {
@@ -3726,12 +3842,17 @@ pub fn synthesize_residual_slicer_cnc(
     cfg: ResidualSlicerConfig,
     mut fuel: d2cnc_brep_core.error.CancelToken,
 ) -> Result<(str, ResidualSlicerSummary), str> {
-    let (op1_tris, stock_dx, stock_dy, stock_dz, _part_dz, used_preview) = extract_cnc_triangles(brep, stock, cfg, mut fuel)?
+    let (op1_tris, stock_dx, stock_dy, stock_dz, _part_dz, used_preview, op1_cnc_frame) = extract_cnc_triangles_and_cyls(brep, stock, cfg, mut fuel)?
     let eff_cfg = cfg
     if used_preview && eff_cfg.hole_chord_guard_mm < 0.036 {
         eff_cfg.hole_chord_guard_mm = std.f64.max(cfg.tess_deflection_mm * 2.4, 0.036)
     }
-    synthesize_residual_slicer_from_tris(op1_tris.view_of(), stock_dx, stock_dy, stock_dz, part_name, eff_cfg)
+    let op1_cyls = d2cnc_defeature_cam.prismatic_analytical.collect_brep_cyls_in_frame(brep.snap, op1_cnc_frame, 0.995)
+    let op2_cyls = rs_mirror_cyls_op2(op1_cyls.view_of())
+    synthesize_residual_slicer_from_tris_with_cyls(
+        op1_tris.view_of(), stock_dx, stock_dy, stock_dz, part_name, eff_cfg,
+        op1_cyls.view_of(), op2_cyls.view_of(),
+    )
 }
 
 /// Conservative rotated AABB travel check returning tier:
@@ -4479,6 +4600,19 @@ pub fn synthesize_residual_slicer_from_tris(
     part_name: str,
     cfg: ResidualSlicerConfig,
 ) -> Result<(str, ResidualSlicerSummary), str> {
+    synthesize_residual_slicer_from_tris_with_cyls(op1_tris, stock_dx, stock_dy, stock_dz, part_name, cfg, [], [])
+}
+
+pub fn synthesize_residual_slicer_from_tris_with_cyls(
+    op1_tris: [Tri3],
+    stock_dx: f64,
+    stock_dy: f64,
+    stock_dz: f64,
+    part_name: str,
+    cfg: ResidualSlicerConfig,
+    op1_cyls: [d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D],
+    op2_cyls: [d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D],
+) -> Result<(str, ResidualSlicerSummary), str> {
     let mut_summary = ResidualSlicerSummary {
         mesh_tris: op1_tris.len(),
         stock_dx_mm: stock_dx,
@@ -4639,7 +4773,7 @@ pub fn synthesize_residual_slicer_from_tris(
         let isl_names: Vec<str> = []
         for ii in 0..sl.outer_islands.len() {
             let inm = "rs_op1_s${si + 1}_i${ii + 1}"
-            emit_island_contour_decl(mut contours, inm.clone(), sl.outer_islands[ii].outer.view_of())
+            emit_island_contour_decl_cyls(mut contours, inm.clone(), sl.outer_islands[ii].outer.view_of(), op1_cyls)
             isl_names.push(inm)
             mut_summary.total_islands += 1u64
         }
@@ -4681,11 +4815,11 @@ pub fn synthesize_residual_slicer_from_tris(
         let req_fl = h_depth + 4.0
         let req_rc = (-ch.w_bot) + 4.0
         let hnm = "rs_op1_h${hi + 1}"
-        emit_contour_decl(mut contours, hnm.clone(), ch.outer.view_of())
+        emit_contour_decl_cyls(mut contours, hnm.clone(), ch.outer.view_of(), op1_cyls)
         let h_isl_names: Vec<str> = []
         for hii in 0..ch.islands.len() {
             let inm = "rs_op1_h${hi + 1}_i${hii + 1}"
-            emit_contour_decl(mut contours, inm.clone(), ch.islands[hii].view_of())
+            emit_contour_decl_cyls(mut contours, inm.clone(), ch.islands[hii].view_of(), op1_cyls)
             h_isl_names.push(inm)
         }
         let ht = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, ch.dia, req_fl, req_rc)
@@ -4848,7 +4982,7 @@ pub fn synthesize_residual_slicer_from_tris(
         let isl_names: Vec<str> = []
         for ii in 0..sl.outer_islands.len() {
             let inm = "rs_op2_s${si + 1}_i${ii + 1}"
-            emit_island_contour_decl(mut contours, inm.clone(), sl.outer_islands[ii].outer.view_of())
+            emit_island_contour_decl_cyls(mut contours, inm.clone(), sl.outer_islands[ii].outer.view_of(), op2_cyls)
             isl_names.push(inm)
             mut_summary.total_islands += 1u64
         }
@@ -4891,11 +5025,11 @@ pub fn synthesize_residual_slicer_from_tris(
         let req_fl = h_depth + 4.0
         let req_rc = (-ch.w_bot) + 4.0
         let hnm = "rs_op2_h${hi + 1}"
-        emit_contour_decl(mut contours, hnm.clone(), ch.outer.view_of())
+        emit_contour_decl_cyls(mut contours, hnm.clone(), ch.outer.view_of(), op2_cyls)
         let h_isl_names: Vec<str> = []
         for hii in 0..ch.islands.len() {
             let inm = "rs_op2_h${hi + 1}_i${hii + 1}"
-            emit_contour_decl(mut contours, inm.clone(), ch.islands[hii].view_of())
+            emit_contour_decl_cyls(mut contours, inm.clone(), ch.islands[hii].view_of(), op2_cyls)
             h_isl_names.push(inm)
         }
         let ht = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, ch.dia, req_fl, req_rc)
