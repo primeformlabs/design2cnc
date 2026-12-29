@@ -2381,7 +2381,7 @@ priv fn build_rear_od_profile_pts(
     chamfers: [ChamferCluster],
 ) -> Vec<ProfilePt> {
     let n = target_dia_bins.len()
-    if n < 2 || part_len <= 10.0 || max_z_allowed <= -part_len + 2.0 {
+    if n < 2 || part_len <= 10.0 || max_z_allowed <= -part_len + 0.4 {
         return []
     }
     let dz_bin = part_len / n.to_f64()
@@ -2431,7 +2431,7 @@ priv fn build_rear_od_profile_pts(
     }
     let z_span = pts_z[pts_z.len() - 1] - pts_z[0]
     let d_span = 2.0 * (pts_r[pts_r.len() - 1] - pts_r[0])
-    if z_span < 1.5 || d_span < 1.5 {
+    if z_span < 0.4 || d_span < 1.5 {
         return []
     }
     // Simplify with RDP (tol = 0.025mm in (z, r) space) so conical shrouds & tapers emit smooth
@@ -3808,11 +3808,16 @@ priv fn rc_emit_mill_turn(
                 }
             }
             let min_rear_od_fl = if rear_bore_end_d > 0.0 { rear_bore_end_d + 2.0 } else { 0.0 }
+            let max_rear_od_z = if part_len <= 22.0 && part_len > sub_grip_pre + 0.5 {
+                -(sub_grip_pre + 0.4)
+            } else {
+                -(sub_grip_pre + jaw_margin + 2.0)
+            }
             rear_od_pts = build_rear_od_profile_pts(
                 target_od_bins.view_of(),
                 part_dia,
                 part_len,
-                -(sub_grip_pre + jaw_margin + 2.0),
+                max_rear_od_z,
                 min_rear_od_fl,
                 chamfers.view_of(),
             )
@@ -3838,6 +3843,33 @@ priv fn rc_emit_mill_turn(
             }
             if !rear_od_pts.is_empty() {
                 snap_profile_shoulders_to_exact_zs(mut rear_od_pts, exact_od_step_zs.view_of(), od_snap_tol)
+                // Also snap the final shoulder of `rear_od` (skipped by `k + 1 == n - 1` guard)
+                // when it stays strictly clear of `max_rear_od_z`.
+                if rear_od_pts.len() >= 3u64 {
+                    let li_r = rear_od_pts.len() - 1u64
+                    let pi_r = li_r - 1u64
+                    let pa_r = rear_od_pts[pi_r - 1u64]
+                    let p0_r = rear_od_pts[pi_r]
+                    let p1_r = rear_od_pts[li_r]
+                    let dd_r = 0.5 * (p1_r.dia_mm - p0_r.dia_mm).abs()
+                    let dz_r = (p1_r.z_mm - p0_r.z_mm).abs()
+                    if p0_r.arc_rad_mm <= 0.0 && p1_r.arc_rad_mm <= 0.0 && dd_r > 0.2 && dz_r <= od_snap_tol && !(dz_r > 0.05 && dd_r <= 2.0 * dz_r) {
+                        let zm_r = 0.5 * (p0_r.z_mm + p1_r.z_mm)
+                        let bz_r = zm_r
+                        let be_r = od_snap_tol + 1e-6
+                        for ez in exact_od_step_zs {
+                            let er = (ez - zm_r).abs()
+                            if er <= od_snap_tol && er < be_r {
+                                be_r = er
+                                bz_r = ez
+                            }
+                        }
+                        if be_r <= od_snap_tol && bz_r >= pa_r.z_mm + 0.05 && bz_r <= max_rear_od_z + 0.02 {
+                            rear_od_pts[pi_r].z_mm = bz_r
+                            rear_od_pts[li_r].z_mm = bz_r
+                        }
+                    }
+                }
                 src.push("profile rear_od (side: od) {\n")
                 for bi in 0..rear_od_pts.len() {
                     let p = rear_od_pts[bi]
