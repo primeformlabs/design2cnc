@@ -1,0 +1,1118 @@
+/// Pure-Blood universal ClearNC v1 pattern, repeat, and symmetry folding pass (`caps: []`).
+/// Collapses redundant emitted operations across all CAD/CAM emitters (`reverse_cam`,
+/// `prismatic_analytical`, `residual_slicer`, `residual_surface`) into idiomatic declarative
+/// ClearNC v1 transforms verified against `clearnc_core.expander` + `exact_live_cad`:
+///   - `apply bolt_circle(center: (...), dia: ..., count: N, start_angle: ...)`
+///   - `apply grid(origin: (...), nx: NX, ny: NY, dx: ..., dy: ...)` (2D grids & 1D linear rows)
+///   - `apply mirror_x { ... }` / `apply mirror_y { ... }` (exact off-axis reflections)
+///   - `apply axial_repeat(count: N, pitch_z: ...)` (equal-pitch Z-stepped identical ops)
+///   - `repeat N as i { ... }` (equal-pitch polar `rotate_c` identical ops)
+///
+/// Reuses `d2cnc_defeature_cam.pattern_intent` for circle/grid/linear fitting.
+/// Strict zero-regression tolerances (`<= 0.02mm` position, `<= 0.10 deg` angle, exact op params).
+/// Zero part-specific hardcoding. Zero IO.
+namespace d2cnc_defeature_cam.pattern_fold
+
+pub const FOLD_POS_TOL_MM: f64 = 0.02
+pub const FOLD_ANG_TOL_DEG: f64 = 0.10
+
+@derive(Default, Eq, Show, std.Json)
+pub struct PatternFoldStats {
+    pub bytes_before: u64 = 0u64
+    pub bytes_after: u64 = 0u64
+    pub bolt_circles_folded: u32 = 0u32
+    pub grids_folded: u32 = 0u32
+    pub linear_rows_folded: u32 = 0u32
+    pub mirrors_folded: u32 = 0u32
+    pub axial_repeats_folded: u32 = 0u32
+    pub polar_repeats_folded: u32 = 0u32
+    pub contour_patterns_folded: u32 = 0u32
+    pub ops_collapsed: u32 = 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Formatting & String Parsing Helpers
+// ---------------------------------------------------------------------------
+
+priv fn fmt_pf(v: f64) -> str {
+    let rv = (v * 10000.0).round() / 10000.0
+    if rv.abs() < 1e-8 { return "0" }
+    let s = "${rv}"
+    if s.contains(".") {
+        let end = s.len()
+        while end > 0u64 && s.byte(end - 1u64) == 48u8 {
+            end -= 1u64
+        }
+        if end > 0u64 && s.byte(end - 1u64) == 46u8 {
+            end -= 1u64
+        }
+        if end == 0u64 { "0" } else { s[0u64..end].clone() }
+    } else {
+        s
+    }
+}
+
+priv fn trim_s(s: str) -> str {
+    let a: u64 = 0u64
+    let b = s.len()
+    while a < b && (s.byte(a) == 32u8 || s.byte(a) == 9u8 || s.byte(a) == 13u8) {
+        a += 1u64
+    }
+    while b > a && (s.byte(b - 1u64) == 32u8 || s.byte(b - 1u64) == 9u8 || s.byte(b - 1u64) == 13u8) {
+        b -= 1u64
+    }
+    s[a..b]
+}
+
+priv fn leading_spaces(s: str) -> str {
+    let i: u64 = 0u64
+    while i < s.len() && (s.byte(i) == 32u8 || s.byte(i) == 9u8) {
+        i += 1u64
+    }
+    s[0u64..i]
+}
+
+priv fn find_sub_from(s: str, needle: str, start: u64) -> i64 {
+    let nl = needle.len()
+    if nl == 0u64 || start + nl > s.len() { return -1i64 }
+    let i = start
+    while i + nl <= s.len() {
+        if s[i..i + nl] == needle { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+priv fn parse_num_prefix(s: str) -> Option<(f64, u64)> {
+    let t = trim_s(s)
+    if t.is_empty() { return .None }
+    let lead = s.len() - trim_s_start_len(s)
+    let i: u64 = lead
+    let n = s.len()
+    if i < n && (s.byte(i) == 45u8 || s.byte(i) == 43u8) { i += 1u64 }
+    let has_digit = false
+    while i < n && s.byte(i) >= 48u8 && s.byte(i) <= 57u8 {
+        has_digit = true
+        i += 1u64
+    }
+    if i < n && s.byte(i) == 46u8 {
+        i += 1u64
+        while i < n && s.byte(i) >= 48u8 && s.byte(i) <= 57u8 {
+            has_digit = true
+            i += 1u64
+        }
+    }
+    if !has_digit { return .None }
+    let num_s = s[lead..i]
+    try {
+        let v = std.num.parse_f64(num_s)?
+        if v.is_finite() { .Some((v, i)) } else { .None }
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn trim_s_start_len(s: str) -> u64 {
+    let a: u64 = 0u64
+    while a < s.len() && (s.byte(a) == 32u8 || s.byte(a) == 9u8 || s.byte(a) == 13u8) {
+        a += 1u64
+    }
+    s.len() - a
+}
+
+priv fn parse_mm_val(s: str) -> Option<f64> {
+    let t = trim_s(s)
+    let .Some((v, end_i)) = parse_num_prefix(t) else { return .None }
+    let rest = trim_s(t[end_i..t.len()])
+    if rest == "mm" { .Some(v) } else { .None }
+}
+
+priv fn parse_deg_val(s: str) -> Option<f64> {
+    let t = trim_s(s)
+    let .Some((v, end_i)) = parse_num_prefix(t) else { return .None }
+    let rest = trim_s(t[end_i..t.len()])
+    if rest == "deg" { .Some(v) } else { .None }
+}
+
+priv fn parse_xy_mm_list(inner: str) -> Option<Vec<(f64, f64)>> {
+    let pts: Vec<(f64, f64)> = []
+    let i: u64 = 0u64
+    let n = inner.len()
+    while i < n {
+        while i < n && (inner.byte(i) == 32u8 || inner.byte(i) == 9u8 || inner.byte(i) == 44u8 || inner.byte(i) == 10u8 || inner.byte(i) == 13u8) {
+            i += 1u64
+        }
+        if i >= n { break }
+        if inner.byte(i) != 40u8 { return .None }
+        let close = find_sub_from(inner, ")", i + 1u64)
+        if close < 0i64 { return .None }
+        let tup = inner[i + 1u64..close.to_u64()]
+        let comma = find_sub_from(tup, ",", 0u64)
+        if comma < 0i64 { return .None }
+        let .Some(x) = parse_mm_val(tup[0u64..comma.to_u64()]) else { return .None }
+        let .Some(y) = parse_mm_val(tup[comma.to_u64() + 1u64..tup.len()]) else { return .None }
+        pts.push((x, y))
+        i = close.to_u64() + 1u64
+    }
+    if pts.is_empty() { .None } else { .Some(pts) }
+}
+
+priv fn split_lines_keep(src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let n = src.len()
+    let i: u64 = 0u64
+    while i < n {
+        if src.byte(i) == 10u8 {
+            let end = if i > start && src.byte(i - 1u64) == 13u8 { i - 1u64 } else { i }
+            out.push(src[start..end].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        let end = if n > start && src.byte(n - 1u64) == 13u8 { n - 1u64 } else { n }
+        out.push(src[start..end].clone())
+    }
+    out
+}
+
+priv fn join_lines(lines: [str]) -> str {
+    let out = ""
+    for i in 0..lines.len() {
+        out.push(lines[i])
+        out.push("\n")
+    }
+    out
+}
+
+priv fn brace_delta(line: str) -> i64 {
+    let t = trim_s(line)
+    if t.starts_with("//") { return 0i64 }
+    let d: i64 = 0i64
+    let in_str = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == 34u8 {
+            in_str = !in_str
+        } else if !in_str {
+            if b == 47u8 && i + 1u64 < line.len() && line.byte(i + 1u64) == 47u8 {
+                break
+            } else if b == 123u8 {
+                d += 1i64
+            } else if b == 125u8 {
+                d -= 1i64
+            }
+        }
+    }
+    d
+}
+
+// ---------------------------------------------------------------------------
+// Symmetry & Pattern Detection on Exact 2D Point Sets
+// ---------------------------------------------------------------------------
+
+priv struct FoldedPointPattern {
+    transform_dsl: str
+    inner_pts: Vec<(f64, f64)>
+    kind: str
+}
+
+/// Checks if a point set (`even len >= 2`) is strictly symmetric across `X=0` (`flip_x=true`)
+/// or `Y=0` (`flip_x=false`), with NO point sitting on the mirror axis (`|coord| > 0.05mm`).
+/// Returns the canonical positive half-set on exact match within `pos_tol_mm`.
+priv fn detect_mirror_axis(pts: [(f64, f64)], flip_x: bool, pos_tol_mm: f64) -> Option<Vec<(f64, f64)>> {
+    let n = pts.len()
+    if n < 2u64 || n % 2u64 != 0u64 { return .None }
+    let pos_pts: Vec<(f64, f64)> = []
+    let used: Vec<bool> = []
+    for _ in 0..n { used.push(false) }
+    for i in 0..n {
+        let c = if flip_x { pts[i].0 } else { pts[i].1 }
+        if c.abs() <= 0.05 { return .None }
+    }
+    for i in 0..n {
+        if used[i] { continue }
+        let px = pts[i].0
+        let py = pts[i].1
+        let tx = if flip_x { -px } else { px }
+        let ty = if flip_x { py } else { -py }
+        let match_j: i64 = -1i64
+        let best_d = pos_tol_mm + 1.0
+        for j in (i + 1u64)..n {
+            if used[j] { continue }
+            let d = std.f64.hypot(pts[j].0 - tx, pts[j].1 - ty)
+            if d <= pos_tol_mm && d < best_d {
+                best_d = d
+                match_j = j.to_i64()
+            }
+        }
+        if match_j < 0i64 { return .None }
+        used[i] = true
+        used[match_j.to_u64()] = true
+        let ci = if flip_x { px } else { py }
+        if ci > 0.0 {
+            pos_pts.push((px, py))
+        } else {
+            pos_pts.push((pts[match_j.to_u64()].0, pts[match_j.to_u64()].1))
+        }
+    }
+    if pos_pts.len() * 2u64 == n { .Some(pos_pts) } else { .None }
+}
+
+priv fn classify_point_fold(pts: [(f64, f64)]) -> Option<FoldedPointPattern> {
+    let n = pts.len()
+    if n < 2u64 { return .None }
+    // 1. Uniform bolt circle (`N >= 3`).
+    if n >= 3u64 {
+        if d2cnc_defeature_cam.pattern_intent.detect_bolt_circle(pts, FOLD_ANG_TOL_DEG, FOLD_POS_TOL_MM) is .Some(bc) {
+            return .Some(FoldedPointPattern {
+                transform_dsl: "bolt_circle(center: (${fmt_pf(bc.center_x)}mm, ${fmt_pf(bc.center_y)}mm), dia: ${fmt_pf(bc.dia_mm)}mm, count: ${bc.count}, start_angle: ${fmt_pf(bc.start_angle_deg)}deg)",
+                inner_pts: [(0.0, 0.0)],
+                kind: "bolt_circle",
+            })
+        }
+    }
+    // 2. Axis-aligned 2D rectangular grid (`nx >= 2, ny >= 2`).
+    if n >= 4u64 {
+        if d2cnc_defeature_cam.pattern_intent.detect_grid_pattern(pts, FOLD_POS_TOL_MM) is .Some(gr) {
+            if gr.angle_deg.abs() <= FOLD_ANG_TOL_DEG {
+                return .Some(FoldedPointPattern {
+                    transform_dsl: "grid(origin: (${fmt_pf(gr.origin_x)}mm, ${fmt_pf(gr.origin_y)}mm), nx: ${gr.nx}, ny: ${gr.ny}, dx: ${fmt_pf(gr.dx_mm)}mm, dy: ${fmt_pf(gr.dy_mm)}mm)",
+                    inner_pts: [(0.0, 0.0)],
+                    kind: "grid",
+                })
+            }
+        }
+    }
+    // 3. Axis-aligned 1D linear row (`N >= 3`) -> `grid(nx: N, ny: 1, ...)` or `grid(nx: 1, ny: N, ...)`.
+    if n >= 3u64 {
+        if d2cnc_defeature_cam.pattern_intent.detect_linear_pattern(pts, FOLD_POS_TOL_MM) is .Some(ln) {
+            if ln.angle_deg.abs() <= FOLD_ANG_TOL_DEG {
+                return .Some(FoldedPointPattern {
+                    transform_dsl: "grid(origin: (${fmt_pf(ln.origin_x)}mm, ${fmt_pf(ln.origin_y)}mm), nx: ${ln.count}, ny: 1, dx: ${fmt_pf(ln.step_mm)}mm, dy: 0mm)",
+                    inner_pts: [(0.0, 0.0)],
+                    kind: "linear",
+                })
+            } else if (ln.angle_deg.abs() - 90.0).abs() <= FOLD_ANG_TOL_DEG {
+                return .Some(FoldedPointPattern {
+                    transform_dsl: "grid(origin: (${fmt_pf(ln.origin_x)}mm, ${fmt_pf(ln.origin_y)}mm), nx: 1, ny: ${ln.count}, dx: 0mm, dy: ${fmt_pf(ln.step_mm)}mm)",
+                    inner_pts: [(0.0, 0.0)],
+                    kind: "linear",
+                })
+            }
+        }
+    }
+    // 4. Exact mirror symmetry across `X=0` or `Y=0` (only when `n >= 2` off-axis points).
+    if detect_mirror_axis(pts, true, FOLD_POS_TOL_MM) is .Some(half_x) {
+        return .Some(FoldedPointPattern {
+            transform_dsl: "mirror_x",
+            inner_pts: half_x,
+            kind: "mirror",
+        })
+    }
+    if detect_mirror_axis(pts, false, FOLD_POS_TOL_MM) is .Some(half_y) {
+        return .Some(FoldedPointPattern {
+            transform_dsl: "mirror_y",
+            inner_pts: half_y,
+            kind: "mirror",
+        })
+    }
+    .None
+}
+
+priv fn fmt_pts_list(pts: [(f64, f64)]) -> str {
+    let out = "["
+    for i in 0..pts.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push("(${fmt_pf(pts[i].0)}mm, ${fmt_pf(pts[i].1)}mm)")
+    }
+    out.push("]")
+    out
+}
+
+priv fn is_point_op_header(t: str) -> bool {
+    t == "drill {" || t == "bore {" || t == "countersink {" || t == "counterbore {"
+}
+
+// ---------------------------------------------------------------------------
+// Pass 1: Merge Consecutive Identical Single-Point Ops + Fold `at: [...]` Lists
+// ---------------------------------------------------------------------------
+
+priv fn fold_at_lists_in_lines(lines: [str], mut stats: PatternFoldStats) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = lines.len()
+    let apply_depth: i64 = 0i64
+    let repeat_depth: i64 = 0i64
+    let depth_stack: Vec<u8> = [] // 1=apply, 2=repeat, 0=other
+    let i: u64 = 0u64
+    while i < n {
+        let ln = lines[i]
+        let t = trim_s(ln)
+        if is_point_op_header(t) && apply_depth == 0i64 && repeat_depth == 0i64 {
+            // Capture the complete op block.
+            let op_indent = leading_spaces(ln)
+            let j = i + 1u64
+            let bd: i64 = brace_delta(ln)
+            let at_idx: i64 = -1i64
+            let body: Vec<str> = [ln.clone()]
+            while j < n && bd > 0i64 {
+                let lj = lines[j]
+                let tj = trim_s(lj)
+                if at_idx < 0i64 && tj.starts_with("at:") {
+                    at_idx = (j - i).to_i64()
+                }
+                body.push(lj.clone())
+                bd += brace_delta(lj)
+                j += 1u64
+            }
+            if at_idx >= 0i64 && bd == 0i64 {
+                let ai = at_idx.to_u64()
+                let at_line = body[ai]
+                let lb = find_sub_from(at_line, "[", 0u64)
+                let rb = find_sub_from(at_line, "]", 0u64)
+                if lb >= 0i64 && rb > lb {
+                    let inner = at_line[lb.to_u64() + 1u64..rb.to_u64()]
+                    if parse_xy_mm_list(inner) is .Some(pts) {
+                        // Also try merging any immediately following identical single-op blocks!
+                        let sig = op_signature_without_at(body.view_of(), ai)
+                        let all_pts: Vec<(f64, f64)> = []
+                        for p in pts { all_pts.push(p) }
+                        let merged_cnt: u32 = 1u32
+                        let k = j
+                        while k < n {
+                            // Skip blank lines between sibling ops.
+                            let ks = k
+                            while ks < n && trim_s(lines[ks]).is_empty() { ks += 1u64 }
+                            if ks >= n || !is_point_op_header(trim_s(lines[ks])) { break }
+                            let k2 = ks + 1u64
+                            let kbd: i64 = brace_delta(lines[ks])
+                            let kat: i64 = -1i64
+                            let kbody: Vec<str> = [lines[ks].clone()]
+                            while k2 < n && kbd > 0i64 {
+                                let lk = lines[k2]
+                                if kat < 0i64 && trim_s(lk).starts_with("at:") {
+                                    kat = (k2 - ks).to_i64()
+                                }
+                                kbody.push(lk.clone())
+                                kbd += brace_delta(lk)
+                                k2 += 1u64
+                            }
+                            if kat < 0i64 || kbd != 0i64 { break }
+                            let kai = kat.to_u64()
+                            if op_signature_without_at(kbody.view_of(), kai) != sig { break }
+                            let klb = find_sub_from(kbody[kai], "[", 0u64)
+                            let krb = find_sub_from(kbody[kai], "]", 0u64)
+                            if klb < 0i64 || krb <= klb { break }
+                            let .Some(kpts) = parse_xy_mm_list(kbody[kai][klb.to_u64() + 1u64..krb.to_u64()]) else { break }
+                            for p in kpts { all_pts.push(p) }
+                            merged_cnt += 1u32
+                            k = k2
+                        }
+                        if classify_point_fold(all_pts.view_of()) is .Some(fp) {
+                            // Emit wrapped `apply <transform> { ... }`!
+                            let inner_ind = "${op_indent}  "
+                            out.push("${op_indent}apply ${fp.transform_dsl} {")
+                            for bi in 0..body.len() {
+                                if bi == ai {
+                                    let prefix = trim_s(body[ai][0u64..lb.to_u64()])
+                                    out.push("${inner_ind}  ${prefix} ${fmt_pts_list(fp.inner_pts.view_of())}")
+                                } else {
+                                    out.push("  ${body[bi]}")
+                                }
+                            }
+                            out.push("${op_indent}}")
+                            if fp.kind == "bolt_circle" { stats.bolt_circles_folded += 1u32 }
+                            else if fp.kind == "grid" { stats.grids_folded += 1u32 }
+                            else if fp.kind == "linear" { stats.linear_rows_folded += 1u32 }
+                            else if fp.kind == "mirror" { stats.mirrors_folded += 1u32 }
+                            if merged_cnt > 1u32 {
+                                stats.ops_collapsed += merged_cnt - 1u32
+                            }
+                            i = k
+                            continue
+                        } else if merged_cnt > 1u32 {
+                            // Still merge identical single-point ops into one `at: [...]` list!
+                            for bi in 0..body.len() {
+                                if bi == ai {
+                                    let lead_at = leading_spaces(body[ai])
+                                    let prefix = trim_s(body[ai][0u64..lb.to_u64()])
+                                    out.push("${lead_at}${prefix} ${fmt_pts_list(all_pts.view_of())}")
+                                } else {
+                                    out.push(body[bi].clone())
+                                }
+                            }
+                            stats.ops_collapsed += merged_cnt - 1u32
+                            i = k
+                            continue
+                        }
+                    }
+                }
+            }
+            for bl in body { out.push(bl.clone()) }
+            i = j
+            continue
+        }
+        // Track `apply` and `repeat` nesting depth accurately so we never double-wrap.
+        let bd_cur = brace_delta(ln)
+        if bd_cur > 0i64 {
+            let tag: u8 = if t.starts_with("apply ") {
+                apply_depth += 1i64
+                1u8
+            } else if t.starts_with("repeat ") {
+                repeat_depth += 1i64
+                2u8
+            } else {
+                0u8
+            }
+            depth_stack.push(tag)
+            let extra = bd_cur - 1i64
+            while extra > 0i64 {
+                depth_stack.push(0u8)
+                extra -= 1i64
+            }
+        } else if bd_cur < 0i64 {
+            let pop_n = -bd_cur
+            while pop_n > 0i64 && !depth_stack.is_empty() {
+                let last = depth_stack.pop() ?? 0u8
+                if last == 1u8 { apply_depth -= 1i64 }
+                else if last == 2u8 { repeat_depth -= 1i64 }
+                pop_n -= 1i64
+            }
+        }
+        out.push(ln.clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn op_signature_without_at(body: [str], at_idx: u64) -> str {
+    let sig = ""
+    for i in 0..body.len() {
+        if i == at_idx { continue }
+        sig.push(trim_s(body[i]))
+        sig.push("|")
+    }
+    sig
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2: Contour Canonicalization & Sibling Step Pattern Folding
+//   - Equal-pitch Z-stepped `apply axial_repeat(count: N, pitch_z: Pmm)`
+//   - Translated identical `contour` ops -> `apply bolt_circle` / `grid` / `mirror`
+// ---------------------------------------------------------------------------
+
+priv struct ContourDecl {
+    name: str
+    start_line: u64
+    end_line: u64
+    raw_lines: Vec<str>
+    has_xy_pts: bool
+    cx: f64
+    cy: f64
+    rel_shape_key: str
+    rel_pts: Vec<(f64, f64)>
+}
+
+priv fn parse_contour_decls(lines: [str]) -> Vec<ContourDecl> {
+    let out: Vec<ContourDecl> = []
+    let i: u64 = 0u64
+    let n = lines.len()
+    while i < n {
+        let t = trim_s(lines[i])
+        if t.starts_with("contour ") && t.ends_with("{") {
+            let after = trim_s(t[8u64..t.len() - 1u64])
+            let sp = find_sub_from(after, " ", 0u64)
+            let cname = if sp > 0i64 { after[0u64..sp.to_u64()].clone() } else { after.clone() }
+            let j = i + 1u64
+            let bd: i64 = brace_delta(lines[i])
+            let raw: Vec<str> = [lines[i].clone()]
+            while j < n && bd > 0i64 {
+                raw.push(lines[j].clone())
+                bd += brace_delta(lines[j])
+                j += 1u64
+            }
+            if bd == 0i64 && !cname.is_empty() {
+                let decl = parse_one_contour_shape(cname, i, j, move raw)
+                out.push(decl)
+                i = j
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn parse_one_contour_shape(cname: str, sline: u64, eline: u64, move raw: Vec<str>) -> ContourDecl {
+    // Support exact `circle center: (Xmm, Ymm), dia: Dmm` and `polygon points: [(x,y), ...]` contours.
+    for ln in raw {
+        let t = trim_s(ln)
+        if t.starts_with("circle ") {
+            let ci = find_sub_from(t, "center:", 0u64)
+            let di = find_sub_from(t, "dia:", 0u64)
+            if ci >= 0i64 && di > ci {
+                let lp = find_sub_from(t, "(", ci.to_u64())
+                let rp = find_sub_from(t, ")", ci.to_u64())
+                if lp >= 0i64 && rp > lp {
+                    let tup = t[lp.to_u64() + 1u64..rp.to_u64()]
+                    let cm = find_sub_from(tup, ",", 0u64)
+                    if cm >= 0i64 {
+                        if parse_mm_val(tup[0u64..cm.to_u64()]) is .Some(cx) {
+                            if parse_mm_val(tup[cm.to_u64() + 1u64..tup.len()]) is .Some(cy) {
+                                let d_part = trim_s(t[di.to_u64() + 4u64..t.len()])
+                                if parse_mm_val(d_part) is .Some(dia) {
+                                    return ContourDecl {
+                                        name: cname.clone(), start_line: sline, end_line: eline,
+                                        raw_lines: raw, has_xy_pts: true, cx, cy,
+                                        rel_shape_key: "circle:${fmt_pf(dia)}",
+                                        rel_pts: [(0.0, 0.0)],
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Check `polygon points: [...]`
+    let joined = ""
+    let has_poly = false
+    for ln in raw {
+        let t = trim_s(ln)
+        if t.starts_with("polygon ") { has_poly = true }
+        joined.push(t)
+        joined.push(" ")
+    }
+    if has_poly {
+        let lb = find_sub_from(joined, "[", 0u64)
+        let rb = find_sub_from(joined, "]", 0u64)
+        if lb >= 0i64 && rb > lb {
+            let inner = joined[lb.to_u64() + 1u64..rb.to_u64()]
+            if parse_xy_mm_list(inner) is .Some(pts) {
+                if pts.len() >= 3u64 {
+                    let sx: f64 = 0.0; let sy: f64 = 0.0
+                    for p in pts { sx += p.0; sy += p.1 }
+                    let inv = 1.0 / pts.len().to_f64()
+                    let cx = sx * inv
+                    let cy = sy * inv
+                    let rpts: Vec<(f64, f64)> = []
+                    let key = "poly:${pts.len()}:"
+                    for p in pts {
+                        let rx = p.0 - cx
+                        let ry = p.1 - cy
+                        rpts.push((rx, ry))
+                        let rq_x = (rx * 100.0).round() / 100.0
+                        let rq_y = (ry * 100.0).round() / 100.0
+                        key.push("${fmt_pf(rq_x)},${fmt_pf(rq_y)};")
+                    }
+                    return ContourDecl {
+                        name: cname.clone(), start_line: sline, end_line: eline,
+                        raw_lines: raw, has_xy_pts: true, cx, cy,
+                        rel_shape_key: key,
+                        rel_pts: rpts,
+                    }
+                }
+            }
+        }
+    }
+    ContourDecl {
+        name: cname.clone(), start_line: sline, end_line: eline,
+        raw_lines: raw, has_xy_pts: false, cx: 0.0, cy: 0.0,
+        rel_shape_key: "", rel_pts: [],
+    }
+}
+
+priv struct SimpleWpStep {
+    start_line: u64
+    end_line: u64
+    indent: str
+    wp_header_prefix: str
+    ox: f64
+    oy: f64
+    oz: f64
+    has_origin: bool
+    op_kind: str
+    boundary_name: str
+    has_islands: bool
+    op_sig_no_boundary: str
+    op_lines_no_boundary: Vec<str>
+    wp_tilt_rot_key: str
+    tilt_rot_prefix: str
+    rotate_c_deg: f64
+    has_rot_c: bool
+    raw_lines: Vec<str>
+}
+
+priv fn parse_wp_origin(header: str) -> Option<(str, f64, f64, f64)> {
+    let oi = find_sub_from(header, "origin:", 0u64)
+    if oi < 0i64 { return .None }
+    let lp = find_sub_from(header, "(", oi.to_u64())
+    let rp = find_sub_from(header, ")", oi.to_u64())
+    if lp < 0i64 || rp <= lp { return .None }
+    let inner = header[lp.to_u64() + 1u64..rp.to_u64()]
+    let c1 = find_sub_from(inner, ",", 0u64)
+    if c1 < 0i64 { return .None }
+    let c2 = find_sub_from(inner, ",", c1.to_u64() + 1u64)
+    if c2 < 0i64 { return .None }
+    let .Some(ox) = parse_mm_val(inner[0u64..c1.to_u64()]) else { return .None }
+    let .Some(oy) = parse_mm_val(inner[c1.to_u64() + 1u64..c2.to_u64()]) else { return .None }
+    let .Some(oz) = parse_mm_val(inner[c2.to_u64() + 1u64..inner.len()]) else { return .None }
+    .Some((header[0u64..oi.to_u64()].clone(), ox, oy, oz))
+}
+
+priv fn parse_wp_rotate_c(prefix: str) -> Option<(f64, str)> {
+    let ri = find_sub_from(prefix, "rotate_c:", 0u64)
+    if ri < 0i64 { return .None }
+    let rest = trim_s(prefix[ri.to_u64() + 9u64..prefix.len()])
+    let cm = find_sub_from(rest, ",", 0u64)
+    let val_s = if cm >= 0i64 { rest[0u64..cm.to_u64()] } else { rest }
+    let .Some(ang) = parse_deg_val(val_s) else { return .None }
+    let key = prefix[0u64..ri.to_u64()].clone()
+    .Some((ang, key))
+}
+
+priv fn try_parse_simple_wp_step(lines: [str], sline: u64, eline: u64) -> Option<SimpleWpStep> {
+    if eline <= sline + 4u64 { return .None }
+    let t0 = trim_s(lines[sline])
+    if !t0.starts_with("step ") || !t0.ends_with("{") { return .None }
+    // Must contain strictly ONE `work_plane ... {` with strictly ONE `pocket` or `contour_mill` op (no nested `repeat`/`apply`).
+    let wp_line: u64 = 0u64
+    let wp_cnt: u32 = 0u32
+    let op_cnt: u32 = 0u32
+    let op_start: u64 = 0u64
+    let op_end: u64 = 0u64
+    let k = sline + 1u64
+    while k < eline {
+        let tk = trim_s(lines[k])
+        if tk.starts_with("repeat ") || tk.starts_with("apply ") { return .None }
+        if tk.starts_with("work_plane") && tk.ends_with("{") {
+            wp_cnt += 1u32
+            wp_line = k
+        } else if tk == "pocket {" || tk == "contour_mill {" {
+            op_cnt += 1u32
+            op_start = k
+            let bd: i64 = brace_delta(lines[k])
+            let m = k + 1u64
+            while m < eline && bd > 0i64 {
+                bd += brace_delta(lines[m])
+                m += 1u64
+            }
+            if bd != 0i64 { return .None }
+            op_end = m
+            k = m
+            continue
+        }
+        k += 1u64
+    }
+    if wp_cnt != 1u32 || op_cnt != 1u32 { return .None }
+    let wp_hdr = trim_s(lines[wp_line])
+    let .Some((wp_pref, ox, oy, oz)) = parse_wp_origin(wp_hdr) else { return .None }
+    let has_rot_c = false
+    let rot_c = 0.0
+    let tilt_rot_key = wp_pref.clone()
+    if parse_wp_rotate_c(wp_pref) is .Some((rc, trk)) {
+        has_rot_c = true
+        rot_c = rc
+        tilt_rot_key = trk
+    }
+    let op_kind = if trim_s(lines[op_start]).starts_with("pocket") { "pocket" } else { "contour_mill" }
+    let boundary_name = ""
+    let has_islands = false
+    let op_sig = "${op_kind}|"
+    let op_lines: Vec<str> = []
+    for li in op_start..op_end {
+        let tl = trim_s(lines[li])
+        if tl.starts_with("islands:") { has_islands = true }
+        if tl.starts_with("boundary:") {
+            boundary_name = trim_s(tl[9u64..tl.len()]).clone()
+            op_lines.push("__BOUNDARY__")
+        } else if tl.starts_with("path:") {
+            boundary_name = trim_s(tl[5u64..tl.len()]).clone()
+            op_lines.push("__BOUNDARY__")
+        } else {
+            op_sig.push(tl)
+            op_sig.push("|")
+            op_lines.push(tl.clone())
+        }
+    }
+    let raw: Vec<str> = []
+    for li in sline..eline { raw.push(lines[li].clone()) }
+    .Some(SimpleWpStep {
+        start_line: sline,
+        end_line: eline,
+        indent: leading_spaces(lines[sline]).clone(),
+        wp_header_prefix: wp_pref,
+        ox, oy, oz, has_origin: true,
+        op_kind,
+        boundary_name,
+        has_islands,
+        op_sig_no_boundary: op_sig,
+        op_lines_no_boundary: op_lines,
+        wp_tilt_rot_key: tilt_rot_key,
+        tilt_rot_prefix: wp_hdr.clone(),
+        rotate_c_deg: rot_c,
+        has_rot_c,
+        raw_lines: raw,
+    })
+}
+
+priv fn find_contour_idx(decls: [ContourDecl], name: str) -> i64 {
+    for i in 0..decls.len() {
+        if decls[i].name == name { return i.to_i64() }
+    }
+    -1i64
+}
+
+priv fn count_ident_refs(lines: [str], name: str) -> u32 {
+    let cnt: u32 = 0u32
+    for ln in lines {
+        let t = trim_s(ln)
+        if t.starts_with("boundary:") && trim_s(t[9u64..t.len()]) == name { cnt += 1u32 }
+        else if t.starts_with("path:") && trim_s(t[5u64..t.len()]) == name { cnt += 1u32 }
+        else if t.starts_with("islands:") && find_sub_from(t, name, 0u64) >= 0i64 { cnt += 1u32 }
+    }
+    cnt
+}
+
+priv fn fold_sibling_steps(lines: [str], mut stats: PatternFoldStats) -> Vec<str> {
+    let decls = parse_contour_decls(lines)
+    // Locate top-level `step "..." { ... }` blocks inside `setup`.
+    let steps: Vec<SimpleWpStep> = []
+    let i: u64 = 0u64
+    let n = lines.len()
+    while i < n {
+        let t = trim_s(lines[i])
+        if t.starts_with("step ") && t.ends_with("{") {
+            let j = i + 1u64
+            let bd: i64 = brace_delta(lines[i])
+            while j < n && bd > 0i64 {
+                bd += brace_delta(lines[j])
+                j += 1u64
+            }
+            if bd == 0i64 {
+                if try_parse_simple_wp_step(lines, i, j) is .Some(st) {
+                    steps.push(st)
+                }
+                i = j
+                continue
+            }
+        }
+        i += 1u64
+    }
+    if steps.len() < 3u64 {
+        return copy_lines(lines)
+    }
+
+    let step_skip: Vec<bool> = []
+    for _ in 0..steps.len() { step_skip.push(false) }
+    let line_skip: Vec<bool> = []
+    for _ in 0..n { line_skip.push(false) }
+    let step_repl_lines: Vec<Vec<str>> = []
+    for _ in 0..steps.len() { step_repl_lines.push([]) }
+    let step_has_repl: Vec<bool> = []
+    for _ in 0..steps.len() { step_has_repl.push(false) }
+    let extra_contours: Vec<str> = []
+
+    // 2A. Fold equal-pitch Z-stepped identical steps -> `apply axial_repeat(count: N, pitch_z: Pmm)`
+    for a in 0..steps.len() {
+        if step_skip[a] { continue }
+        let sa = steps[a]
+        if sa.boundary_name.is_empty() { continue }
+        let grp: Vec<u64> = [a]
+        for b in (a + 1u64)..steps.len() {
+            if step_skip[b] { continue }
+            let sb = steps[b]
+            if sb.wp_header_prefix == sa.wp_header_prefix
+                && (sb.ox - sa.ox).abs() <= FOLD_POS_TOL_MM
+                && (sb.oy - sa.oy).abs() <= FOLD_POS_TOL_MM
+                && sb.boundary_name == sa.boundary_name
+                && sb.has_islands == sa.has_islands
+                && sb.op_sig_no_boundary == sa.op_sig_no_boundary
+            {
+                grp.push(b)
+            }
+        }
+        if grp.len() >= 3u64 {
+            // Sort indices by `oz` ascending to verify exact uniform pitch.
+            for p in 1..grp.len() {
+                let key = grp[p]
+                let q = p
+                while q > 0u64 && steps[grp[q - 1u64]].oz > steps[key].oz {
+                    grp[q] = grp[q - 1u64]
+                    q -= 1u64
+                }
+                grp[q] = key
+            }
+            let z0 = steps[grp[0]].oz
+            let zn = steps[grp[grp.len() - 1u64]].oz
+            let pitch = (zn - z0) / (grp.len() - 1u64).to_f64()
+            if pitch.abs() >= 0.05 {
+                let ok_z = true
+                for k in 0..grp.len() {
+                    if (steps[grp[k]].oz - (z0 + k.to_f64() * pitch)).abs() > 0.01 {
+                        ok_z = false
+                        break
+                    }
+                }
+                if ok_z {
+                    let first_s = steps[grp[0]]
+                    let ind = first_s.indent
+                    let repl: Vec<str> = [
+                        "${ind}step \"Axial Repeat Pattern (${grp.len()}x, pitch ${fmt_pf(pitch)}mm)\" {",
+                        "${ind}  work_plane (${wp_params_with_origin(first_s.wp_header_prefix, first_s.ox, first_s.oy, z0)}) {",
+                        "${ind}    apply axial_repeat(count: ${grp.len()}, pitch_z: ${fmt_pf(pitch)}mm) {",
+                    ]
+                    for ol in first_s.op_lines_no_boundary {
+                        if ol == "__BOUNDARY__" {
+                            let kw = if first_s.op_kind == "pocket" { "boundary:" } else { "path:" }
+                            repl.push("${ind}        ${kw} ${first_s.boundary_name}")
+                        } else {
+                            repl.push("${ind}      ${ol}")
+                        }
+                    }
+                    repl.push("${ind}    }")
+                    repl.push("${ind}  }")
+                    repl.push("${ind}}")
+                    step_repl_lines[grp[0]] = repl
+                    step_has_repl[grp[0]] = true
+                    step_skip[grp[0]] = true
+                    for k in 1..grp.len() {
+                        step_skip[grp[k]] = true
+                        for li in steps[grp[k]].start_line..steps[grp[k]].end_line { line_skip[li] = true }
+                    }
+                    stats.axial_repeats_folded += 1u32
+                    stats.ops_collapsed += (grp.len() - 1u64).to_u32()
+                }
+            }
+        }
+    }
+
+    // 2B. Fold translated identical `contour` ops on identical `work_plane` (no islands!) -> `bolt_circle` / `grid`!
+    let canon_seq: u32 = 0u32
+    for a in 0..steps.len() {
+        if step_skip[a] { continue }
+        let sa = steps[a]
+        if sa.has_islands || sa.boundary_name.is_empty() { continue }
+        let cia = find_contour_idx(decls.view_of(), sa.boundary_name)
+        if cia < 0i64 { continue }
+        let da = decls[cia.to_u64()]
+        if !da.has_xy_pts || da.rel_shape_key.is_empty() { continue }
+        if count_ident_refs(lines, sa.boundary_name) != 1u32 { continue }
+        let grp: Vec<u64> = [a]
+        let ctrs: Vec<(f64, f64)> = [(da.cx, da.cy)]
+        let cidxs: Vec<u64> = [cia.to_u64()]
+        for b in (a + 1u64)..steps.len() {
+            if step_skip[b] { continue }
+            let sb = steps[b]
+            if sb.has_islands || sb.boundary_name.is_empty() { continue }
+            if sb.wp_header_prefix != sa.wp_header_prefix
+                || (sb.ox - sa.ox).abs() > FOLD_POS_TOL_MM
+                || (sb.oy - sa.oy).abs() > FOLD_POS_TOL_MM
+                || (sb.oz - sa.oz).abs() > FOLD_POS_TOL_MM
+                || sb.op_sig_no_boundary != sa.op_sig_no_boundary
+            {
+                continue
+            }
+            let cib = find_contour_idx(decls.view_of(), sb.boundary_name)
+            if cib < 0i64 { continue }
+            let db = decls[cib.to_u64()]
+            if !db.has_xy_pts || db.rel_shape_key != da.rel_shape_key { continue }
+            if count_ident_refs(lines, sb.boundary_name) != 1u32 { continue }
+            grp.push(b)
+            ctrs.push((db.cx, db.cy))
+            cidxs.push(cib.to_u64())
+        }
+        if grp.len() >= 3u64 {
+            // Only fold into `bolt_circle`, `grid`, or `linear` (no mirror on arbitrary non-symmetric contours!).
+            if classify_point_fold(ctrs.view_of()) is .Some(fp) {
+                if fp.kind != "mirror" {
+                    canon_seq += 1u32
+                    let cname = "pf_canon_${canon_seq}"
+                    if da.rel_shape_key.starts_with("circle:") {
+                        let d_str = da.rel_shape_key[7u64..da.rel_shape_key.len()]
+                        extra_contours.push("contour ${cname} {\n  circle center: (0mm, 0mm), dia: ${d_str}mm\n}\n")
+                    } else {
+                        extra_contours.push("contour ${cname} {\n  polygon points: ${fmt_pts_list(da.rel_pts.view_of())}\n}\n")
+                    }
+                    let ind = sa.indent
+                    let repl: Vec<str> = [
+                        "${ind}step \"Patterned ${sa.op_kind} (${grp.len()}x)\" {",
+                        "${ind}  work_plane (${wp_params_with_origin(sa.wp_header_prefix, sa.ox, sa.oy, sa.oz)}) {",
+                        "${ind}    apply ${fp.transform_dsl} {",
+                    ]
+                    for ol in sa.op_lines_no_boundary {
+                        if ol == "__BOUNDARY__" {
+                            let kw = if sa.op_kind == "pocket" { "boundary:" } else { "path:" }
+                            repl.push("${ind}        ${kw} ${cname}")
+                        } else {
+                            repl.push("${ind}      ${ol}")
+                        }
+                    }
+                    repl.push("${ind}    }")
+                    repl.push("${ind}  }")
+                    repl.push("${ind}}")
+                    step_repl_lines[grp[0]] = repl
+                    step_has_repl[grp[0]] = true
+                    step_skip[grp[0]] = true
+                    for k in 1..grp.len() {
+                        step_skip[grp[k]] = true
+                        for li in steps[grp[k]].start_line..steps[grp[k]].end_line { line_skip[li] = true }
+                    }
+                    for ci_rm in cidxs {
+                        let d_rm = decls[ci_rm]
+                        for li in d_rm.start_line..d_rm.end_line { line_skip[li] = true }
+                    }
+                    stats.contour_patterns_folded += 1u32
+                    if fp.kind == "bolt_circle" { stats.bolt_circles_folded += 1u32 }
+                    else if fp.kind == "grid" { stats.grids_folded += 1u32 }
+                    else if fp.kind == "linear" { stats.linear_rows_folded += 1u32 }
+                    stats.ops_collapsed += (grp.len() - 1u64).to_u32()
+                }
+            }
+        }
+    }
+
+    // 2C. Fold equal-pitch polar `rotate_c` identical steps (`repeat N as i`) sharing the same contour!
+    for a in 0..steps.len() {
+        if step_skip[a] { continue }
+        let sa = steps[a]
+        if !sa.has_rot_c || sa.boundary_name.is_empty() { continue }
+        let grp: Vec<u64> = [a]
+        let angs: Vec<f64> = [sa.rotate_c_deg]
+        for b in (a + 1u64)..steps.len() {
+            if step_skip[b] { continue }
+            let sb = steps[b]
+            if !sb.has_rot_c || sb.wp_tilt_rot_key != sa.wp_tilt_rot_key { continue }
+            if (sb.ox - sa.ox).abs() > FOLD_POS_TOL_MM
+                || (sb.oy - sa.oy).abs() > FOLD_POS_TOL_MM
+                || (sb.oz - sa.oz).abs() > FOLD_POS_TOL_MM
+                || sb.boundary_name != sa.boundary_name
+                || sb.has_islands != sa.has_islands
+                || sb.op_sig_no_boundary != sa.op_sig_no_boundary
+            {
+                continue
+            }
+            grp.push(b)
+            angs.push(sb.rotate_c_deg)
+        }
+        if grp.len() >= 3u64 {
+            if d2cnc_defeature_cam.pattern_intent.detect_bolt_circle_angles(angs.view_of(), FOLD_ANG_TOL_DEG, false) is .Some((cnt, _pitch, start_deg, _is_p, _err)) {
+                let ind = sa.indent
+                let rot_expr = if start_deg.abs() < 0.05 {
+                    "i * (360deg / ${cnt})"
+                } else {
+                    "${fmt_pf(start_deg)}deg + i * (360deg / ${cnt})"
+                }
+                let wp_base = strip_wp_keyword(sa.wp_tilt_rot_key)
+                let repl: Vec<str> = [
+                    "${ind}step \"Polar Repeat Pattern (${cnt}x)\" {",
+                    "${ind}  repeat ${cnt} as i {",
+                    "${ind}    work_plane (${wp_base}rotate_c: ${rot_expr}, origin: (${fmt_pf(sa.ox)}mm, ${fmt_pf(sa.oy)}mm, ${fmt_pf(sa.oz)}mm)) {",
+                ]
+                for ol in sa.op_lines_no_boundary {
+                    if ol == "__BOUNDARY__" {
+                        let kw = if sa.op_kind == "pocket" { "boundary:" } else { "path:" }
+                        repl.push("${ind}        ${kw} ${sa.boundary_name}")
+                    } else {
+                        repl.push("${ind}      ${ol}")
+                    }
+                }
+                repl.push("${ind}    }")
+                repl.push("${ind}  }")
+                repl.push("${ind}}")
+                step_repl_lines[grp[0]] = repl
+                step_has_repl[grp[0]] = true
+                step_skip[grp[0]] = true
+                for k in 1..grp.len() {
+                    step_skip[grp[k]] = true
+                    for li in steps[grp[k]].start_line..steps[grp[k]].end_line { line_skip[li] = true }
+                }
+                stats.polar_repeats_folded += 1u32
+                stats.ops_collapsed += (cnt - 1u32)
+            }
+        }
+    }
+
+    // Reassemble lines with injected canonical contours right before `setup `.
+    let out: Vec<str> = []
+    let inserted_canons = false
+    let li: u64 = 0u64
+    while li < n {
+        if !inserted_canons && !extra_contours.is_empty() && trim_s(lines[li]).starts_with("setup ") {
+            for ec in extra_contours {
+                for el in split_lines_keep(ec) { out.push(el.clone()) }
+            }
+            out.push("")
+            inserted_canons = true
+        }
+        // Check if `li` starts a replaced step.
+        let replaced = false
+        for si in 0..steps.len() {
+            if step_has_repl[si] && steps[si].start_line == li {
+                for rl in step_repl_lines[si] { out.push(rl.clone()) }
+                li = steps[si].end_line
+                replaced = true
+                break
+            }
+        }
+        if replaced { continue }
+        if !line_skip[li] {
+            out.push(lines[li].clone())
+        }
+        li += 1u64
+    }
+    out
+}
+
+priv fn wp_params_with_origin(prefix: str, ox: f64, oy: f64, oz: f64) -> str {
+    let base = strip_wp_keyword(prefix)
+    "${base}origin: (${fmt_pf(ox)}mm, ${fmt_pf(oy)}mm, ${fmt_pf(oz)}mm)"
+}
+
+priv fn strip_wp_keyword(prefix: str) -> str {
+    let lp = find_sub_from(prefix, "(", 0u64)
+    if lp >= 0i64 {
+        prefix[lp.to_u64() + 1u64..prefix.len()].clone()
+    } else {
+        prefix.clone()
+    }
+}
+
+priv fn copy_lines(lines: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for ln in lines { out.push(ln.clone()) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Public Entry Points
+// ---------------------------------------------------------------------------
+
+/// Folds redundant point lists and identical sibling steps into ClearNC v1 declarative
+/// `bolt_circle`, `grid`, `mirror_x`/`mirror_y`, `axial_repeat`, and `repeat N as i` constructs,
+/// returning both the rewritten DSL and folding statistics.
+pub fn fold_clearnc_patterns_with_stats(src: str) -> (str, PatternFoldStats) {
+    let stats = PatternFoldStats { bytes_before: src.len() }
+    if src.is_empty() {
+        return (src.clone(), stats)
+    }
+    let lines = split_lines_keep(src)
+    let pass1 = fold_at_lists_in_lines(lines.view_of(), mut stats)
+    let pass2 = fold_sibling_steps(pass1.view_of(), mut stats)
+    let folded = join_lines(pass2.view_of())
+    // Never return a larger output than the original input!
+    if folded.len() >= src.len() && stats.ops_collapsed == 0u32 && stats.bolt_circles_folded == 0u32 && stats.grids_folded == 0u32 && stats.linear_rows_folded == 0u32 && stats.mirrors_folded == 0u32 && stats.axial_repeats_folded == 0u32 && stats.polar_repeats_folded == 0u32 {
+        stats.bytes_after = src.len()
+        return (src.clone(), stats)
+    }
+    stats.bytes_after = folded.len()
+    (folded, stats)
+}
+
+/// Convenience wrapper returning only the folded ClearNC v1 DSL string.
+pub fn fold_clearnc_patterns(src: str) -> str {
+    let (out, _stats) = fold_clearnc_patterns_with_stats(src)
+    out
+}
