@@ -42,3 +42,55 @@ test "prismatic_analytical empty solid is safe" {
     assert res.covered_faces == 0u64
     assert res.op_count == 0u64
 }
+
+test "prismatic_analytical exports typed DSL sections and B-Rep-snapped arc/circle contours" {
+    let raw = d2cnc_brep_core.topo.make_unit_box_unchecked(40.0, 25.0, 12.0)
+    let snap = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move raw)
+    let res = d2cnc_defeature_cam.prismatic_analytical.synthesize_analytical_prismatic_auto(
+        snap,
+        d2cnc_defeature_cam.prismatic_analytical.AnalyticalPrismaticConfig {
+            program_name: "SectionBox",
+        },
+    )
+    assert res.tools_dsl.contains("tool ")
+    assert res.contours_dsl.contains("contour ")
+    assert res.op1_steps_dsl.contains("profile_outside")
+    assert res.op2_steps_dsl.contains("face_mill")
+
+    // Exact circle snapped to B-Rep cylinder center/radius.
+    let circ_pts: Vec<d2cnc_brep_core.geom.Pt2> = []
+    for k in 0..32u64 {
+        let a = (k.to_f64() / 32.0) * 2.0 * std.f64.PI
+        circ_pts.push(d2cnc_brep_core.geom.Pt2.new(3.01 + 5.02 * a.cos(), -2.01 + 5.02 * a.sin()))
+    }
+    let cyls: Vec<d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D> = [d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D { cx: 3.0, cy: -2.0, r: 5.0 }]
+    let c_dsl = d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(
+        "c_snap",
+        circ_pts.view_of(),
+        cyls.view_of(),
+    )
+    assert c_dsl.contains("circle center: (3.0000mm, -2.0000mm), dia: 10.0000mm")
+
+    // Rounded-end rectangle emits exact line + arc segments snapped to end cylinders.
+    let slot_pts: Vec<d2cnc_brep_core.geom.Pt2> = []
+    for k in 0..17u64 {
+        let a = -0.5 * std.f64.PI + (k.to_f64() / 16.0) * std.f64.PI
+        slot_pts.push(d2cnc_brep_core.geom.Pt2.new(10.0 + 4.0 * a.cos(), 4.0 * a.sin()))
+    }
+    for k in 0..17u64 {
+        let a = 0.5 * std.f64.PI + (k.to_f64() / 16.0) * std.f64.PI
+        slot_pts.push(d2cnc_brep_core.geom.Pt2.new(-10.0 + 4.0 * a.cos(), 4.0 * a.sin()))
+    }
+    let s_cyls: Vec<d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D> = [
+        d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D { cx: 10.0, cy: 0.0, r: 4.0 },
+        d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D { cx: -10.0, cy: 0.0, r: 4.0 },
+    ]
+    let s_dsl = d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(
+        "s_snap",
+        slot_pts.view_of(),
+        s_cyls.view_of(),
+    )
+    assert s_dsl.contains("arc to")
+    assert s_dsl.contains("rad 4.0000mm")
+    assert s_dsl.contains("line to")
+}

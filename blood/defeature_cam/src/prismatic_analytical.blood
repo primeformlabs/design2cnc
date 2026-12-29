@@ -57,6 +57,10 @@ pub struct AnalyticalPrismaticResult {
     pub stock_frame_to_cnc: Vec<f64> = []
     pub has_op2: bool = false
     pub diagnostics: str = ""
+    pub tools_dsl: str = ""
+    pub contours_dsl: str = ""
+    pub op1_steps_dsl: str = ""
+    pub op2_steps_dsl: str = ""
 }
 
 // ---------------------------------------------------------------------------
@@ -3625,11 +3629,11 @@ priv fn pa_stage_emit_dsl(
     out.push("  size: (${d2cnc_defeature_cam.cam_common.fmt_4(stock_dx)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(stock_dy)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(stock_dz)}mm)\n")
     out.push("}\n\n")
 
-    // Tools block
-    out.push("tools {\n")
+    // Tools block (captured cleanly in `tools_dsl` for Universal Stage-1 -> Stage-2 composition).
+    let tools_dsl = ""
     let fm_dia = pa_pick_tool(stock_dx.min(stock_dy).min(50.0).max(12.0), 6.0).dia_mm
     if mz_s > 1e-4 {
-        out.push("  tool face_top { type: face_mill, dia: ${d2cnc_defeature_cam.cam_common.fmt_3(fm_dia)}mm, flutes: 5, reach: 40mm, max_step_over: 75% }\n")
+        tools_dsl.push("  tool face_top { type: face_mill, dia: ${d2cnc_defeature_cam.cam_common.fmt_3(fm_dia)}mm, flutes: 5, reach: 40mm, max_step_over: 75% }\n")
     }
     if !csinks.is_empty() || top_och_sz > 0.0 || bot_och_sz > 0.0 {
         let max_cs_dia = 6.0
@@ -3640,14 +3644,17 @@ priv fn pa_stage_emit_dsl(
         if top_och_sz * 2.5 > max_cs_dia { max_cs_dia = top_och_sz * 2.5 }
         if bot_och_sz * 2.5 > max_cs_dia { max_cs_dia = bot_och_sz * 2.5 }
         let cs_dia = max_cs_dia.min(32.0).max(6.0)
-        out.push("  tool chamfer_pa { type: chamfer_mill, dia: ${d2cnc_defeature_cam.cam_common.fmt_3(cs_dia)}mm, angle: 90deg, tip_rad: 0.05mm, reach: 30mm }\n")
+        tools_dsl.push("  tool chamfer_pa { type: chamfer_mill, dia: ${d2cnc_defeature_cam.cam_common.fmt_3(cs_dia)}mm, angle: 90deg, tip_rad: 0.05mm, reach: 30mm }\n")
     }
     for t in tools {
-        out.push(d2cnc_defeature_cam.cam_common.render_mill_tool_dsl(t))
+        tools_dsl.push(d2cnc_defeature_cam.cam_common.render_mill_tool_dsl(t))
     }
+    out.push("tools {\n")
+    out.push(tools_dsl)
     out.push("}\n\n")
 
-    // Contours block
+    // Contours block (captured cleanly in `contours_dsl`).
+    let contours_dsl = ""
     let any_multi_outer = false
     for tier in outer_tiers {
         if !tier.poly_pts.is_empty() || !tier.extra_islands.is_empty() { any_multi_outer = true }
@@ -3655,9 +3662,9 @@ priv fn pa_stage_emit_dsl(
     if any_multi_outer {
         let pad_x = stock_dx + 24.0
         let pad_y = stock_dy + 24.0
-        out.push("contour pa_stock_pad {\n")
-        out.push("  rect center: (0mm, 0mm), size: (${d2cnc_defeature_cam.cam_common.fmt_3(pad_x)}mm, ${d2cnc_defeature_cam.cam_common.fmt_3(pad_y)}mm), corner_rad: 0mm\n")
-        out.push("}\n\n")
+        contours_dsl.push("contour pa_stock_pad {\n")
+        contours_dsl.push("  rect center: (0mm, 0mm), size: (${d2cnc_defeature_cam.cam_common.fmt_3(pad_x)}mm, ${d2cnc_defeature_cam.cam_common.fmt_3(pad_y)}mm), corner_rad: 0mm\n")
+        contours_dsl.push("}\n\n")
     }
     // Route bottom-most multi-tier outer band to Op 2 (`flip_front_to_back`, `z_top` starts at
     // flipped stock top so ClearNC's `z_pad` points harmlessly into open air!).
@@ -3666,28 +3673,10 @@ priv fn pa_stage_emit_dsl(
 
     // Collect exact vertical B-Rep `Cylinder` axes/radii in Op 1 (and Y-mirrored Op 2) coordinates
     // so mesh-sliced `circle`/`arc` contours snap to literal CAD precision (`#1789`).
-    let brep_cyls_op1: Vec<BrepCyl2D> = []
-    let brep_cyls_op2: Vec<BrepCyl2D> = []
-    for fi_b in 0..nf {
-        let .Some(fr_b) = snap.get_face(fi_b) else { continue }
-        let sid_b = fr_b.surf_id.to_u64()
-        if sid_b >= snap.surfaces.len() { continue }
-        if snap.surfaces[sid_b] is .Cylinder { frame: cf_b, radius: r_b } {
-            let az_b = pa_world_to_frame_vec(stock_to_op1, cf_b.z_dir)
-            if (az_b.z).abs() < cfg.axis_cos_tol || r_b < 0.1 { continue }
-            let oc_b = pa_world_to_frame_pt(stock_to_op1, cf_b.origin)
-            let dup_b = false
-            for ec in brep_cyls_op1 {
-                if (ec.cx - oc_b.x).abs() <= 0.005 && (ec.cy - oc_b.y).abs() <= 0.005 && (ec.r - r_b).abs() <= 0.005 {
-                    dup_b = true
-                    break
-                }
-            }
-            if !dup_b {
-                brep_cyls_op1.push(BrepCyl2D { cx: oc_b.x, cy: oc_b.y, r: r_b })
-                brep_cyls_op2.push(BrepCyl2D { cx: oc_b.x, cy: -oc_b.y, r: r_b })
-            }
-        }
+    let brep_cyls_op1 = collect_brep_cyls_in_frame(snap, stock_to_op1, cfg.axis_cos_tol)
+    let brep_cyls_op2: Vec<BrepCyl2D> = Vec.with_capacity(brep_cyls_op1.len())
+    for bc in brep_cyls_op1 {
+        brep_cyls_op2.push(BrepCyl2D { cx: bc.cx, cy: -bc.cy, r: bc.r })
     }
 
     for ti in 0..outer_tiers.len() {
@@ -3695,45 +3684,49 @@ priv fn pa_stage_emit_dsl(
         if !tier.poly_pts.is_empty() {
             if last_tier_in_op2 && ti == last_tier_idx {
                 let fp = pa_flip_poly_y_ccw(tier.poly_pts.view_of())
-                out.push(pa_emit_poly_contour("${tier.cname}_o2", fp.view_of(), brep_cyls_op2.view_of()))
+                contours_dsl.push(pa_emit_poly_contour("${tier.cname}_o2", fp.view_of(), brep_cyls_op2.view_of()))
                 for ei in 0..tier.extra_islands.len() {
                     let fe = pa_flip_poly_y_ccw(tier.extra_islands[ei].view_of())
-                    out.push(pa_emit_poly_contour("${tier.cname}_o2_i${ei + 1}", fe.view_of(), brep_cyls_op2.view_of()))
+                    contours_dsl.push(pa_emit_poly_contour("${tier.cname}_o2_i${ei + 1}", fe.view_of(), brep_cyls_op2.view_of()))
                 }
             } else {
-                out.push(pa_emit_poly_contour(tier.cname, tier.poly_pts.view_of(), brep_cyls_op1.view_of()))
+                contours_dsl.push(pa_emit_poly_contour(tier.cname, tier.poly_pts.view_of(), brep_cyls_op1.view_of()))
                 for ei in 0..tier.extra_islands.len() {
-                    out.push(pa_emit_poly_contour("${tier.cname}_i${ei + 1}", tier.extra_islands[ei].view_of(), brep_cyls_op1.view_of()))
+                    contours_dsl.push(pa_emit_poly_contour("${tier.cname}_i${ei + 1}", tier.extra_islands[ei].view_of(), brep_cyls_op1.view_of()))
                 }
             }
             if bot_och_use_prev && ti + 1 == last_tier_idx {
                 let fp_p = pa_flip_poly_y_ccw(tier.poly_pts.view_of())
-                out.push(pa_emit_poly_contour("${outer_tiers[last_tier_idx].cname}_o2_rim", fp_p.view_of(), brep_cyls_op2.view_of()))
+                contours_dsl.push(pa_emit_poly_contour("${outer_tiers[last_tier_idx].cname}_o2_rim", fp_p.view_of(), brep_cyls_op2.view_of()))
             }
         } else {
-            out.push(pa_emit_loop_contour(tier.cname, tier.loop2d))
+            contours_dsl.push(pa_emit_loop_contour(tier.cname, tier.loop2d))
         }
     }
     for h in holes {
         if !h.emitted { continue }
-        out.push("contour ${h.cname} {\n")
-        out.push("  circle center: (${d2cnc_defeature_cam.cam_common.fmt_4(h.cut_u)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(h.cut_v)}mm), dia: ${d2cnc_defeature_cam.cam_common.fmt_4(h.radius * 2.0)}mm\n")
-        out.push("}\n\n")
+        contours_dsl.push("contour ${h.cname} {\n")
+        contours_dsl.push("  circle center: (${d2cnc_defeature_cam.cam_common.fmt_4(h.cut_u)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(h.cut_v)}mm), dia: ${d2cnc_defeature_cam.cam_common.fmt_4(h.radius * 2.0)}mm\n")
+        contours_dsl.push("}\n\n")
     }
     for p in pockets {
-        out.push(pa_emit_loop_contour(p.cname, p.outer))
+        contours_dsl.push(pa_emit_loop_contour(p.cname, p.outer))
         for ii in 0..p.islands.len() {
-            out.push(pa_emit_loop_contour(p.island_cnames[ii], p.islands[ii]))
+            contours_dsl.push(pa_emit_loop_contour(p.island_cnames[ii], p.islands[ii]))
         }
     }
     for op in obl_pockets {
-        out.push(pa_emit_loop_contour(op.cname, op.outer))
+        contours_dsl.push(pa_emit_loop_contour(op.cname, op.outer))
     }
     for cs in csinks {
-        out.push("contour ${cs.cname} {\n")
-        out.push("  circle center: (${d2cnc_defeature_cam.cam_common.fmt_4(cs.cut_u)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(cs.cut_v)}mm), dia: ${d2cnc_defeature_cam.cam_common.fmt_4(cs.r_inner * 2.0)}mm\n")
-        out.push("}\n\n")
+        contours_dsl.push("contour ${cs.cname} {\n")
+        contours_dsl.push("  circle center: (${d2cnc_defeature_cam.cam_common.fmt_4(cs.cut_u)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(cs.cut_v)}mm), dia: ${d2cnc_defeature_cam.cam_common.fmt_4(cs.r_inner * 2.0)}mm\n")
+        contours_dsl.push("}\n\n")
     }
+    out.push(contours_dsl)
+
+    let op1_steps_dsl = ""
+    let op2_steps_dsl = ""
 
     let op_count = 0u64
     let safe_sphere = (stock_dx * stock_dx + stock_dy * stock_dy + stock_dz * stock_dz).sqrt() * 0.65 + 15.0
@@ -3759,18 +3752,18 @@ priv fn pa_stage_emit_dsl(
 
     if mz_s > 1e-4 {
         op_count += 1
-        out.push("  step \"Face top datum\" {\n")
-        out.push("    face_mill {\n")
-        out.push("      tool:      face_top\n")
-        out.push("      z_top:     0mm\n")
-        out.push("      z_bottom:  ${d2cnc_defeature_cam.cam_common.fmt_4(op1_z_top)}mm\n")
-        out.push("      step_down: ${d2cnc_defeature_cam.cam_common.fmt_4(mz_s)}mm\n")
-        out.push("      step_over: 70%\n")
-        out.push("      speed:     4000 rpm\n")
-        out.push("      feed:      1600 mm/min\n")
-        out.push("      coolant:   flood\n")
-        out.push("    }\n")
-        out.push("  }\n\n")
+        op1_steps_dsl.push("  step \"Face top datum\" {\n")
+        op1_steps_dsl.push("    face_mill {\n")
+        op1_steps_dsl.push("      tool:      face_top\n")
+        op1_steps_dsl.push("      z_top:     0mm\n")
+        op1_steps_dsl.push("      z_bottom:  ${d2cnc_defeature_cam.cam_common.fmt_4(op1_z_top)}mm\n")
+        op1_steps_dsl.push("      step_down: ${d2cnc_defeature_cam.cam_common.fmt_4(mz_s)}mm\n")
+        op1_steps_dsl.push("      step_over: 70%\n")
+        op1_steps_dsl.push("      speed:     4000 rpm\n")
+        op1_steps_dsl.push("      feed:      1600 mm/min\n")
+        op1_steps_dsl.push("      coolant:   flood\n")
+        op1_steps_dsl.push("    }\n")
+        op1_steps_dsl.push("  }\n\n")
     }
 
     for ti in 0..outer_tiers.len() {
@@ -3783,24 +3776,24 @@ priv fn pa_stage_emit_dsl(
             for ei in 0..tier.extra_islands.len() {
                 isl_list.push("${tier.cname}_i${ei + 1}")
             }
-            out.push(pa_emit_pocket_op("  ", "Outer tier (${tier.cname})", tier.tool_name, "pa_stock_pad", isl_list.view_of(), tier.z_top, tier.z_bot, tier.tool_dia, mz_s))
+            op1_steps_dsl.push(pa_emit_pocket_op("  ", "Outer tier (${tier.cname})", tier.tool_name, "pa_stock_pad", isl_list.view_of(), tier.z_top, tier.z_bot, tier.tool_dia, mz_s))
         } else {
-            out.push("  step \"Outer perimeter profile (${tier.cname})\" {\n")
-            out.push("    profile_outside {\n")
-            out.push("      tool:      ${tier.tool_name}\n")
-            out.push("      boundary:  ${tier.cname}\n")
-            out.push("      z_top:     ${d2cnc_defeature_cam.cam_common.fmt_4(tier.z_top)}mm\n")
-            out.push("      z_bottom:  ${d2cnc_defeature_cam.cam_common.fmt_4(tier.z_bot)}mm\n")
+            op1_steps_dsl.push("  step \"Outer perimeter profile (${tier.cname})\" {\n")
+            op1_steps_dsl.push("    profile_outside {\n")
+            op1_steps_dsl.push("      tool:      ${tier.tool_name}\n")
+            op1_steps_dsl.push("      boundary:  ${tier.cname}\n")
+            op1_steps_dsl.push("      z_top:     ${d2cnc_defeature_cam.cam_common.fmt_4(tier.z_top)}mm\n")
+            op1_steps_dsl.push("      z_bottom:  ${d2cnc_defeature_cam.cam_common.fmt_4(tier.z_bot)}mm\n")
             if true {
-                out.push("      exact_z_top: true\n")
+                op1_steps_dsl.push("      exact_z_top: true\n")
             }
-            out.push("      step_down: ${d2cnc_defeature_cam.cam_common.fmt_4(sd)}mm\n")
-            out.push("      step_over: 50%\n")
-            out.push("      speed:     5000 rpm\n")
-            out.push("      feed:      1200 mm/min\n")
-            out.push("      coolant:   flood\n")
-            out.push("    }\n")
-            out.push("  }\n\n")
+            op1_steps_dsl.push("      step_down: ${d2cnc_defeature_cam.cam_common.fmt_4(sd)}mm\n")
+            op1_steps_dsl.push("      step_over: 50%\n")
+            op1_steps_dsl.push("      speed:     5000 rpm\n")
+            op1_steps_dsl.push("      feed:      1200 mm/min\n")
+            op1_steps_dsl.push("      coolant:   flood\n")
+            op1_steps_dsl.push("    }\n")
+            op1_steps_dsl.push("  }\n\n")
         }
         if ti == 0 && top_och_sz > 0.0 {
             // If tier 0 was sliced slightly inside the bevel itself (`zb + eps`), prefer tier 1's
@@ -3830,19 +3823,19 @@ priv fn pa_stage_emit_dsl(
             }
             for eb_cname in eb_cnames {
                 op_count += 1
-                out.push("  step \"Top perimeter chamfer (${eb_cname})\" {\n")
-                out.push("    edge_break {\n")
-                out.push("      tool:    chamfer_pa\n")
-                out.push("      contour: ${eb_cname}\n")
-                out.push("      side:    outside\n")
-                out.push("      z_face:  ${d2cnc_defeature_cam.cam_common.fmt_4(op1_z_top)}mm\n")
-                out.push("      size:    ${d2cnc_defeature_cam.cam_common.fmt_4(top_och_sz)}mm\n")
-                out.push("      angle:   ${d2cnc_defeature_cam.cam_common.fmt_3(top_och_ang)}deg\n")
-                out.push("      speed:   8000 rpm\n")
-                out.push("      feed:    1000 mm/min\n")
-                out.push("      coolant: flood\n")
-                out.push("    }\n")
-                out.push("  }\n\n")
+                op1_steps_dsl.push("  step \"Top perimeter chamfer (${eb_cname})\" {\n")
+                op1_steps_dsl.push("    edge_break {\n")
+                op1_steps_dsl.push("      tool:    chamfer_pa\n")
+                op1_steps_dsl.push("      contour: ${eb_cname}\n")
+                op1_steps_dsl.push("      side:    outside\n")
+                op1_steps_dsl.push("      z_face:  ${d2cnc_defeature_cam.cam_common.fmt_4(op1_z_top)}mm\n")
+                op1_steps_dsl.push("      size:    ${d2cnc_defeature_cam.cam_common.fmt_4(top_och_sz)}mm\n")
+                op1_steps_dsl.push("      angle:   ${d2cnc_defeature_cam.cam_common.fmt_3(top_och_ang)}deg\n")
+                op1_steps_dsl.push("      speed:   8000 rpm\n")
+                op1_steps_dsl.push("      feed:    1000 mm/min\n")
+                op1_steps_dsl.push("      coolant: flood\n")
+                op1_steps_dsl.push("    }\n")
+                op1_steps_dsl.push("  }\n\n")
             }
         }
     }
@@ -3851,33 +3844,33 @@ priv fn pa_stage_emit_dsl(
     for h in holes {
         if !h.emitted || h.chosen_axis != 0u8 { continue }
         op_count += 1
-        out.push(pa_emit_pocket_op("  ", "Bore/Hole ${h.cname} (D${d2cnc_defeature_cam.cam_common.fmt_3(h.radius * 2.0)}mm)", h.tool_name, h.cname, [], h.cut_z_top, h.cut_z_bot, h.tool_dia, mz_s))
+        op1_steps_dsl.push(pa_emit_pocket_op("  ", "Bore/Hole ${h.cname} (D${d2cnc_defeature_cam.cam_common.fmt_3(h.radius * 2.0)}mm)", h.tool_name, h.cname, [], h.cut_z_top, h.cut_z_bot, h.tool_dia, mz_s))
     }
 
     // Op 1 +Z planar pockets
     for p in pockets {
         if p.axis_idx != 0u8 { continue }
         op_count += 1
-        out.push(pa_emit_pocket_op("  ", "Pocket ${p.cname}", p.tool_name, p.cname, p.island_cnames.view_of(), p.z_top, p.z_bot, p.tool_dia, mz_s))
+        op1_steps_dsl.push(pa_emit_pocket_op("  ", "Pocket ${p.cname}", p.tool_name, p.cname, p.island_cnames.view_of(), p.z_top, p.z_bot, p.tool_dia, mz_s))
     }
 
     // Op 1 +Z conical countersinks / chamfers
     for cs in csinks {
         if cs.axis_idx != 0u8 { continue }
         op_count += 1
-        out.push("  step \"Countersink ${cs.cname}\" {\n")
-        out.push("    edge_break {\n")
-        out.push("      tool:    chamfer_pa\n")
-        out.push("      contour: ${cs.cname}\n")
-        out.push("      side:    inside\n")
-        out.push("      z_face:  ${d2cnc_defeature_cam.cam_common.fmt_4(cs.z_face)}mm\n")
-        out.push("      size:    ${d2cnc_defeature_cam.cam_common.fmt_4(cs.size)}mm\n")
-        out.push("      angle:   ${d2cnc_defeature_cam.cam_common.fmt_3(cs.angle_deg)}deg\n")
-        out.push("      speed:   8000 rpm\n")
-        out.push("      feed:    1000 mm/min\n")
-        out.push("      coolant: flood\n")
-        out.push("    }\n")
-        out.push("  }\n\n")
+        op1_steps_dsl.push("  step \"Countersink ${cs.cname}\" {\n")
+        op1_steps_dsl.push("    edge_break {\n")
+        op1_steps_dsl.push("      tool:    chamfer_pa\n")
+        op1_steps_dsl.push("      contour: ${cs.cname}\n")
+        op1_steps_dsl.push("      side:    inside\n")
+        op1_steps_dsl.push("      z_face:  ${d2cnc_defeature_cam.cam_common.fmt_4(cs.z_face)}mm\n")
+        op1_steps_dsl.push("      size:    ${d2cnc_defeature_cam.cam_common.fmt_4(cs.size)}mm\n")
+        op1_steps_dsl.push("      angle:   ${d2cnc_defeature_cam.cam_common.fmt_3(cs.angle_deg)}deg\n")
+        op1_steps_dsl.push("      speed:   8000 rpm\n")
+        op1_steps_dsl.push("      feed:    1000 mm/min\n")
+        op1_steps_dsl.push("      coolant: flood\n")
+        op1_steps_dsl.push("    }\n")
+        op1_steps_dsl.push("  }\n\n")
     }
 
     // Op 1 3+2 cardinal side axes (PX=2, NX=3, PY=4, NY=5)
@@ -3894,17 +3887,17 @@ priv fn pa_stage_emit_dsl(
             if cs.axis_idx == ax_i { any_on_ax = true }
         }
         if !any_on_ax { continue }
-        out.push("  step \"3+2 Side ${ca.label} Features\" {\n")
-        out.push("    work_plane \"PA_${ca.label}\" (tilt_a: ${d2cnc_defeature_cam.cam_common.fmt_3(ca.tilt_a_deg)}deg, rotate_c: ${d2cnc_defeature_cam.cam_common.fmt_3(ca.rotate_c_deg)}deg, origin: (0mm, 0mm, 0mm)) {\n")
+        op1_steps_dsl.push("  step \"3+2 Side ${ca.label} Features\" {\n")
+        op1_steps_dsl.push("    work_plane \"PA_${ca.label}\" (tilt_a: ${d2cnc_defeature_cam.cam_common.fmt_3(ca.tilt_a_deg)}deg, rotate_c: ${d2cnc_defeature_cam.cam_common.fmt_3(ca.rotate_c_deg)}deg, origin: (0mm, 0mm, 0mm)) {\n")
         for h in holes {
             if !h.emitted || h.chosen_axis != ax_i { continue }
             op_count += 1
-            out.push(pa_emit_pocket_inline("      ", h.tool_name, h.cname, [], h.cut_z_top, h.cut_z_bot, h.tool_dia, true))
+            op1_steps_dsl.push(pa_emit_pocket_inline("      ", h.tool_name, h.cname, [], h.cut_z_top, h.cut_z_bot, h.tool_dia, true))
         }
         for p in pockets {
             if p.axis_idx != ax_i { continue }
             op_count += 1
-            out.push(pa_emit_pocket_inline("      ", p.tool_name, p.cname, p.island_cnames.view_of(), p.z_top, p.z_bot, p.tool_dia, true))
+            op1_steps_dsl.push(pa_emit_pocket_inline("      ", p.tool_name, p.cname, p.island_cnames.view_of(), p.z_top, p.z_bot, p.tool_dia, true))
         }
         for cs in csinks {
             if cs.axis_idx != ax_i { continue }
@@ -3923,32 +3916,33 @@ priv fn pa_stage_emit_dsl(
                     }
                 }
             }
-            out.push("      edge_break {\n")
-            out.push("        tool:    chamfer_pa\n")
-            out.push("        contour: ${cs.cname}\n")
-            out.push("        side:    inside\n")
-            out.push("        z_face:  ${d2cnc_defeature_cam.cam_common.fmt_4(cs.z_face)}mm\n")
-            out.push("        size:    ${d2cnc_defeature_cam.cam_common.fmt_4(cs_sz_eff)}mm\n")
-            out.push("        angle:   ${d2cnc_defeature_cam.cam_common.fmt_3(cs.angle_deg)}deg\n")
-            out.push("        speed:   8000 rpm\n")
-            out.push("        feed:    1000 mm/min\n")
-            out.push("        coolant: flood\n")
-            out.push("      }\n")
+            op1_steps_dsl.push("      edge_break {\n")
+            op1_steps_dsl.push("        tool:    chamfer_pa\n")
+            op1_steps_dsl.push("        contour: ${cs.cname}\n")
+            op1_steps_dsl.push("        side:    inside\n")
+            op1_steps_dsl.push("        z_face:  ${d2cnc_defeature_cam.cam_common.fmt_4(cs.z_face)}mm\n")
+            op1_steps_dsl.push("        size:    ${d2cnc_defeature_cam.cam_common.fmt_4(cs_sz_eff)}mm\n")
+            op1_steps_dsl.push("        angle:   ${d2cnc_defeature_cam.cam_common.fmt_3(cs.angle_deg)}deg\n")
+            op1_steps_dsl.push("        speed:   8000 rpm\n")
+            op1_steps_dsl.push("        feed:    1000 mm/min\n")
+            op1_steps_dsl.push("        coolant: flood\n")
+            op1_steps_dsl.push("      }\n")
         }
-        out.push("    }\n")
-        out.push("  }\n\n")
+        op1_steps_dsl.push("    }\n")
+        op1_steps_dsl.push("  }\n\n")
     }
     // Op 1 tilted 3+2 open-side undercut cavities (`#1815` Step 5d)
     for oi in 0..obl_pockets.len() {
         let op = obl_pockets[oi]
         let oa = obl_axes[oi]
         op_count += 1
-        out.push("  step \"3+2 Tilted Cavity ${op.cname} (${oa.label})\" {\n")
-        out.push("    work_plane \"PA_${oa.label}\" (tilt_a: ${d2cnc_defeature_cam.cam_common.fmt_3(oa.tilt_a_deg)}deg, rotate_c: ${d2cnc_defeature_cam.cam_common.fmt_3(oa.rotate_c_deg)}deg, origin: (0mm, 0mm, 0mm)) {\n")
-        out.push(pa_emit_pocket_inline("      ", op.tool_name, op.cname, [], op.z_top, op.z_bot, op.tool_dia, true))
-        out.push("    }\n")
-        out.push("  }\n\n")
+        op1_steps_dsl.push("  step \"3+2 Tilted Cavity ${op.cname} (${oa.label})\" {\n")
+        op1_steps_dsl.push("    work_plane \"PA_${oa.label}\" (tilt_a: ${d2cnc_defeature_cam.cam_common.fmt_3(oa.tilt_a_deg)}deg, rotate_c: ${d2cnc_defeature_cam.cam_common.fmt_3(oa.rotate_c_deg)}deg, origin: (0mm, 0mm, 0mm)) {\n")
+        op1_steps_dsl.push(pa_emit_pocket_inline("      ", op.tool_name, op.cname, [], op.z_top, op.z_bot, op.tool_dia, true))
+        op1_steps_dsl.push("    }\n")
+        op1_steps_dsl.push("  }\n\n")
     }
+    out.push(op1_steps_dsl)
     out.push("}\n")
 
     // Setup Op 2 (-Z flipped)
@@ -3974,18 +3968,18 @@ priv fn pa_stage_emit_dsl(
         out.push("  }\n\n")
         if mz_s > 1e-4 {
             op_count += 1
-            out.push("  step \"Face bottom datum\" {\n")
-            out.push("    face_mill {\n")
-            out.push("      tool:      face_top\n")
-            out.push("      z_top:     0mm\n")
-            out.push("      z_bottom:  ${d2cnc_defeature_cam.cam_common.fmt_4(-mz_s)}mm\n")
-            out.push("      step_down: ${d2cnc_defeature_cam.cam_common.fmt_4(mz_s)}mm\n")
-            out.push("      step_over: 70%\n")
-            out.push("      speed:     4000 rpm\n")
-            out.push("      feed:      1600 mm/min\n")
-            out.push("      coolant:   flood\n")
-            out.push("    }\n")
-            out.push("  }\n\n")
+            op2_steps_dsl.push("  step \"Face bottom datum\" {\n")
+            op2_steps_dsl.push("    face_mill {\n")
+            op2_steps_dsl.push("      tool:      face_top\n")
+            op2_steps_dsl.push("      z_top:     0mm\n")
+            op2_steps_dsl.push("      z_bottom:  ${d2cnc_defeature_cam.cam_common.fmt_4(-mz_s)}mm\n")
+            op2_steps_dsl.push("      step_down: ${d2cnc_defeature_cam.cam_common.fmt_4(mz_s)}mm\n")
+            op2_steps_dsl.push("      step_over: 70%\n")
+            op2_steps_dsl.push("      speed:     4000 rpm\n")
+            op2_steps_dsl.push("      feed:      1600 mm/min\n")
+            op2_steps_dsl.push("      coolant:   flood\n")
+            op2_steps_dsl.push("    }\n")
+            op2_steps_dsl.push("  }\n\n")
         }
         if last_tier_in_op2 {
             let tier = outer_tiers[last_tier_idx]
@@ -3996,23 +3990,23 @@ priv fn pa_stage_emit_dsl(
             for ei in 0..tier.extra_islands.len() {
                 isl_list.push("${tier.cname}_o2_i${ei + 1}")
             }
-            out.push(pa_emit_pocket_op("  ", "Op2 Outer tier (${tier.cname}_o2)", tier.tool_name, "pa_stock_pad", isl_list.view_of(), zt_o2, zb_o2, tier.tool_dia, mz_s))
+            op2_steps_dsl.push(pa_emit_pocket_op("  ", "Op2 Outer tier (${tier.cname}_o2)", tier.tool_name, "pa_stock_pad", isl_list.view_of(), zt_o2, zb_o2, tier.tool_dia, mz_s))
             if bot_och_sz > 0.0 {
                 let bot_eb_cn = if bot_och_use_prev { "${tier.cname}_o2_rim" } else { "${tier.cname}_o2" }
                 op_count += 1
-                out.push("  step \"Op2 Bottom perimeter chamfer\" {\n")
-                out.push("    edge_break {\n")
-                out.push("      tool:    chamfer_pa\n")
-                out.push("      contour: ${bot_eb_cn}\n")
-                out.push("      side:    outside\n")
-                out.push("      z_face:  ${d2cnc_defeature_cam.cam_common.fmt_4(zt_o2)}mm\n")
-                out.push("      size:    ${d2cnc_defeature_cam.cam_common.fmt_4(bot_och_sz)}mm\n")
-                out.push("      angle:   ${d2cnc_defeature_cam.cam_common.fmt_3(bot_och_ang)}deg\n")
-                out.push("      speed:   8000 rpm\n")
-                out.push("      feed:    1000 mm/min\n")
-                out.push("      coolant: flood\n")
-                out.push("    }\n")
-                out.push("  }\n\n")
+                op2_steps_dsl.push("  step \"Op2 Bottom perimeter chamfer\" {\n")
+                op2_steps_dsl.push("    edge_break {\n")
+                op2_steps_dsl.push("      tool:    chamfer_pa\n")
+                op2_steps_dsl.push("      contour: ${bot_eb_cn}\n")
+                op2_steps_dsl.push("      side:    outside\n")
+                op2_steps_dsl.push("      z_face:  ${d2cnc_defeature_cam.cam_common.fmt_4(zt_o2)}mm\n")
+                op2_steps_dsl.push("      size:    ${d2cnc_defeature_cam.cam_common.fmt_4(bot_och_sz)}mm\n")
+                op2_steps_dsl.push("      angle:   ${d2cnc_defeature_cam.cam_common.fmt_3(bot_och_ang)}deg\n")
+                op2_steps_dsl.push("      speed:   8000 rpm\n")
+                op2_steps_dsl.push("      feed:    1000 mm/min\n")
+                op2_steps_dsl.push("      coolant: flood\n")
+                op2_steps_dsl.push("    }\n")
+                op2_steps_dsl.push("  }\n\n")
             }
         }
         // Op 2 -Z holes (note: in Op 2 flipped coords, `u` = +x, `v` = -y, `z_op2 = -stock_dz - z_op1`)
@@ -4021,33 +4015,34 @@ priv fn pa_stage_emit_dsl(
             op_count += 1
             let zt_o2 = -stock_dz + h.cut_z_top
             let zb_o2 = -stock_dz + h.cut_z_bot
-            out.push(pa_emit_pocket_op("  ", "Op2 Bore/Hole ${h.cname}", h.tool_name, h.cname, [], zt_o2, zb_o2, h.tool_dia, mz_s))
+            op2_steps_dsl.push(pa_emit_pocket_op("  ", "Op2 Bore/Hole ${h.cname}", h.tool_name, h.cname, [], zt_o2, zb_o2, h.tool_dia, mz_s))
         }
         for p in pockets {
             if p.axis_idx != 1u8 { continue }
             op_count += 1
             let zt_o2 = -stock_dz + p.z_top
             let zb_o2 = -stock_dz + p.z_bot
-            out.push(pa_emit_pocket_op("  ", "Op2 Pocket ${p.cname}", p.tool_name, p.cname, p.island_cnames.view_of(), zt_o2, zb_o2, p.tool_dia, mz_s))
+            op2_steps_dsl.push(pa_emit_pocket_op("  ", "Op2 Pocket ${p.cname}", p.tool_name, p.cname, p.island_cnames.view_of(), zt_o2, zb_o2, p.tool_dia, mz_s))
         }
         for cs in csinks {
             if cs.axis_idx != 1u8 { continue }
             op_count += 1
             let zf_o2 = -stock_dz + cs.z_face
-            out.push("  step \"Op2 Countersink ${cs.cname}\" {\n")
-            out.push("    edge_break {\n")
-            out.push("      tool:    chamfer_pa\n")
-            out.push("      contour: ${cs.cname}\n")
-            out.push("      side:    inside\n")
-            out.push("      z_face:  ${d2cnc_defeature_cam.cam_common.fmt_4(zf_o2)}mm\n")
-            out.push("      size:    ${d2cnc_defeature_cam.cam_common.fmt_4(cs.size)}mm\n")
-            out.push("      angle:   ${d2cnc_defeature_cam.cam_common.fmt_3(cs.angle_deg)}deg\n")
-            out.push("      speed:   8000 rpm\n")
-            out.push("      feed:    1000 mm/min\n")
-            out.push("      coolant: flood\n")
-            out.push("    }\n")
-            out.push("  }\n\n")
+            op2_steps_dsl.push("  step \"Op2 Countersink ${cs.cname}\" {\n")
+            op2_steps_dsl.push("    edge_break {\n")
+            op2_steps_dsl.push("      tool:    chamfer_pa\n")
+            op2_steps_dsl.push("      contour: ${cs.cname}\n")
+            op2_steps_dsl.push("      side:    inside\n")
+            op2_steps_dsl.push("      z_face:  ${d2cnc_defeature_cam.cam_common.fmt_4(zf_o2)}mm\n")
+            op2_steps_dsl.push("      size:    ${d2cnc_defeature_cam.cam_common.fmt_4(cs.size)}mm\n")
+            op2_steps_dsl.push("      angle:   ${d2cnc_defeature_cam.cam_common.fmt_3(cs.angle_deg)}deg\n")
+            op2_steps_dsl.push("      speed:   8000 rpm\n")
+            op2_steps_dsl.push("      feed:    1000 mm/min\n")
+            op2_steps_dsl.push("      coolant: flood\n")
+            op2_steps_dsl.push("    }\n")
+            op2_steps_dsl.push("  }\n\n")
         }
+        out.push(op2_steps_dsl)
         out.push("}\n")
     }
 
@@ -4083,6 +4078,10 @@ priv fn pa_stage_emit_dsl(
         stock_frame_to_cnc: xf,
         has_op2,
         diagnostics: diag_out,
+        tools_dsl,
+        contours_dsl,
+        op1_steps_dsl,
+        op2_steps_dsl,
     }
 }
 
@@ -4438,10 +4437,52 @@ priv fn pa_poly_to_analytical_segs(pts: [d2cnc_brep_core.geom.Pt2], brep_cyls: [
 }
 
 @derive(Copy, Default, Eq, Show)
-priv struct BrepCyl2D {
+pub struct BrepCyl2D {
     pub cx: f64 = 0.0
     pub cy: f64 = 0.0
     pub r: f64 = 0.0
+}
+
+/// Collects deduplicated coaxial vertical B-Rep `Cylinder` circles in `axis_frame` coordinates
+/// (`|axis.z| >= axis_cos_tol`, `radius >= 0.1mm`) for exact analytical contour snapping.
+pub fn collect_brep_cyls_in_frame(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    axis_frame: d2cnc_brep_core.geom.Frame3,
+    axis_cos_tol: f64,
+) -> Vec<BrepCyl2D> {
+    let out: Vec<BrepCyl2D> = []
+    let nf = snap.faces.len()
+    for fi_b in 0..nf {
+        let .Some(fr_b) = snap.get_face(fi_b) else { continue }
+        let sid_b = fr_b.surf_id.to_u64()
+        if sid_b >= snap.surfaces.len() { continue }
+        if snap.surfaces[sid_b] is .Cylinder { frame: cf_b, radius: r_b } {
+            let az_b = pa_world_to_frame_vec(axis_frame, cf_b.z_dir)
+            if (az_b.z).abs() < axis_cos_tol || r_b < 0.1 { continue }
+            let oc_b = pa_world_to_frame_pt(axis_frame, cf_b.origin)
+            let dup_b = false
+            for ec in out {
+                if (ec.cx - oc_b.x).abs() <= 0.005 && (ec.cy - oc_b.y).abs() <= 0.005 && (ec.r - r_b).abs() <= 0.005 {
+                    dup_b = true
+                    break
+                }
+            }
+            if !dup_b {
+                out.push(BrepCyl2D { cx: oc_b.x, cy: oc_b.y, r: r_b })
+            }
+        }
+    }
+    out
+}
+
+/// Renders a closed 2D CCW polygon as exact B-Rep-cylinder-snapped ClearNC `circle`,
+/// `start/line/arc rad R cw|ccw`, or fallback `polygon points` DSL (shared by Stage 1 & Stage 2A).
+pub fn render_analytical_contour_dsl(
+    cname: str,
+    pts_in: [d2cnc_brep_core.geom.Pt2],
+    brep_cyls: [BrepCyl2D],
+) -> str {
+    pa_emit_poly_contour(cname, pts_in, brep_cyls)
 }
 
 priv fn pa_snap_circle_to_brep(cx: f64, cy: f64, r: f64, cyls: [BrepCyl2D]) -> (f64, f64, f64, bool) {
