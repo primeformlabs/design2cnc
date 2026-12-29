@@ -4747,9 +4747,13 @@ priv fn pa_snap_circle_to_brep(cx: f64, cy: f64, r: f64, cyls: [BrepCyl2D]) -> (
     let hit = false
     for c in cyls {
         let dc = ((cx - c.cx) * (cx - c.cx) + (cy - c.cy) * (cy - c.cy)).sqrt()
-        let dr = (r - c.r).abs()
-        if dc <= 0.010 && dr <= 0.010 {
-            let sc = dc + dr
+        // Asymmetric 0-gouge snap: allow snapping inscribed mesh chords outward onto exact B-Rep
+        // cylinder radius (`c.r >= r` up to 0.045mm), but NEVER shrink a padded contour inward
+        // by more than 0.010mm (`r - c.r <= 0.010mm`).
+        let shrink = r - c.r
+        let grow = c.r - r
+        if dc <= 0.020 && shrink <= 0.010 && grow <= 0.045 {
+            let sc = dc + shrink.abs()
             if sc < best_d {
                 best_d = sc
                 best_cx = c.cx
@@ -5025,12 +5029,17 @@ priv fn pa_dedup_micro_pts(pts: [d2cnc_brep_core.geom.Pt2], min_step_mm: f64) ->
 priv fn pa_emit_poly_contour(cname: str, pts_in: [d2cnc_brep_core.geom.Pt2], brep_cyls: [BrepCyl2D]) -> str {
     let clean_pts = pa_dedup_micro_pts(pts_in, 0.02)
     let pts = clean_pts.view_of()
-    if pa_fit_circle_to_poly(pts, 0.010) is .Some((cx, cy, r)) {
-        let (scx, scy, sr, _sn) = pa_snap_circle_to_brep(cx, cy, r, brep_cyls)
-        let s = "contour ${cname} {\n"
-        s.push("  circle center: (${d2cnc_defeature_cam.cam_common.fmt_4(scx)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(scy)}mm), dia: ${d2cnc_defeature_cam.cam_common.fmt_4(sr * 2.0)}mm\n")
-        s.push("}\n\n")
-        return s
+    if pa_fit_circle_to_poly(pts, 0.030) is .Some((cx, cy, r)) {
+        let (scx, scy, sr, hit_bc) = pa_snap_circle_to_brep(cx, cy, r, brep_cyls)
+        // If not backed by an exact B-Rep cylinder, require tighter fit (`0.010mm`) so
+        // non-circular/padded polygons stay accurate without chord gouges.
+        let non_brep_ok = hit_bc || pa_fit_circle_to_poly(pts, 0.010) is .Some(_)
+        if non_brep_ok {
+            let s = "contour ${cname} {\n"
+            s.push("  circle center: (${d2cnc_defeature_cam.cam_common.fmt_4(scx)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(scy)}mm), dia: ${d2cnc_defeature_cam.cam_common.fmt_4(sr * 2.0)}mm\n")
+            s.push("}\n\n")
+            return s
+        }
     }
     if pa_poly_to_analytical_segs(pts, brep_cyls) is .Some(asegs) {
         let n_s = asegs.len()
