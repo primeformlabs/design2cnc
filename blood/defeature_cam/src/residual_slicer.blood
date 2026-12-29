@@ -1360,6 +1360,142 @@ priv fn rs_has_tri_above_w_in_rect(
 /// (`Op 1` or flipped `Op 2`), subtracts ALL geometry strictly above each plane
 /// (`w > w_face + 0.008mm`) using exact/CW-hole-preserving Boolean difference, checks vise
 /// jaw clearance, and returns minimal single-pass `3+2` facing pocket ops (`0`-gouge theorem).
+/// Computes the exact local maximum `w` where the stock block `[-dx/2, dx/2] x [-dy/2, dy/2] x [-dz, 0]`
+/// covers the padded oblique face bbox `(fx0, fx1, fy0, fy1)` along `+ax.w_dir`.
+priv fn rs_oblique_local_stock_top(
+    stock_dx: f64,
+    stock_dy: f64,
+    stock_dz: f64,
+    wp_origin: d2cnc_brep_core.geom.Pt3,
+    ax: WorkAxisSpec,
+    fx0: f64,
+    fx1: f64,
+    fy0: f64,
+    fy1: f64,
+    fallback_top: f64,
+) -> f64 {
+    let hx = 0.5 * stock_dx
+    let hy = 0.5 * stock_dy
+    let pad = 3.0
+    let u0 = fx0 - pad; let u1 = fx1 + pad
+    let v0 = fy0 - pad; let v1 = fy1 + pad
+    let best_w = std.f64.NEG_INFINITY
+    for iu in 0..3 {
+        let fu = iu.to_f64() * 0.5
+        let u = u0 + (u1 - u0) * fu
+        for iv in 0..3 {
+            let fv = iv.to_f64() * 0.5
+            let v = v0 + (v1 - v0) * fv
+            let px = wp_origin.x + u * ax.u_dir.x + v * ax.v_dir.x
+            let py = wp_origin.y + u * ax.u_dir.y + v * ax.v_dir.y
+            let pz = wp_origin.z + u * ax.u_dir.z + v * ax.v_dir.z
+            let w_lo = std.f64.NEG_INFINITY
+            let w_hi = std.f64.INFINITY
+            let ok = true
+            // Clip against X in [-hx, hx], Y in [-hy, hy], Z in [-stock_dz, 0]
+            let p0s: [f64; 3] = [px, py, pz]
+            let dws: [f64; 3] = [ax.w_dir.x, ax.w_dir.y, ax.w_dir.z]
+            let b0s: [f64; 3] = [-hx, -hy, -stock_dz]
+            let b1s: [f64; 3] = [hx, hy, 0.0]
+            for k in 0..3 {
+                if dws[k].abs() <= 1e-9 {
+                    if p0s[k] < b0s[k] - 1e-3 || p0s[k] > b1s[k] + 1e-3 {
+                        ok = false; break
+                    }
+                } else {
+                    let t0 = (b0s[k] - p0s[k]) / dws[k]
+                    let t1 = (b1s[k] - p0s[k]) / dws[k]
+                    let lo = std.f64.min(t0, t1)
+                    let hi = std.f64.max(t0, t1)
+                    if lo > w_lo { w_lo = lo }
+                    if hi < w_hi { w_hi = hi }
+                }
+            }
+            if ok && w_lo <= w_hi + 1e-3 && w_hi.is_finite() && w_hi > best_w {
+                best_w = w_hi
+            }
+        }
+    }
+    if best_w.is_finite() { std.f64.min(best_w, fallback_top) } else { fallback_top }
+}
+
+/// Computes the highest part obstacle `w_obs >= w_top` inside the tool-holder clearance column
+/// `[bb.0 - R_h, bb.1 + R_h] x [bb.2 - R_h, bb.3 + R_h]` in local axis coordinates.
+/// Because outer clearing slabs already clear all exterior stock above `w_top`, the true physical
+/// carbide reach required without holder collision is `(w_obs - w_bot) + rc_pad` rather than
+/// measuring across empty cleared air up to the raw stock-block extreme.
+priv fn rs_local_holder_obstacle_w(
+    tris: [Tri3],
+    bb: (f64, f64, f64, f64),
+    w_top: f64,
+    dia: f64,
+) -> f64 {
+    let holder_r = 0.5 * std.f64.max(dia + 2.0, 6.0) + 1.0
+    let x0 = bb.0 - holder_r; let x1 = bb.1 + holder_r
+    let y0 = bb.2 - holder_r; let y1 = bb.3 + holder_r
+    let w_obs = w_top
+    for t in tris {
+        let zmax = std.f64.max(t.a.z, std.f64.max(t.b.z, t.c.z))
+        if zmax <= w_obs + 0.05 { continue }
+        let tx0 = std.f64.min(t.a.x, std.f64.min(t.b.x, t.c.x))
+        let tx1 = std.f64.max(t.a.x, std.f64.max(t.b.x, t.c.x))
+        if tx1 < x0 || tx0 > x1 { continue }
+        let ty0 = std.f64.min(t.a.y, std.f64.min(t.b.y, t.c.y))
+        let ty1 = std.f64.max(t.a.y, std.f64.max(t.b.y, t.c.y))
+        if ty1 < y0 || ty0 > y1 { continue }
+        w_obs = zmax
+    }
+    w_obs
+}
+
+/// Zero-allocation axis-projected variant of `rs_local_holder_obstacle_w` for `3+2` / oblique frames.
+priv fn rs_local_holder_obstacle_w_axis(
+    tris: [Tri3],
+    wp_origin: d2cnc_brep_core.geom.Pt3,
+    ax: WorkAxisSpec,
+    bb: (f64, f64, f64, f64),
+    w_top: f64,
+    dia: f64,
+) -> f64 {
+    let holder_r = 0.5 * std.f64.max(dia + 2.0, 6.0) + 1.0
+    let u0 = bb.0 - holder_r; let u1 = bb.1 + holder_r
+    let v0 = bb.2 - holder_r; let v1 = bb.3 + holder_r
+    let w_obs = w_top
+    for t in tris {
+        let da = t.a.sub_pt(wp_origin)
+        let db = t.b.sub_pt(wp_origin)
+        let dc = t.c.sub_pt(wp_origin)
+        let wa = da.dot(ax.w_dir); let wb = db.dot(ax.w_dir); let wc = dc.dot(ax.w_dir)
+        let wmax = std.f64.max(wa, std.f64.max(wb, wc))
+        if wmax <= w_obs + 0.05 { continue }
+        let ua = da.dot(ax.u_dir); let ub = db.dot(ax.u_dir); let uc = dc.dot(ax.u_dir)
+        if std.f64.max(ua, std.f64.max(ub, uc)) < u0 || std.f64.min(ua, std.f64.min(ub, uc)) > u1 { continue }
+        let va = da.dot(ax.v_dir); let vb = db.dot(ax.v_dir); let vc = dc.dot(ax.v_dir)
+        if std.f64.max(va, std.f64.max(vb, vc)) < v0 || std.f64.min(va, std.f64.min(vb, vc)) > v1 { continue }
+        w_obs = wmax
+    }
+    w_obs
+}
+
+/// Clamps a pocket/groove cut `[w_top .. w_bot]` under Law 3 Option A relieved-neck physics
+/// (`flute_len <= 5×D`, `reach <= 8×D`, `total_depth <= reach`, `step_down <= flute_len`).
+/// Returns `[(w_top, eff_bot)]` if at least `0.08mm` is reachable within `8×D` of `w_stock_top`,
+/// or `[]` if unreachable.
+pub fn rs_law3_depth_passes(
+    w_stock_top: f64,
+    w_top: f64,
+    w_bot: f64,
+    dia: f64,
+) -> Vec<(f64, f64)> {
+    if dia <= 0.1 || w_top <= w_bot + 0.05 { return [] }
+    let rc_pad = rs_clamp(0.50 * dia, 0.15, 2.0)
+    let max_rc_depth = d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * dia - rc_pad
+    if max_rc_depth <= 0.05 { return [] }
+    let eff_bot = std.f64.max(w_bot, w_stock_top - max_rc_depth)
+    if w_top - eff_bot < 0.08 { return [] }
+    [(w_top, eff_bot)]
+}
+
 pub fn extract_oblique_planar_ops(
     tris: [Tri3],
     wp_origin: d2cnc_brep_core.geom.Pt3,
@@ -1491,6 +1627,21 @@ pub fn extract_oblique_planar_ops(
         let z_lo = wp_origin.z + fy0 * ax.v_dir.z + w_face * ax.w_dir.z
         let z_hi = wp_origin.z + fy1 * ax.v_dir.z + w_face * ax.w_dir.z
         if std.f64.min(z_lo, z_hi) < vise_z + 0.25 { continue }
+
+        // Tighten `w_top` from full rotated-stock extreme `bb.5` to the actual local IPW ceiling:
+        // outer Op 1/3+2/Op 2 slabs already clear raw stock outside the part, leaving only the local
+        // chamfer corner prism (and any nearby part wall within holder clearance) above `w_face`.
+        let w_loc_top = rs_oblique_local_stock_top(
+            stock_dx, stock_dy, stock_dz, wp_origin, ax.clone(), fx0, fx1, fy0, fy1, bb.5,
+        )
+        let w_part_obs = rs_local_holder_obstacle_w_axis(
+            tris, wp_origin, ax.clone(), (fx0, fx1, fy0, fy1), w_face, 4.0,
+        )
+        let bevel_prism_h = rs_clamp(std.f64.max(fx1 - fx0, fy1 - fy0) * 0.5 + 1.5, 2.0, 12.0)
+        let w_eff_top = std.f64.min(w_loc_top + 0.5, std.f64.max(w_part_obs + 0.5, w_face + bevel_prism_h))
+        w_top = std.f64.max(w_eff_top, w_face + 0.25)
+        depth = w_top - w_face
+        if depth < 0.05 || depth > 120.0 { continue }
 
         // Strict `0`-gouge upper shadow: subtract ALL mesh geometry above `w_face + 0.008mm`.
         let w_clip = w_face + 0.008
@@ -1639,12 +1790,15 @@ pub fn extract_oblique_planar_ops(
             // Open-sky narrow bevel/chamfer clearing (0-gouge half-space prism theorem):
             // when a narrow flat oblique strip has no geometry anywhere above `w_face + 0.012mm`
             // within an expanded rectangle `[u0-e, u1+e] x [v0-e, v1+e]`, face it edge-to-edge
-            // with the largest rigid standard flat endmill whose swept prism stays clear (Law 1+2).
-            if isls.is_empty() && (dia <= 0.0 || h_span < 1.8) {
+            // with the largest rigid Law-3 standard flat endmill whose swept prism stays clear.
+            let need_open_upsize = dia <= 0.0 || h_span < 1.8 || (depth > 7.5 * dia)
+            if isls.is_empty() && need_open_upsize {
                 let rbb = rs_pt2_bbox(simp.view_of())
-                let cand_ds: [f64; 5] = [3.0, 2.0, 1.5, 1.0, 0.8]
+                let cand_ds: [f64; 10] = [12.0, 10.0, 8.0, 6.0, 4.0, 3.0, 2.0, 1.5, 1.0, 0.8]
                 for cd in cand_ds {
                     if cd < cfg.min_tool_dia_mm { continue }
+                    let rc_p = rs_clamp(0.50 * cd, 0.15, 2.0)
+                    if depth > d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * cd - rc_p { continue }
                     let r = 0.5 * cd
                     let e = r + 0.15
                     let exp_rect = (rbb.0 - e, rbb.1 + e, rbb.2 - e, rbb.3 + e)
@@ -1661,7 +1815,11 @@ pub fn extract_oblique_planar_ops(
                     }
                 }
             }
+            // Enforce strict Law 3 physical tool-rigidity envelope (`reach <= 8×D`): never emit
+            // an oblique groove whose required depth exceeds the selected cutter's rigid reach.
             if dia <= 0.0 { continue }
+            let rc_pad_chk = rs_clamp(0.50 * dia, 0.15, 2.0)
+            if depth > d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * dia - rc_pad_chk { continue }
             out.push(ObliquePlanarOp {
                 axis: ax.clone(),
                 w_top,
@@ -1719,11 +1877,21 @@ priv fn rs_emit_oblique_planar_ops(
     for oi in 0..ops.len() {
         let op = ops[oi]
         let depth = std.f64.max(op.w_top - op.w_face, 0.2)
-        let req_fl = depth + 4.0
-        let req_rc = depth + 4.0
+        let rc_pad = rs_clamp(0.50 * op.dia, 0.15, 2.0)
+        let fl_pad = rs_clamp(0.25 * op.dia, 0.10, 1.0)
+        // Strict Law 3 gate: oblique face must be fully reachable within `8×D`.
+        if depth > d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * op.dia - rc_pad { continue }
+        let passes = rs_law3_depth_passes(op.w_top, op.w_top, op.w_face, op.dia)
+        if passes.is_empty() { continue }
+        let max_pass_d: f64 = 0.0
+        for ps in passes {
+            let pd = ps.0 - ps.1
+            if pd > max_pass_d { max_pass_d = pd }
+        }
+        let req_fl = std.f64.min(max_pass_d + fl_pad, d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_FLUTE_LD * op.dia)
+        let req_rc = depth + rc_pad
         let tnm = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, op.dia, req_fl, req_rc)
         let (rpm, feed) = rs_calc_rpm_feed(op.dia)
-        let sd = if depth <= 0.5 { depth } else { rs_clamp(std.f64.min(op.dia * 0.65, depth), 0.5, depth) }
         let bnm = "rs_obl_${setup_tag}_${oi + 1}"
         emit_contour_decl(mut contours, bnm.clone(), op.boundary.view_of())
         let inms: Vec<str> = []
@@ -1732,29 +1900,37 @@ priv fn rs_emit_oblique_planar_ops(
             emit_island_contour_decl(mut contours, inm.clone(), op.islands[ii].view_of())
             inms.push(inm)
         }
-        steps.push("\n  step \"Residual Oblique ${setup_tag} Face ${oi + 1} (A${rs_fmt_3(op.axis.tilt_a_deg)} C${rs_fmt_3(op.axis.rotate_c_deg)})\" {\n")
-        steps.push("    work_plane \"OBL_${setup_tag}_${oi + 1}\" (tilt_a: ${rs_fmt_3(op.axis.tilt_a_deg)}deg, rotate_c: ${rs_fmt_3(op.axis.rotate_c_deg)}deg, origin: (${rs_fmt_3(wp_origin.x)}mm, ${rs_fmt_3(wp_origin.y)}mm, ${rs_fmt_3(wp_origin.z)}mm)) {\n")
-        steps.push("      pocket {\n")
-        steps.push("        tool:      ${tnm}\n")
-        steps.push("        boundary:  ${bnm}\n")
-        if !inms.is_empty() {
-            steps.push("        islands:   [")
-            for k in 0..inms.len() {
-                if k > 0u64 { steps.push(", ") }
-                steps.push(inms[k].clone())
+        for pi in 0..passes.len() {
+            let zt = passes[pi].0
+            let zb = passes[pi].1
+            let pd = zt - zb
+            let sd = if pd <= 0.5 { pd } else { rs_clamp(std.f64.min(op.dia * 0.65, pd), 0.5, pd) }
+            let suf = if passes.len() > 1u64 { " T${pi + 1}" } else { "" }
+            let wp_suf = if passes.len() > 1u64 { "_T${pi + 1}" } else { "" }
+            steps.push("\n  step \"Residual Oblique ${setup_tag} Face ${oi + 1}${suf} (A${rs_fmt_3(op.axis.tilt_a_deg)} C${rs_fmt_3(op.axis.rotate_c_deg)})\" {\n")
+            steps.push("    work_plane \"OBL_${setup_tag}_${oi + 1}${wp_suf}\" (tilt_a: ${rs_fmt_3(op.axis.tilt_a_deg)}deg, rotate_c: ${rs_fmt_3(op.axis.rotate_c_deg)}deg, origin: (${rs_fmt_3(wp_origin.x)}mm, ${rs_fmt_3(wp_origin.y)}mm, ${rs_fmt_3(wp_origin.z)}mm)) {\n")
+            steps.push("      pocket {\n")
+            steps.push("        tool:      ${tnm}\n")
+            steps.push("        boundary:  ${bnm}\n")
+            if !inms.is_empty() {
+                steps.push("        islands:   [")
+                for k in 0..inms.len() {
+                    if k > 0u64 { steps.push(", ") }
+                    steps.push(inms[k].clone())
+                }
+                steps.push("]\n")
             }
-            steps.push("]\n")
+            steps.push("        z_top:     ${rs_fmt_3(zt)}mm\n")
+            steps.push("        z_bottom:  ${rs_fmt_3(zb)}mm\n")
+            steps.push("        step_down: ${rs_fmt_3(sd)}mm\n")
+            steps.push("        step_over: 55%\n")
+            steps.push("        speed:     ${rs_fmt_int(rpm)} rpm\n")
+            steps.push("        feed:      ${rs_fmt_int(feed)} mm/min\n")
+            steps.push("        coolant:   flood\n")
+            steps.push("      }\n")
+            steps.push("    }\n")
+            steps.push("  }\n")
         }
-        steps.push("        z_top:     ${rs_fmt_3(op.w_top)}mm\n")
-        steps.push("        z_bottom:  ${rs_fmt_3(op.w_face)}mm\n")
-        steps.push("        step_down: ${rs_fmt_3(sd)}mm\n")
-        steps.push("        step_over: 55%\n")
-        steps.push("        speed:     ${rs_fmt_int(rpm)} rpm\n")
-        steps.push("        feed:      ${rs_fmt_int(feed)} mm/min\n")
-        steps.push("        coolant:   flood\n")
-        steps.push("      }\n")
-        steps.push("    }\n")
-        steps.push("  }\n")
         emitted += 1u64
     }
     emitted
@@ -4593,15 +4769,21 @@ pub fn extract_concave_corner_rest_windows(
                 else if local_span < 6.0 { 1.5 }
                 else { 3.0 }
             }
-            // Enforce physical `<= 12:1` tool stickout ratio (`reach / dia`) and rigid `<= 6:1` preference.
-            let rest_dia: f64 = if want_dia * 12.0 >= req_reach {
+            // Enforce strict Law 3 physical stickout ratio (`reach <= 8×D`).
+            let rest_dia: f64 = if want_dia * 7.75 >= req_reach {
                 want_dia
-            } else if 1.5 < rough_dia && 1.5 * 12.0 >= req_reach {
+            } else if 1.5 < rough_dia - 0.5 && 1.5 * 7.75 >= req_reach {
                 1.5
-            } else if 3.0 < rough_dia && 3.0 * 12.0 >= req_reach {
+            } else if 3.0 < rough_dia - 0.5 && 3.0 * 7.75 >= req_reach {
                 3.0
-            } else if 6.0 < rough_dia && 6.0 * 12.0 >= req_reach {
+            } else if 4.0 < rough_dia - 0.5 && 4.0 * 7.75 >= req_reach {
+                4.0
+            } else if 6.0 < rough_dia - 0.5 && 6.0 * 7.75 >= req_reach {
                 6.0
+            } else if 8.0 < rough_dia - 0.5 && 8.0 * 7.75 >= req_reach {
+                8.0
+            } else if 10.0 < rough_dia - 0.5 && 10.0 * 7.75 >= req_reach {
+                10.0
             } else {
                 0.0
             }
@@ -4714,27 +4896,26 @@ priv fn rs_emit_hole_corner_finish(
     let cusp = rs_hole_max_concave_cusp(outer, rough_dia)
     if cusp <= 0.04 { return }
     let eff_min_f = if depth <= 1.2 { std.f64.min(cfg.min_tool_dia_mm, 0.3) } else { cfg.min_tool_dia_mm }
-    let fin_rc = std.f64.max(req_rc - 2.5, depth + 1.5)
-    let cands: [f64; 12] = [0.3, 0.4, 0.5, 0.8, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0]
+    let base_rc = std.f64.max(req_rc - 1.5, depth)
+    let cands: [f64; 14] = [0.3, 0.4, 0.5, 0.8, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0]
     let f_dia: f64 = 0.0
     for cd in cands {
         if cd < eff_min_f { continue }
         if cd >= rough_dia - 0.10 { continue }
-        // Strict rigid flute `L/D <= 6.0` and overall reach `<= 12:1`.
-        if depth > 6.0 * cd { continue }
-        if fin_rc > 12.0 * cd { continue }
+        let rc_p = rs_clamp(0.50 * cd, 0.15, 1.5)
+        // Strict Law 3 Option A relieved-neck physics: reach <= 8×D, step_down <= flute_len <= 5×D.
+        if base_rc + rc_p > d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * cd { continue }
         f_dia = cd
         break
     }
     if f_dia <= 0.0 { return }
+    let fin_rc = base_rc + rs_clamp(0.50 * f_dia, 0.15, 1.5)
     let t_dias: Vec<f64> = [f_dia]
     let t_bots: Vec<f64> = [z_bot]
     let t_rcs: Vec<f64> = [fin_rc]
-    // Progressive upper-zone rigid corner cleanup: when a deep coalesced pocket forces a
-    // larger finish cutter, also finish its upper zone as deeply as a smaller rigid cutter
-    // allows (`L/D <= 6.0` flute, `<= 12:1` overall reach from stock top) if cusp remains > 0.04mm.
+    // Progressive upper-zone rigid corner cleanup under Law 3 Option A (`reach <= 8×D`).
     if depth > 1.2 && rs_hole_max_concave_cusp(outer, f_dia) > 0.04 {
-        let top_clr = fin_rc - depth
+        let top_clr = std.f64.max(base_rc - depth, 0.0)
         let u_cands: [f64; 9] = [6.0, 5.0, 4.0, 3.0, 2.0, 1.5, 1.0, 0.8, 0.5]
         let cur_dia = f_dia
         let tiers_added: u64 = 0u64
@@ -4742,11 +4923,11 @@ priv fn rs_emit_hole_corner_finish(
             if tiers_added >= 1u64 { break }
             if cd < cfg.min_tool_dia_mm { continue }
             if cd >= cur_dia - 0.15 { continue }
-            let max_by_fl = 6.0 * cd
-            let max_by_rc = 12.0 * cd - top_clr
-            let sub_d = std.f64.min(depth, std.f64.min(max_by_fl, max_by_rc))
+            let rc_p = rs_clamp(0.50 * cd, 0.15, 1.5)
+            let max_by_rc = d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * cd - top_clr - rc_p
+            let sub_d = std.f64.min(depth, max_by_rc)
             if sub_d < 0.8 || sub_d >= depth - 0.20 { continue }
-            let sub_rc = top_clr + sub_d
+            let sub_rc = top_clr + sub_d + rc_p
             t_dias.push(cd)
             t_bots.push(z_top - sub_d)
             t_rcs.push(sub_rc)
@@ -4759,9 +4940,12 @@ priv fn rs_emit_hole_corner_finish(
         let tbot = t_bots[ti]
         let trc = t_rcs[ti]
         let td = z_top - tbot
-        let ft = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, tdia, td + 1.5, trc)
+        let fl_p = rs_clamp(0.25 * tdia, 0.10, 1.0)
+        let req_fl = std.f64.min(td + fl_p, d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_FLUTE_LD * tdia)
+        let ft = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, tdia, req_fl, trc)
         let (frpm, ffeed) = rs_calc_rpm_feed(tdia)
-        let fsd = if td <= 0.5 { td } else { rs_clamp(std.f64.min(tdia * 0.55, td), 0.5, td) }
+        let max_sd = std.f64.min(td, std.f64.max(req_fl - 0.05, 0.10))
+        let fsd = if td <= 0.5 { td } else { rs_clamp(std.f64.min(tdia * 0.55, max_sd), 0.5, max_sd) }
         steps_out.push("\n  step \"${label} Corner Finish (D${rs_fmt_2(tdia)}mm)\" {\n")
         if !wp_header.is_empty() {
             steps_out.push("    ${wp_header} {\n")
@@ -4837,19 +5021,19 @@ priv fn rs_emit_slab_rest_ops(
     // corner, run ONE compact finish pass covering all islands' padded envelope instead of
     // capped corner rectangles (`8x` fewer CSG ops, zero missed rib gaps or acute corners).
     if rough_dia >= 5.0 && (islands.len() >= 2u64 || !extract_concave_corner_rest_windows(islands, rough_dia, req_rc, 1u64).is_empty()) {
-        let fin_rc = std.f64.max(req_rc - 2.5, depth + 1.5)
-        let cands: [f64; 10] = [0.5, 0.8, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0]
+        let base_rc = std.f64.max(req_rc - 1.5, depth)
+        let cands: [f64; 14] = [0.5, 0.8, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0]
         let f_dia: f64 = 0.0
         for cd in cands {
             if cd < cfg.min_tool_dia_mm { continue }
             if cd >= rough_dia - 0.5 { continue }
-            let max_ld = if cd < 1.0 { 5.0 } else { 6.0 }
-            if depth > max_ld * cd { continue }
-            if fin_rc > 12.0 * cd { continue }
+            let rc_p = rs_clamp(0.50 * cd, 0.15, 1.5)
+            if base_rc + rc_p > d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * cd { continue }
             f_dia = cd
             break
         }
         if f_dia > 0.0 {
+            let fin_rc = base_rc + rs_clamp(0.50 * f_dia, 0.15, 1.5)
             let ux0 = std.f64.INFINITY; let ux1 = std.f64.NEG_INFINITY
             let uy0 = std.f64.INFINITY; let uy1 = std.f64.NEG_INFINITY
             for ii in 0..islands.len() {
@@ -4867,17 +5051,18 @@ priv fn rs_emit_slab_rest_ops(
                 let t_bots: Vec<f64> = [z_bot]
                 let t_rcs: Vec<f64> = [fin_rc]
                 if f_dia >= 1.5 && depth > 1.2 {
-                    let top_clr = fin_rc - depth
-                    let u_cands: [f64; 7] = [4.0, 3.0, 2.0, 1.5, 1.0, 0.8, 0.5]
+                    let top_clr = std.f64.max(base_rc - depth, 0.0)
+                    let u_cands: [f64; 9] = [8.0, 6.0, 4.0, 3.0, 2.0, 1.5, 1.0, 0.8, 0.5]
                     for cd in u_cands {
                         if cd < cfg.min_tool_dia_mm { continue }
                         if cd >= f_dia - 0.15 { continue }
-                        let max_ld = if cd < 1.0 { 5.0 } else { 6.0 }
-                        let sub_d = std.f64.min(depth, std.f64.min(max_ld * cd, 12.0 * cd - top_clr))
+                        let rc_p = rs_clamp(0.50 * cd, 0.15, 1.5)
+                        let max_by_rc = d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * cd - top_clr - rc_p
+                        let sub_d = std.f64.min(depth, max_by_rc)
                         if sub_d < 0.8 || sub_d >= depth - 0.20 { continue }
                         t_dias.push(cd)
                         t_bots.push(z_top - sub_d)
-                        t_rcs.push(top_clr + sub_d)
+                        t_rcs.push(top_clr + sub_d + rc_p)
                         break
                     }
                 }
@@ -4886,9 +5071,12 @@ priv fn rs_emit_slab_rest_ops(
                     let tbot = t_bots[ti]
                     let trc = t_rcs[ti]
                     let td = z_top - tbot
-                    let rt = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, tdia, td + 1.5, trc)
+                    let fl_p = rs_clamp(0.25 * tdia, 0.10, 1.0)
+                    let req_fl = std.f64.min(td + fl_p, d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_FLUTE_LD * tdia)
+                    let rt = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, tdia, req_fl, trc)
                     let (rrpm, rfeed) = rs_calc_rpm_feed(tdia)
-                    let rsd = if td <= 0.5 { td } else { rs_clamp(std.f64.min(tdia * 0.6, td), 0.5, td) }
+                    let max_sd = std.f64.min(td, std.f64.max(req_fl - 0.05, 0.10))
+                    let rsd = if td <= 0.5 { td } else { rs_clamp(std.f64.min(tdia * 0.6, max_sd), 0.5, max_sd) }
                     steps_out.push("\n  step \"${label_prefix} Rest Finish (D${rs_fmt_2(tdia)}mm)\" {\n")
                     if !wp_header.is_empty() {
                         steps_out.push("    ${wp_header} {\n")
@@ -4949,11 +5137,16 @@ priv fn rs_emit_slab_rest_ops(
             }
         }
         if local_isls.is_empty() { continue }
+        let fl_p_w = rs_clamp(0.25 * w.rest_dia, 0.10, 1.0)
+        let rc_p_w = rs_clamp(0.50 * w.rest_dia, 0.15, 1.5)
+        if req_rc > d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * w.rest_dia { continue }
         let bnm = "${id_prefix}_r${wi + 1}"
         emit_rect_contour(mut contours, bnm.clone(), w.x0, w.x1, w.y0, w.y1)
-        let rt = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, w.rest_dia, depth + 4.0, req_rc)
+        let req_fl_w = std.f64.min(depth + fl_p_w, d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_FLUTE_LD * w.rest_dia)
+        let rt = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, w.rest_dia, req_fl_w, std.f64.max(req_rc, depth + rc_p_w))
         let (rrpm, rfeed) = rs_calc_rpm_feed(w.rest_dia)
-        let rsd = if depth <= 0.5 { depth } else { rs_clamp(std.f64.min(w.rest_dia * 0.55, depth), 0.5, depth) }
+        let max_sd_w = std.f64.min(depth, std.f64.max(req_fl_w - 0.05, 0.10))
+        let rsd = if depth <= 0.5 { depth } else { rs_clamp(std.f64.min(w.rest_dia * 0.55, max_sd_w), 0.5, max_sd_w) }
         steps_out.push("\n  step \"${label_prefix} Rest ${wi + 1} (D${rs_fmt_2(w.rest_dia)}mm)\" {\n")
         if !wp_header.is_empty() {
             steps_out.push("    ${wp_header} {\n")
@@ -5142,6 +5335,7 @@ priv fn synthesize_residual_slicer_from_tris_impl(
     // monotonically down to `-0.50 * stock_dz` (clamped strictly above `Op 2` vise jaws at
     // `-stock_dz + 2.0`), so extending `Op 2` reach NEVER evicts shallow shelves (`upper_a -2.382mm`)!
     let op2_slabs: Vec<SlabPlan> = []
+    let op2_tris: Vec<Tri3> = []
     let op1_oblique: Vec<ObliquePlanarOp> = []
     let op2_oblique: Vec<ObliquePlanarOp> = []
     if use_5x && cfg.enable_oblique_planar_faces {
@@ -5151,7 +5345,7 @@ priv fn synthesize_residual_slicer_from_tris_impl(
         gantry_tier = gt1
     }
     if cfg.enable_op2_flip {
-        let op2_tris = flip_tris_front_to_back(op1_tris, stock_dz)
+        op2_tris = flip_tris_front_to_back(op1_tris, stock_dz)
         if use_5x && cfg.enable_oblique_planar_faces {
             let raw_o2 = extract_oblique_planar_ops(op2_tris.view_of(), wp_origin, stock_dx, stock_dy, stock_dz, -stock_dz + 2.0, true, cfg)
             let (f_o2, gt2) = rs_filter_oblique_for_machine(raw_o2.view_of(), stock_dx, stock_dy, stock_dz, gantry_tier)
@@ -5213,18 +5407,20 @@ priv fn synthesize_residual_slicer_from_tris_impl(
     let eff_ext_dia = if ext_dia >= 2.0 { ext_dia } else { 6.0 }
     let (ext_rpm, ext_feed) = rs_calc_rpm_feed(eff_ext_dia)
 
-    let max_outer_merge_depth = std.f64.max(eff_ext_dia * 4.5, 16.0)
+    let max_outer_merge_depth = std.f64.min(eff_ext_dia * 6.5, 72.0)
 
     // --- Emit Op 1 (+Z) slabs (coalesce identical outer-perimeter depth slices!) ---
     let op1_emit = coalesce_axis_outer_slabs(op1_slabs.view_of(), max_outer_merge_depth)
     mut_summary.op1_slabs = op1_emit.len()
     for si in 0..op1_emit.len() {
         let sl = op1_emit[si]
-        let req_fl = sl.depth + 4.0
-        let req_rc = (-sl.w_bot) + 4.0
-        let ext_t = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, eff_ext_dia, req_fl, req_rc)
+        let req_rc = (-sl.w_bot) + 1.0
+        let slab_dia = d2cnc_defeature_cam.cam_common.pick_rigid_dia_for_reach(eff_ext_dia, 0.0, req_rc)
+        let req_fl = std.f64.min(sl.depth + 0.5, d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_FLUTE_LD * slab_dia)
+        let (slab_rpm, slab_feed) = rs_calc_rpm_feed(slab_dia)
+        let ext_t = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, slab_dia, req_fl, req_rc)
         let bnd_nm = "rs_op1_bnd_${si + 1}"
-        let pad_xy = eff_ext_dia + 2.0
+        let pad_xy = slab_dia + 2.0
         emit_rect_contour(mut contours, bnd_nm.clone(), -0.5 * stock_dx - pad_xy, 0.5 * stock_dx + pad_xy, -0.5 * stock_dy - pad_xy, 0.5 * stock_dy + pad_xy)
         let isl_names: Vec<str> = []
         for ii in 0..sl.outer_islands.len() {
@@ -5233,7 +5429,7 @@ priv fn synthesize_residual_slicer_from_tris_impl(
             isl_names.push(inm)
             mut_summary.total_islands += 1u64
         }
-        let sd = if sl.depth <= 0.5 { sl.depth } else { rs_clamp(std.f64.min(eff_ext_dia * 0.65, sl.depth), 0.5, sl.depth) }
+        let sd = if sl.depth <= 0.5 { sl.depth } else { rs_clamp(std.f64.min(slab_dia * 0.65, sl.depth), 0.5, sl.depth) }
         op1_steps.push("\n  step \"Residual Op1 Slab ${si + 1} (Z=${rs_fmt_3(sl.w_top)}..${rs_fmt_3(sl.w_bot)}mm)\" {\n")
         op1_steps.push("    pocket {\n")
         op1_steps.push("      tool:      ${ext_t}\n")
@@ -5250,8 +5446,8 @@ priv fn synthesize_residual_slicer_from_tris_impl(
         op1_steps.push("      z_bottom:  ${rs_fmt_3(sl.w_bot)}mm\n")
         op1_steps.push("      step_down: ${rs_fmt_3(sd)}mm\n")
         op1_steps.push("      step_over: 55%\n")
-        op1_steps.push("      speed:     ${rs_fmt_int(ext_rpm)} rpm\n")
-        op1_steps.push("      feed:      ${rs_fmt_int(ext_feed)} mm/min\n")
+        op1_steps.push("      speed:     ${rs_fmt_int(slab_rpm)} rpm\n")
+        op1_steps.push("      feed:      ${rs_fmt_int(slab_feed)} mm/min\n")
         op1_steps.push("      coolant:   flood\n")
         op1_steps.push("    }\n")
         op1_steps.push("  }\n")
@@ -5260,16 +5456,26 @@ priv fn synthesize_residual_slicer_from_tris_impl(
             mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches,
             "Residual Op1 Slab ${si + 1}", "rs_op1_s${si + 1}",
             sl.outer_islands.view_of(), isl_names.view_of(),
-            eff_ext_dia, sl.w_top, sl.w_bot, req_rc, "", cfg,
+            slab_dia, sl.w_top, sl.w_bot, req_rc, "", cfg,
         )
     }
-    // Emit vertically coalesced Op 1 free-hole pockets (`4–15×` fewer CSG ops, `0` geometry loss!).
+    // Emit vertically coalesced Op 1 free-hole pockets (`4–15×` fewer CSG ops, Law-3 rigid reach!).
     let op1_holes = coalesce_axis_slab_holes(op1_slabs.view_of(), cfg, false)
     for hi in 0..op1_holes.len() {
         let ch = op1_holes[hi]
-        let h_depth = std.f64.max(ch.w_top - ch.w_bot, 0.2)
-        let req_fl = h_depth + 4.0
-        let req_rc = (-ch.w_bot) + 4.0
+        let h_obs_top = rs_local_holder_obstacle_w(op1_tris, (ch.bb_x0, ch.bb_x1, ch.bb_y0, ch.bb_y1), ch.w_top, ch.dia)
+        let passes = rs_law3_depth_passes(h_obs_top, ch.w_top, ch.w_bot, ch.dia)
+        if passes.is_empty() { continue }
+        let eff_w_bot = passes[passes.len() - 1u64].1
+        let max_pd: f64 = 0.0
+        for ps in passes {
+            let pd = ps.0 - ps.1
+            if pd > max_pd { max_pd = pd }
+        }
+        let fl_pad = rs_clamp(0.25 * ch.dia, 0.10, 1.0)
+        let rc_pad = rs_clamp(0.50 * ch.dia, 0.15, 2.0)
+        let req_fl = std.f64.min(max_pd + fl_pad, d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_FLUTE_LD * ch.dia)
+        let req_rc = (h_obs_top - eff_w_bot) + rc_pad
         let hnm = "rs_op1_h${hi + 1}"
         emit_contour_decl_cyls(mut contours, hnm.clone(), ch.outer.view_of(), op1_cyls)
         let h_isl_names: Vec<str> = []
@@ -5280,33 +5486,39 @@ priv fn synthesize_residual_slicer_from_tris_impl(
         }
         let ht = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, ch.dia, req_fl, req_rc)
         let (hrpm, hfeed) = rs_calc_rpm_feed(ch.dia)
-        let hsd = if h_depth <= 0.5 { h_depth } else { rs_clamp(std.f64.min(ch.dia * 0.65, h_depth), 0.5, h_depth) }
-        op1_steps.push("\n  step \"Residual Op1 Hole ${hi + 1} (D${rs_fmt_2(ch.dia)}mm)\" {\n")
-        op1_steps.push("    pocket {\n")
-        op1_steps.push("      tool:      ${ht}\n")
-        op1_steps.push("      boundary:  ${hnm}\n")
-        if !h_isl_names.is_empty() {
-            op1_steps.push("      islands:   [")
-            for k in 0..h_isl_names.len() {
-                if k > 0u64 { op1_steps.push(", ") }
-                op1_steps.push(h_isl_names[k].clone())
+        for pi in 0..passes.len() {
+            let zt = passes[pi].0
+            let zb = passes[pi].1
+            let pd = zt - zb
+            let hsd = if pd <= 0.5 { pd } else { rs_clamp(std.f64.min(ch.dia * 0.65, pd), 0.5, pd) }
+            let suf = if passes.len() > 1u64 { " T${pi + 1}" } else { "" }
+            op1_steps.push("\n  step \"Residual Op1 Hole ${hi + 1}${suf} (D${rs_fmt_2(ch.dia)}mm)\" {\n")
+            op1_steps.push("    pocket {\n")
+            op1_steps.push("      tool:      ${ht}\n")
+            op1_steps.push("      boundary:  ${hnm}\n")
+            if !h_isl_names.is_empty() {
+                op1_steps.push("      islands:   [")
+                for k in 0..h_isl_names.len() {
+                    if k > 0u64 { op1_steps.push(", ") }
+                    op1_steps.push(h_isl_names[k].clone())
+                }
+                op1_steps.push("]\n")
             }
-            op1_steps.push("]\n")
+            op1_steps.push("      z_top:     ${rs_fmt_3(zt)}mm\n")
+            op1_steps.push("      z_bottom:  ${rs_fmt_3(zb)}mm\n")
+            op1_steps.push("      step_down: ${rs_fmt_3(hsd)}mm\n")
+            op1_steps.push("      step_over: 55%\n")
+            op1_steps.push("      speed:     ${rs_fmt_int(hrpm)} rpm\n")
+            op1_steps.push("      feed:      ${rs_fmt_int(hfeed)} mm/min\n")
+            op1_steps.push("      coolant:   flood\n")
+            op1_steps.push("    }\n")
+            op1_steps.push("  }\n")
         }
-        op1_steps.push("      z_top:     ${rs_fmt_3(ch.w_top)}mm\n")
-        op1_steps.push("      z_bottom:  ${rs_fmt_3(ch.w_bot)}mm\n")
-        op1_steps.push("      step_down: ${rs_fmt_3(hsd)}mm\n")
-        op1_steps.push("      step_over: 55%\n")
-        op1_steps.push("      speed:     ${rs_fmt_int(hrpm)} rpm\n")
-        op1_steps.push("      feed:      ${rs_fmt_int(hfeed)} mm/min\n")
-        op1_steps.push("      coolant:   flood\n")
-        op1_steps.push("    }\n")
-        op1_steps.push("  }\n")
         mut_summary.total_hole_pockets += 1u64
         rs_emit_hole_corner_finish(
             mut op1_steps, mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches,
             "Residual Op1 Hole ${hi + 1}", hnm.clone(), h_isl_names.view_of(),
-            ch.outer.view_of(), ch.dia, ch.w_top, ch.w_bot, req_rc, "", cfg,
+            ch.outer.view_of(), ch.dia, ch.w_top, eff_w_bot, req_rc, "", cfg,
         )
     }
 
@@ -5316,7 +5528,6 @@ priv fn synthesize_residual_slicer_from_tris_impl(
         let slabs = side_slabs_all[ai].view_of()
         if slabs.is_empty() { continue }
         let bb = side_bbs_all[ai]
-        let pad_xy = eff_ext_dia + 2.0
         let ax_cyls = if !cyls3d.is_empty() {
             rs_project_cyls_to_axis(cyls3d, wp_origin, ax, 0.995)
         } else {
@@ -5325,10 +5536,13 @@ priv fn synthesize_residual_slicer_from_tris_impl(
         let side_emit = coalesce_axis_outer_slabs(slabs, max_outer_merge_depth)
         for si in 0..side_emit.len() {
             let sl = side_emit[si]
-            let req_fl = sl.depth + 4.0
-            let req_rc = (bb.5 - sl.w_bot) + 4.0
-            let ext_t = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, eff_ext_dia, req_fl, req_rc)
+            let req_rc = (bb.5 - sl.w_bot) + 1.0
+            let slab_dia = d2cnc_defeature_cam.cam_common.pick_rigid_dia_for_reach(eff_ext_dia, 0.0, req_rc)
+            let req_fl = std.f64.min(sl.depth + 0.5, d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_FLUTE_LD * slab_dia)
+            let (slab_rpm, slab_feed) = rs_calc_rpm_feed(slab_dia)
+            let ext_t = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, slab_dia, req_fl, req_rc)
             let bnd_nm = "rs_${ax.name}_bnd_${si + 1}"
+            let pad_xy = slab_dia + 2.0
             emit_rect_contour(mut contours, bnd_nm.clone(), bb.0 - pad_xy, bb.1 + pad_xy, bb.2 - pad_xy, bb.3 + pad_xy)
             let isl_names: Vec<str> = []
             for ii in 0..sl.outer_islands.len() {
@@ -5337,7 +5551,7 @@ priv fn synthesize_residual_slicer_from_tris_impl(
                 isl_names.push(inm)
                 mut_summary.total_islands += 1u64
             }
-            let sd = if sl.depth <= 0.5 { sl.depth } else { rs_clamp(std.f64.min(eff_ext_dia * 0.65, sl.depth), 0.5, sl.depth) }
+            let sd = if sl.depth <= 0.5 { sl.depth } else { rs_clamp(std.f64.min(slab_dia * 0.65, sl.depth), 0.5, sl.depth) }
             op1_steps.push("\n  step \"Residual 3+2 ${ax.name} Slab ${si + 1}\" {\n")
             op1_steps.push("    work_plane \"RS_${ax.name}_${si + 1}\" (tilt_a: ${rs_fmt_3(ax.tilt_a_deg)}deg, rotate_c: ${rs_fmt_3(ax.rotate_c_deg)}deg, origin: (${rs_fmt_3(wp_origin.x)}mm, ${rs_fmt_3(wp_origin.y)}mm, ${rs_fmt_3(wp_origin.z)}mm)) {\n")
             op1_steps.push("      pocket {\n")
@@ -5355,8 +5569,8 @@ priv fn synthesize_residual_slicer_from_tris_impl(
             op1_steps.push("        z_bottom:  ${rs_fmt_3(sl.w_bot)}mm\n")
             op1_steps.push("        step_down: ${rs_fmt_3(sd)}mm\n")
             op1_steps.push("        step_over: 55%\n")
-            op1_steps.push("        speed:     ${rs_fmt_int(ext_rpm)} rpm\n")
-            op1_steps.push("        feed:      ${rs_fmt_int(ext_feed)} mm/min\n")
+            op1_steps.push("        speed:     ${rs_fmt_int(slab_rpm)} rpm\n")
+            op1_steps.push("        feed:      ${rs_fmt_int(slab_feed)} mm/min\n")
             op1_steps.push("        coolant:   flood\n")
             op1_steps.push("      }\n")
             op1_steps.push("    }\n")
@@ -5367,15 +5581,27 @@ priv fn synthesize_residual_slicer_from_tris_impl(
                 mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches,
                 "Residual 3+2 ${ax.name} Slab ${si + 1}", "rs_${ax.name}_s${si + 1}",
                 sl.outer_islands.view_of(), isl_names.view_of(),
-                eff_ext_dia, sl.w_top, sl.w_bot, req_rc, wp_hdr, cfg,
+                slab_dia, sl.w_top, sl.w_bot, req_rc, wp_hdr, cfg,
             )
         }
         let ax_holes = coalesce_axis_slab_holes(slabs, cfg, false)
         for hi in 0..ax_holes.len() {
             let ch = ax_holes[hi]
-            let h_depth = std.f64.max(ch.w_top - ch.w_bot, 0.2)
-            let req_fl = h_depth + 4.0
-            let req_rc = (bb.5 - ch.w_bot) + 4.0
+            let h_obs_top = rs_local_holder_obstacle_w_axis(
+                op1_tris, wp_origin, ax.clone(), (ch.bb_x0, ch.bb_x1, ch.bb_y0, ch.bb_y1), ch.w_top, ch.dia,
+            )
+            let passes = rs_law3_depth_passes(h_obs_top, ch.w_top, ch.w_bot, ch.dia)
+            if passes.is_empty() { continue }
+            let eff_w_bot = passes[passes.len() - 1u64].1
+            let max_pd: f64 = 0.0
+            for ps in passes {
+                let pd = ps.0 - ps.1
+                if pd > max_pd { max_pd = pd }
+            }
+            let fl_pad = rs_clamp(0.25 * ch.dia, 0.10, 1.0)
+            let rc_pad = rs_clamp(0.50 * ch.dia, 0.15, 2.0)
+            let req_fl = max_pd + fl_pad
+            let req_rc = (h_obs_top - eff_w_bot) + rc_pad
             let hnm = "rs_${ax.name}_h${hi + 1}"
             emit_contour_decl_cyls(mut contours, hnm.clone(), ch.outer.view_of(), ax_cyls.view_of())
             let h_isl_names: Vec<str> = []
@@ -5386,36 +5612,43 @@ priv fn synthesize_residual_slicer_from_tris_impl(
             }
             let ht = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, ch.dia, req_fl, req_rc)
             let (hrpm, hfeed) = rs_calc_rpm_feed(ch.dia)
-            let hsd = if h_depth <= 0.5 { h_depth } else { rs_clamp(std.f64.min(ch.dia * 0.65, h_depth), 0.5, h_depth) }
-            op1_steps.push("\n  step \"Residual 3+2 ${ax.name} Hole ${hi + 1} (D${rs_fmt_2(ch.dia)}mm)\" {\n")
-            op1_steps.push("    work_plane \"RSH_${ax.name}_${hi + 1}\" (tilt_a: ${rs_fmt_3(ax.tilt_a_deg)}deg, rotate_c: ${rs_fmt_3(ax.rotate_c_deg)}deg, origin: (${rs_fmt_3(wp_origin.x)}mm, ${rs_fmt_3(wp_origin.y)}mm, ${rs_fmt_3(wp_origin.z)}mm)) {\n")
-            op1_steps.push("      pocket {\n")
-            op1_steps.push("        tool:      ${ht}\n")
-            op1_steps.push("        boundary:  ${hnm}\n")
-            if !h_isl_names.is_empty() {
-                op1_steps.push("        islands:   [")
-                for k in 0..h_isl_names.len() {
-                    if k > 0u64 { op1_steps.push(", ") }
-                    op1_steps.push(h_isl_names[k].clone())
+            for pi in 0..passes.len() {
+                let zt = passes[pi].0
+                let zb = passes[pi].1
+                let pd = zt - zb
+                let hsd = if pd <= 0.5 { pd } else { rs_clamp(std.f64.min(ch.dia * 0.65, pd), 0.5, pd) }
+                let suf = if passes.len() > 1u64 { " T${pi + 1}" } else { "" }
+                let wp_suf = if passes.len() > 1u64 { "_T${pi + 1}" } else { "" }
+                op1_steps.push("\n  step \"Residual 3+2 ${ax.name} Hole ${hi + 1}${suf} (D${rs_fmt_2(ch.dia)}mm)\" {\n")
+                op1_steps.push("    work_plane \"RSH_${ax.name}_${hi + 1}${wp_suf}\" (tilt_a: ${rs_fmt_3(ax.tilt_a_deg)}deg, rotate_c: ${rs_fmt_3(ax.rotate_c_deg)}deg, origin: (${rs_fmt_3(wp_origin.x)}mm, ${rs_fmt_3(wp_origin.y)}mm, ${rs_fmt_3(wp_origin.z)}mm)) {\n")
+                op1_steps.push("      pocket {\n")
+                op1_steps.push("        tool:      ${ht}\n")
+                op1_steps.push("        boundary:  ${hnm}\n")
+                if !h_isl_names.is_empty() {
+                    op1_steps.push("        islands:   [")
+                    for k in 0..h_isl_names.len() {
+                        if k > 0u64 { op1_steps.push(", ") }
+                        op1_steps.push(h_isl_names[k].clone())
+                    }
+                    op1_steps.push("]\n")
                 }
-                op1_steps.push("]\n")
+                op1_steps.push("        z_top:     ${rs_fmt_3(zt)}mm\n")
+                op1_steps.push("        z_bottom:  ${rs_fmt_3(zb)}mm\n")
+                op1_steps.push("        step_down: ${rs_fmt_3(hsd)}mm\n")
+                op1_steps.push("        step_over: 55%\n")
+                op1_steps.push("        speed:     ${rs_fmt_int(hrpm)} rpm\n")
+                op1_steps.push("        feed:      ${rs_fmt_int(hfeed)} mm/min\n")
+                op1_steps.push("        coolant:   flood\n")
+                op1_steps.push("      }\n")
+                op1_steps.push("    }\n")
+                op1_steps.push("  }\n")
             }
-            op1_steps.push("        z_top:     ${rs_fmt_3(ch.w_top)}mm\n")
-            op1_steps.push("        z_bottom:  ${rs_fmt_3(ch.w_bot)}mm\n")
-            op1_steps.push("        step_down: ${rs_fmt_3(hsd)}mm\n")
-            op1_steps.push("        step_over: 55%\n")
-            op1_steps.push("        speed:     ${rs_fmt_int(hrpm)} rpm\n")
-            op1_steps.push("        feed:      ${rs_fmt_int(hfeed)} mm/min\n")
-            op1_steps.push("        coolant:   flood\n")
-            op1_steps.push("      }\n")
-            op1_steps.push("    }\n")
-            op1_steps.push("  }\n")
             mut_summary.total_hole_pockets += 1u64
             let rsh_hdr = "work_plane \"RSH_${ax.name}_${hi + 1}_R\" (tilt_a: ${rs_fmt_3(ax.tilt_a_deg)}deg, rotate_c: ${rs_fmt_3(ax.rotate_c_deg)}deg, origin: (${rs_fmt_3(wp_origin.x)}mm, ${rs_fmt_3(wp_origin.y)}mm, ${rs_fmt_3(wp_origin.z)}mm))"
             rs_emit_hole_corner_finish(
                 mut op1_steps, mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches,
                 "Residual 3+2 ${ax.name} Hole ${hi + 1}", hnm.clone(), h_isl_names.view_of(),
-                ch.outer.view_of(), ch.dia, ch.w_top, ch.w_bot, req_rc, rsh_hdr, cfg,
+                ch.outer.view_of(), ch.dia, ch.w_top, eff_w_bot, req_rc, rsh_hdr, cfg,
             )
         }
     }
@@ -5434,11 +5667,15 @@ priv fn synthesize_residual_slicer_from_tris_impl(
     mut_summary.op2_slabs = op2_emit.len()
     for si in 0..op2_emit.len() {
         let sl = op2_emit[si]
-        let req_fl = sl.depth + 4.0
-        let req_rc = (-sl.w_bot) + 4.0
-        let ext_t = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, eff_ext_dia, req_fl, req_rc)
+        let zt_eff = if si == 0u64 && sl.w_top <= 0.05 { 0.25 } else { sl.w_top }
+        let d_eff = zt_eff - sl.w_bot
+        let req_rc = (-sl.w_bot) + 1.0
+        let slab_dia = d2cnc_defeature_cam.cam_common.pick_rigid_dia_for_reach(eff_ext_dia, 0.0, req_rc)
+        let req_fl = std.f64.min(d_eff + 0.5, d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_FLUTE_LD * slab_dia)
+        let (slab_rpm, slab_feed) = rs_calc_rpm_feed(slab_dia)
+        let ext_t = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, slab_dia, req_fl, req_rc)
         let bnd_nm = "rs_op2_bnd_${si + 1}"
-        let pad_xy = eff_ext_dia + 2.0
+        let pad_xy = slab_dia + 2.0
         emit_rect_contour(mut contours, bnd_nm.clone(), -0.5 * stock_dx - pad_xy, 0.5 * stock_dx + pad_xy, -0.5 * stock_dy - pad_xy, 0.5 * stock_dy + pad_xy)
         let isl_names: Vec<str> = []
         for ii in 0..sl.outer_islands.len() {
@@ -5447,9 +5684,7 @@ priv fn synthesize_residual_slicer_from_tris_impl(
             isl_names.push(inm)
             mut_summary.total_islands += 1u64
         }
-        let zt_eff = if si == 0u64 && sl.w_top <= 0.05 { 0.25 } else { sl.w_top }
-        let d_eff = zt_eff - sl.w_bot
-        let sd = if d_eff <= 0.5 { d_eff } else { rs_clamp(std.f64.min(eff_ext_dia * 0.65, d_eff), 0.5, d_eff) }
+        let sd = if d_eff <= 0.5 { d_eff } else { rs_clamp(std.f64.min(slab_dia * 0.65, d_eff), 0.5, d_eff) }
         op2_steps.push("\n  step \"Residual Op2 Slab ${si + 1} (Z=${rs_fmt_3(zt_eff)}..${rs_fmt_3(sl.w_bot)}mm)\" {\n")
         op2_steps.push("    pocket {\n")
         op2_steps.push("      tool:      ${ext_t}\n")
@@ -5466,8 +5701,8 @@ priv fn synthesize_residual_slicer_from_tris_impl(
         op2_steps.push("      z_bottom:  ${rs_fmt_3(sl.w_bot)}mm\n")
         op2_steps.push("      step_down: ${rs_fmt_3(sd)}mm\n")
         op2_steps.push("      step_over: 55%\n")
-        op2_steps.push("      speed:     ${rs_fmt_int(ext_rpm)} rpm\n")
-        op2_steps.push("      feed:      ${rs_fmt_int(ext_feed)} mm/min\n")
+        op2_steps.push("      speed:     ${rs_fmt_int(slab_rpm)} rpm\n")
+        op2_steps.push("      feed:      ${rs_fmt_int(slab_feed)} mm/min\n")
         op2_steps.push("      coolant:   flood\n")
         op2_steps.push("    }\n")
         op2_steps.push("  }\n")
@@ -5476,15 +5711,25 @@ priv fn synthesize_residual_slicer_from_tris_impl(
             mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches,
             "Residual Op2 Slab ${si + 1}", "rs_op2_s${si + 1}",
             sl.outer_islands.view_of(), isl_names.view_of(),
-            eff_ext_dia, zt_eff, sl.w_bot, req_rc, "", cfg,
+            slab_dia, zt_eff, sl.w_bot, req_rc, "", cfg,
         )
     }
     let op2_holes = coalesce_axis_slab_holes(op2_slabs.view_of(), cfg, true)
     for hi in 0..op2_holes.len() {
         let ch = op2_holes[hi]
-        let h_depth = std.f64.max(ch.w_top - ch.w_bot, 0.2)
-        let req_fl = h_depth + 4.0
-        let req_rc = (-ch.w_bot) + 4.0
+        let h_obs_top = rs_local_holder_obstacle_w(op2_tris.view_of(), (ch.bb_x0, ch.bb_x1, ch.bb_y0, ch.bb_y1), ch.w_top, ch.dia)
+        let passes = rs_law3_depth_passes(h_obs_top, ch.w_top, ch.w_bot, ch.dia)
+        if passes.is_empty() { continue }
+        let eff_w_bot = passes[passes.len() - 1u64].1
+        let max_pd: f64 = 0.0
+        for ps in passes {
+            let pd = ps.0 - ps.1
+            if pd > max_pd { max_pd = pd }
+        }
+        let fl_pad = rs_clamp(0.25 * ch.dia, 0.10, 1.0)
+        let rc_pad = rs_clamp(0.50 * ch.dia, 0.15, 2.0)
+        let req_fl = std.f64.min(max_pd + fl_pad, d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_FLUTE_LD * ch.dia)
+        let req_rc = (h_obs_top - eff_w_bot) + rc_pad
         let hnm = "rs_op2_h${hi + 1}"
         emit_contour_decl_cyls(mut contours, hnm.clone(), ch.outer.view_of(), op2_cyls)
         let h_isl_names: Vec<str> = []
@@ -5495,33 +5740,39 @@ priv fn synthesize_residual_slicer_from_tris_impl(
         }
         let ht = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, ch.dia, req_fl, req_rc)
         let (hrpm, hfeed) = rs_calc_rpm_feed(ch.dia)
-        let hsd = if h_depth <= 0.5 { h_depth } else { rs_clamp(std.f64.min(ch.dia * 0.65, h_depth), 0.5, h_depth) }
-        op2_steps.push("\n  step \"Residual Op2 Hole ${hi + 1} (D${rs_fmt_2(ch.dia)}mm)\" {\n")
-        op2_steps.push("    pocket {\n")
-        op2_steps.push("      tool:      ${ht}\n")
-        op2_steps.push("      boundary:  ${hnm}\n")
-        if !h_isl_names.is_empty() {
-            op2_steps.push("      islands:   [")
-            for k in 0..h_isl_names.len() {
-                if k > 0u64 { op2_steps.push(", ") }
-                op2_steps.push(h_isl_names[k].clone())
+        for pi in 0..passes.len() {
+            let zt = passes[pi].0
+            let zb = passes[pi].1
+            let pd = zt - zb
+            let hsd = if pd <= 0.5 { pd } else { rs_clamp(std.f64.min(ch.dia * 0.65, pd), 0.5, pd) }
+            let suf = if passes.len() > 1u64 { " T${pi + 1}" } else { "" }
+            op2_steps.push("\n  step \"Residual Op2 Hole ${hi + 1}${suf} (D${rs_fmt_2(ch.dia)}mm)\" {\n")
+            op2_steps.push("    pocket {\n")
+            op2_steps.push("      tool:      ${ht}\n")
+            op2_steps.push("      boundary:  ${hnm}\n")
+            if !h_isl_names.is_empty() {
+                op2_steps.push("      islands:   [")
+                for k in 0..h_isl_names.len() {
+                    if k > 0u64 { op2_steps.push(", ") }
+                    op2_steps.push(h_isl_names[k].clone())
+                }
+                op2_steps.push("]\n")
             }
-            op2_steps.push("]\n")
+            op2_steps.push("      z_top:     ${rs_fmt_3(zt)}mm\n")
+            op2_steps.push("      z_bottom:  ${rs_fmt_3(zb)}mm\n")
+            op2_steps.push("      step_down: ${rs_fmt_3(hsd)}mm\n")
+            op2_steps.push("      step_over: 55%\n")
+            op2_steps.push("      speed:     ${rs_fmt_int(hrpm)} rpm\n")
+            op2_steps.push("      feed:      ${rs_fmt_int(hfeed)} mm/min\n")
+            op2_steps.push("      coolant:   flood\n")
+            op2_steps.push("    }\n")
+            op2_steps.push("  }\n")
         }
-        op2_steps.push("      z_top:     ${rs_fmt_3(ch.w_top)}mm\n")
-        op2_steps.push("      z_bottom:  ${rs_fmt_3(ch.w_bot)}mm\n")
-        op2_steps.push("      step_down: ${rs_fmt_3(hsd)}mm\n")
-        op2_steps.push("      step_over: 55%\n")
-        op2_steps.push("      speed:     ${rs_fmt_int(hrpm)} rpm\n")
-        op2_steps.push("      feed:      ${rs_fmt_int(hfeed)} mm/min\n")
-        op2_steps.push("      coolant:   flood\n")
-        op2_steps.push("    }\n")
-        op2_steps.push("  }\n")
         mut_summary.total_hole_pockets += 1u64
         rs_emit_hole_corner_finish(
             mut op2_steps, mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches,
             "Residual Op2 Hole ${hi + 1}", hnm.clone(), h_isl_names.view_of(),
-            ch.outer.view_of(), ch.dia, ch.w_top, ch.w_bot, req_rc, "", cfg,
+            ch.outer.view_of(), ch.dia, ch.w_top, eff_w_bot, req_rc, "", cfg,
         )
     }
     if !op2_oblique.is_empty() {
@@ -5549,8 +5800,7 @@ priv fn synthesize_residual_slicer_from_tris_impl(
     src.push("tools {\n")
     for ti in 0..tool_names.len() {
         let d = tool_dias[ti]
-        let fl = std.f64.max(tool_flutes[ti], d * 2.0)
-        let rc = std.f64.max(tool_reaches[ti], fl + 2.0)
+        let (fl, rc) = d2cnc_defeature_cam.cam_common.law3_clamp_mill_lengths(d, tool_flutes[ti], tool_reaches[ti])
         let gl = rc + 50.0
         let hd = std.f64.max(d + 2.0, 6.0)
         src.push("  tool ${tool_names[ti]} { type: flat_end_mill, dia: ${rs_fmt_2(d)}mm, flutes: 3, flute_len: ${rs_fmt_2(fl)}mm, reach: ${rs_fmt_2(rc)}mm, shank_dia: ${rs_fmt_2(d)}mm, holder_dia: ${rs_fmt_2(hd)}mm, holder_len: 40mm, gauge_len: ${rs_fmt_2(gl)}mm, center_cutting: true }\n")
@@ -5931,11 +6181,13 @@ priv fn extract_compound_fragment_from_tris_impl(
     for si in 0..op1_slabs.len() {
         let sl = op1_slabs[si]
         if !cmp_slab_hits_any_uncut(op1_uncut_bbs.view_of(), sl.w_bot, sl.w_top) { continue }
-        let req_fl = sl.depth + 4.0
-        let req_rc = (-sl.w_bot) + 4.0
-        let ext_t = ensure_prefixed_tool(prefix.clone(), mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, eff_ext_dia, req_fl, req_rc)
+        let req_rc = (-sl.w_bot) + 1.0
+        let slab_dia = d2cnc_defeature_cam.cam_common.pick_rigid_dia_for_reach(eff_ext_dia, 0.0, req_rc)
+        let req_fl = std.f64.min(sl.depth + 0.5, d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_FLUTE_LD * slab_dia)
+        let (slab_rpm, slab_feed) = rs_calc_rpm_feed(slab_dia)
+        let ext_t = ensure_prefixed_tool(prefix.clone(), mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, slab_dia, req_fl, req_rc)
         let bnd_nm = "${prefix}_op1_bnd_${si + 1}"
-        let pad_xy = eff_ext_dia + 2.0
+        let pad_xy = slab_dia + 2.0
         emit_rect_contour(mut contours, bnd_nm.clone(), -0.5 * stock_dx - pad_xy, 0.5 * stock_dx + pad_xy, -0.5 * stock_dy - pad_xy, 0.5 * stock_dy + pad_xy)
         let isl_names: Vec<str> = []
         for ii in 0..sl.outer_islands.len() {
@@ -5944,7 +6196,7 @@ priv fn extract_compound_fragment_from_tris_impl(
             isl_names.push(inm)
             mut_summary.total_islands += 1u64
         }
-        let sd = if sl.depth <= 0.5 { sl.depth } else { rs_clamp(std.f64.min(eff_ext_dia * 0.65, sl.depth), 0.5, sl.depth) }
+        let sd = if sl.depth <= 0.5 { sl.depth } else { rs_clamp(std.f64.min(slab_dia * 0.65, sl.depth), 0.5, sl.depth) }
         op1_steps.push("\n  step \"Compound Op1 Slab ${si + 1} (Z=${rs_fmt_3(sl.w_top)}..${rs_fmt_3(sl.w_bot)}mm)\" {\n")
         op1_steps.push("    pocket {\n")
         op1_steps.push("      tool:      ${ext_t}\n")
@@ -5961,8 +6213,8 @@ priv fn extract_compound_fragment_from_tris_impl(
         op1_steps.push("      z_bottom:  ${rs_fmt_3(sl.w_bot)}mm\n")
         op1_steps.push("      step_down: ${rs_fmt_3(sd)}mm\n")
         op1_steps.push("      step_over: 55%\n")
-        op1_steps.push("      speed:     ${rs_fmt_int(ext_rpm)} rpm\n")
-        op1_steps.push("      feed:      ${rs_fmt_int(ext_feed)} mm/min\n")
+        op1_steps.push("      speed:     ${rs_fmt_int(slab_rpm)} rpm\n")
+        op1_steps.push("      feed:      ${rs_fmt_int(slab_feed)} mm/min\n")
         op1_steps.push("      coolant:   flood\n")
         op1_steps.push("    }\n")
         op1_steps.push("  }\n")
@@ -5974,24 +6226,39 @@ priv fn extract_compound_fragment_from_tris_impl(
             if !cmp_hole_hits_any_uncut(op1_uncut_bbs.view_of(), sl.w_bot, sl.w_top, hbb) { continue }
             let hd = pick_standard_end_mill_dia(loop_hydraulic_span(hp), cfg.min_tool_dia_mm)
             if hd <= 0.0 { continue }
+            let h_obs_top = rs_local_holder_obstacle_w(op1_tris, hbb, sl.w_top, hd)
+            let passes = rs_law3_depth_passes(h_obs_top, sl.w_top, sl.w_bot, hd)
+            if passes.is_empty() { continue }
+            let eff_h_bot = passes[passes.len() - 1u64].1
+            let max_pd: f64 = 0.0
+            for ps in passes {
+                let pd = ps.0 - ps.1
+                if pd > max_pd { max_pd = pd }
+            }
+            let h_fl = std.f64.min(max_pd + rs_clamp(0.25 * hd, 0.10, 1.0), d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_FLUTE_LD * hd)
+            let h_rc = (h_obs_top - eff_h_bot) + rs_clamp(0.50 * hd, 0.15, 2.0)
             let hnm = "${prefix}_op1_s${si + 1}_h${hi + 1}"
             emit_contour_decl_cyls(mut contours, hnm.clone(), hp, op1_cyls)
-            let ht = ensure_prefixed_tool(prefix.clone(), mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, hd, req_fl, req_rc)
+            let ht = ensure_prefixed_tool(prefix.clone(), mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, hd, h_fl, h_rc)
             let (hrpm, hfeed) = rs_calc_rpm_feed(hd)
-            let hsd = rs_clamp(std.f64.min(hd * 0.65, sl.depth), 0.5, sl.depth)
-            op1_steps.push("\n  step \"Compound Op1 Hole ${si + 1}.${hi + 1} (D${rs_fmt_2(hd)}mm)\" {\n")
-            op1_steps.push("    pocket {\n")
-            op1_steps.push("      tool:      ${ht}\n")
-            op1_steps.push("      boundary:  ${hnm}\n")
-            op1_steps.push("      z_top:     ${rs_fmt_3(sl.w_top)}mm\n")
-            op1_steps.push("      z_bottom:  ${rs_fmt_3(sl.w_bot)}mm\n")
-            op1_steps.push("      step_down: ${rs_fmt_3(hsd)}mm\n")
-            op1_steps.push("      step_over: 55%\n")
-            op1_steps.push("      speed:     ${rs_fmt_int(hrpm)} rpm\n")
-            op1_steps.push("      feed:      ${rs_fmt_int(hfeed)} mm/min\n")
-            op1_steps.push("      coolant:   flood\n")
-            op1_steps.push("    }\n")
-            op1_steps.push("  }\n")
+            for pi in 0..passes.len() {
+                let zt = passes[pi].0; let zb = passes[pi].1; let pd = zt - zb
+                let hsd = if pd <= 0.5 { pd } else { rs_clamp(std.f64.min(hd * 0.65, pd), 0.5, pd) }
+                let suf = if passes.len() > 1u64 { " T${pi + 1}" } else { "" }
+                op1_steps.push("\n  step \"Compound Op1 Hole ${si + 1}.${hi + 1}${suf} (D${rs_fmt_2(hd)}mm)\" {\n")
+                op1_steps.push("    pocket {\n")
+                op1_steps.push("      tool:      ${ht}\n")
+                op1_steps.push("      boundary:  ${hnm}\n")
+                op1_steps.push("      z_top:     ${rs_fmt_3(zt)}mm\n")
+                op1_steps.push("      z_bottom:  ${rs_fmt_3(zb)}mm\n")
+                op1_steps.push("      step_down: ${rs_fmt_3(hsd)}mm\n")
+                op1_steps.push("      step_over: 55%\n")
+                op1_steps.push("      speed:     ${rs_fmt_int(hrpm)} rpm\n")
+                op1_steps.push("      feed:      ${rs_fmt_int(hfeed)} mm/min\n")
+                op1_steps.push("      coolant:   flood\n")
+                op1_steps.push("    }\n")
+                op1_steps.push("  }\n")
+            }
             mut_summary.total_hole_pockets += 1u64
         }
     }
@@ -6011,14 +6278,16 @@ priv fn extract_compound_fragment_from_tris_impl(
             []
         }
         let slabs = build_slabs_for_axis(ax_tris.view_of(), bb.5, 0.0, cfg)
-        let pad_xy = eff_ext_dia + 2.0
         for si in 0..slabs.len() {
             let sl = slabs[si]
             if !cmp_slab_hits_any_uncut(ax_uncut_bbs.view_of(), sl.w_bot, sl.w_top) { continue }
-            let req_fl = sl.depth + 4.0
-            let req_rc = (bb.5 - sl.w_bot) + 4.0
-            let ext_t = ensure_prefixed_tool(prefix.clone(), mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, eff_ext_dia, req_fl, req_rc)
+            let req_rc = (bb.5 - sl.w_bot) + 1.0
+            let slab_dia = d2cnc_defeature_cam.cam_common.pick_rigid_dia_for_reach(eff_ext_dia, 0.0, req_rc)
+            let req_fl = std.f64.min(sl.depth + 0.5, d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_FLUTE_LD * slab_dia)
+            let (slab_rpm, slab_feed) = rs_calc_rpm_feed(slab_dia)
+            let ext_t = ensure_prefixed_tool(prefix.clone(), mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, slab_dia, req_fl, req_rc)
             let bnd_nm = "${prefix}_${ax.name}_bnd_${si + 1}"
+            let pad_xy = slab_dia + 2.0
             emit_rect_contour(mut contours, bnd_nm.clone(), bb.0 - pad_xy, bb.1 + pad_xy, bb.2 - pad_xy, bb.3 + pad_xy)
             let isl_names: Vec<str> = []
             for ii in 0..sl.outer_islands.len() {
@@ -6027,7 +6296,7 @@ priv fn extract_compound_fragment_from_tris_impl(
                 isl_names.push(inm)
                 mut_summary.total_islands += 1u64
             }
-            let sd = if sl.depth <= 0.5 { sl.depth } else { rs_clamp(std.f64.min(eff_ext_dia * 0.65, sl.depth), 0.5, sl.depth) }
+            let sd = if sl.depth <= 0.5 { sl.depth } else { rs_clamp(std.f64.min(slab_dia * 0.65, sl.depth), 0.5, sl.depth) }
             op1_steps.push("\n  step \"Compound 3+2 ${ax.name} Slab ${si + 1}\" {\n")
             op1_steps.push("    work_plane \"${prefix}_${ax.name}_${si + 1}\" (tilt_a: ${rs_fmt_3(ax.tilt_a_deg)}deg, rotate_c: ${rs_fmt_3(ax.rotate_c_deg)}deg, origin: (${rs_fmt_3(wp_origin.x)}mm, ${rs_fmt_3(wp_origin.y)}mm, ${rs_fmt_3(wp_origin.z)}mm)) {\n")
             op1_steps.push("      pocket {\n")
@@ -6045,8 +6314,8 @@ priv fn extract_compound_fragment_from_tris_impl(
             op1_steps.push("        z_bottom:  ${rs_fmt_3(sl.w_bot)}mm\n")
             op1_steps.push("        step_down: ${rs_fmt_3(sd)}mm\n")
             op1_steps.push("        step_over: 55%\n")
-            op1_steps.push("        speed:     ${rs_fmt_int(ext_rpm)} rpm\n")
-            op1_steps.push("        feed:      ${rs_fmt_int(ext_feed)} mm/min\n")
+            op1_steps.push("        speed:     ${rs_fmt_int(slab_rpm)} rpm\n")
+            op1_steps.push("        feed:      ${rs_fmt_int(slab_feed)} mm/min\n")
             op1_steps.push("        coolant:   flood\n")
             op1_steps.push("      }\n")
             op1_steps.push("    }\n")
@@ -6059,26 +6328,42 @@ priv fn extract_compound_fragment_from_tris_impl(
                 if !cmp_hole_hits_any_uncut(ax_uncut_bbs.view_of(), sl.w_bot, sl.w_top, hbb) { continue }
                 let hd = pick_standard_end_mill_dia(loop_hydraulic_span(hp), cfg.min_tool_dia_mm)
                 if hd <= 0.0 { continue }
+                let h_obs_top = rs_local_holder_obstacle_w(ax_tris.view_of(), hbb, sl.w_top, hd)
+                let passes = rs_law3_depth_passes(h_obs_top, sl.w_top, sl.w_bot, hd)
+                if passes.is_empty() { continue }
+                let eff_h_bot = passes[passes.len() - 1u64].1
+                let max_pd: f64 = 0.0
+                for ps in passes {
+                    let pd = ps.0 - ps.1
+                    if pd > max_pd { max_pd = pd }
+                }
+                let h_fl = max_pd + rs_clamp(0.25 * hd, 0.10, 1.0)
+                let h_rc = (h_obs_top - eff_h_bot) + rs_clamp(0.50 * hd, 0.15, 2.0)
                 let hnm = "${prefix}_${ax.name}_s${si + 1}_h${hi + 1}"
                 emit_contour_decl_cyls(mut contours, hnm.clone(), hp, ax_cyls.view_of())
-                let ht = ensure_prefixed_tool(prefix.clone(), mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, hd, req_fl, req_rc)
+                let ht = ensure_prefixed_tool(prefix.clone(), mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, hd, h_fl, h_rc)
                 let (hrpm, hfeed) = rs_calc_rpm_feed(hd)
-                let hsd = rs_clamp(std.f64.min(hd * 0.65, sl.depth), 0.5, sl.depth)
-                op1_steps.push("\n  step \"Compound 3+2 ${ax.name} Hole ${si + 1}.${hi + 1} (D${rs_fmt_2(hd)}mm)\" {\n")
-                op1_steps.push("    work_plane \"${prefix}H_${ax.name}_${si + 1}_${hi + 1}\" (tilt_a: ${rs_fmt_3(ax.tilt_a_deg)}deg, rotate_c: ${rs_fmt_3(ax.rotate_c_deg)}deg, origin: (${rs_fmt_3(wp_origin.x)}mm, ${rs_fmt_3(wp_origin.y)}mm, ${rs_fmt_3(wp_origin.z)}mm)) {\n")
-                op1_steps.push("      pocket {\n")
-                op1_steps.push("        tool:      ${ht}\n")
-                op1_steps.push("        boundary:  ${hnm}\n")
-                op1_steps.push("        z_top:     ${rs_fmt_3(sl.w_top)}mm\n")
-                op1_steps.push("        z_bottom:  ${rs_fmt_3(sl.w_bot)}mm\n")
-                op1_steps.push("        step_down: ${rs_fmt_3(hsd)}mm\n")
-                op1_steps.push("        step_over: 55%\n")
-                op1_steps.push("        speed:     ${rs_fmt_int(hrpm)} rpm\n")
-                op1_steps.push("        feed:      ${rs_fmt_int(hfeed)} mm/min\n")
-                op1_steps.push("        coolant:   flood\n")
-                op1_steps.push("      }\n")
-                op1_steps.push("    }\n")
-                op1_steps.push("  }\n")
+                for pi in 0..passes.len() {
+                    let zt = passes[pi].0; let zb = passes[pi].1; let pd = zt - zb
+                    let hsd = if pd <= 0.5 { pd } else { rs_clamp(std.f64.min(hd * 0.65, pd), 0.5, pd) }
+                    let suf = if passes.len() > 1u64 { " T${pi + 1}" } else { "" }
+                    let wp_suf = if passes.len() > 1u64 { "_T${pi + 1}" } else { "" }
+                    op1_steps.push("\n  step \"Compound 3+2 ${ax.name} Hole ${si + 1}.${hi + 1}${suf} (D${rs_fmt_2(hd)}mm)\" {\n")
+                    op1_steps.push("    work_plane \"${prefix}H_${ax.name}_${si + 1}_${hi + 1}${wp_suf}\" (tilt_a: ${rs_fmt_3(ax.tilt_a_deg)}deg, rotate_c: ${rs_fmt_3(ax.rotate_c_deg)}deg, origin: (${rs_fmt_3(wp_origin.x)}mm, ${rs_fmt_3(wp_origin.y)}mm, ${rs_fmt_3(wp_origin.z)}mm)) {\n")
+                    op1_steps.push("      pocket {\n")
+                    op1_steps.push("        tool:      ${ht}\n")
+                    op1_steps.push("        boundary:  ${hnm}\n")
+                    op1_steps.push("        z_top:     ${rs_fmt_3(zt)}mm\n")
+                    op1_steps.push("        z_bottom:  ${rs_fmt_3(zb)}mm\n")
+                    op1_steps.push("        step_down: ${rs_fmt_3(hsd)}mm\n")
+                    op1_steps.push("        step_over: 55%\n")
+                    op1_steps.push("        speed:     ${rs_fmt_int(hrpm)} rpm\n")
+                    op1_steps.push("        feed:      ${rs_fmt_int(hfeed)} mm/min\n")
+                    op1_steps.push("        coolant:   flood\n")
+                    op1_steps.push("      }\n")
+                    op1_steps.push("    }\n")
+                    op1_steps.push("  }\n")
+                }
                 mut_summary.total_hole_pockets += 1u64
             }
         }
@@ -6101,11 +6386,15 @@ priv fn extract_compound_fragment_from_tris_impl(
         for si in 0..op2_slabs.len() {
             let sl = op2_slabs[si]
             if !cmp_slab_hits_any_uncut(op2_uncut_bbs.view_of(), sl.w_bot, sl.w_top) { continue }
-            let req_fl = sl.depth + 4.0
-            let req_rc = (-sl.w_bot) + 4.0
-            let ext_t = ensure_prefixed_tool(prefix.clone(), mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, eff_ext_dia, req_fl, req_rc)
+            let zt_eff = if si == 0u64 && sl.w_top <= 0.05 { 0.25 } else { sl.w_top }
+            let d_eff = zt_eff - sl.w_bot
+            let req_rc = (-sl.w_bot) + 1.0
+            let slab_dia = d2cnc_defeature_cam.cam_common.pick_rigid_dia_for_reach(eff_ext_dia, 0.0, req_rc)
+            let req_fl = std.f64.min(d_eff + 0.5, d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_FLUTE_LD * slab_dia)
+            let (slab_rpm, slab_feed) = rs_calc_rpm_feed(slab_dia)
+            let ext_t = ensure_prefixed_tool(prefix.clone(), mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, slab_dia, req_fl, req_rc)
             let bnd_nm = "${prefix}_op2_bnd_${si + 1}"
-            let pad_xy = eff_ext_dia + 2.0
+            let pad_xy = slab_dia + 2.0
             emit_rect_contour(mut contours, bnd_nm.clone(), -0.5 * stock_dx - pad_xy, 0.5 * stock_dx + pad_xy, -0.5 * stock_dy - pad_xy, 0.5 * stock_dy + pad_xy)
             let isl_names: Vec<str> = []
             for ii in 0..sl.outer_islands.len() {
@@ -6114,9 +6403,7 @@ priv fn extract_compound_fragment_from_tris_impl(
                 isl_names.push(inm)
                 mut_summary.total_islands += 1u64
             }
-            let zt_eff = if si == 0u64 && sl.w_top <= 0.05 { 0.25 } else { sl.w_top }
-            let d_eff = zt_eff - sl.w_bot
-            let sd = if d_eff <= 0.5 { d_eff } else { rs_clamp(std.f64.min(eff_ext_dia * 0.65, d_eff), 0.5, d_eff) }
+            let sd = if d_eff <= 0.5 { d_eff } else { rs_clamp(std.f64.min(slab_dia * 0.65, d_eff), 0.5, d_eff) }
             op2_steps.push("\n  step \"Compound Op2 Slab ${si + 1} (Z=${rs_fmt_3(zt_eff)}..${rs_fmt_3(sl.w_bot)}mm)\" {\n")
             op2_steps.push("    pocket {\n")
             op2_steps.push("      tool:      ${ext_t}\n")
@@ -6133,8 +6420,8 @@ priv fn extract_compound_fragment_from_tris_impl(
             op2_steps.push("      z_bottom:  ${rs_fmt_3(sl.w_bot)}mm\n")
             op2_steps.push("      step_down: ${rs_fmt_3(sd)}mm\n")
             op2_steps.push("      step_over: 55%\n")
-            op2_steps.push("      speed:     ${rs_fmt_int(ext_rpm)} rpm\n")
-            op2_steps.push("      feed:      ${rs_fmt_int(ext_feed)} mm/min\n")
+            op2_steps.push("      speed:     ${rs_fmt_int(slab_rpm)} rpm\n")
+            op2_steps.push("      feed:      ${rs_fmt_int(slab_feed)} mm/min\n")
             op2_steps.push("      coolant:   flood\n")
             op2_steps.push("    }\n")
             op2_steps.push("  }\n")
@@ -6146,24 +6433,39 @@ priv fn extract_compound_fragment_from_tris_impl(
                 if !cmp_hole_hits_any_uncut(op2_uncut_bbs.view_of(), sl.w_bot, sl.w_top, hbb) { continue }
                 let hd = pick_standard_end_mill_dia(loop_hydraulic_span(hp), cfg.min_tool_dia_mm)
                 if hd <= 0.0 { continue }
+                let h_obs_top = rs_local_holder_obstacle_w(op2_tris.view_of(), hbb, zt_eff, hd)
+                let passes = rs_law3_depth_passes(h_obs_top, zt_eff, sl.w_bot, hd)
+                if passes.is_empty() { continue }
+                let eff_h_bot = passes[passes.len() - 1u64].1
+                let max_pd: f64 = 0.0
+                for ps in passes {
+                    let pd = ps.0 - ps.1
+                    if pd > max_pd { max_pd = pd }
+                }
+                let h_fl = max_pd + rs_clamp(0.25 * hd, 0.10, 1.0)
+                let h_rc = (h_obs_top - eff_h_bot) + rs_clamp(0.50 * hd, 0.15, 2.0)
                 let hnm = "${prefix}_op2_s${si + 1}_h${hi + 1}"
                 emit_contour_decl_cyls(mut contours, hnm.clone(), hp, op2_cyls)
-                let ht = ensure_prefixed_tool(prefix.clone(), mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, hd, req_fl, req_rc)
+                let ht = ensure_prefixed_tool(prefix.clone(), mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, hd, h_fl, h_rc)
                 let (hrpm, hfeed) = rs_calc_rpm_feed(hd)
-                let hsd = rs_clamp(std.f64.min(hd * 0.65, d_eff), 0.5, d_eff)
-                op2_steps.push("\n  step \"Compound Op2 Hole ${si + 1}.${hi + 1} (D${rs_fmt_2(hd)}mm)\" {\n")
-                op2_steps.push("    pocket {\n")
-                op2_steps.push("      tool:      ${ht}\n")
-                op2_steps.push("      boundary:  ${hnm}\n")
-                op2_steps.push("      z_top:     ${rs_fmt_3(zt_eff)}mm\n")
-                op2_steps.push("      z_bottom:  ${rs_fmt_3(sl.w_bot)}mm\n")
-                op2_steps.push("      step_down: ${rs_fmt_3(hsd)}mm\n")
-                op2_steps.push("      step_over: 55%\n")
-                op2_steps.push("      speed:     ${rs_fmt_int(hrpm)} rpm\n")
-                op2_steps.push("      feed:      ${rs_fmt_int(hfeed)} mm/min\n")
-                op2_steps.push("      coolant:   flood\n")
-                op2_steps.push("    }\n")
-                op2_steps.push("  }\n")
+                for pi in 0..passes.len() {
+                    let zt = passes[pi].0; let zb = passes[pi].1; let pd = zt - zb
+                    let hsd = if pd <= 0.5 { pd } else { rs_clamp(std.f64.min(hd * 0.65, pd), 0.5, pd) }
+                    let suf = if passes.len() > 1u64 { " T${pi + 1}" } else { "" }
+                    op2_steps.push("\n  step \"Compound Op2 Hole ${si + 1}.${hi + 1}${suf} (D${rs_fmt_2(hd)}mm)\" {\n")
+                    op2_steps.push("    pocket {\n")
+                    op2_steps.push("      tool:      ${ht}\n")
+                    op2_steps.push("      boundary:  ${hnm}\n")
+                    op2_steps.push("      z_top:     ${rs_fmt_3(zt)}mm\n")
+                    op2_steps.push("      z_bottom:  ${rs_fmt_3(zb)}mm\n")
+                    op2_steps.push("      step_down: ${rs_fmt_3(hsd)}mm\n")
+                    op2_steps.push("      step_over: 55%\n")
+                    op2_steps.push("      speed:     ${rs_fmt_int(hrpm)} rpm\n")
+                    op2_steps.push("      feed:      ${rs_fmt_int(hfeed)} mm/min\n")
+                    op2_steps.push("      coolant:   flood\n")
+                    op2_steps.push("    }\n")
+                    op2_steps.push("  }\n")
+                }
                 mut_summary.total_hole_pockets += 1u64
             }
         }
@@ -6172,8 +6474,7 @@ priv fn extract_compound_fragment_from_tris_impl(
     let tools_dsl = ""
     for ti in 0..tool_names.len() {
         let d = tool_dias[ti]
-        let fl = std.f64.max(tool_flutes[ti], d * 2.0)
-        let rc = std.f64.max(tool_reaches[ti], fl + 2.0)
+        let (fl, rc) = d2cnc_defeature_cam.cam_common.law3_clamp_mill_lengths(d, tool_flutes[ti], tool_reaches[ti])
         let gl = rc + 50.0
         let hd = std.f64.max(d + 2.0, 6.0)
         tools_dsl.push("  tool ${tool_names[ti]} { type: flat_end_mill, dia: ${rs_fmt_2(d)}mm, flutes: 3, flute_len: ${rs_fmt_2(fl)}mm, reach: ${rs_fmt_2(rc)}mm, shank_dia: ${rs_fmt_2(d)}mm, holder_dia: ${rs_fmt_2(hd)}mm, holder_len: 40mm, gauge_len: ${rs_fmt_2(gl)}mm, center_cutting: true }\n")

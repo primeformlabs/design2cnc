@@ -426,7 +426,7 @@ test "residual_slicer detects concave corners for micro rest-machining and enfor
     assert((w_l[0].cusp_mm - 2.48528).abs() < 0.01)
     assert(w_l[0].x0 < 4.0 && w_l[0].x1 > 4.0 && w_l[0].y0 < 4.0 && w_l[0].y1 > 4.0)
 
-    // 3. Narrow step (4mm) selects D1.5mm at shallow reach, steps up to D3.0mm at 24mm reach (12:1 cap).
+    // 3. Narrow step (4mm) selects D1.5mm at shallow reach (<= 8:1), steps up to D4.0mm at 24mm reach (Law 3 <= 8:1 cap).
     let n_pts: Vec<d2cnc_brep_core.geom.Pt2> = [
         d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
         d2cnc_brep_core.geom.Pt2.new(7.0, 0.0),
@@ -436,7 +436,7 @@ test "residual_slicer detects concave corners for micro rest-machining and enfor
         d2cnc_brep_core.geom.Pt2.new(0.0, 7.0),
     ]
     let n_reg = d2cnc_brep_core.section_bool2d.PolyRegion2D { outer: n_pts, holes: [] }
-    let w_sh = d2cnc_defeature_cam.residual_slicer.extract_concave_corner_rest_windows([n_reg], 12.0, 12.0, 4u64)
+    let w_sh = d2cnc_defeature_cam.residual_slicer.extract_concave_corner_rest_windows([n_reg], 12.0, 10.0, 4u64)
     assert(w_sh.len() == 1u64 && (w_sh[0].rest_dia - 1.5).abs() < 1e-6)
     let n_reg2 = d2cnc_brep_core.section_bool2d.PolyRegion2D { outer: [
         d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
@@ -447,7 +447,7 @@ test "residual_slicer detects concave corners for micro rest-machining and enfor
         d2cnc_brep_core.geom.Pt2.new(0.0, 7.0),
     ], holes: [] }
     let w_dp = d2cnc_defeature_cam.residual_slicer.extract_concave_corner_rest_windows([n_reg2], 12.0, 24.0, 4u64)
-    assert(w_dp.len() == 1u64 && (w_dp[0].rest_dia - 3.0).abs() < 1e-6)
+    assert(w_dp.len() == 1u64 && (w_dp[0].rest_dia - 4.0).abs() < 1e-6)
 }
 
 test "residual_slicer finds end-zone limit across featureless long-shaft gap" {
@@ -1084,4 +1084,22 @@ test "residual_slicer fits exact full circles and line+arc stadium contours" {
         }
     }
     assert(tip_lines == 2u64)
+}
+
+test "residual_slicer enforces Law 3 tool rigidity (flute <= 5xD, reach <= 8xD)" {
+    // 1. Unreachable micro-pocket far below stock top must return empty (no 100xD micro-noodles).
+    let unreach = d2cnc_defeature_cam.residual_slicer.rs_law3_depth_passes(0.0, -40.0, -45.0, 0.8)
+    assert(unreach.is_empty())
+
+    // 2. Relieved-neck Option A hole in (5xD, 8xD] stays a single stepped pass within <= 8xD reach.
+    let single = d2cnc_defeature_cam.residual_slicer.rs_law3_depth_passes(0.0, 0.0, -14.0, 2.0)
+    assert(single.len() == 1u64)
+    assert((single[0].0 - 0.0).abs() < 1e-6 && (single[0].1 - (-14.0)).abs() < 1e-6)
+    assert(-single[0].1 <= 2.0 * 8.0)
+
+    // 3. Partial reach clamp: 2mm tool on 0..-30mm hole clamps cleanly to <= 8xD (16mm).
+    let clamped = d2cnc_defeature_cam.residual_slicer.rs_law3_depth_passes(0.0, 0.0, -30.0, 2.0)
+    assert(!clamped.is_empty())
+    let bot = clamped[clamped.len() - 1u64].1
+    assert(-bot <= 2.0 * 8.0 && -bot >= 14.0)
 }

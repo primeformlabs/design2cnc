@@ -74,14 +74,16 @@ test "cam_common pick_rigid_tool enforces CNC-MC01 rpm cap, CNC-5X03 reach, and 
     )
     assert (t_vf2.dia_mm - 2.0).abs() < 1e-6
     assert t_vf2.rpm <= 8100i64
-    assert t_vf2.flute_len_mm >= 16.0
-    assert t_vf2.reach_mm >= 20.0
+    // Law 3 physical tool-rigidity bounds: flute_len <= 5*D, reach <= 8*D, flute_len <= reach.
+    assert t_vf2.flute_len_mm <= 2.0 * 5.0 + 1e-6
+    assert t_vf2.reach_mm <= 2.0 * 8.0 + 1e-6
+    assert t_vf2.flute_len_mm <= t_vf2.reach_mm + 1e-6
     assert t_vf2.exceeds_l_over_d_limit
     let dsl = d2cnc_defeature_cam.cam_common.render_mill_tool_dsl(t_vf2)
     assert dsl.contains("type: flat_end_mill")
     assert dsl.contains("center_cutting: true")
 
-    // Intern deduplicates same-diameter tools and widens reach monotonically.
+    // Intern deduplicates same-diameter tools and clamps widened lengths to Law 3.
     let tools: Vec<d2cnc_defeature_cam.cam_common.RigidToolSpec> = []
     let n1 = d2cnc_defeature_cam.cam_common.intern_rigid_tool(mut tools, t_vf2)
     let deeper = d2cnc_defeature_cam.cam_common.pick_rigid_tool(
@@ -100,8 +102,11 @@ test "cam_common pick_rigid_tool enforces CNC-MC01 rpm cap, CNC-5X03 reach, and 
     let n2 = d2cnc_defeature_cam.cam_common.intern_rigid_tool(mut tools, deeper)
     assert n1 == n2
     assert tools.len() == 1u64
-    assert tools[0].reach_mm >= 28.0
+    assert tools[0].flute_len_mm <= 2.0 * 5.0 + 1e-6
+    assert tools[0].reach_mm <= 2.0 * 8.0 + 1e-6
     assert tools[0].rpm <= 8100i64
+    // Rigid diameter upsizing for deep reach (e.g. 56.5mm reach -> >= 8.0mm end mill).
+    assert (d2cnc_defeature_cam.cam_common.pick_rigid_dia_for_reach(2.5, 20.0, 56.5) - 8.0).abs() < 1e-6
 }
 
 test "cam_common extend_open_edges_clear_sky extends only open mouth of U-channel" {
