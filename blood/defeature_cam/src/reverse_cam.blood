@@ -799,6 +799,9 @@ priv fn select_machine_flavor(
     }
 
     let is_cyl = plan.stock.kind == "cylinder"
+    if is_cyl && (plan.crown_v_coupling is .Some(_)) {
+        return ("mill_turn", "integrex_mill_turn_bc")
+    }
     let frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(plan.stock)
     let has_turning = false
     let has_multiaxis = false
@@ -3532,6 +3535,66 @@ priv fn rc_emit_mill_turn(
             let ob_gl = ob_rc + 50.0
             src.push("  tool em_ob_15 { type: flat_end_mill, dia: 1.50mm, flutes: 3, center_cutting: true, flute_len: ${fmt_2(ob_fl)}mm, reach: ${fmt_2(ob_rc)}mm, shank_dia: 3mm, holder_dia: 8mm, holder_len: 35mm, gauge_len: ${fmt_2(ob_gl)}mm }\n")
         }
+        let emit_crown_v = false
+        let cv_z_face = 0.0
+        let cv_size = 0.0
+        let cv_hw = 0.0
+        let cv_r_in = 0.0
+        let cv_r_out = 0.0
+        let cv_tilt_b = 0.0
+        let cv_v_ang = 0.0
+        let cv_phase_c = 0.0
+        let cv_apex_z_mach = 0.0
+        let cv_count: u32 = 0u32
+        let cv_has_cone = false
+        let cv_cone_z_in_mach = 0.0
+        let cv_cone_z_out_mach = 0.0
+        if is_cyl {
+            if plan.crown_v_coupling is .Some(cv) {
+                if cv.tooth_count >= 6u32 && cv.is_rear == flip_z && cv.v_angle_deg >= 20.0 && cv.v_angle_deg <= 150.0 {
+                    let tan_h_cv = std.f64.tan(0.5 * cv.v_angle_deg * std.f64.PI / 180.0)
+                    let zf_cv = cv.z_max_local_mm + 0.8
+                    let hw_cv = std.f64.max(cv.half_width_mm, 0.02)
+                    let sz_cv = zf_cv * tan_h_cv - hw_cv
+                    if tan_h_cv > 0.05 && sz_cv > 0.05 {
+                        emit_crown_v = true
+                        cv_z_face = zf_cv
+                        cv_size = sz_cv
+                        cv_hw = hw_cv
+                        cv_r_in = std.f64.max(cv.r_in_mm - 0.2, 0.5)
+                        cv_r_out = cv.r_out_mm + 0.2
+                        cv_tilt_b = cv.tilt_b_deg
+                        cv_v_ang = cv.v_angle_deg
+                        cv_count = cv.tooth_count
+                        let cv_pitch = 360.0 / cv_count.to_u64().to_f64()
+                        cv_phase_c = if flip_z {
+                            std.f64.rem_euclid(-cv.phase_c_deg, cv_pitch)
+                        } else {
+                            std.f64.rem_euclid(cv.phase_c_deg, cv_pitch)
+                        }
+                        cv_apex_z_mach = stock_z_to_mach(cv.apex_z_mm, z_min, z_max, flip_z)
+                        let cv_dia = std.f64.max(6.0, 2.0 * (zf_cv * tan_h_cv + 1.5))
+                        let cv_fl = std.f64.max(10.0, zf_cv + 4.0)
+                        let cv_rc = cv_fl + 4.0
+                        let cv_hd = std.f64.max(cv_dia + 6.0, 12.0)
+                        src.push("  tool crown_v_cut { type: chamfer_mill, dia: ${fmt_2(cv_dia)}mm, flute_len: ${fmt_2(cv_fl)}mm, reach: ${fmt_2(cv_rc)}mm, shank_dia: ${fmt_2(cv_dia)}mm, holder_dia: ${fmt_2(cv_hd)}mm, holder_len: 40mm, angle: ${fmt_2(cv_v_ang)}deg }\n")
+                        if cv.has_conical_crests && cv.crest_tilt_deg > 0.25 && cv.r_out_mm >= 0.5 * part_dia - 0.5 {
+                            let tan_c_cv = std.f64.tan(cv.crest_tilt_deg * std.f64.PI / 180.0)
+                            let s_nz_cv = if cv.is_rear { -1.0 } else { 1.0 }
+                            let z_in_st = cv.crest_apex_z_mm + s_nz_cv * cv.r_in_mm * tan_c_cv
+                            let z_out_st = cv.crest_apex_z_mm + s_nz_cv * cv.r_out_mm * tan_c_cv
+                            let zi_m = stock_z_to_mach(z_in_st, z_min, z_max, flip_z)
+                            let zo_m = stock_z_to_mach(z_out_st, z_min, z_max, flip_z)
+                            if zi_m < -0.05 && zo_m >= zi_m + 0.05 && zo_m >= -0.05 {
+                                cv_has_cone = true
+                                cv_cone_z_in_mach = zi_m
+                                cv_cone_z_out_mach = zo_m
+                            }
+                        }
+                    }
+                }
+            }
+        }
         src.push("}\n\n")
 
         // Profiles (with real tapers & matched chamfer attributes!)
@@ -3549,11 +3612,39 @@ priv fn rc_emit_mill_turn(
         )
         let od_snap_tol = std.f64.max(1.65 * part_len / N_STOCK_BINS.to_f64(), 0.30)
         snap_profile_shoulders_to_exact_zs(mut od_pts, exact_od_step_zs.view_of(), od_snap_tol)
+        if cv_has_cone {
+            if plan.crown_v_coupling is .Some(cv_c) {
+                let d_in_c = 2.0 * cv_c.r_in_mm
+                let d_out_c = std.f64.max(2.0 * cv_c.r_out_mm, part_dia)
+                let new_od: Vec<ProfilePt> = [
+                    ProfilePt { dia_mm: d_in_c, z_mm: cv_cone_z_in_mach, chamfer_mm: 0.0, fillet_mm: 0.0 },
+                    ProfilePt { dia_mm: d_out_c, z_mm: cv_cone_z_out_mach, chamfer_mm: 0.0, fillet_mm: 0.0 },
+                ]
+                for op_i in 0..od_pts.len() {
+                    let op_p = od_pts[op_i]
+                    if op_p.z_mm < cv_cone_z_out_mach - 0.05 {
+                        new_od.push(ProfilePt {
+                            dia_mm: std.f64.max(op_p.dia_mm, d_out_c),
+                            z_mm: op_p.z_mm,
+                            chamfer_mm: op_p.chamfer_mm,
+                            fillet_mm: op_p.fillet_mm,
+                            arc_rad_mm: op_p.arc_rad_mm,
+                            arc_cw: op_p.arc_cw,
+                        })
+                    }
+                }
+                od_pts = new_od
+            }
+        }
         src.push(render_profile_block("part_od", "od", od_pts.view_of()))
         src.push("\n")
         if front_bore_opt is .Some(fb) {
+            let eff_fb = fb.clone()
+            if cv_has_cone && fb.z_back_mach <= -part_len + 0.5 && fb.depth_mm < part_len {
+                eff_fb.depth_mm = part_len
+            }
             src.push(rc_render_front_bore_block(
-                fb, front_bores.view_of(), part_len, pilot_drill_dia, front_bore_tooth_cap_dia, chamfers.view_of(),
+                eff_fb, front_bores.view_of(), part_len, pilot_drill_dia, front_bore_tooth_cap_dia, chamfers.view_of(),
             ))
         }
         let rear_od_pts: Vec<ProfilePt> = []
@@ -3638,6 +3729,14 @@ priv fn rc_emit_mill_turn(
         for cd in contour_decls {
             src.push(cd)
             src.push("\n")
+        }
+        if emit_crown_v {
+            src.push("contour crown_v_gap {\n  polygon points: [\n")
+            src.push("    (${fmt_2(cv_r_in)}mm, ${fmt_2(-cv_hw)}mm),\n")
+            src.push("    (${fmt_2(cv_r_out)}mm, ${fmt_2(-cv_hw)}mm),\n")
+            src.push("    (${fmt_2(cv_r_out)}mm, ${fmt_2(cv_hw)}mm),\n")
+            src.push("    (${fmt_2(cv_r_in)}mm, ${fmt_2(cv_hw)}mm)\n")
+            src.push("  ]\n}\n\n")
         }
         for oi_c in 0..ob_tp_indices.len() {
             let tp_c = plan.tilted_planes[ob_tp_indices[oi_c]]
@@ -3742,6 +3841,8 @@ priv fn rc_emit_mill_turn(
         )
 
         // Stage 2: Turn Rough + Finish Stepped OD
+        // When finishing a front conical crown profile, ClearNC requires `turn_rough` and
+        // `turn_finish` inside the same step block so axial `leave_z` is cleanly cleared.
         src.push("\n  step \"Rough Turn Stepped OD Profile\" {\n")
         src.push("    turn_rough {\n")
         src.push("      tool:      ${od_rough_name}\n")
@@ -3753,7 +3854,9 @@ priv fn rc_emit_mill_turn(
         src.push("      feed:      0.26 mm/rev\n")
         src.push("      coolant:   flood\n")
         src.push("    }\n")
-        src.push("  }\n")
+        if !cv_has_cone {
+            src.push("  }\n")
+        }
         cum_vol = push_cam_step(
             mut cam_steps, cum_vol, total_vol_removed,
             od_turn_src, "turn_rough", od_rough_name, 1u32,
@@ -3761,7 +3864,9 @@ priv fn rc_emit_mill_turn(
             "Spindle Turning OD", "Rough turn stepped OD profile",
         )
 
-        src.push("\n  step \"Finish Turn Stepped OD Profile\" {\n")
+        if !cv_has_cone {
+            src.push("\n  step \"Finish Turn Stepped OD Profile\" {\n")
+        }
         src.push("    turn_finish {\n")
         src.push("      tool:    ${od_finish_name}\n")
         src.push("      profile: part_od\n")
@@ -5232,6 +5337,41 @@ priv fn rc_emit_mill_turn(
                     "B=${fmt_2(tb_o)} C=${fmt_2(rc_o)} oblique flank", "Indexed tilted-B oblique radial flank",
                 )
             }
+        }
+
+        // Stage 7.6: Indexed Radial Crown V-Tooth Coupling (analytical valley frame)
+        if emit_crown_v {
+            let cv_ang_expr = if cv_phase_c.abs() < 0.05 {
+                "i * (360deg / ${cv_count})"
+            } else {
+                "${fmt_2(cv_phase_c)}deg + i * (360deg / ${cv_count})"
+            }
+            src.push("\n  step \"Radial Crown V-Coupling (${cv_count}x)\" {\n")
+            src.push("    repeat ${cv_count} as i {\n")
+            src.push("      work_plane (\n")
+            src.push("        tilt_b:   ${fmt_2(cv_tilt_b)}deg,\n")
+            src.push("        rotate_c: ${cv_ang_expr},\n")
+            src.push("        origin:   (0mm, 0mm, ${fmt_2(cv_apex_z_mach)}mm)\n")
+            src.push("      ) {\n")
+            src.push("        edge_break {\n")
+            src.push("          tool:    crown_v_cut\n")
+            src.push("          contour: crown_v_gap\n")
+            src.push("          side:    inside\n")
+            src.push("          z_face:  ${fmt_2(cv_z_face)}mm\n")
+            src.push("          size:    ${fmt_2(cv_size)}mm\n")
+            src.push("          angle:   ${fmt_2(cv_v_ang)}deg\n")
+            src.push("          speed:   8000 rpm\n")
+            src.push("          feed:    300 mm/min\n")
+            src.push("          coolant: flood\n")
+            src.push("        }\n")
+            src.push("      }\n")
+            src.push("    }\n")
+            src.push("  }\n")
+            cum_vol = push_cam_step(
+                mut cam_steps, cum_vol, total_vol_removed,
+                0u32, "radial_crown_v_coupling", "crown_v_cut", cv_count, 0.0,
+                "B=${fmt_2(cv_tilt_b)} ${cv_count}x crown V-teeth", "Analytical radial crown V-tooth coupling",
+            )
         }
 
         // Stage 8: Automated Sub-Spindle Handoff + Op 2 Back-Face, Rear Stepped Bore & Rear-Face Holes

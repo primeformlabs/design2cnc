@@ -318,6 +318,25 @@ pub struct ZTierSilhouette {
     pub outline_segments: Vec<ContourSeg2> = []
 }
 
+/// Pure analytical B-Rep descriptor for a radial crown V-tooth coupling (e.g. Hirth face teeth).
+@derive(Default, Eq, Show, std.Json)
+pub struct CrownVCouplingSpec {
+    pub tooth_count: u32 = 0u32
+    pub tilt_b_deg: f64 = 0.0
+    pub v_angle_deg: f64 = 0.0
+    pub apex_z_mm: f64 = 0.0
+    pub phase_c_deg: f64 = 0.0
+    pub r_in_mm: f64 = 0.0
+    pub r_out_mm: f64 = 0.0
+    pub z_min_local_mm: f64 = 0.0
+    pub z_max_local_mm: f64 = 0.0
+    pub half_width_mm: f64 = 0.0
+    pub is_rear: bool = false
+    pub has_conical_crests: bool = false
+    pub crest_tilt_deg: f64 = 0.0
+    pub crest_apex_z_mm: f64 = 0.0
+}
+
 /// Complete serialized output of the Pure-CAD De-Feature-to-Stock Engine.
 @derive(Default, Eq, Show, std.Json)
 pub struct DefeaturePlan {
@@ -381,6 +400,8 @@ pub struct DefeaturePlan {
     pub sculpted_surfaces: Vec<SculptedSurfaceSpec> = []
     /// Exact analytical Z-normal planar shoulder stations (radial span >= 0.5mm) for turned OD snapping.
     pub exact_od_z_stations_mm: Vec<f64> = []
+    /// Pure analytical radial crown V-tooth coupling descriptor (e.g. Hirth face teeth).
+    pub crown_v_coupling: Option<CrownVCouplingSpec> = .None
 }
 
 // ---------------------------------------------------------------------------
@@ -12471,6 +12492,8 @@ pub fn plan_defeature_to_stock(
         }
     }
 
+    let crown_v_coupling = extract_radial_crown_v_coupling(init_snap, frame, stock)
+
     .Ok(DefeaturePlan {
         stock,
         initial_faces: init_faces,
@@ -12512,5 +12535,400 @@ pub fn plan_defeature_to_stock(
         swarf_strips,
         sculpted_surfaces,
         exact_od_z_stations_mm,
+        crown_v_coupling,
     })
+}
+
+priv struct CrownPlaneCand {
+    face_id: u32
+    nx: f64
+    ny: f64
+    nz: f64
+    d: f64
+    nr: f64
+    nt: f64
+    ang_deg: f64
+    r_in: f64
+    r_out: f64
+    z_apex: f64
+    pts_loc: Vec<(f64, f64, f64)>
+}
+
+priv fn cv_circ_diff_deg(a: f64, b: f64) -> f64 {
+    std.f64.rem_euclid(a - b + 180.0, 360.0) - 180.0
+}
+
+priv fn cv_sort_f64(mut vals: Vec<f64>) {
+    let n = vals.len()
+    for i in 1..n {
+        let key = vals[i]
+        let j = i
+        while j > 0 && vals[j - 1] > key {
+            vals[j] = vals[j - 1]
+            j -= 1
+        }
+        vals[j] = key
+    }
+}
+
+/// Detects an exact radial crown V-tooth coupling (e.g. Hirth joint) from planar flank faces
+/// arranged in an even alternating-sign polar ring around the spindle axis, computing the
+/// valley frame analytically from an adjacent pair of root-meeting flank planes.
+priv fn extract_radial_crown_v_coupling(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+    stock: d2cnc_defeature_cam.surface_graph.StockEnvelope,
+) -> Option<CrownVCouplingSpec> {
+    if stock.kind != "cylinder" || stock.part_dia_mm <= 2.0 {
+        return .None
+    }
+    let part_r = 0.5 * stock.part_dia_mm
+    let flanks: Vec<CrownPlaneCand> = []
+    let crests: Vec<CrownPlaneCand> = []
+
+    for fi in 0..snap.faces.len() {
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        let sid = fr.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        match snap.surfaces[sid] {
+            .Plane { frame: pf } => {
+                let nw = if fr.forward { pf.z_dir } else { pf.z_dir.scale(-1.0) }
+                let raw_nx = nw.dot(frame.x_dir)
+                let raw_ny = nw.dot(frame.y_dir)
+                let raw_nz = nw.dot(frame.z_dir)
+                let nl = std.f64.sqrt(raw_nx * raw_nx + raw_ny * raw_ny + raw_nz * raw_nz)
+                if nl < 1e-6 { continue }
+                let nx = raw_nx / nl
+                let ny = raw_ny / nl
+                let nz = raw_nz / nl
+                let anz = nz.abs()
+                if anz < 0.25 || anz >= 0.9995 { continue }
+
+                let pts_w = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+                if pts_w.len() < 3 { continue }
+                let pts_loc: Vec<(f64, f64, f64)> = Vec.with_capacity(pts_w.len())
+                let r_in = std.f64.INFINITY
+                let r_out = std.f64.NEG_INFINITY
+                let sx = 0.0
+                let sy = 0.0
+                let sd = 0.0
+                for pw in pts_w {
+                    let q = pw.sub_pt(frame.origin)
+                    let lx = q.dot(frame.x_dir)
+                    let ly = q.dot(frame.y_dir)
+                    let lz = q.dot(frame.z_dir)
+                    pts_loc.push((lx, ly, lz))
+                    let rr = std.f64.hypot(lx, ly)
+                    if rr < r_in { r_in = rr }
+                    if rr > r_out { r_out = rr }
+                    sx += lx
+                    sy += ly
+                    sd += nx * lx + ny * ly + nz * lz
+                }
+                if r_out - r_in < 0.05 * stock.part_dia_mm || r_out > 1.15 * part_r || r_in < 0.5 {
+                    continue
+                }
+                let inv_np = 1.0 / pts_loc.len().to_f64()
+                let cx = sx * inv_np
+                let cy = sy * inv_np
+                let cr = std.f64.hypot(cx, cy)
+                if cr < 0.5 { continue }
+                let d_val = sd * inv_np
+                let nr = (cx * nx + cy * ny) / cr
+                let nt = (-cy * nx + cx * ny) / cr
+                let ang = std.f64.rem_euclid(std.f64.atan2(cy, cx) * 180.0 / std.f64.PI, 360.0)
+                let z_apex = d_val / nz
+                let cand = CrownPlaneCand {
+                    face_id: fi.to_u32(),
+                    nx, ny, nz,
+                    d: d_val,
+                    nr, nt,
+                    ang_deg: ang,
+                    r_in, r_out,
+                    z_apex,
+                    pts_loc,
+                }
+                if anz <= 0.85 && nt.abs() >= 0.15 {
+                    flanks.push(cand)
+                } else if anz > 0.85 && anz < 0.9995 {
+                    crests.push(cand)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if flanks.len() < 12 { return .None }
+
+    let best_n: u32 = 0u32
+    let best_spec: Option<CrownVCouplingSpec> = .None
+    for side_i in 0..2 {
+        let is_rear = side_i == 1
+        let sign_nz = if is_rear { -1.0 } else { 1.0 }
+        let s_flanks: Vec<u64> = []
+        for idx in 0..flanks.len() {
+            if (is_rear && flanks[idx].nz < 0.0) || (!is_rear && flanks[idx].nz > 0.0) {
+                s_flanks.push(idx)
+            }
+        }
+        if s_flanks.len() < 12 { continue }
+
+        // Group flanks by similar |nz| within 0.03 and evaluate the largest valid balanced polar ring.
+        let used: Vec<bool> = []
+        for _ in 0..s_flanks.len() { used.push(false) }
+        for gi in 0..s_flanks.len() {
+            if used[gi] { continue }
+            let seed = flanks[s_flanks[gi]]
+            let grp: Vec<u64> = []
+            for gj in gi..s_flanks.len() {
+                if used[gj] { continue }
+                let cf = flanks[s_flanks[gj]]
+                if (cf.nz.abs() - seed.nz.abs()).abs() <= 0.03
+                    && (cf.z_apex - seed.z_apex).abs() <= 0.15
+                    && (cf.r_in - seed.r_in).abs() <= 0.6
+                    && (cf.r_out - seed.r_out).abs() <= 0.6
+                {
+                    grp.push(s_flanks[gj])
+                    used[gj] = true
+                }
+            }
+            if grp.len() < 12 || (grp.len() % 2) != 0 { continue }
+            let n_teeth_u64 = grp.len() / 2
+            if n_teeth_u64 < 6 || n_teeth_u64 > 120 { continue }
+            if n_teeth_u64.to_u32() <= best_n { continue }
+
+            let pos_grp: Vec<u64> = []
+            let neg_grp: Vec<u64> = []
+            let pos_angs: Vec<f64> = []
+            let neg_angs: Vec<f64> = []
+            let r_in_all = std.f64.INFINITY
+            let r_out_all = std.f64.NEG_INFINITY
+            for gi2 in grp {
+                let cf = flanks[gi2]
+                if cf.r_in < r_in_all { r_in_all = cf.r_in }
+                if cf.r_out > r_out_all { r_out_all = cf.r_out }
+                let nt_eff = if is_rear { -cf.nt } else { cf.nt }
+                if nt_eff > 0.15 {
+                    pos_grp.push(gi2)
+                    pos_angs.push(cf.ang_deg)
+                } else if nt_eff < -0.15 {
+                    neg_grp.push(gi2)
+                    neg_angs.push(cf.ang_deg)
+                }
+            }
+            if pos_grp.len() != n_teeth_u64 || neg_grp.len() != n_teeth_u64 { continue }
+
+            let pitch = 360.0 / n_teeth_u64.to_f64()
+            cv_sort_f64(mut pos_angs)
+            cv_sort_f64(mut neg_angs)
+            let spacing_ok = true
+            for k in 0..n_teeth_u64 {
+                let kn = (k + 1) % n_teeth_u64
+                let dp = std.f64.rem_euclid(pos_angs[kn] - pos_angs[k], 360.0)
+                let dn = std.f64.rem_euclid(neg_angs[kn] - neg_angs[k], 360.0)
+                if (dp - pitch).abs() > 2.5 || (dn - pitch).abs() > 2.5 {
+                    spacing_ok = false
+                    break
+                }
+            }
+            if !spacing_ok { continue }
+
+            // Pick an adjacent valley-meeting pair (L, R): in the +Z-facing frame,
+            // L has nt_eff < 0 at ang_mid + delta, R has nt_eff > 0 at ang_mid - delta.
+            let f_l = flanks[neg_grp[0]]
+            let best_r_idx: u64 = 0
+            let best_diff = 361.0
+            let found_r = false
+            for ri in pos_grp {
+                let cand_r = flanks[ri]
+                let diff = if is_rear {
+                    std.f64.rem_euclid(cand_r.ang_deg - f_l.ang_deg, 360.0)
+                } else {
+                    std.f64.rem_euclid(f_l.ang_deg - cand_r.ang_deg, 360.0)
+                }
+                if diff > 0.1 && diff < pitch && diff < best_diff {
+                    best_diff = diff
+                    best_r_idx = ri
+                    found_r = true
+                }
+            }
+            if !found_r { continue }
+            let f_r = flanks[best_r_idx]
+
+            // Express both flank planes in the +Z-facing frame (mirroring Y,Z by 180° about X if rear).
+            let y_s = if is_rear { -1.0 } else { 1.0 }
+            let z_s = if is_rear { -1.0 } else { 1.0 }
+            let nlx = f_l.nx
+            let nly = y_s * f_l.ny
+            let nlz = z_s * f_l.nz
+            let nrx = f_r.nx
+            let nry = y_s * f_r.ny
+            let nrz = z_s * f_r.nz
+            let vdx = nly * nrz - nlz * nry
+            let vdy = nlz * nrx - nlx * nrz
+            let vdz = nlx * nry - nly * nrx
+            let vdl = std.f64.sqrt(vdx * vdx + vdy * vdy + vdz * vdz)
+            if vdl < 1e-6 { continue }
+            vdx /= vdl
+            vdy /= vdl
+            vdz /= vdl
+
+            // Orient v_dir radially outward along the valley midpoint ray.
+            let ang_l_eff = if is_rear { std.f64.rem_euclid(-f_l.ang_deg, 360.0) } else { f_l.ang_deg }
+            let ang_mid_eff = ang_l_eff - 0.5 * best_diff
+            let am_rad = ang_mid_eff * std.f64.PI / 180.0
+            if vdx * std.f64.cos(am_rad) + vdy * std.f64.sin(am_rad) < 0.0 {
+                vdx = -vdx
+                vdy = -vdy
+                vdz = -vdz
+            }
+
+            let dot_lr = std.f64.clamp(nlx * nrx + nly * nry + nlz * nrz, -1.0, 1.0)
+            let v_angle_deg = 180.0 - std.f64.acos(dot_lr) * 180.0 / std.f64.PI
+            let v_rxy = std.f64.hypot(vdx, vdy)
+            if v_rxy < 1e-5 { continue }
+            let tilt_b_deg = std.f64.atan2(-vdz, v_rxy) * 180.0 / std.f64.PI
+            let v_ang_deg = std.f64.rem_euclid(std.f64.atan2(vdy, vdx) * 180.0 / std.f64.PI, 360.0)
+            let phase_c_deg = std.f64.rem_euclid(v_ang_deg, pitch)
+            let apex_z_eff = f_l.d / nlz
+            let apex_z_stock = f_l.z_apex
+
+            if v_angle_deg < 20.0 || v_angle_deg > 150.0 || tilt_b_deg < -25.0 || tilt_b_deg > 45.0 {
+                continue
+            }
+
+            // Project left flank sample points into the exact valley frame (origin=(0,0,apex_z_eff), Rz(v_ang)*Ry(tilt_b)).
+            let c_rad = v_ang_deg * std.f64.PI / 180.0
+            let b_rad = tilt_b_deg * std.f64.PI / 180.0
+            let cc = std.f64.cos(c_rad)
+            let sc = std.f64.sin(c_rad)
+            let cb = std.f64.cos(b_rad)
+            let sb = std.f64.sin(b_rad)
+            let yax_x = -sc
+            let yax_y = cc
+            let zax_x = cc * sb
+            let zax_y = sc * sb
+            let zax_z = cb
+
+            let z_min_loc = std.f64.INFINITY
+            let z_max_loc = std.f64.NEG_INFINITY
+            let y_min_loc = std.f64.INFINITY
+            for p_raw in f_l.pts_loc {
+                let qx = p_raw.0
+                let qy = y_s * p_raw.1
+                let qz = z_s * p_raw.2 - apex_z_eff
+                let yl = (qx * yax_x + qy * yax_y).abs()
+                let zl = qx * zax_x + qy * zax_y + qz * zax_z
+                if zl < z_min_loc { z_min_loc = zl }
+                if zl > z_max_loc { z_max_loc = zl }
+                if yl < y_min_loc { y_min_loc = yl }
+            }
+            if !z_min_loc.is_finite() || !z_max_loc.is_finite() || z_max_loc <= z_min_loc + 0.1 || z_min_loc <= 0.0 {
+                continue
+            }
+
+            // Lift the flattened V-root half-width to clear any rounded root fillet sitting between
+            // the two flank planes inside this valley wedge (pure geometric tangent clearance).
+            let half_width_eff = y_min_loc
+            let fillet_max_y = 0.0
+            for fi_f in 0..snap.faces.len() {
+                let .Some(fr_f) = snap.get_face(fi_f) else { continue }
+                let sid_f = fr_f.surf_id.to_u64()
+                if sid_f >= snap.surfaces.len() { continue }
+                let is_plane_f = match snap.surfaces[sid_f] {
+                    .Plane { .. } => true,
+                    _ => false,
+                }
+                if is_plane_f { continue }
+                let fpts_w = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi_f.to_u32())
+                if fpts_w.len() < 3 { continue }
+                let sx_f = 0.0
+                let sy_f = 0.0
+                let f_r_ok = true
+                let f_z_ok = true
+                let f_ymax = 0.0
+                for pw_f in fpts_w {
+                    let qf = pw_f.sub_pt(frame.origin)
+                    let qfx = qf.dot(frame.x_dir)
+                    let qfy = y_s * qf.dot(frame.y_dir)
+                    let qfz = z_s * qf.dot(frame.z_dir) - apex_z_eff
+                    let r_pf = std.f64.hypot(qfx, qfy)
+                    if r_pf < r_in_all - 0.5 || r_pf > r_out_all + 0.5 { f_r_ok = false; break }
+                    let zl_f = qfx * zax_x + qfy * zax_y + qfz * zax_z
+                    if zl_f < -0.5 || zl_f > z_max_loc { f_z_ok = false; break }
+                    let yl_f = (qfx * yax_x + qfy * yax_y).abs()
+                    if yl_f > f_ymax { f_ymax = yl_f }
+                    sx_f += qfx
+                    sy_f += qfy
+                }
+                if !f_r_ok || !f_z_ok { continue }
+                let inv_nf = 1.0 / fpts_w.len().to_f64()
+                let f_ang = std.f64.rem_euclid(std.f64.atan2(sy_f * inv_nf, sx_f * inv_nf) * 180.0 / std.f64.PI, 360.0)
+                if cv_circ_diff_deg(f_ang, v_ang_deg).abs() <= 0.35 * pitch && f_ymax < 0.45 * (r_in_all * pitch * std.f64.PI / 180.0) {
+                    if f_ymax > fillet_max_y { fillet_max_y = f_ymax }
+                }
+            }
+            if fillet_max_y > half_width_eff {
+                half_width_eff = fillet_max_y
+            }
+
+            // Check for matching N conical crests sharing a single coaxial cone of revolution.
+            let has_conical_crests = false
+            let crest_tilt_deg = 0.0
+            let crest_apex_z_mm = 0.0
+            let match_crests: Vec<u64> = []
+            for ci in 0..crests.len() {
+                let cf = crests[ci]
+                if (is_rear && cf.nz >= 0.0) || (!is_rear && cf.nz <= 0.0) { continue }
+                if (cf.r_in - r_in_all).abs() > 0.75 || (cf.r_out - r_out_all).abs() > 0.75 { continue }
+                match_crests.push(ci)
+            }
+            if match_crests.len() == n_teeth_u64 {
+                let c0 = crests[match_crests[0]]
+                let c_slope = -c0.nr / c0.nz.abs()
+                let c_apex = c0.z_apex
+                let cone_ok = true
+                for ci in match_crests {
+                    let cf = crests[ci]
+                    if (cf.nz.abs() - c0.nz.abs()).abs() > 0.02 || (cf.z_apex - c_apex).abs() > 0.1 {
+                        cone_ok = false
+                        break
+                    }
+                    for cp in cf.pts_loc {
+                        let cr_p = std.f64.hypot(cp.0, cp.1)
+                        let z_exp = c_apex + sign_nz * cr_p * c_slope
+                        if (cp.2 - z_exp).abs() > 0.025 {
+                            cone_ok = false
+                            break
+                        }
+                    }
+                    if !cone_ok { break }
+                }
+                if cone_ok {
+                    has_conical_crests = true
+                    crest_tilt_deg = std.f64.atan(c_slope) * 180.0 / std.f64.PI
+                    crest_apex_z_mm = c_apex
+                }
+            }
+
+            best_n = n_teeth_u64.to_u32()
+            best_spec = .Some(CrownVCouplingSpec {
+                tooth_count: best_n,
+                tilt_b_deg,
+                v_angle_deg,
+                apex_z_mm: apex_z_stock,
+                phase_c_deg,
+                r_in_mm: r_in_all,
+                r_out_mm: r_out_all,
+                z_min_local_mm: z_min_loc,
+                z_max_local_mm: z_max_loc,
+                half_width_mm: half_width_eff,
+                is_rear,
+                has_conical_crests,
+                crest_tilt_deg,
+                crest_apex_z_mm,
+            })
+        }
+    }
+    best_spec
 }
