@@ -4685,17 +4685,28 @@ priv fn rc_emit_mill_turn(
                 } else {
                     "${fmt_5(s_ang_ax)}deg + i * (360deg / ${cnt_ax})"
                 }
-                let dz_ax_cut = std.f64.max(c.z_max_mach - c.z_min_mach, 2.0) + if c.open_back && c.z_min_mach <= -part_len + 0.5 { 0.9 } else { 0.0 }
+                let raw_dz_ax = std.f64.max(c.z_max_mach - c.z_min_mach, 2.0)
+                let dz_ax_cut = raw_dz_ax + if c.open_back && c.z_min_mach <= -part_len + 0.5 { 0.9 } else { 0.0 }
                 let t_fl_ax = t_dia * 5.0
+                let t_rc_ax = t_dia * 8.0
                 for t_ax in tools {
                     if t_ax.dsl_name == c.tool_name {
-                        t_fl_ax = std.f64.min(t_ax.flute_len_mm, t_ax.reach_mm)
+                        t_fl_ax = t_ax.flute_len_mm
+                        t_rc_ax = t_ax.reach_mm
                         break
                     }
                 }
-                let max_dz_ax = std.f64.max(0.5, t_fl_ax - 1.1)
-                if dz_ax_cut > max_dz_ax { dz_ax_cut = max_dz_ax }
-                let sd_ax = clamp_f(std.f64.min(t_dia * 0.65, 2.5), 0.5, dz_ax_cut)
+                let max_dz_ax_1 = std.f64.max(0.5, t_rc_ax - 1.1)
+                let max_dz_ax_tight = std.f64.max(0.5, t_rc_ax - 0.25)
+                let is_thru_ax = (c.open_front && c.open_back) || (c.z_min_mach <= -part_len + 0.5 && c.z_max_mach >= -0.5)
+                let split_op1_op2 = is_thru_ax && dz_ax_cut > max_dz_ax_1 && (0.5 * raw_dz_ax + 0.25) <= max_dz_ax_tight
+                let z_top_ax = if dz_ax_cut > max_dz_ax_1 { 0.2 } else { 1.0 }
+                let dz_op1_ax = if split_op1_op2 {
+                    std.f64.min(0.5 * raw_dz_ax + 0.25, max_dz_ax_tight)
+                } else {
+                    std.f64.min(dz_ax_cut, if dz_ax_cut > max_dz_ax_1 { max_dz_ax_tight } else { max_dz_ax_1 })
+                }
+                let sd_ax = clamp_f(std.f64.min(t_dia * 0.65, 2.5), 0.25, std.f64.min(t_fl_ax, dz_op1_ax))
                 let gear_kind_lbl = if c.is_internal_axial_gear { "Internal Straight Spur Gear" } else { "Axial Spur Gear" }
                 src.push("\n  step \"${gear_kind_lbl} Zone ${ci + 1} (${cnt_ax}x, B0, D${fmt_num(t_dia)}mm)\" {\n")
                 src.push("    repeat ${cnt_ax} as i {\n")
@@ -4707,8 +4718,8 @@ priv fn rc_emit_mill_turn(
                 src.push("        pocket {\n")
                 src.push("          tool:      ${c.tool_name}\n")
                 src.push("          boundary:  ${c.contour_name}\n")
-                src.push("          z_top:     1mm\n")
-                src.push("          z_bottom:  ${fmt_2(-dz_ax_cut)}mm\n")
+                src.push("          z_top:     ${fmt_2(z_top_ax)}mm\n")
+                src.push("          z_bottom:  ${fmt_2(-dz_op1_ax)}mm\n")
                 src.push("          step_down: ${fmt_2(sd_ax)}mm\n")
                 src.push("          step_over: 45%\n")
                 src.push("          entry:     ramp\n")
@@ -4719,6 +4730,36 @@ priv fn rc_emit_mill_turn(
                 src.push("      }\n")
                 src.push("    }\n")
                 src.push("  }\n")
+                if split_op1_op2 {
+                    let s_ang_ax_o2 = std.f64.rem_euclid(180.0 + s_ang_ax, pitch_ax)
+                    let ang_expr_ax_o2 = if s_ang_ax_o2.abs() < 0.05 || (pitch_ax - s_ang_ax_o2).abs() < 0.05 {
+                        "i * (360deg / ${cnt_ax})"
+                    } else {
+                        "${fmt_5(s_ang_ax_o2)}deg + i * (360deg / ${cnt_ax})"
+                    }
+                    src.push("\n  step \"${gear_kind_lbl} Zone ${ci + 1} Op2 Back Half (${cnt_ax}x, B180, D${fmt_num(t_dia)}mm)\" {\n")
+                    src.push("    repeat ${cnt_ax} as i {\n")
+                    src.push("      work_plane (\n")
+                    src.push("        tilt_b:   180deg,\n")
+                    src.push("        rotate_c: ${ang_expr_ax_o2},\n")
+                    src.push("        origin:   (0mm, 0mm, ${fmt_2(c.z_min_mach)}mm)\n")
+                    src.push("      ) {\n")
+                    src.push("        pocket {\n")
+                    src.push("          tool:      ${c.tool_name}\n")
+                    src.push("          boundary:  ${c.contour_name}\n")
+                    src.push("          z_top:     ${fmt_2(z_top_ax)}mm\n")
+                    src.push("          z_bottom:  ${fmt_2(-dz_op1_ax)}mm\n")
+                    src.push("          step_down: ${fmt_2(sd_ax)}mm\n")
+                    src.push("          step_over: 45%\n")
+                    src.push("          entry:     ramp\n")
+                    src.push("          speed:     ${fmt_int(rpm)} rpm\n")
+                    src.push("          feed:      ${fmt_int(feed)} mm/min\n")
+                    src.push("          coolant:   flood\n")
+                    src.push("        }\n")
+                    src.push("      }\n")
+                    src.push("    }\n")
+                    src.push("  }\n")
+                }
                 cum_vol = push_cam_step(
                     mut cam_steps, cum_vol, total_vol_removed,
                     c.source_step, "axial_gear_pocket", c.tool_name.clone(), cnt_ax, c.volume_mm3,
@@ -6254,15 +6295,17 @@ priv fn rc_emit_mill_turn(
                         }
                     }
                     let t_fl_ax_r = t_dia_rc * 5.0
+                    let t_rc_ax_r = t_dia_rc * 8.0
                     for t_ax_r in tools {
                         if t_ax_r.dsl_name == c.tool_name {
-                            t_fl_ax_r = std.f64.min(t_ax_r.flute_len_mm, t_ax_r.reach_mm)
+                            t_fl_ax_r = t_ax_r.flute_len_mm
+                            t_rc_ax_r = t_ax_r.reach_mm
                             break
                         }
                     }
-                    let max_dz_ax_r = std.f64.max(0.5, t_fl_ax_r - 1.1)
+                    let max_dz_ax_r = std.f64.max(0.5, t_rc_ax_r - 1.1)
                     if dz_ax_cut_r > max_dz_ax_r { dz_ax_cut_r = max_dz_ax_r }
-                    let sd_ax_r = clamp_f(std.f64.min(t_dia_rc * 0.65, 2.5), 0.5, dz_ax_cut_r)
+                    let sd_ax_r = clamp_f(std.f64.min(t_dia_rc * 0.65, 2.5), 0.25, std.f64.min(t_fl_ax_r, dz_ax_cut_r))
                     src.push("\n  step \"Op 2 Axial Spur Gear Zone ${rci + 1} (${cnt_rc}x, B180, D${fmt_num(t_dia_rc)}mm)\" {\n")
                     src.push("    repeat ${cnt_rc} as i {\n")
                     src.push("      work_plane (\n")
@@ -6348,14 +6391,17 @@ priv fn rc_emit_mill_turn(
                 let z_org_rc = if c.z_min_mach <= -part_len + 10.0 { -part_len } else { c.z_min_mach - 1.2 }
                 let z_bot_rc = if c.z_min_mach <= -part_len + 10.0 { c.depth_mm } else { c.depth_mm + 1.2 }
                 let t_fl_rc = t_dia_rc * 5.0
+                let t_rc_rc = t_dia_rc * 8.0
                 for t_rc in tools {
                     if t_rc.dsl_name == c.tool_name {
-                        t_fl_rc = std.f64.min(t_rc.flute_len_mm, t_rc.reach_mm)
+                        t_fl_rc = t_rc.flute_len_mm
+                        t_rc_rc = t_rc.reach_mm
                         break
                     }
                 }
-                let max_z_bot_rc = std.f64.max(0.5, t_fl_rc - 6.1)
+                let max_z_bot_rc = std.f64.max(0.5, t_rc_rc - 6.1)
                 if z_bot_rc > max_z_bot_rc { z_bot_rc = max_z_bot_rc }
+                if sd_rc > t_fl_rc { sd_rc = t_fl_rc }
                 let ig_org_expr = if is_rot_centered_ig {
                     "(0mm, 0mm, ${fmt_2(z_org_rc)}mm)"
                 } else {
@@ -6399,11 +6445,13 @@ priv fn rc_emit_mill_turn(
                 let sc_td = 4.0
                 let sc_fl = 4u32
                 let sc_fl_len = 20.0
+                let sc_rc_len = 32.0
                 for t in tools {
                     if t.dsl_name == sc_tname {
                         sc_td = t.dia_mm
                         sc_fl = t.flutes
-                        sc_fl_len = std.f64.min(t.flute_len_mm, t.reach_mm)
+                        sc_fl_len = t.flute_len_mm
+                        sc_rc_len = t.reach_mm
                         break
                     }
                 }
@@ -6472,9 +6520,9 @@ priv fn rc_emit_mill_turn(
                         }
                     }
                     let dz_bay = std.f64.max(bay_z_hi - sc_zlo, 1.5)
-                    let max_dz_bay = std.f64.max(0.5, sc_fl_len - 1.1)
+                    let max_dz_bay = std.f64.max(0.5, sc_rc_len - 1.1)
                     if dz_bay > max_dz_bay { dz_bay = max_dz_bay }
-                    let sd_bay = clamp_f(std.f64.min(sc_td * 0.65, 2.5), 0.5, dz_bay)
+                    let sd_bay = clamp_f(std.f64.min(sc_td * 0.65, 2.5), 0.25, std.f64.min(sc_fl_len, dz_bay))
                     let ang_expr_sc = if a_bay.abs() < 0.05 {
                         "i * (360deg / ${rep_n_eff})"
                     } else {
