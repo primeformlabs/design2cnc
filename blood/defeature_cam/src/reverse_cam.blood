@@ -3993,17 +3993,60 @@ priv fn rc_emit_mill_turn(
             if !is_front_rcb || rcb.cb_rad_mm < 1.5 || rcb.repeat_count < 3u32 { continue }
             let sc_d = (rcb.z_open_mm - rcb.z_scallop_floor_mm).abs()
             if sc_d < 1.0 { continue }
-            let x_out = rcb.r_bcd_mm + rcb.cb_rad_mm + 1.0
-            src.push("contour rcb_slot_${rcb_i + 1} {\n  polygon points: [\n")
-            src.push("    (${fmt_5(x_out)}mm, ${fmt_5(-rcb.cb_rad_mm)}mm),\n")
-            src.push("    (${fmt_5(x_out)}mm, ${fmt_5(rcb.cb_rad_mm)}mm)")
-            for ai in 0..17u64 {
-                let ang = 0.5 * std.f64.PI + std.f64.PI * (ai.to_f64() / 16.0)
-                let px = rcb.r_bcd_mm + rcb.cb_rad_mm * ang.cos()
-                let py = rcb.cb_rad_mm * ang.sin()
-                src.push(",\n    (${fmt_5(px)}mm, ${fmt_5(py)}mm)")
+            let td_rcb = clamp_f(((0.7 * 2.0 * rcb.cb_rad_mm * 10.0).round()) * 0.1, 2.0, 4.0)
+            let r_f = rcb.lip_fillet_r_mm
+            let r_od = rcb.local_od_r_mm
+            let r_c = r_od - r_f
+            let fy = rcb.cb_rad_mm + r_f
+            if r_f >= 0.3 && fy < r_c - 0.1 {
+                let fx = (r_c * r_c - fy * fy).sqrt()
+                let tf = std.f64.atan2(fy, fx)
+                let pitch_rad = (2.0 * std.f64.PI) / rcb.repeat_count.to_u64().to_f64()
+                let max_ext_rad = std.f64.max(0.0, 0.5 * pitch_rad - tf - (1.5 * std.f64.PI / 180.0))
+                let a_ext = std.f64.min(8.0 * std.f64.PI / 180.0, max_ext_rad)
+                let r_out = r_od + td_rcb + 0.5
+                src.push("contour rcb_slot_${rcb_i + 1} {\n  polygon points: [\n")
+                let first_rcb = true
+                for oi in 0..9u64 {
+                    let a = (-tf - a_ext) + 2.0 * (tf + a_ext) * (oi.to_f64() / 8.0)
+                    if !first_rcb { src.push(",\n") }
+                    first_rcb = false
+                    src.push("    (${fmt_5(r_out * a.cos())}mm, ${fmt_5(r_out * a.sin())}mm)")
+                }
+                for oi in 0..5u64 {
+                    let a = (tf + a_ext) - a_ext * (oi.to_f64() / 4.0)
+                    src.push(",\n    (${fmt_5(r_od * a.cos())}mm, ${fmt_5(r_od * a.sin())}mm)")
+                }
+                for fi_p in 1..13u64 {
+                    let a = tf + (-0.5 * std.f64.PI - tf) * (fi_p.to_f64() / 12.0)
+                    src.push(",\n    (${fmt_5(fx + r_f * a.cos())}mm, ${fmt_5(fy + r_f * a.sin())}mm)")
+                }
+                for ci in 0..21u64 {
+                    let a = 0.5 * std.f64.PI + std.f64.PI * (ci.to_f64() / 20.0)
+                    src.push(",\n    (${fmt_5(rcb.r_bcd_mm + rcb.cb_rad_mm * a.cos())}mm, ${fmt_5(rcb.cb_rad_mm * a.sin())}mm)")
+                }
+                for fi_n in 0..13u64 {
+                    let a = 0.5 * std.f64.PI + (-tf - 0.5 * std.f64.PI) * (fi_n.to_f64() / 12.0)
+                    src.push(",\n    (${fmt_5(fx + r_f * a.cos())}mm, ${fmt_5(-fy + r_f * a.sin())}mm)")
+                }
+                for oi in 1..5u64 {
+                    let a = -tf - a_ext * (oi.to_f64() / 4.0)
+                    src.push(",\n    (${fmt_5(r_od * a.cos())}mm, ${fmt_5(r_od * a.sin())}mm)")
+                }
+                src.push("\n  ]\n}\n\n")
+            } else {
+                let x_out = rcb.r_bcd_mm + rcb.cb_rad_mm + 1.0
+                src.push("contour rcb_slot_${rcb_i + 1} {\n  polygon points: [\n")
+                src.push("    (${fmt_5(x_out)}mm, ${fmt_5(-rcb.cb_rad_mm)}mm),\n")
+                src.push("    (${fmt_5(x_out)}mm, ${fmt_5(rcb.cb_rad_mm)}mm)")
+                for ai in 0..17u64 {
+                    let ang = 0.5 * std.f64.PI + std.f64.PI * (ai.to_f64() / 16.0)
+                    let px = rcb.r_bcd_mm + rcb.cb_rad_mm * ang.cos()
+                    let py = rcb.cb_rad_mm * ang.sin()
+                    src.push(",\n    (${fmt_5(px)}mm, ${fmt_5(py)}mm)")
+                }
+                src.push("\n  ]\n}\n\n")
             }
-            src.push("\n  ]\n}\n\n")
         }
         for ob_i in 0..plan.radial_obround_slots.len() {
             let rs_o = plan.radial_obround_slots[ob_i]

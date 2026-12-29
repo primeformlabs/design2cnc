@@ -370,6 +370,8 @@ pub struct RadialObroundSlotSpec {
 pub struct AxialRimCounterboreSpec {
     pub r_bcd_mm: f64 = 0.0
     pub cb_rad_mm: f64 = 0.0
+    pub local_od_r_mm: f64 = 0.0
+    pub lip_fillet_r_mm: f64 = 0.0
     pub z_open_mm: f64 = 0.0
     pub z_scallop_floor_mm: f64 = 0.0
     pub z_drill_floor_mm: f64 = 0.0
@@ -13669,6 +13671,8 @@ priv struct AxOdBand {
 priv struct AxRcbOne {
     r_bcd: f64
     cb_rad: f64
+    local_od_r: f64
+    lip_fillet_r: f64
     z_open: f64
     z_scallop_floor: f64
     z_drill_floor: f64
@@ -13844,6 +13848,46 @@ priv fn extract_axial_rim_counterbores(
         if (z_open - z_scallop_floor).abs() < 1.5 { continue }
 
         let ang_deg = std.f64.rem_euclid(std.f64.atan2(cy, cx) * (180.0 / std.f64.PI), 360.0)
+        // Detect optional convex axial lip-fillet cylinders tangent to both y = ±cb_rad and the local rim OD.
+        let ur_x = cx / r_bcd
+        let ur_y = cy / r_bcd
+        let ut_x = -ur_y
+        let ut_y = ur_x
+        let lip_fillet_r: f64 = 0.0
+        let lip_hits: u32 = 0u32
+        let z_lo_span = if opens_at_z_max { z_scallop_floor } else { z_open }
+        let z_hi_span = if opens_at_z_max { z_open } else { z_scallop_floor }
+        for fj in 0..nf {
+            let .Some(fr2) = snap.get_face(fj) else { continue }
+            if !fr2.forward { continue }
+            let sid2 = fr2.surf_id.to_u64()
+            if sid2 >= snap.surfaces.len() { continue }
+            let .Cylinder { frame: cf2, radius: r_f } = snap.surfaces[sid2] else { continue }
+            if cf2.z_dir.dot(frame.z_dir).abs() < 0.98 { continue }
+            if r_f < 0.3 || r_f > 4.0 || cb_rad + r_f >= local_od_r - r_f - 0.5 { continue }
+            let q2 = cf2.origin.sub_pt(frame.origin)
+            let f2x = q2.dot(frame.x_dir)
+            let f2y = q2.dot(frame.y_dir)
+            let r_f2 = std.f64.hypot(f2x, f2y)
+            if (r_f2 - (local_od_r - r_f)).abs() > 0.15 { continue }
+            let lx2 = f2x * ur_x + f2y * ur_y
+            let ly2 = (f2x * ut_x + f2y * ut_y).abs()
+            if lx2 < 0.5 * r_bcd || (ly2 - (cb_rad + r_f)).abs() > 0.15 { continue }
+            let pts2 = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fj.to_u32())
+            if pts2.len() < 2u64 { continue }
+            let z2_lo = std.f64.INFINITY; let z2_hi = std.f64.NEG_INFINITY
+            for pw2 in pts2 {
+                let lz2 = pw2.sub_pt(frame.origin).dot(frame.z_dir)
+                if lz2 < z2_lo { z2_lo = lz2 }
+                if lz2 > z2_hi { z2_hi = lz2 }
+            }
+            if z2_hi < z_lo_span + 0.25 || z2_lo > z_hi_span - 0.25 { continue }
+            if lip_fillet_r == 0.0 || r_f < lip_fillet_r {
+                lip_fillet_r = r_f
+            }
+            lip_hits += 1u32
+        }
+        if lip_hits < 2u32 { lip_fillet_r = 0.0 }
         // Deduplicate split half-cylinder faces belonging to the same counterbore hole.
         let dup = false
         for s_prev in singles {
@@ -13864,6 +13908,8 @@ priv fn extract_axial_rim_counterbores(
         singles.push(AxRcbOne {
             r_bcd,
             cb_rad,
+            local_od_r,
+            lip_fillet_r,
             z_open,
             z_scallop_floor,
             z_drill_floor: z_seat,
@@ -13908,6 +13954,8 @@ priv fn extract_axial_rim_counterbores(
         out.push(AxialRimCounterboreSpec {
             r_bcd_mm: s0.r_bcd,
             cb_rad_mm: s0.cb_rad,
+            local_od_r_mm: s0.local_od_r,
+            lip_fillet_r_mm: s0.lip_fillet_r,
             z_open_mm: s0.z_open,
             z_scallop_floor_mm: s0.z_scallop_floor,
             z_drill_floor_mm: s0.z_drill_floor,
