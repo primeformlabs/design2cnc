@@ -132,7 +132,7 @@ pub struct ResidualSurfaceConfig {
     /// Enables continuous 5-axis doubly-curved lofted grid patches (`top_rows`, ClearNC `942c144`).
     pub enable_lofted_5x: bool = true
     /// Maximum number of continuous 5-axis `top_rows` patches emitted per plan.
-    pub max_lofted_patches: u32 = 64u32
+    pub max_lofted_patches: u32 = 160u32
     /// Minimum ball-nose cutter diameter (mm) allowed by auto-sizing.
     pub min_ball_dia_mm: f64 = 0.5
     /// Maximum ball-nose cutter diameter (mm) allowed by auto-sizing.
@@ -2902,7 +2902,7 @@ priv fn build_lofted_5x_patch_for_face(
     tris_cnc: [TriCnc],
     cfg: ResidualSurfaceConfig,
 ) -> Option<ResidualSurfacePatch> {
-    build_lofted_5x_patch_inner(face, tris_cnc, cfg, 10.0)
+    build_lofted_5x_patch_inner(face, tris_cnc, cfg, 10.0, false, cfg.op1_vise_top_z_mm, false)
 }
 
 priv fn build_lofted_5x_patch_inner(
@@ -2910,6 +2910,9 @@ priv fn build_lofted_5x_patch_inner(
     tris_cnc: [TriCnc],
     cfg: ResidualSurfaceConfig,
     max_grid_dim_f: f64,
+    is_op2: bool,
+    vise_ceil: f64,
+    allow_gentle: bool,
 ) -> Option<ResidualSurfacePatch> {
     let n_pts = face.pts_cnc.len()
     if !face.is_curved_or_tilted || n_pts < 6u64 || face.norms_cnc.len() != n_pts {
@@ -2931,7 +2934,8 @@ priv fn build_lofted_5x_patch_inner(
         let d = nm[0] * mn.x + nm[1] * mn.y + nm[2] * mn.z
         if d < min_dot { min_dot = d }
     }
-    if min_dot > 0.94 { return .None }
+    if !allow_gentle && min_dot > 0.94 { return .None }
+    if allow_gentle && min_dot > 0.9995 { return .None }
 
     let cx = 0.0; let cy = 0.0; let cz = 0.0
     for p in face.pts_cnc { cx += p[0]; cy += p[1]; cz += p[2] }
@@ -3150,7 +3154,7 @@ priv fn build_lofted_5x_patch_inner(
                 let ox = bp[0] + nm[0] * cfg.safe_pad_mm
                 let oy = bp[1] + nm[1] * cfg.safe_pad_mm
                 let oz = bp[2] + nm[2] * cfg.safe_pad_mm
-                if cfg.op1_vise_top_z_mm > -90000.0 && oz < cfg.op1_vise_top_z_mm + cfg.vise_clearance_mm {
+                if vise_ceil > -90000.0 && oz < vise_ceil + cfg.vise_clearance_mm {
                     vise_bad = true; break
                 }
                 br.push([ox, oy, oz])
@@ -3194,9 +3198,9 @@ priv fn build_lofted_5x_patch_inner(
                         let tx = bx + nm[0] * clr_h
                         let ty = by + nm[1] * clr_h
                         let tz = bz + nm[2] * clr_h
-                        if cfg.op1_vise_top_z_mm > -90000.0
-                            && (bz < cfg.op1_vise_top_z_mm + cfg.vise_clearance_mm
-                                || tz < cfg.op1_vise_top_z_mm + cfg.vise_clearance_mm) {
+                        if vise_ceil > -90000.0
+                            && (bz < vise_ceil + cfg.vise_clearance_mm
+                                || tz < vise_ceil + cfg.vise_clearance_mm) {
                             hits_vise = true
                             break
                         }
@@ -3371,7 +3375,7 @@ priv fn build_lofted_5x_patch_inner(
                     axis_label: "L5X",
                     tilt_a_deg: 0.0,
                     rotate_c_deg: 0.0,
-                    is_op2: false,
+                    is_op2,
                     origin_cnc: [0.0, 0.0, 0.0],
                     tool_name: "",
                     tool_dia_mm: dia,
@@ -3811,6 +3815,8 @@ priv fn rs_stage_swarf_strips(
 priv fn rs_stage_lofted_5x_patches(
     faces: [UncutFacePacket],
     tris_cnc: [TriCnc],
+    tris_op2: [TriCnc],
+    op2_z_offset_mm: f64,
     swarf_strips: [ResidualSwarfStrip],
     swarf_skipped_in: [u32],
     cfg: ResidualSurfaceConfig,
@@ -3896,7 +3902,7 @@ priv fn rs_stage_lofted_5x_patches(
                 pts_cnc: m_pts,
                 norms_cnc: m_norms,
             }
-            if build_lofted_5x_patch_inner(merged_sheet, tris_cnc, cfg, 12.0) is .Some(lp) {
+            if build_lofted_5x_patch_inner(merged_sheet, tris_cnc, cfg, 12.0, false, cfg.op1_vise_top_z_mm, false) is .Some(lp) {
                 let l_tool = intern_ball_tool(mut tools, lp.tool_dia_mm, lp.reach_needed_mm)
                 let lp_mut = lp
                 lp_mut.tool_name = l_tool
@@ -3912,11 +3918,32 @@ priv fn rs_stage_lofted_5x_patches(
                 loft_added += 1u32
             }
         }
-        // Pass 2: zero-loss single-face fallback for every remaining uncovered curved face.
+        // Pass 2: zero-loss single-face continuous 5-axis `L5X` fallback (Op 1 + Op 2!) for every
+        // remaining uncovered curved/freeform face, including gently-curved occluded B-spline blades.
+        let has_op2_l5x = op2_z_offset_mm < -1e-3 && cfg.op2_vise_top_z_mm > -90000.0
         for fi in 0..faces.len() {
             if loft_added >= cfg.max_lofted_patches { break }
             if !faces[fi].is_curved_or_tilted || covered_mask[fi] { continue }
-            if build_lofted_5x_patch_inner(faces[fi], tris_cnc, cfg, 10.0) is .Some(lp) {
+            let allow_g = !in_any_patch[fi]
+            let f_cur = faces[fi]
+            let mn_l = mean_unit_normal(f_cur.norms_cnc.view_of())
+            let lp_opt: Option<ResidualSurfacePatch> = if has_op2_l5x && mn_l.z < -0.10 {
+                let f2 = flip_face_op2(f_cur, op2_z_offset_mm)
+                build_lofted_5x_patch_inner(f2, tris_op2, cfg, 10.0, true, cfg.op2_vise_top_z_mm, allow_g)
+            } else {
+                match build_lofted_5x_patch_inner(f_cur, tris_cnc, cfg, 10.0, false, cfg.op1_vise_top_z_mm, allow_g) {
+                    .Some(lp1) => .Some(lp1),
+                    .None => {
+                        if has_op2_l5x && mn_l.z <= 0.15 {
+                            let f2 = flip_face_op2(f_cur, op2_z_offset_mm)
+                            build_lofted_5x_patch_inner(f2, tris_op2, cfg, 10.0, true, cfg.op2_vise_top_z_mm, allow_g)
+                        } else {
+                            .None
+                        }
+                    }
+                }
+            }
+            if lp_opt is .Some(lp) {
                 let l_tool = intern_ball_tool(mut tools, lp.tool_dia_mm, lp.reach_needed_mm)
                 let lp_mut = lp
                 lp_mut.tool_name = l_tool
@@ -4497,6 +4524,9 @@ priv fn torus_slice_is_clear(
         let tvl = tv_raw.norm()
         let tv = if tvl > 1e-5 { tv_raw.scale(1.0 / tvl) } else { ev }
         let tv_half = max_f(0.002, 0.5 * max_f(t01.sub(t00).dot(tv).abs(), t11.sub(t10).dot(tv).abs()) - 0.002)
+        // Enclose 100% of the flared 8-corner swept frustum (prevents convex side-flare blind spots!).
+        let chk_s_half = max_f(s_half, ts_half)
+        let chk_v_half = max_f(v_half, tv_half)
 
         for ti in cand_tris {
             let tb = loc_bb[ti]
@@ -4510,7 +4540,7 @@ priv fn torus_slice_is_clear(
             let la: [f64; 3] = [ra.dot(eu), ra.dot(ev), ra.dot(ew) - w_mid]
             let lb: [f64; 3] = [rb.dot(eu), rb.dot(ev), rb.dot(ew) - w_mid]
             let lc: [f64; 3] = [rc.dot(eu), rc.dot(ev), rc.dot(ew) - w_mid]
-            if tri_hits_swarf_slab(la, lb, lc, -s_half, s_half, v_half, w_half) {
+            if tri_hits_swarf_slab(la, lb, lc, -chk_s_half, chk_s_half, chk_v_half, w_half) {
                 return false
             }
             let tra = d2cnc_brep_core.geom.Vec3.new(tri.ax - m_t.x, tri.ay - m_t.y, tri.az - m_t.z)
@@ -4847,8 +4877,8 @@ priv fn build_torus_flowline_patches_for_face(
                 j_end += 1u64
             }
             if j_end - i >= 1u64 {
-                let ov_lo = if i > 0u64 && sl_clr[i - 1u64] > 0.0 { 0.45 * dth } else if eff_full_ring && i == 0u64 && sl_clr[n_sl - 1u64] > 0.0 { 0.45 * dth } else { 0.0 }
-                let ov_hi = if j_end < n_sl && sl_clr[j_end] > 0.0 { 0.45 * dth } else if eff_full_ring && j_end == n_sl && sl_clr[0u64] > 0.0 { 0.45 * dth } else { 0.0 }
+                let ov_lo = if i > 0u64 && sl_clr[i - 1u64] >= run_clr - 1e-6 { 0.45 * dth } else if eff_full_ring && i == 0u64 && sl_clr[n_sl - 1u64] >= run_clr - 1e-6 { 0.45 * dth } else { 0.0 }
+                let ov_hi = if j_end < n_sl && sl_clr[j_end] >= run_clr - 1e-6 { 0.45 * dth } else if eff_full_ring && j_end == n_sl && sl_clr[0u64] >= run_clr - 1e-6 { 0.45 * dth } else { 0.0 }
                 let th_s = arc_lo + i.to_f64() * dth - ov_lo
                 let th_e = arc_lo + j_end.to_f64() * dth + ov_hi
                 let n_rows = (j_end - i) + 1u64
@@ -4910,6 +4940,929 @@ priv fn build_torus_flowline_patches_for_face(
     (out_patches, fully_covered)
 }
 
+
+// ===========================================================================
+// Stage 0B: Unified Polar Cone & Curved Cylinder 5-Axis Flowlines (`CONE5X` / `CYL5X`)
+// ===========================================================================
+
+priv struct FittedSignedRuled {
+    active: bool = false
+    is_convex: bool = false
+    is_cone: bool = false
+    cx: f64 = 0.0
+    cy: f64 = 0.0
+    cz: f64 = 0.0
+    ax: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    tx: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    ty: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    r0: f64 = 0.0
+    slope: f64 = 0.0
+    h_lo: f64 = 0.0
+    h_hi: f64 = 0.0
+    full_ring: bool = false
+    arcs: Vec<[f64; 2]> = []
+}
+
+/// Fits a general convex or concave analytical cone (`R(h) = r0 + m*h`) or curved cylinder (`m = 0`)
+/// along cardinal `{Z, X, Y}` OR arbitrary 3D oblique axes (`(n_a - n_b) x (n_c - n_d)`), refined
+/// via 4-parameter Gauss-Newton on all exact mesh vertices with strict `max_err <= 0.003mm` gating.
+priv fn fit_signed_cone_or_cyl(face: UncutFacePacket) -> FittedSignedRuled {
+    let off = FittedSignedRuled {}
+    let np = face.pts_cnc.len()
+    if !face.is_curved_or_tilted || np < 12u64 || face.norms_cnc.len() != np {
+        return off
+    }
+    // Collapse flat-triangle vertex triples into exact triangle centroids `(c_pts, c_nms)`.
+    let c_pts: Vec<[f64; 3]> = []
+    let c_nms: Vec<[f64; 3]> = []
+    let k_g = 0u64
+    while k_g < np {
+        if k_g + 2u64 < np {
+            let n0 = face.norms_cnc[k_g]
+            let n1 = face.norms_cnc[k_g + 1u64]
+            let n2 = face.norms_cnc[k_g + 2u64]
+            let d01 = (n0[0] - n1[0]).abs() + (n0[1] - n1[1]).abs() + (n0[2] - n1[2]).abs()
+            let d02 = (n0[0] - n2[0]).abs() + (n0[1] - n2[1]).abs() + (n0[2] - n2[2]).abs()
+            if d01 < 1e-6 && d02 < 1e-6 {
+                let p0 = face.pts_cnc[k_g]; let p1 = face.pts_cnc[k_g + 1u64]; let p2 = face.pts_cnc[k_g + 2u64]
+                c_pts.push([
+                    (p0[0] + p1[0] + p2[0]) / 3.0,
+                    (p0[1] + p1[1] + p2[1]) / 3.0,
+                    (p0[2] + p1[2] + p2[2]) / 3.0,
+                ])
+                c_nms.push(n0)
+                k_g += 3u64
+                continue
+            }
+        }
+        c_pts.push(face.pts_cnc[k_g])
+        c_nms.push(face.norms_cnc[k_g])
+        k_g += 1u64
+    }
+    let nc = c_pts.len()
+    if nc < 6u64 { return off }
+
+    let cand_axes: Vec<d2cnc_brep_core.geom.Vec3> = [
+        d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0),
+        d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0),
+        d2cnc_brep_core.geom.Vec3.new(0.0, 1.0, 0.0),
+    ]
+    // Discover arbitrary 3D oblique cone/cylinder axis: all normals satisfy `n · ax = const`,
+    // so `(n_a - n_b) x (n_c - n_d)` is strictly parallel to `ax`!
+    let n_ref = d2cnc_brep_core.geom.Vec3.new(c_nms[0u64][0], c_nms[0u64][1], c_nms[0u64][2])
+    let best_d1 = d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 0.0)
+    let best_d1_sq = 0.0
+    for k in 1..nc {
+        let dk = d2cnc_brep_core.geom.Vec3.new(c_nms[k][0] - n_ref.x, c_nms[k][1] - n_ref.y, c_nms[k][2] - n_ref.z)
+        let l2 = dk.dot(dk)
+        if l2 > best_d1_sq { best_d1_sq = l2; best_d1 = dk }
+    }
+    if best_d1_sq >= 0.04 {
+        let best_ax = d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 0.0)
+        let best_c2 = 0.0
+        for k in 1..nc {
+            let dk = d2cnc_brep_core.geom.Vec3.new(c_nms[k][0] - n_ref.x, c_nms[k][1] - n_ref.y, c_nms[k][2] - n_ref.z)
+            let cr = best_d1.cross(dk)
+            let c2 = cr.dot(cr)
+            if c2 > best_c2 { best_c2 = c2; best_ax = cr }
+        }
+        let axl = best_ax.norm()
+        if axl >= 0.05 {
+            let ax_u = best_ax.scale(1.0 / axl)
+            if ax_u.z < 0.0 { ax_u = ax_u.scale(-1.0) }
+            if ax_u.z.abs() < 0.995 && ax_u.x.abs() < 0.995 && ax_u.y.abs() < 0.995 {
+                cand_axes.push(ax_u)
+            }
+        }
+    }
+
+    let best_err = std.f64.INFINITY
+    let best_fit = FittedSignedRuled {}
+
+    for ai in 0..cand_axes.len() {
+        let ax = cand_axes[ai]
+        let na_vals: Vec<f64> = Vec.with_capacity(nc)
+        let na_abs: Vec<f64> = Vec.with_capacity(nc)
+        for k in 0..nc {
+            let n = c_nms[k]
+            let nv = n[0] * ax.x + n[1] * ax.y + n[2] * ax.z
+            na_vals.push(nv)
+            na_abs.push(nv.abs())
+        }
+        let na_sorted = na_abs.clone()
+        sort_f64_vec(mut na_sorted)
+        let na_med_abs = na_sorted[nc / 2u64]
+        if na_med_abs > 0.965 { continue }
+
+        // Require constant axial normal component (`|n · ax| ~= const`, rejects tori/spheres!).
+        let inl: Vec<u64> = Vec.with_capacity(nc)
+        for k in 0..nc {
+            if (na_abs[k] - na_med_abs).abs() <= 0.08 {
+                inl.push(k)
+            }
+        }
+        let n_in = inl.len()
+        if n_in * 10u64 < nc * 7u64 || n_in < 6u64 { continue }
+
+        let ref_v = if ax.z.abs() < 0.90 {
+            d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)
+        } else {
+            d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0)
+        }
+        let tx_raw = ref_v.cross(ax)
+        let txl = tx_raw.norm()
+        if txl < 1e-8 { continue }
+        let tx = tx_raw.scale(1.0 / txl)
+        let ty = ax.cross(tx)
+
+        // Verify normals genuinely wrap around `ax` (rejects flat planes!).
+        let sum_nx = 0.0; let sum_ny = 0.0
+        let p_nx: Vec<f64> = Vec.with_capacity(n_in)
+        let p_ny: Vec<f64> = Vec.with_capacity(n_in)
+        let p_u: Vec<f64> = Vec.with_capacity(n_in)
+        let p_v: Vec<f64> = Vec.with_capacity(n_in)
+        let p_h: Vec<f64> = Vec.with_capacity(n_in)
+        for idx in inl {
+            let p = c_pts[idx]; let n = c_nms[idx]
+            let nx = n[0] * tx.x + n[1] * tx.y + n[2] * tx.z
+            let ny = n[0] * ty.x + n[1] * ty.y + n[2] * ty.z
+            let nl = (nx * nx + ny * ny).sqrt()
+            if nl < 0.15 { continue }
+            let ux = nx / nl; let uy = ny / nl
+            p_nx.push(ux); p_ny.push(uy)
+            p_u.push(p[0] * tx.x + p[1] * tx.y + p[2] * tx.z)
+            p_v.push(p[0] * ty.x + p[1] * ty.y + p[2] * ty.z)
+            p_h.push(p[0] * ax.x + p[1] * ax.y + p[2] * ax.z)
+            sum_nx += ux; sum_ny += uy
+        }
+        let m_in = p_nx.len()
+        if m_in < 6u64 { continue }
+        let m_len = (sum_nx * sum_nx + sum_ny * sum_ny).sqrt()
+        let min_nd = 1.0
+        if m_len > 1e-6 {
+            let mnx = sum_nx / m_len; let mny = sum_ny / m_len
+            for k in 0..m_in {
+                let d = p_nx[k] * mnx + p_ny[k] * mny
+                if d < min_nd { min_nd = d }
+            }
+        } else {
+            min_nd = -1.0
+        }
+        if min_nd > 0.96 { continue }
+
+        // Closed-form 2x2 normal-ray intersection seed for axis center `(cu, cv)` in `(tx, ty)`.
+        let a00 = 0.0; let a01 = 0.0; let a11 = 0.0
+        let b0 = 0.0; let b1 = 0.0
+        for k in 0..m_in {
+            let lx = -p_ny[k]
+            let ly = p_nx[k]
+            let rhs = lx * p_u[k] + ly * p_v[k]
+            a00 += lx * lx; a01 += lx * ly; a11 += ly * ly
+            b0 += lx * rhs; b1 += ly * rhs
+        }
+        let det2 = a00 * a11 - a01 * a01
+        if det2.abs() < 1e-6 { continue }
+        let cu = (a11 * b0 - a01 * b1) / det2
+        let cv = (a00 * b1 - a01 * b0) / det2
+        if !cu.is_finite() || !cv.is_finite() { continue }
+
+        // Closed-form 1D linear seed `rho = r0 + m * h`.
+        let sh = 0.0; let sr = 0.0
+        let rhos_s: Vec<f64> = Vec.with_capacity(m_in)
+        for k in 0..m_in {
+            let rk = ((p_u[k] - cu) * (p_u[k] - cu) + (p_v[k] - cv) * (p_v[k] - cv)).sqrt()
+            rhos_s.push(rk)
+            sh += p_h[k]; sr += rk
+        }
+        let mh = sh / m_in.to_f64()
+        let mr = sr / m_in.to_f64()
+        let vh = 0.0; let chr = 0.0
+        for k in 0..m_in {
+            let dh = p_h[k] - mh
+            vh += dh * dh
+            chr += dh * (rhos_s[k] - mr)
+        }
+        let slope = if vh > 1e-4 { chr / vh } else { 0.0 }
+        let r0 = mr - slope * mh
+        if !r0.is_finite() || !slope.is_finite() { continue }
+
+        // 4-parameter Gauss-Newton refinement `(cu, cv, r0, slope)` on ALL exact mesh vertices.
+        let gn_ok = true
+        for _it in 0..12u64 {
+            let m4: [[f64; 5]; 4] = [
+                [1e-6, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 1e-6, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1e-6, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1e-6, 0.0],
+            ]
+            for k in 0..np {
+                let p = face.pts_cnc[k]
+                let uk = p[0] * tx.x + p[1] * tx.y + p[2] * tx.z
+                let vk = p[0] * ty.x + p[1] * ty.y + p[2] * ty.z
+                let hk = p[0] * ax.x + p[1] * ax.y + p[2] * ax.z
+                let dx = uk - cu; let dy = vk - cv
+                let rho = (dx * dx + dy * dy).sqrt()
+                if rho < 1e-6 { continue }
+                let res = rho - (r0 + slope * hk)
+                let g: [f64; 4] = [-(dx / rho), -(dy / rho), -1.0, -hk]
+                for ri in 0..4u64 {
+                    m4[ri][4] -= g[ri] * res
+                    for ci in 0..4u64 { m4[ri][ci] += g[ri] * g[ci] }
+                }
+            }
+            match solve_4x4_f64(mut m4) {
+                .Some(dp) => {
+                    cu += dp[0]; cv += dp[1]; r0 += dp[2]; slope += dp[3]
+                    if (dp[0].abs() + dp[1].abs() + dp[2].abs() + dp[3].abs()) < 1e-8 { break }
+                }
+                .None => { gn_ok = false; break }
+            }
+        }
+        if !gn_ok || !cu.is_finite() || !cv.is_finite() || !r0.is_finite() || !slope.is_finite() {
+            continue
+        }
+        if slope.abs() > 12.0 { continue }
+
+        // Strict analytical residual check (`max_err <= 0.003mm`) across ALL exact vertices.
+        let max_err = 0.0
+        let h_lo = std.f64.INFINITY; let h_hi = std.f64.NEG_INFINITY
+        let thetas: Vec<f64> = Vec.with_capacity(np)
+        for k in 0..np {
+            let p = face.pts_cnc[k]
+            let dx = (p[0] * tx.x + p[1] * tx.y + p[2] * tx.z) - cu
+            let dy = (p[0] * ty.x + p[1] * ty.y + p[2] * ty.z) - cv
+            let hk = p[0] * ax.x + p[1] * ax.y + p[2] * ax.z
+            if hk < h_lo { h_lo = hk }; if hk > h_hi { h_hi = hk }
+            let rho = (dx * dx + dy * dy).sqrt()
+            let r_pred = r0 + slope * hk
+            let err = (rho - r_pred).abs()
+            if err > max_err { max_err = err }
+            let th = dy.atan2(dx)
+            if th < 0.0 { th += std.f64.TAU }
+            thetas.push(th)
+        }
+        if max_err > 0.003 || max_err >= best_err { continue }
+        if h_hi - h_lo < 0.30 { continue }
+
+        let r_a = r0 + slope * h_lo
+        let r_b = r0 + slope * h_hi
+        let r_min = min_f(r_a, r_b)
+        let r_max = max_f(r_a, r_b)
+        if r_max < 0.50 || r_max > 250.0 || r_min < -0.05 { continue }
+
+        // Outward normal direction & convexity verification at triangle centroids.
+        let inv_s = 1.0 / (1.0 + slope * slope).sqrt()
+        let pos_n = 0u64; let neg_n = 0u64; let tot_n = 0u64
+        for k in 0..nc {
+            let p = c_pts[k]; let n = c_nms[k]
+            let dx = (p[0] * tx.x + p[1] * tx.y + p[2] * tx.z) - cu
+            let dy = (p[0] * ty.x + p[1] * ty.y + p[2] * ty.z) - cv
+            let rho = (dx * dx + dy * dy).sqrt()
+            if rho > 1e-6 {
+                let erx = (dx / rho) * tx.x + (dy / rho) * ty.x
+                let ery = (dx / rho) * tx.y + (dy / rho) * ty.y
+                let erz = (dx / rho) * tx.z + (dy / rho) * ty.z
+                let nxa = (erx - slope * ax.x) * inv_s
+                let nya = (ery - slope * ax.y) * inv_s
+                let nza = (erz - slope * ax.z) * inv_s
+                let dn = nxa * n[0] + nya * n[1] + nza * n[2]
+                tot_n += 1u64
+                if dn >= 0.85 { pos_n += 1u64 }
+                if dn <= -0.85 { neg_n += 1u64 }
+            }
+        }
+        if tot_n == 0u64 { continue }
+        let is_convex = false
+        if pos_n * 10u64 >= tot_n * 7u64 {
+            is_convex = true
+        } else if neg_n * 10u64 >= tot_n * 7u64 {
+            is_convex = false
+        } else {
+            continue
+        }
+
+        let is_cone = slope.abs() >= 0.03
+        // Keep pure vertical Z-axis small holes on 2.5D/cyl_bores; route all cones, tilted/horizontal
+        // cylinders, and wide-radius vertical curved walls (`>= 4mm` concave / `>= 3mm` convex) to RULED5X.
+        if !is_cone && ax.z.abs() > 0.99 {
+            if !is_convex && r_max < 4.0 { continue }
+            if is_convex && r_max < 3.0 { continue }
+        }
+
+        sort_f64_vec(mut thetas)
+        let t_gap_max = -1.0
+        let t_mi = 0u64
+        for k in 0..np {
+            let nxt = (k + 1u64) % np
+            let gt = thetas[nxt] - thetas[k]
+            if nxt == 0u64 { gt += std.f64.TAU }
+            if gt > t_gap_max { t_gap_max = gt; t_mi = k }
+        }
+        let min_arc_rad = min_f(0.18, 1.5 / max_f(r_max, 5.0))
+        let full_ring = t_gap_max < 0.55
+        let arcs: Vec<[f64; 2]> = []
+        let tot_dtheta = 0.0
+        if full_ring {
+            arcs.push([0.0, std.f64.TAU])
+            tot_dtheta = std.f64.TAU
+        } else {
+            let start_idx = (t_mi + 1u64) % np
+            let base_th = thetas[start_idx]
+            let cur_lo = base_th
+            let prev_th = base_th
+            for step_i in 1..np {
+                let idx = (start_idx + step_i) % np
+                let th_u = thetas[idx]
+                if th_u < base_th { th_u += std.f64.TAU }
+                if th_u - prev_th > 0.55 {
+                    if prev_th - cur_lo >= min_arc_rad {
+                        arcs.push([cur_lo, prev_th])
+                        tot_dtheta += prev_th - cur_lo
+                    }
+                    cur_lo = th_u
+                }
+                prev_th = th_u
+            }
+            if prev_th - cur_lo >= min_arc_rad {
+                arcs.push([cur_lo, prev_th])
+                tot_dtheta += prev_th - cur_lo
+            }
+        }
+        if arcs.is_empty() || (!full_ring && tot_dtheta < 0.42) || r_max * tot_dtheta < 4.0 {
+            continue
+        }
+
+        let cx_w = cu * tx.x + cv * ty.x
+        let cy_w = cu * tx.y + cv * ty.y
+        let cz_w = cu * tx.z + cv * ty.z
+        best_err = max_err
+        best_fit = FittedSignedRuled {
+            active: true,
+            is_convex,
+            is_cone,
+            cx: cx_w, cy: cy_w, cz: cz_w,
+            ax, tx, ty,
+            r0, slope,
+            h_lo, h_hi,
+            full_ring,
+            arcs,
+        }
+    }
+    best_fit
+}
+
+priv fn eval_ruled_pt_norm(
+    rld: FittedSignedRuled,
+    theta: f64,
+    h: f64,
+) -> (d2cnc_brep_core.geom.Vec3, d2cnc_brep_core.geom.Vec3) {
+    let ct = theta.cos(); let st = theta.sin()
+    let erx = ct * rld.tx.x + st * rld.ty.x
+    let ery = ct * rld.tx.y + st * rld.ty.y
+    let erz = ct * rld.tx.z + st * rld.ty.z
+    let rho = max_f(rld.r0 + rld.slope * h, 0.05)
+    let pt = d2cnc_brep_core.geom.Vec3.new(
+        rld.cx + rho * erx + h * rld.ax.x,
+        rld.cy + rho * ery + h * rld.ax.y,
+        rld.cz + rho * erz + h * rld.ax.z,
+    )
+    let out_sgn = if rld.is_convex { 1.0 } else { -1.0 }
+    let inv_s = out_sgn / (1.0 + rld.slope * rld.slope).sqrt()
+    let nm = d2cnc_brep_core.geom.Vec3.new(
+        (erx - rld.slope * rld.ax.x) * inv_s,
+        (ery - rld.slope * rld.ax.y) * inv_s,
+        (erz - rld.slope * rld.ax.z) * inv_s,
+    )
+    (pt, nm)
+}
+
+priv fn ruled_slice_is_clear(
+    rld: FittedSignedRuled,
+    theta0: f64,
+    theta1: f64,
+    h_lo_use: f64,
+    n_h: u64,
+    dh_step: f64,
+    off_bots: [f64],
+    clr_h: f64,
+    vise_ceil: f64,
+    vise_clr: f64,
+    loc_tris: [TriCnc],
+    loc_bb: [[f64; 6]],
+    cand_tris: [u64],
+) -> bool {
+    let b0_row: Vec<d2cnc_brep_core.geom.Vec3> = Vec.with_capacity(n_h)
+    let b1_row: Vec<d2cnc_brep_core.geom.Vec3> = Vec.with_capacity(n_h)
+    let t0_row: Vec<d2cnc_brep_core.geom.Vec3> = Vec.with_capacity(n_h)
+    let t1_row: Vec<d2cnc_brep_core.geom.Vec3> = Vec.with_capacity(n_h)
+    let min_z_lim = vise_ceil + vise_clr
+    for j in 0..n_h {
+        let hv = h_lo_use + j.to_f64() * dh_step
+        let (p0, n0) = eval_ruled_pt_norm(rld, theta0, hv)
+        let (p1, n1) = eval_ruled_pt_norm(rld, theta1, hv)
+        let ob = off_bots[j]
+        let b0 = p0.add(n0.scale(ob))
+        let b1 = p1.add(n1.scale(ob))
+        let t0 = b0.add(n0.scale(clr_h))
+        let t1 = b1.add(n1.scale(clr_h))
+        if vise_ceil > -90000.0 && (b0.z < min_z_lim || b1.z < min_z_lim || t0.z < min_z_lim || t1.z < min_z_lim) {
+            return false
+        }
+        b0_row.push(b0); b1_row.push(b1)
+        t0_row.push(t0); t1_row.push(t1)
+    }
+    for j in 0..(n_h - 1u64) {
+        let b00 = b0_row[j]; let b10 = b1_row[j]
+        let b01 = b0_row[j + 1u64]; let b11 = b1_row[j + 1u64]
+        let t00 = t0_row[j]; let t10 = t1_row[j]
+        let t01 = t0_row[j + 1u64]; let t11 = t1_row[j + 1u64]
+
+        let bn = b10.sub(b00).cross(b01.sub(b00))
+        let tn = t10.sub(t00).cross(t01.sub(t00))
+        let bl = bn.norm(); let tl = tn.norm()
+        if bl < 1e-6 || tl < 1e-6 || bn.dot(tn) / (bl * tl) < 0.15 { return false }
+        let bn2 = b11.sub(b10).cross(b01.sub(b10))
+        let tn2 = t11.sub(t10).cross(t01.sub(t10))
+        let bl2 = bn2.norm(); let tl2 = tn2.norm()
+        if bl2 < 1e-6 || tl2 < 1e-6 || bn2.dot(tn2) / (bl2 * tl2) < 0.15 { return false }
+
+        let cx0 = min_f(min_f(min_f(b00.x, b10.x), min_f(b01.x, b11.x)), min_f(min_f(t00.x, t10.x), min_f(t01.x, t11.x))) - 0.05
+        let cx1 = max_f(max_f(max_f(b00.x, b10.x), max_f(b01.x, b11.x)), max_f(max_f(t00.x, t10.x), max_f(t01.x, t11.x))) + 0.05
+        let cy0 = min_f(min_f(min_f(b00.y, b10.y), min_f(b01.y, b11.y)), min_f(min_f(t00.y, t10.y), min_f(t01.y, t11.y))) - 0.05
+        let cy1 = max_f(max_f(max_f(b00.y, b10.y), max_f(b01.y, b11.y)), max_f(max_f(t00.y, t10.y), max_f(t01.y, t11.y))) + 0.05
+        let cz0 = min_f(min_f(min_f(b00.z, b10.z), min_f(b01.z, b11.z)), min_f(min_f(t00.z, t10.z), min_f(t01.z, t11.z))) - 0.05
+        let cz1 = max_f(max_f(max_f(b00.z, b10.z), max_f(b01.z, b11.z)), max_f(max_f(t00.z, t10.z), max_f(t01.z, t11.z))) + 0.05
+
+        let m_b = b00.add(b10).add(b01).add(b11).scale(0.25)
+        let eu_v = b10.sub(b00).add(b11.sub(b01)).scale(0.5)
+        let eul = eu_v.norm()
+        if eul < 1e-5 { return false }
+        let eu = eu_v.scale(1.0 / eul)
+        let ew_v = bn.add(bn2)
+        let ewl = ew_v.norm()
+        if ewl < 1e-6 { return false }
+        let ew = ew_v.scale(1.0 / ewl)
+        if ew.dot(t00.sub(b00)) < 0.0 { ew = ew.scale(-1.0) }
+        let ev = ew.cross(eu)
+        let evl = ev.norm()
+        if evl < 1e-5 { return false }
+        ev = ev.scale(1.0 / evl)
+        let s_half = 0.5 * eul + 0.002
+        let v_half = max_f(0.002, 0.5 * max_f(b01.sub(b00).dot(ev).abs(), b11.sub(b10).dot(ev).abs()) - 0.002)
+        let w_bot_max = max_f(
+            max_f(b00.sub(m_b).dot(ew), b10.sub(m_b).dot(ew)),
+            max_f(b01.sub(m_b).dot(ew), b11.sub(m_b).dot(ew)),
+        )
+        let w_top_max = max_f(
+            max_f(t00.sub(m_b).dot(ew), t10.sub(m_b).dot(ew)),
+            max_f(t01.sub(m_b).dot(ew), t11.sub(m_b).dot(ew)),
+        )
+        let w_lo = w_bot_max + 0.004
+        let w_hi = w_top_max + 0.02
+        let w_mid = 0.5 * (w_lo + w_hi)
+        let w_half = 0.5 * (w_hi - w_lo)
+        if w_half <= 0.0 { return false }
+
+        let m_t = t00.add(t10).add(t01).add(t11).scale(0.25)
+        let tu_v = t10.sub(t00).add(t11.sub(t01)).scale(0.5)
+        let tul = tu_v.norm()
+        let ts_half = if tul > 1e-5 { 0.5 * tul + 0.002 } else { s_half }
+        let tu = if tul > 1e-5 { tu_v.scale(1.0 / tul) } else { eu }
+        let tv_raw = ew.cross(tu)
+        let tvl = tv_raw.norm()
+        let tv = if tvl > 1e-5 { tv_raw.scale(1.0 / tvl) } else { ev }
+        let tv_half = max_f(0.002, 0.5 * max_f(t01.sub(t00).dot(tv).abs(), t11.sub(t10).dot(tv).abs()) - 0.002)
+        // Enclose 100% of the flared 8-corner swept frustum (prevents convex side-flare blind spots!).
+        let chk_s_half = max_f(s_half, ts_half)
+        let chk_v_half = max_f(v_half, tv_half)
+
+        for ti in cand_tris {
+            let tb = loc_bb[ti]
+            if tb[1] < cx0 || tb[0] > cx1 || tb[3] < cy0 || tb[2] > cy1 || tb[5] < cz0 || tb[4] > cz1 {
+                continue
+            }
+            let tri = loc_tris[ti]
+            let ra = d2cnc_brep_core.geom.Vec3.new(tri.ax - m_b.x, tri.ay - m_b.y, tri.az - m_b.z)
+            let rb = d2cnc_brep_core.geom.Vec3.new(tri.bx - m_b.x, tri.by - m_b.y, tri.bz - m_b.z)
+            let rc = d2cnc_brep_core.geom.Vec3.new(tri.cx - m_b.x, tri.cy - m_b.y, tri.cz - m_b.z)
+            let la: [f64; 3] = [ra.dot(eu), ra.dot(ev), ra.dot(ew) - w_mid]
+            let lb: [f64; 3] = [rb.dot(eu), rb.dot(ev), rb.dot(ew) - w_mid]
+            let lc: [f64; 3] = [rc.dot(eu), rc.dot(ev), rc.dot(ew) - w_mid]
+            if tri_hits_swarf_slab(la, lb, lc, -chk_s_half, chk_s_half, chk_v_half, w_half) {
+                return false
+            }
+            let tra = d2cnc_brep_core.geom.Vec3.new(tri.ax - m_t.x, tri.ay - m_t.y, tri.az - m_t.z)
+            let trb = d2cnc_brep_core.geom.Vec3.new(tri.bx - m_t.x, tri.by - m_t.y, tri.bz - m_t.z)
+            let trc = d2cnc_brep_core.geom.Vec3.new(tri.cx - m_t.x, tri.cy - m_t.y, tri.cz - m_t.z)
+            let tla: [f64; 3] = [tra.dot(tu), tra.dot(tv), tra.dot(ew)]
+            let tlb: [f64; 3] = [trb.dot(tu), trb.dot(tv), trb.dot(ew)]
+            let tlc: [f64; 3] = [trc.dot(tu), trc.dot(tv), trc.dot(ew)]
+            if tri_hits_swarf_slab(tla, tlb, tlc, -ts_half, ts_half, tv_half, 0.04) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn build_ruled_flowline_patches_in_setup(
+    face_raw: UncutFacePacket,
+    face: UncutFacePacket,
+    is_op2: bool,
+    tris_work: [TriCnc],
+    vise_ceil: f64,
+    cfg: ResidualSurfaceConfig,
+) -> (Vec<ResidualSurfacePatch>, bool) {
+    let empty: Vec<ResidualSurfacePatch> = []
+    let rld = fit_signed_cone_or_cyl(face)
+    if !rld.active { return (empty, false) }
+
+    // Clamp `h` cleanly away from singular cone apex (`r >= 0.35mm`).
+    let h_lo_use = rld.h_lo
+    let h_hi_use = rld.h_hi
+    if rld.is_cone {
+        let ra = rld.r0 + rld.slope * h_lo_use
+        let rb = rld.r0 + rld.slope * h_hi_use
+        if ra < 0.35 && rb > 0.50 && rld.slope.abs() > 1e-6 {
+            h_lo_use = (0.35 - rld.r0) / rld.slope
+        } else if rb < 0.35 && ra > 0.50 && rld.slope.abs() > 1e-6 {
+            h_hi_use = (0.35 - rld.r0) / rld.slope
+        }
+        if h_hi_use < h_lo_use { let tmp = h_lo_use; h_lo_use = h_hi_use; h_hi_use = tmp }
+    }
+    let r_a = rld.r0 + rld.slope * h_lo_use
+    let r_b = rld.r0 + rld.slope * h_hi_use
+    let r_min = min_f(r_a, r_b)
+    let r_max = max_f(r_a, r_b)
+    if r_min < 0.30 || h_hi_use - h_lo_use < 0.25 { return (empty, false) }
+
+    let sec_s = (1.0 + rld.slope * rld.slope).sqrt()
+    let r_curv_min = r_min * sec_s
+    let clr_cands: Vec<f64> = []
+    if rld.is_convex {
+        clr_cands.push(8.0)
+        clr_cands.push(4.0)
+        clr_cands.push(2.0)
+        clr_cands.push(1.0)
+        clr_cands.push(0.5)
+    } else {
+        let c1 = min_f(8.0, 0.65 * r_curv_min)
+        let c2 = min_f(4.0, 0.50 * r_curv_min)
+        let c3 = min_f(2.0, 0.35 * r_curv_min)
+        if c1 >= 0.15 { clr_cands.push(c1) }
+        if c2 >= 0.15 && (c1 - c2).abs() > 0.05 { clr_cands.push(c2) }
+        if c3 >= 0.15 && (c2 - c3).abs() > 0.05 { clr_cands.push(c3) }
+    }
+    if clr_cands.is_empty() { return (empty, false) }
+    let clr_max = clr_cands[0u64]
+
+    let f_bx0 = std.f64.INFINITY; let f_bx1 = std.f64.NEG_INFINITY
+    let f_by0 = std.f64.INFINITY; let f_by1 = std.f64.NEG_INFINITY
+    let f_bz0 = std.f64.INFINITY; let f_bz1 = std.f64.NEG_INFINITY
+    for fp in face.pts_cnc {
+        if fp[0] < f_bx0 { f_bx0 = fp[0] }; if fp[0] > f_bx1 { f_bx1 = fp[0] }
+        if fp[1] < f_by0 { f_by0 = fp[1] }; if fp[1] > f_by1 { f_by1 = fp[1] }
+        if fp[2] < f_bz0 { f_bz0 = fp[2] }; if fp[2] > f_bz1 { f_bz1 = fp[2] }
+    }
+
+    let r_in_bb = max_f(0.0, r_min - clr_max - 0.5)
+    let r_out_bb = r_max + clr_max + 0.5
+    let h_lo_bb = h_lo_use - clr_max - 0.5
+    let h_hi_bb = h_hi_use + clr_max + 0.5
+    let n_bins: u64 = 72u64
+    let bin_w = std.f64.TAU / n_bins.to_f64()
+    let buckets: Vec<Vec<u64>> = Vec.with_capacity(n_bins)
+    for _ in 0..n_bins { buckets.push([]) }
+    let occ_deg: Vec<bool> = Vec.with_capacity(360u64)
+    for _ in 0..360u64 { occ_deg.push(false) }
+    let self_tri_cnt = 0u64
+    let loc_tris: Vec<TriCnc> = []
+    let loc_bb: Vec<[f64; 6]> = []
+
+    for tri in tris_work {
+        let r0x = tri.ax - rld.cx; let r0y = tri.ay - rld.cy; let r0z = tri.az - rld.cz
+        let r1x = tri.bx - rld.cx; let r1y = tri.by - rld.cy; let r1z = tri.bz - rld.cz
+        let r2x = tri.cx - rld.cx; let r2y = tri.cy - rld.cy; let r2z = tri.cz - rld.cz
+        let h0 = r0x * rld.ax.x + r0y * rld.ax.y + r0z * rld.ax.z
+        let h1 = r1x * rld.ax.x + r1y * rld.ax.y + r1z * rld.ax.z
+        let h2 = r2x * rld.ax.x + r2y * rld.ax.y + r2z * rld.ax.z
+        if max_f(h0, max_f(h1, h2)) < h_lo_bb || min_f(h0, min_f(h1, h2)) > h_hi_bb {
+            continue
+        }
+        let u0 = r0x * rld.tx.x + r0y * rld.tx.y + r0z * rld.tx.z
+        let v0 = r0x * rld.ty.x + r0y * rld.ty.y + r0z * rld.ty.z
+        let u1 = r1x * rld.tx.x + r1y * rld.tx.y + r1z * rld.tx.z
+        let v1 = r1x * rld.ty.x + r1y * rld.ty.y + r1z * rld.ty.z
+        let u2 = r2x * rld.tx.x + r2y * rld.tx.y + r2z * rld.tx.z
+        let v2 = r2x * rld.ty.x + r2y * rld.ty.y + r2z * rld.ty.z
+        let rho0 = (u0 * u0 + v0 * v0).sqrt()
+        let rho1 = (u1 * u1 + v1 * v1).sqrt()
+        let rho2 = (u2 * u2 + v2 * v2).sqrt()
+        if max_f(rho0, max_f(rho1, rho2)) < r_in_bb || min_f(rho0, min_f(rho1, rho2)) > r_out_bb {
+            continue
+        }
+        let e0 = (rho0 - (rld.r0 + rld.slope * h0)).abs()
+        let e1 = (rho1 - (rld.r0 + rld.slope * h1)).abs()
+        let e2 = (rho2 - (rld.r0 + rld.slope * h2)).abs()
+        if e0 <= 0.006 && e1 <= 0.006 && e2 <= 0.006 {
+            let in_face_bb = rld.full_ring || (
+                min_f(tri.ax, min_f(tri.bx, tri.cx)) >= f_bx0 - 0.5 && max_f(tri.ax, max_f(tri.bx, tri.cx)) <= f_bx1 + 0.5
+                && min_f(tri.ay, min_f(tri.by, tri.cy)) >= f_by0 - 0.5 && max_f(tri.ay, max_f(tri.by, tri.cy)) <= f_by1 + 0.5
+                && min_f(tri.az, min_f(tri.bz, tri.cz)) >= f_bz0 - 0.5 && max_f(tri.az, max_f(tri.bz, tri.cz)) <= f_bz1 + 0.5
+            )
+            if in_face_bb
+                && min_f(h0, min_f(h1, h2)) >= h_lo_use - 0.15
+                && max_f(h0, max_f(h1, h2)) <= h_hi_use + 0.15 {
+                let a0s = v0.atan2(u0)
+                let a1s = wrap_angle_near(v1.atan2(u1), a0s)
+                let a2s = wrap_angle_near(v2.atan2(u2), a0s)
+                let slo = min_f(a0s, min_f(a1s, a2s))
+                let shi = max_f(a0s, max_f(a1s, a2s))
+                if shi - slo < std.f64.PI {
+                    let d0 = (slo * RAD_TO_DEG).floor().to_i64()
+                    let d1 = (shi * RAD_TO_DEG).floor().to_i64()
+                    let dk = d0
+                    while dk <= d1 {
+                        let dm = (((dk % 360i64) + 360i64) % 360i64).to_u64()
+                        occ_deg[dm] = true
+                        dk += 1i64
+                    }
+                    self_tri_cnt += 1u64
+                }
+                if !rld.is_convex {
+                    continue
+                }
+            }
+        }
+        let tid = loc_tris.len()
+        loc_tris.push(tri.clone())
+        loc_bb.push([
+            min_f(tri.ax, min_f(tri.bx, tri.cx)), max_f(tri.ax, max_f(tri.bx, tri.cx)),
+            min_f(tri.ay, min_f(tri.by, tri.cy)), max_f(tri.ay, max_f(tri.by, tri.cy)),
+            min_f(tri.az, min_f(tri.bz, tri.cz)), max_f(tri.az, max_f(tri.bz, tri.cz)),
+        ])
+        if min_f(rho0, min_f(rho1, rho2)) < 0.25 {
+            for bi in 0..n_bins { buckets[bi].push(tid) }
+        } else {
+            let a0 = v0.atan2(u0)
+            let a1 = wrap_angle_near(v1.atan2(u1), a0)
+            let a2 = wrap_angle_near(v2.atan2(u2), a0)
+            let alo = min_f(a0, min_f(a1, a2)) - 0.04
+            let ahi = max_f(a0, max_f(a1, a2)) + 0.04
+            if ahi - alo >= std.f64.PI {
+                for bi in 0..n_bins { buckets[bi].push(tid) }
+            } else {
+                let b0 = (alo / bin_w).floor().to_i64()
+                let b1 = (ahi / bin_w).floor().to_i64()
+                let k = b0
+                while k <= b1 {
+                    let m = ((k % 72i64) + 72i64) % 72i64
+                    buckets[m.to_u64()].push(tid)
+                    k += 1i64
+                }
+            }
+        }
+    }
+
+    let eff_arcs: Vec<[f64; 2]> = []
+    let eff_full_ring = rld.full_ring
+    if self_tri_cnt >= 6u64 {
+        let bridged: Vec<bool> = Vec.with_capacity(360u64)
+        for d in 0..360u64 {
+            let p_d = (d + 359u64) % 360u64
+            let n_d = (d + 1u64) % 360u64
+            bridged.push(occ_deg[d] || (occ_deg[p_d] && occ_deg[n_d]))
+        }
+        let first_false = 360u64
+        for d in 0..360u64 {
+            if !bridged[d] { first_false = d; break }
+        }
+        if first_false == 360u64 {
+            eff_full_ring = true
+            eff_arcs.push([0.0, std.f64.TAU])
+        } else {
+            eff_full_ring = false
+            let in_run = false
+            let r_start = 0u64
+            for step_d in 0..360u64 {
+                let idx_d = (first_false + step_d) % 360u64
+                if bridged[idx_d] {
+                    if !in_run { in_run = true; r_start = step_d }
+                } else if in_run {
+                    if step_d - r_start >= 2u64 {
+                        eff_arcs.push([
+                            (first_false + r_start).to_f64() * DEG_TO_RAD,
+                            (first_false + step_d).to_f64() * DEG_TO_RAD,
+                        ])
+                    }
+                    in_run = false
+                }
+            }
+            if in_run && 360u64 - r_start >= 2u64 {
+                eff_arcs.push([
+                    (first_false + r_start).to_f64() * DEG_TO_RAD,
+                    (first_false + 360u64).to_f64() * DEG_TO_RAD,
+                ])
+            }
+        }
+    }
+    if eff_arcs.is_empty() {
+        for a in rld.arcs { eff_arcs.push(a) }
+    }
+
+    // Vise-boundary clamping along `h` when axis is nearly vertical (`|ax.z| > 0.98`).
+    if vise_ceil > -90000.0 && rld.ax.z.abs() > 0.98 {
+        let z_need = vise_ceil + cfg.vise_clearance_mm + 0.006
+        let (p_lo_v, n_lo_v) = eval_ruled_pt_norm(rld, eff_arcs[0u64][0], h_lo_use)
+        let (p_hi_v, n_hi_v) = eval_ruled_pt_norm(rld, eff_arcs[0u64][0], h_hi_use)
+        let z_lo_end = p_lo_v.z + n_lo_v.z * cfg.safe_pad_mm
+        let z_hi_end = p_hi_v.z + n_hi_v.z * cfg.safe_pad_mm
+        if z_lo_end < z_need && z_hi_end > z_need + 0.25 {
+            let a_h = h_lo_use; let b_h = h_hi_use
+            for _bi in 0..20u64 {
+                let m_h = 0.5 * (a_h + b_h)
+                let (pm, nm) = eval_ruled_pt_norm(rld, eff_arcs[0u64][0], m_h)
+                if pm.z + nm.z * cfg.safe_pad_mm < z_need { a_h = m_h } else { b_h = m_h }
+            }
+            h_lo_use = b_h
+        } else if z_hi_end < z_need && z_lo_end > z_need + 0.25 {
+            let a_h = h_lo_use; let b_h = h_hi_use
+            for _bi in 0..20u64 {
+                let m_h = 0.5 * (a_h + b_h)
+                let (pm, nm) = eval_ruled_pt_norm(rld, eff_arcs[0u64][0], m_h)
+                if pm.z + nm.z * cfg.safe_pad_mm < z_need { b_h = m_h } else { a_h = m_h }
+            }
+            h_hi_use = a_h
+        }
+    }
+
+    let dh = h_hi_use - h_lo_use
+    if dh < 0.25 { return (empty, false) }
+    // Straight rulings have zero meridian curvature: `2..6` rows give exact surface & blazing CSG!
+    let n_h = d2cnc_defeature_cam.cam_common.clamp_f64((dh / 6.0).ceil() + 1.0, 2.0, 6.0).to_u64()
+    let dh_step = dh / (n_h - 1u64).to_f64()
+    let s_target = 0.011
+    let dtheta_max = (8.0 * s_target / max_f(r_max * sec_s, 2.0)).sqrt()
+
+    let out_patches: Vec<ResidualSurfacePatch> = []
+    let total_slices: u64 = 0u64
+    let clean_slices: u64 = 0u64
+
+    for arc in eff_arcs {
+        let arc_lo = arc[0]
+        let arc_hi = arc[1]
+        let arc_span = arc_hi - arc_lo
+        if (!eff_full_ring && arc_span < 0.22) || r_max * arc_span < 3.0 { continue }
+        let n_sl = d2cnc_defeature_cam.cam_common.clamp_f64((arc_span / dtheta_max).ceil(), 4.0, 216.0).to_u64()
+        let dth = arc_span / n_sl.to_f64()
+
+        // Exact normal-curvature circular sagitta compensation per ruling station `j`.
+        let off_bots: Vec<f64> = Vec.with_capacity(n_h)
+        for j in 0..n_h {
+            let hv = h_lo_use + j.to_f64() * dh_step
+            let r_loc = max_f(rld.r0 + rld.slope * hv, 0.1)
+            let sag = if rld.is_convex {
+                min_f(0.125 * (r_loc / sec_s) * dth * dth, 0.022)
+            } else {
+                0.0
+            }
+            off_bots.push(cfg.safe_pad_mm + sag)
+        }
+
+        let sl_clr: Vec<f64> = Vec.with_capacity(n_sl)
+        for si in 0..n_sl {
+            total_slices += 1u64
+            let th0 = arc_lo + si.to_f64() * dth
+            let th1 = th0 + dth
+            let b_lo = ((th0 - 0.02) / bin_w).floor().to_i64()
+            let b_hi = ((th1 + 0.02) / bin_w).floor().to_i64()
+            let cand: Vec<u64> = []
+            let bk = b_lo
+            while bk <= b_hi {
+                let m = (((bk % 72i64) + 72i64) % 72i64).to_u64()
+                for tid in buckets[m] { cand.push(tid) }
+                bk += 1i64
+            }
+            let chosen_clr = 0.0
+            for ch in clr_cands {
+                if ruled_slice_is_clear(
+                    rld, th0, th1, h_lo_use, n_h, dh_step, off_bots.view_of(), ch,
+                    vise_ceil, cfg.vise_clearance_mm,
+                    loc_tris.view_of(), loc_bb.view_of(), cand.view_of(),
+                ) {
+                    chosen_clr = ch
+                    break
+                }
+            }
+            sl_clr.push(chosen_clr)
+            if chosen_clr > 0.0 { clean_slices += 1u64 }
+        }
+
+        let i = 0u64
+        while i < n_sl {
+            if sl_clr[i] <= 0.0 { i += 1u64; continue }
+            let run_clr = sl_clr[i]
+            let j_end = i + 1u64
+            while j_end < n_sl && (j_end - i) < 36u64 && (sl_clr[j_end] - run_clr).abs() < 1e-6 {
+                j_end += 1u64
+            }
+            if j_end - i >= 1u64 {
+                let ov_lo = if i > 0u64 && sl_clr[i - 1u64] >= run_clr - 1e-6 { 0.45 * dth } else if eff_full_ring && i == 0u64 && sl_clr[n_sl - 1u64] >= run_clr - 1e-6 { 0.45 * dth } else { 0.0 }
+                let ov_hi = if j_end < n_sl && sl_clr[j_end] >= run_clr - 1e-6 { 0.45 * dth } else if eff_full_ring && j_end == n_sl && sl_clr[0u64] >= run_clr - 1e-6 { 0.45 * dth } else { 0.0 }
+                let th_s = arc_lo + i.to_f64() * dth - ov_lo
+                let th_e = arc_lo + j_end.to_f64() * dth + ov_hi
+                let n_rows = (j_end - i) + 1u64
+                let dth_emit = (th_e - th_s) / (n_rows - 1u64).to_f64()
+                let bot_rows: Vec<Vec<[f64; 3]>> = Vec.with_capacity(n_rows)
+                let top_rows: Vec<Vec<[f64; 3]>> = Vec.with_capacity(n_rows)
+                let z_lo = std.f64.INFINITY; let z_hi = std.f64.NEG_INFINITY
+                for ri in 0..n_rows {
+                    let th = th_s + ri.to_f64() * dth_emit
+                    let br: Vec<[f64; 3]> = Vec.with_capacity(n_h)
+                    let tr: Vec<[f64; 3]> = Vec.with_capacity(n_h)
+                    for ci in 0..n_h {
+                        let hv = h_lo_use + ci.to_f64() * dh_step
+                        let (p, n) = eval_ruled_pt_norm(rld, th, hv)
+                        let b = p.add(n.scale(off_bots[ci]))
+                        let t = b.add(n.scale(run_clr))
+                        z_lo = min_f(z_lo, min_f(b.z, t.z))
+                        z_hi = max_f(z_hi, max_f(b.z, t.z))
+                        br.push([b.x, b.y, b.z])
+                        tr.push([t.x, t.y, t.z])
+                    }
+                    bot_rows.push(br)
+                    top_rows.push(tr)
+                }
+                if z_hi - z_lo > 254.0 { i = j_end; continue }
+                let dia = select_ball_tool_dia(
+                    if rld.is_convex { max_f(r_max, 2.0) } else { r_curv_min },
+                    cfg.min_ball_dia_mm,
+                    cfg.max_ball_dia_mm,
+                )
+                out_patches.push(ResidualSurfacePatch {
+                    face_ids: [face_raw.face_id],
+                    axis_label: if rld.is_cone { "CONE5X" } else { "CYL5X" },
+                    tilt_a_deg: 0.0,
+                    rotate_c_deg: 0.0,
+                    is_op2,
+                    origin_cnc: [0.0, 0.0, 0.0],
+                    tool_name: "",
+                    tool_dia_mm: dia,
+                    z_top_mm: z_hi,
+                    z_bottom_mm: z_lo,
+                    scallop_mm: max_f(0.03, 0.25 * min_f(dh_step, r_max * dth_emit)),
+                    reach_needed_mm: max_f(4.0, max_f(run_clr, z_hi - z_lo) + 1.0),
+                    min_concave_r_mm: face_raw.min_concave_r_mm,
+                    grid_step_mm: max_f(dh_step, r_max * dth_emit),
+                    nu: n_rows.to_u32(),
+                    nv: n_h.to_u32(),
+                    rows: bot_rows,
+                    top_rows,
+                    occluded_cells: 0u32,
+                    total_cells: ((n_rows - 1u64) * (n_h - 1u64)).to_u32(),
+                })
+            }
+            i = j_end
+        }
+    }
+
+    let fully_covered = total_slices > 0u64 && clean_slices * 100u64 >= total_slices * 85u64
+    (out_patches, fully_covered)
+}
+
+priv fn build_ruled_flowline_patches_for_face(
+    face_raw: UncutFacePacket,
+    tris_cnc: [TriCnc],
+    tris_op2: [TriCnc],
+    op2_z_offset_mm: f64,
+    cfg: ResidualSurfaceConfig,
+) -> (Vec<ResidualSurfacePatch>, bool) {
+    let empty: Vec<ResidualSurfacePatch> = []
+    if !cfg.enable_lofted_5x || !face_raw.is_curved_or_tilted || face_raw.pts_cnc.len() < 12u64 {
+        return (empty, false)
+    }
+    let mn = mean_unit_normal(face_raw.norms_cnc.view_of())
+    let has_op2 = op2_z_offset_mm < -1e-3 && cfg.op2_vise_top_z_mm > -90000.0
+    let prefer_op2 = has_op2 && mn.z < -0.10
+    if prefer_op2 {
+        let f2 = flip_face_op2(face_raw, op2_z_offset_mm)
+        return build_ruled_flowline_patches_in_setup(face_raw, f2, true, tris_op2, cfg.op2_vise_top_z_mm, cfg)
+    }
+    let (ps1, cov1) = build_ruled_flowline_patches_in_setup(
+        face_raw, face_raw.clone(), false, tris_cnc, cfg.op1_vise_top_z_mm, cfg,
+    )
+    if cov1 || !has_op2 || mn.z > 0.15 {
+        return (ps1, cov1)
+    }
+    // Horizontal/lateral cylinder or cone partially/fully blocked by Op 1 vise -> retry in Op 2!
+    let f2 = flip_face_op2(face_raw, op2_z_offset_mm)
+    let (ps2, cov2) = build_ruled_flowline_patches_in_setup(face_raw, f2, true, tris_op2, cfg.op2_vise_top_z_mm, cfg)
+    if ps2.len() > ps1.len() || cov2 {
+        return (ps2, cov2)
+    }
+    (ps1, cov1)
+}
+
 /// Top-level Pillar B planner: clusters uncut curved/tilted faces across `{+Z, -Z, ±X, ±Y}` +
 /// dominant tilted normal axes, ray-casts all target triangles for strict `0`-gouge safety,
 /// auto-sizes `CNC-5X03`-safe ball-nose tools, and returns a complete `ResidualSurfacePlan`.
@@ -4947,7 +5900,7 @@ pub fn plan_residual_surface_finish(
         for fin in filtered_in.view_of() {
             if fin.norms_cnc.is_empty() { continue }
             let mn_chk = mean_unit_normal(fin.norms_cnc.view_of())
-            if mn_chk.z < -0.10 {
+            if mn_chk.z < 0.15 {
                 for t in tris_cnc { tris_op2.push(flip_tri_op2(t, op2_z_offset_mm)) }
                 tris_op2_built = true
                 break
@@ -4974,6 +5927,24 @@ pub fn plan_residual_surface_finish(
                     patches.push(tp_mut)
                 }
                 if tor_cov {
+                    covered += 1u32
+                    continue
+                }
+            }
+            // Stage 0B: Unified Polar Cone & Curved Cylinder 5-Axis Flowlines (`CONE5X` / `CYL5X`).
+            let (rld_ps, rld_cov) = build_ruled_flowline_patches_for_face(
+                fin, tris_cnc, tris_op2.view_of(), op2_z_offset_mm, cfg,
+            )
+            if !rld_ps.is_empty() {
+                for rp in rld_ps {
+                    if patches.len() >= cfg.max_patches.to_u64() || total_nodes >= cfg.max_total_nodes { break }
+                    let rname = intern_ball_tool(mut tools, rp.tool_dia_mm, rp.reach_needed_mm)
+                    let rp_mut = rp.clone()
+                    rp_mut.tool_name = rname
+                    total_nodes += rp_mut.nu.to_u64() * rp_mut.nv.to_u64()
+                    patches.push(rp_mut)
+                }
+                if rld_cov {
                     covered += 1u32
                     continue
                 }
@@ -5405,7 +6376,7 @@ pub fn plan_residual_surface_finish(
     covered = cov2
 
     let (swarf_skipped, cov3) = rs_stage_lofted_5x_patches(
-        faces, tris_cnc, swarf_strips.view_of(), sw_skip1.view_of(), cfg, mut tools, mut patches, covered,
+        faces, tris_cnc, tris_op2.view_of(), op2_z_offset_mm, swarf_strips.view_of(), sw_skip1.view_of(), cfg, mut tools, mut patches, covered,
     )
     covered = cov3
 
@@ -6910,5 +7881,176 @@ test "residual_surface enforces Law 3 physical tool rigidity across deep ball en
         assert t.flute_len_mm <= 5.0 * t.dia_mm + 1e-6
         assert t.reach_mm <= 8.0 * t.dia_mm + 1e-6
         assert t.flute_len_mm <= t.reach_mm + 1e-6
+    }
+}
+
+
+test "residual_surface CONE5X emits smooth polar flowline strips on convex tapered boss" {
+    let r0 = 15.0
+    let slope = -0.5 // radius tapers from 20mm at z=-10 to 15mm at z=0
+    let inv_s = 1.0 / (1.0 + slope * slope).sqrt()
+    let pts: Vec<[f64; 3]> = []
+    let nms: Vec<[f64; 3]> = []
+    let n_th = 24u64
+    let n_h = 4u64
+    for i in 0..n_th {
+        let th = i.to_f64() * (std.f64.TAU / n_th.to_f64())
+        let ct = th.cos(); let st = th.sin()
+        for j in 0..n_h {
+            let hz = -10.0 + j.to_f64() * (9.0 / (n_h - 1u64).to_f64())
+            let rho = r0 + slope * hz
+            pts.push([rho * ct, rho * st, hz])
+            nms.push([ct * inv_s, st * inv_s, -slope * inv_s])
+        }
+    }
+    let face = UncutFacePacket {
+        face_id: 930u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 15.0,
+        pts_cnc: pts,
+        norms_cnc: nms,
+    }
+    let tris: Vec<TriCnc> = []
+    let cfg = ResidualSurfaceConfig { op1_vise_top_z_mm: -20.0, vise_clearance_mm: 0.50 }
+    let plan = plan_residual_surface_finish([face], tris.view_of(), -22.0, cfg)
+    assert plan.total_covered_faces == 1u32
+    assert !plan.patches.is_empty()
+    for p in plan.patches {
+        assert p.axis_label == "CONE5X"
+        assert !p.is_op2
+        assert !p.top_rows.is_empty() && p.top_rows.len() == p.rows.len()
+        for row in p.rows {
+            for pt in row {
+                let rho = (pt[0] * pt[0] + pt[1] * pt[1]).sqrt()
+                let r_exp = r0 + slope * pt[2]
+                // Outward normal distance off analytical cone strictly >= +0.011mm and <= +0.040mm!
+                let d_out = (rho - r_exp) * inv_s
+                assert d_out >= 0.011 && d_out <= 0.040
+            }
+        }
+    }
+    for t in plan.tools {
+        assert t.flute_len_mm <= 5.0 * t.dia_mm + 1e-6
+        assert t.reach_mm <= 8.0 * t.dia_mm + 1e-6
+    }
+}
+
+test "residual_surface CONE5X caps concave countersink retract in Op 2" {
+    let r0 = 10.0
+    let slope = 1.0 // 45deg concave countersink facing -Z in Op 1 (flipped to +Z in Op 2)
+    let inv_s = 1.0 / (1.0 + slope * slope).sqrt()
+    let pts: Vec<[f64; 3]> = []
+    let nms: Vec<[f64; 3]> = []
+    let n_th = 24u64
+    let n_h = 4u64
+    for i in 0..n_th {
+        let th = i.to_f64() * (std.f64.TAU / n_th.to_f64())
+        let ct = th.cos(); let st = th.sin()
+        for j in 0..n_h {
+            // In Op 1: z in [-19, -15], radius increases downward (-Z) so normal points inward & -Z.
+            let hz = -19.0 + j.to_f64() * (4.0 / (n_h - 1u64).to_f64())
+            let rho = r0 + slope * (-15.0 - hz)
+            pts.push([rho * ct, rho * st, hz])
+            nms.push([-ct * inv_s, -st * inv_s, -slope * inv_s])
+        }
+    }
+    let face = UncutFacePacket {
+        face_id: 931u32,
+        is_curved_or_tilted: true,
+        is_concave: true,
+        min_concave_r_mm: 5.0,
+        pts_cnc: pts,
+        norms_cnc: nms,
+    }
+    let tris: Vec<TriCnc> = []
+    let cfg = ResidualSurfaceConfig { op1_vise_top_z_mm: -20.0, op2_vise_top_z_mm: -19.0, vise_clearance_mm: 0.50 }
+    let plan = plan_residual_surface_finish([face], tris.view_of(), -20.0, cfg)
+    assert plan.total_covered_faces == 1u32
+    assert !plan.patches.is_empty()
+    for p in plan.patches {
+        assert p.axis_label == "CONE5X"
+        assert p.is_op2
+        assert !p.top_rows.is_empty()
+        let bp = p.rows[0u64][0u64]
+        let tp = p.top_rows[0u64][0u64]
+        let sep = ((tp[0] - bp[0]) * (tp[0] - bp[0]) + (tp[1] - bp[1]) * (tp[1] - bp[1]) + (tp[2] - bp[2]) * (tp[2] - bp[2])).sqrt()
+        assert sep > 0.15 && sep <= 8.0 + 1e-4
+    }
+}
+
+test "residual_surface CYL5X discovers arbitrary 3D oblique cylinder axis" {
+    // Convex cylinder of radius 8mm tilted 30deg in XZ plane!
+    let r = 8.0
+    let ax = d2cnc_brep_core.geom.Vec3.new(0.5, 0.0, 0.8660254037844386)
+    let tx = d2cnc_brep_core.geom.Vec3.new(0.8660254037844386, 0.0, -0.5)
+    let ty = d2cnc_brep_core.geom.Vec3.new(0.0, 1.0, 0.0)
+    let pts: Vec<[f64; 3]> = []
+    let nms: Vec<[f64; 3]> = []
+    let n_th = 16u64
+    let n_h = 4u64
+    for i in 0..n_th {
+        let th = -1.2 + i.to_f64() * (2.4 / (n_th - 1u64).to_f64())
+        let ct = th.cos(); let st = th.sin()
+        let er = tx.scale(ct).add(ty.scale(st))
+        for j in 0..n_h {
+            let hv = -6.0 + j.to_f64() * (6.0 / (n_h - 1u64).to_f64())
+            let p = er.scale(r).add(ax.scale(hv))
+            pts.push([p.x, p.y, p.z])
+            nms.push([er.x, er.y, er.z])
+        }
+    }
+    let face = UncutFacePacket {
+        face_id: 932u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: r,
+        pts_cnc: pts,
+        norms_cnc: nms,
+    }
+    let tris: Vec<TriCnc> = []
+    let cfg = ResidualSurfaceConfig { op1_vise_top_z_mm: -25.0, vise_clearance_mm: 0.50 }
+    let plan = plan_residual_surface_finish([face], tris.view_of(), -28.0, cfg)
+    assert plan.total_covered_faces == 1u32
+    assert !plan.patches.is_empty()
+    assert plan.patches[0u64].axis_label == "CYL5X"
+    assert !plan.patches[0u64].top_rows.is_empty()
+}
+
+test "residual_surface L5X supports Op 2 flipped doubly-curved freeform faces" {
+    // Doubly-curved saddle/dome facing -Z near z=-17 (below Op 1 vise=-16, above Op 2 vise=-18).
+    let pts: Vec<[f64; 3]> = []
+    let nms: Vec<[f64; 3]> = []
+    for iu in 0..6u64 {
+        let u = -4.0 + iu.to_f64() * 1.6
+        for iv in 0..6u64 {
+            let v = -4.0 + iv.to_f64() * 1.6
+            // z = -17.0 - 0.04*(u^2 - v^2) -> saddle with normal pointing -Z
+            let z = -17.0 - 0.04 * (u * u - v * v)
+            let nx = -0.08 * u
+            let ny = 0.08 * v
+            let nz = -1.0
+            let nl = (nx * nx + ny * ny + nz * nz).sqrt()
+            pts.push([u, v, z])
+            nms.push([nx / nl, ny / nl, nz / nl])
+        }
+    }
+    let face = UncutFacePacket {
+        face_id: 933u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 6.0,
+        pts_cnc: pts,
+        norms_cnc: nms,
+    }
+    let tris: Vec<TriCnc> = []
+    let cfg = ResidualSurfaceConfig { op1_vise_top_z_mm: -16.0, op2_vise_top_z_mm: -18.0, vise_clearance_mm: 0.50 }
+    let f2 = flip_face_op2(face, -20.0)
+    let lp_opt = build_lofted_5x_patch_inner(f2, tris.view_of(), cfg, 10.0, true, cfg.op2_vise_top_z_mm, false)
+    assert lp_opt is .Some(_)
+    if lp_opt is .Some(lp) {
+        assert lp.is_op2
+        assert lp.axis_label == "L5X"
+        assert !lp.top_rows.is_empty()
     }
 }
