@@ -3299,6 +3299,97 @@ priv fn extract_cnc_triangles_and_cyls(
     .Ok((tris, stock_dx, stock_dy, stock_dz, part_dz, used_preview, op1_cnc_frame))
 }
 
+priv struct BrepCyl3D {
+    origin: d2cnc_brep_core.geom.Pt3,
+    axis: d2cnc_brep_core.geom.Vec3,
+    r: f64,
+}
+
+priv fn rs_op1_frame_from_xf(
+    stock_frame: d2cnc_brep_core.geom.Frame3,
+    xf: [f64; 16],
+) -> d2cnc_brep_core.geom.Frame3 {
+    let fx = stock_frame.x_dir
+    let fy = stock_frame.y_dir
+    let fz = stock_frame.z_dir
+    let ox_dir = d2cnc_brep_core.geom.Vec3.new(
+        xf[0] * fx.x + xf[1] * fy.x + xf[2] * fz.x,
+        xf[0] * fx.y + xf[1] * fy.y + xf[2] * fz.y,
+        xf[0] * fx.z + xf[1] * fy.z + xf[2] * fz.z,
+    )
+    let oy_dir = d2cnc_brep_core.geom.Vec3.new(
+        xf[4] * fx.x + xf[5] * fy.x + xf[6] * fz.x,
+        xf[4] * fx.y + xf[5] * fy.y + xf[6] * fz.y,
+        xf[4] * fx.z + xf[5] * fy.z + xf[6] * fz.z,
+    )
+    let oz_dir = d2cnc_brep_core.geom.Vec3.new(
+        xf[8] * fx.x + xf[9] * fy.x + xf[10] * fz.x,
+        xf[8] * fx.y + xf[9] * fy.y + xf[10] * fz.y,
+        xf[8] * fx.z + xf[9] * fy.z + xf[10] * fz.z,
+    )
+    // Orthonormal inverse: `pc = R * pf + t = 0  ==>  pf = -R^T * t`.
+    let pfx = -(xf[0] * xf[3] + xf[4] * xf[7] + xf[8] * xf[11])
+    let pfy = -(xf[1] * xf[3] + xf[5] * xf[7] + xf[9] * xf[11])
+    let pfz = -(xf[2] * xf[3] + xf[6] * xf[7] + xf[10] * xf[11])
+    let origin = d2cnc_brep_core.geom.Pt3.new(
+        stock_frame.origin.x + fx.x * pfx + fy.x * pfy + fz.x * pfz,
+        stock_frame.origin.y + fx.y * pfx + fy.y * pfy + fz.y * pfz,
+        stock_frame.origin.z + fx.z * pfx + fy.z * pfy + fz.z * pfz,
+    )
+    d2cnc_brep_core.geom.Frame3 { origin, x_dir: ox_dir, y_dir: oy_dir, z_dir: oz_dir }
+}
+
+priv fn rs_collect_brep_cyls_3d(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    op1_frame: d2cnc_brep_core.geom.Frame3,
+) -> Vec<BrepCyl3D> {
+    let out: Vec<BrepCyl3D> = []
+    for fi in 0..snap.faces.len() {
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        let sid = fr.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        if snap.surfaces[sid] is .Cylinder { frame: cf, radius: r } {
+            if r < 0.1 { continue }
+            let d = cf.origin.sub_pt(op1_frame.origin)
+            let o = d2cnc_brep_core.geom.Pt3.new(
+                d.dot(op1_frame.x_dir), d.dot(op1_frame.y_dir), d.dot(op1_frame.z_dir),
+            )
+            let ax = d2cnc_brep_core.geom.Vec3.new(
+                cf.z_dir.dot(op1_frame.x_dir), cf.z_dir.dot(op1_frame.y_dir), cf.z_dir.dot(op1_frame.z_dir),
+            )
+            let an = ax.norm()
+            if an < 1e-6 { continue }
+            out.push(BrepCyl3D { origin: o, axis: ax.scale(1.0 / an), r })
+        }
+    }
+    out
+}
+
+priv fn rs_project_cyls_to_axis(
+    cyls3d: [BrepCyl3D],
+    wp_origin: d2cnc_brep_core.geom.Pt3,
+    ax: WorkAxisSpec,
+    axis_cos_tol: f64,
+) -> Vec<d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D> {
+    let out: Vec<d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D> = []
+    for c in cyls3d {
+        if c.axis.dot(ax.w_dir).abs() < axis_cos_tol { continue }
+        let d = c.origin.sub_pt(wp_origin)
+        let cx = d.dot(ax.u_dir)
+        let cy = d.dot(ax.v_dir)
+        let dup = false
+        for ec in out {
+            if (ec.cx - cx).abs() <= 0.005 && (ec.cy - cy).abs() <= 0.005 && (ec.r - c.r).abs() <= 0.005 {
+                dup = true; break
+            }
+        }
+        if !dup {
+            out.push(d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D { cx, cy, r: c.r })
+        }
+    }
+    out
+}
+
 priv fn rs_mirror_cyls_op2(
     cyls: [d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D],
 ) -> Vec<d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D> {
@@ -4046,9 +4137,10 @@ pub fn synthesize_residual_slicer_cnc(
     }
     let op1_cyls = d2cnc_defeature_cam.prismatic_analytical.collect_brep_cyls_in_frame(brep.snap, op1_cnc_frame, 0.995)
     let op2_cyls = rs_mirror_cyls_op2(op1_cyls.view_of())
-    synthesize_residual_slicer_from_tris_with_cyls(
+    let cyls3d = rs_collect_brep_cyls_3d(brep.snap, op1_cnc_frame)
+    synthesize_residual_slicer_from_tris_impl(
         op1_tris.view_of(), stock_dx, stock_dy, stock_dz, part_name, eff_cfg,
-        op1_cyls.view_of(), op2_cyls.view_of(),
+        op1_cyls.view_of(), op2_cyls.view_of(), cyls3d.view_of(),
     )
 }
 
@@ -4810,6 +4902,22 @@ pub fn synthesize_residual_slicer_from_tris_with_cyls(
     op1_cyls: [d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D],
     op2_cyls: [d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D],
 ) -> Result<(str, ResidualSlicerSummary), str> {
+    synthesize_residual_slicer_from_tris_impl(
+        op1_tris, stock_dx, stock_dy, stock_dz, part_name, cfg, op1_cyls, op2_cyls, [],
+    )
+}
+
+priv fn synthesize_residual_slicer_from_tris_impl(
+    op1_tris: [Tri3],
+    stock_dx: f64,
+    stock_dy: f64,
+    stock_dz: f64,
+    part_name: str,
+    cfg: ResidualSlicerConfig,
+    op1_cyls: [d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D],
+    op2_cyls: [d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D],
+    cyls3d: [BrepCyl3D],
+) -> Result<(str, ResidualSlicerSummary), str> {
     let mut_summary = ResidualSlicerSummary {
         mesh_tris: op1_tris.len(),
         stock_dx_mm: stock_dx,
@@ -5058,6 +5166,11 @@ pub fn synthesize_residual_slicer_from_tris_with_cyls(
         if slabs.is_empty() { continue }
         let bb = side_bbs_all[ai]
         let pad_xy = eff_ext_dia + 2.0
+        let ax_cyls = if !cyls3d.is_empty() {
+            rs_project_cyls_to_axis(cyls3d, wp_origin, ax, 0.995)
+        } else {
+            []
+        }
         let side_emit = coalesce_axis_outer_slabs(slabs, max_outer_merge_depth)
         for si in 0..side_emit.len() {
             let sl = side_emit[si]
@@ -5069,7 +5182,7 @@ pub fn synthesize_residual_slicer_from_tris_with_cyls(
             let isl_names: Vec<str> = []
             for ii in 0..sl.outer_islands.len() {
                 let inm = "rs_${ax.name}_s${si + 1}_i${ii + 1}"
-                emit_island_contour_decl(mut contours, inm.clone(), sl.outer_islands[ii].outer.view_of())
+                emit_island_contour_decl_cyls(mut contours, inm.clone(), sl.outer_islands[ii].outer.view_of(), ax_cyls.view_of())
                 isl_names.push(inm)
                 mut_summary.total_islands += 1u64
             }
@@ -5113,11 +5226,11 @@ pub fn synthesize_residual_slicer_from_tris_with_cyls(
             let req_fl = h_depth + 4.0
             let req_rc = (bb.5 - ch.w_bot) + 4.0
             let hnm = "rs_${ax.name}_h${hi + 1}"
-            emit_contour_decl(mut contours, hnm.clone(), ch.outer.view_of())
+            emit_contour_decl_cyls(mut contours, hnm.clone(), ch.outer.view_of(), ax_cyls.view_of())
             let h_isl_names: Vec<str> = []
             for hii in 0..ch.islands.len() {
                 let inm = "rs_${ax.name}_h${hi + 1}_i${hii + 1}"
-                emit_island_contour_decl(mut contours, inm.clone(), ch.islands[hii].view_of())
+                emit_island_contour_decl_cyls(mut contours, inm.clone(), ch.islands[hii].view_of(), ax_cyls.view_of())
                 h_isl_names.push(inm)
             }
             let ht = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, ch.dia, req_fl, req_rc)
@@ -5596,6 +5709,20 @@ pub fn extract_compound_fragment_from_tris(
     cfg: ResidualSlicerConfig,
     opts: CompoundSlicerOptions,
 ) -> Result<CompoundSlicerFragment, str> {
+    extract_compound_fragment_from_tris_impl(op1_tris, stock_dx, stock_dy, stock_dz, cfg, opts, [], [], [])
+}
+
+priv fn extract_compound_fragment_from_tris_impl(
+    op1_tris: [Tri3],
+    stock_dx: f64,
+    stock_dy: f64,
+    stock_dz: f64,
+    cfg: ResidualSlicerConfig,
+    opts: CompoundSlicerOptions,
+    op1_cyls: [d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D],
+    op2_cyls: [d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D],
+    cyls3d: [BrepCyl3D],
+) -> Result<CompoundSlicerFragment, str> {
     let prefix = if opts.prefix.is_empty() { "cmp" } else { opts.prefix.clone() }
     let mut_summary = ResidualSlicerSummary {
         mesh_tris: op1_tris.len(),
@@ -5662,7 +5789,7 @@ pub fn extract_compound_fragment_from_tris(
         let isl_names: Vec<str> = []
         for ii in 0..sl.outer_islands.len() {
             let inm = "${prefix}_op1_s${si + 1}_i${ii + 1}"
-            emit_island_contour_decl(mut contours, inm.clone(), sl.outer_islands[ii].outer.view_of())
+            emit_island_contour_decl_cyls(mut contours, inm.clone(), sl.outer_islands[ii].outer.view_of(), op1_cyls)
             isl_names.push(inm)
             mut_summary.total_islands += 1u64
         }
@@ -5697,7 +5824,7 @@ pub fn extract_compound_fragment_from_tris(
             let hd = pick_standard_end_mill_dia(loop_hydraulic_span(hp), cfg.min_tool_dia_mm)
             if hd <= 0.0 { continue }
             let hnm = "${prefix}_op1_s${si + 1}_h${hi + 1}"
-            emit_contour_decl(mut contours, hnm.clone(), hp)
+            emit_contour_decl_cyls(mut contours, hnm.clone(), hp, op1_cyls)
             let ht = ensure_prefixed_tool(prefix.clone(), mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, hd, req_fl, req_rc)
             let (hrpm, hfeed) = rs_calc_rpm_feed(hd)
             let hsd = rs_clamp(std.f64.min(hd * 0.65, sl.depth), 0.5, sl.depth)
@@ -5727,6 +5854,11 @@ pub fn extract_compound_fragment_from_tris(
         }
         let ax_tris = transform_tris_to_axis(op1_tris, wp_origin, ax)
         let bb = axis_stock_bbox(stock_dx, stock_dy, stock_dz, wp_origin, ax)
+        let ax_cyls = if !cyls3d.is_empty() {
+            rs_project_cyls_to_axis(cyls3d, wp_origin, ax, 0.995)
+        } else {
+            []
+        }
         let slabs = build_slabs_for_axis(ax_tris.view_of(), bb.5, 0.0, cfg)
         let pad_xy = eff_ext_dia + 2.0
         for si in 0..slabs.len() {
@@ -5740,7 +5872,7 @@ pub fn extract_compound_fragment_from_tris(
             let isl_names: Vec<str> = []
             for ii in 0..sl.outer_islands.len() {
                 let inm = "${prefix}_${ax.name}_s${si + 1}_i${ii + 1}"
-                emit_island_contour_decl(mut contours, inm.clone(), sl.outer_islands[ii].outer.view_of())
+                emit_island_contour_decl_cyls(mut contours, inm.clone(), sl.outer_islands[ii].outer.view_of(), ax_cyls.view_of())
                 isl_names.push(inm)
                 mut_summary.total_islands += 1u64
             }
@@ -5777,7 +5909,7 @@ pub fn extract_compound_fragment_from_tris(
                 let hd = pick_standard_end_mill_dia(loop_hydraulic_span(hp), cfg.min_tool_dia_mm)
                 if hd <= 0.0 { continue }
                 let hnm = "${prefix}_${ax.name}_s${si + 1}_h${hi + 1}"
-                emit_contour_decl(mut contours, hnm.clone(), hp)
+                emit_contour_decl_cyls(mut contours, hnm.clone(), hp, ax_cyls.view_of())
                 let ht = ensure_prefixed_tool(prefix.clone(), mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, hd, req_fl, req_rc)
                 let (hrpm, hfeed) = rs_calc_rpm_feed(hd)
                 let hsd = rs_clamp(std.f64.min(hd * 0.65, sl.depth), 0.5, sl.depth)
@@ -5827,7 +5959,7 @@ pub fn extract_compound_fragment_from_tris(
             let isl_names: Vec<str> = []
             for ii in 0..sl.outer_islands.len() {
                 let inm = "${prefix}_op2_s${si + 1}_i${ii + 1}"
-                emit_island_contour_decl(mut contours, inm.clone(), sl.outer_islands[ii].outer.view_of())
+                emit_island_contour_decl_cyls(mut contours, inm.clone(), sl.outer_islands[ii].outer.view_of(), op2_cyls)
                 isl_names.push(inm)
                 mut_summary.total_islands += 1u64
             }
@@ -5864,7 +5996,7 @@ pub fn extract_compound_fragment_from_tris(
                 let hd = pick_standard_end_mill_dia(loop_hydraulic_span(hp), cfg.min_tool_dia_mm)
                 if hd <= 0.0 { continue }
                 let hnm = "${prefix}_op2_s${si + 1}_h${hi + 1}"
-                emit_contour_decl(mut contours, hnm.clone(), hp)
+                emit_contour_decl_cyls(mut contours, hnm.clone(), hp, op2_cyls)
                 let ht = ensure_prefixed_tool(prefix.clone(), mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, hd, req_fl, req_rc)
                 let (hrpm, hfeed) = rs_calc_rpm_feed(hd)
                 let hsd = rs_clamp(std.f64.min(hd * 0.65, d_eff), 0.5, d_eff)
@@ -5914,11 +6046,13 @@ pub fn synthesize_residual_slicer_for_targets(
     opts: CompoundSlicerOptions,
     mut fuel: d2cnc_brep_core.error.CancelToken,
 ) -> Result<CompoundSlicerFragment, str> {
-    let (tris, est_dx, est_dy, est_dz, used_preview) = if opts.has_custom_frame {
-        extract_cnc_triangles_with_matrix(brep, stock, opts.stock_frame_to_cnc, cfg, mut fuel)?
+    let (tris, est_dx, est_dy, est_dz, used_preview, op1_cnc_frame) = if opts.has_custom_frame {
+        let (ts, sdx, sdy, sdz, up) = extract_cnc_triangles_with_matrix(brep, stock, opts.stock_frame_to_cnc, cfg, mut fuel)?
+        let sf = d2cnc_defeature_cam.surface_graph.stock_frame_of(stock)
+        (ts, sdx, sdy, sdz, up, rs_op1_frame_from_xf(sf, opts.stock_frame_to_cnc))
     } else {
-        let (ts, sdx, sdy, sdz, _pdz, up) = extract_cnc_triangles(brep, stock, cfg, mut fuel)?
-        (ts, sdx, sdy, sdz, up)
+        let (ts, sdx, sdy, sdz, _pdz, up, fr) = extract_cnc_triangles_and_cyls(brep, stock, cfg, mut fuel)?
+        (ts, sdx, sdy, sdz, up, fr)
     }
     let eff_cfg = cfg
     if used_preview && eff_cfg.hole_chord_guard_mm < 0.036 {
@@ -5927,5 +6061,11 @@ pub fn synthesize_residual_slicer_for_targets(
     let dx = if opts.stock_dx_mm > 0.1 { opts.stock_dx_mm } else { est_dx }
     let dy = if opts.stock_dy_mm > 0.1 { opts.stock_dy_mm } else { est_dy }
     let dz = if opts.stock_dz_mm > 0.1 { opts.stock_dz_mm } else { est_dz }
-    extract_compound_fragment_from_tris(tris.view_of(), dx, dy, dz, eff_cfg, opts)
+    let op1_cyls = d2cnc_defeature_cam.prismatic_analytical.collect_brep_cyls_in_frame(brep.snap, op1_cnc_frame, 0.995)
+    let op2_cyls = rs_mirror_cyls_op2(op1_cyls.view_of())
+    let cyls3d = rs_collect_brep_cyls_3d(brep.snap, op1_cnc_frame)
+    extract_compound_fragment_from_tris_impl(
+        tris.view_of(), dx, dy, dz, eff_cfg, opts,
+        op1_cyls.view_of(), op2_cyls.view_of(), cyls3d.view_of(),
+    )
 }
