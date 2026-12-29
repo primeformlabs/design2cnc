@@ -922,6 +922,150 @@ priv fn triangulate_uv_with_retry(
     d2cnc_brep_core.quadrature.triangulate_uv_polygon(outer, [])
 }
 
+priv fn cut_u_wrapping_chain_at_seam(
+    pts: [d2cnc_brep_core.geom.Pt2],
+    du_net: f64,
+    u_seam: f64,
+) -> Option<Vec<d2cnc_brep_core.geom.Pt2>> {
+    let n = pts.len()
+    if n < 2u64 { return .None }
+    // Orient chain ascending in `u` (`+TAU`).
+    let asc: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+    if du_net >= 0.0 {
+        for i in 0..n { asc.push(pts[i]) }
+    } else {
+        for i in 0..n { asc.push(pts[n - 1u64 - i]) }
+    }
+    // Tile 3 full periods starting strictly below `u_seam` so `[u_seam, u_seam + TAU]` is covered.
+    let k0 = ((u_seam - asc[0].x) / std.f64.TAU).floor() - 1.0
+    let tiled: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity((n - 1u64) * 4u64 + 1u64)
+    for p in 0..4u64 {
+        let shift = (k0 + p.to_f64()) * std.f64.TAU
+        let limit = if p == 3u64 { n } else { n - 1u64 }
+        for i in 0..limit {
+            tiled.push(d2cnc_brep_core.geom.Pt2.new(asc[i].x + shift, asc[i].y))
+        }
+    }
+    let u_end = u_seam + std.f64.TAU
+    let out: Vec<d2cnc_brep_core.geom.Pt2> = []
+    let started = false
+    for i in 0..(tiled.len() - 1u64) {
+        let a = tiled[i]
+        let b = tiled[i + 1u64]
+        if !started {
+            if a.x <= u_seam && b.x > u_seam {
+                let t = (u_seam - a.x) / (b.x - a.x)
+                let v_s = a.y + t * (b.y - a.y)
+                out.push(d2cnc_brep_core.geom.Pt2.new(u_seam, v_s))
+                started = true
+                if b.x >= u_end {
+                    let t2 = (u_end - a.x) / (b.x - a.x)
+                    let v_e = a.y + t2 * (b.y - a.y)
+                    out.push(d2cnc_brep_core.geom.Pt2.new(u_end, v_e))
+                    break
+                } else {
+                    out.push(b)
+                }
+            }
+        } else {
+            if b.x >= u_end {
+                if (b.x - a.x).abs() > 1e-12 {
+                    let t2 = (u_end - a.x) / (b.x - a.x)
+                    let v_e = a.y + t2 * (b.y - a.y)
+                    out.push(d2cnc_brep_core.geom.Pt2.new(u_end, v_e))
+                } else {
+                    out.push(d2cnc_brep_core.geom.Pt2.new(u_end, b.y))
+                }
+                break
+            }
+            out.push(b)
+        }
+    }
+    if out.len() < 2u64 { return .None }
+    if du_net < 0.0 {
+        let rev: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(out.len())
+        for i in 0..out.len() { rev.push(out[out.len() - 1u64 - i]) }
+        return .Some(rev)
+    }
+    .Some(out)
+}
+
+/// Handles a general full-360° periodic band (`u_per && !v_per`) bounded by two opposite-winding
+/// `u`-wrapping loops whose `v(u)` profiles may be stepped, slanted, or curved (non-constant `v`).
+priv fn build_general_periodic_band_outer(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    loops: [LoopUvInfo],
+) -> Option<(Vec<d2cnc_brep_core.geom.Pt2>, f64, Vec<LoopUvInfo>)> {
+    let (u_per, v_per) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
+    if !u_per || v_per { return .None }
+    let pos_idx: Option<u64> = .None
+    let neg_idx: Option<u64> = .None
+    let pos_cnt = 0u64
+    let neg_cnt = 0u64
+    let holes: Vec<LoopUvInfo> = []
+    for i in 0..loops.len() {
+        let lp = loops[i]
+        if lp.wraps_u {
+            if lp.du_net > 0.0 {
+                pos_idx = .Some(i)
+                pos_cnt += 1u64
+            } else {
+                neg_idx = .Some(i)
+                neg_cnt += 1u64
+            }
+        } else {
+            holes.push(clone_loop_info(lp))
+        }
+    }
+    if pos_cnt != 1u64 || neg_cnt != 1u64 { return .None }
+    let .Some(pi) = pos_idx else { return .None }
+    let .Some(ni) = neg_idx else { return .None }
+    let .Some(base_seam) = choose_seam_angle(holes.view_of()) else { return .None }
+
+    // Try `base_seam` plus small non-cardinal offsets to avoid coinciding with any vertical step edge.
+    let offsets: [f64; 5] = [0.0, 0.0317, -0.0419, 0.1731, 0.5193]
+    for oi in 0..5u64 {
+        let u_seam = wrap_into_range(base_seam + offsets[oi], 0.0)
+        // Reject if any vertical step lies right on `u_seam`.
+        let hits_step = false
+        for ci in [pi, ni] {
+            let check_lp = loops[ci]
+            for k in 0..(check_lp.pts.len() - 1u64) {
+                let a = check_lp.pts[k]
+                let b = check_lp.pts[k + 1u64]
+                if (b.x - a.x).abs() < 1e-4 && (b.y - a.y).abs() > 1e-4 {
+                    if (wrap_to_ref(a.x, u_seam) - u_seam).abs() < 1e-3 {
+                        hits_step = true
+                        break
+                    }
+                }
+            }
+            if hits_step { break }
+        }
+        if hits_step { continue }
+        let .Some(bot_c) = cut_u_wrapping_chain_at_seam(loops[pi].pts.view_of(), loops[pi].du_net, u_seam) else { continue }
+        let .Some(top_c) = cut_u_wrapping_chain_at_seam(loops[ni].pts.view_of(), loops[ni].du_net, u_seam) else { continue }
+        let poly: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(bot_c.len() + top_c.len())
+        for p in bot_c {
+            if poly.is_empty() || poly[poly.len() - 1u64].distance(p) > 1e-10 {
+                poly.push(p)
+            }
+        }
+        for p in top_c {
+            if poly.is_empty() || poly[poly.len() - 1u64].distance(p) > 1e-10 {
+                poly.push(p)
+            }
+        }
+        if poly.len() >= 3u64 && poly[poly.len() - 1u64].distance(poly[0]) <= 1e-10 {
+            let _ = poly.pop() ?? d2cnc_brep_core.geom.Pt2.origin()
+        }
+        if poly.len() >= 4u64 && d2cnc_brep_core.quadrature.polygon_signed_area_2d(poly.view_of()).abs() > 1e-10 {
+            return .Some((poly, u_seam, holes))
+        }
+    }
+    .None
+}
+
 priv fn triangulate_from_loops(
     surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
     loops: [LoopUvInfo],
@@ -940,6 +1084,17 @@ priv fn triangulate_from_loops(
             }
             return triangulate_uv_with_retry(outer_pts.view_of(), holes, u_per, v_per)
         }
+    }
+
+    // Case 1b: General full-360° periodic band with non-constant `v(u)` rims (stepped/slanted).
+    if build_general_periodic_band_outer(surf, loops) is .Some((outer_pts, u_seam, hole_infos)) {
+        let holes: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = Vec.with_capacity(hole_infos.len())
+        for hi in 0..hole_infos.len() {
+            if hole_infos[hi].pts.len() >= 3 {
+                holes.push(shift_hole_into_u_range(hole_infos[hi], u_seam))
+            }
+        }
+        return triangulate_uv_with_retry(outer_pts.view_of(), holes, u_per, v_per)
     }
 
     // Case 2: Standard explicit UV outer polygon with zero or more interior hole loops.
