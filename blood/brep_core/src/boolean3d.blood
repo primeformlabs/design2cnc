@@ -639,9 +639,12 @@ priv fn face_piece_to_snapshot(fp: FacePiece) -> d2cnc_brep_core.topo.BrepSnapsh
 // Extracting Boundary Edges from Partner Face (for Coplanar/Coaxial Overlaps)
 // ---------------------------------------------------------------------------
 
-priv fn extract_face_boundary_ssi(
+priv fn extract_face_boundary_ssi_in_bbox(
     snap: d2cnc_brep_core.topo.BrepSnapshot,
     face_idx: u32,
+    e_bbs: [d2cnc_brep_core.geom.BBox3],
+    target_bb: d2cnc_brep_core.geom.BBox3,
+    pad: f64,
 ) -> Vec<d2cnc_brep_core.ssi.SsiCurve> {
     let out: Vec<d2cnc_brep_core.ssi.SsiCurve> = []
     let .Some(face) = snap.get_face(face_idx.to_u64()) else { return out }
@@ -653,7 +656,9 @@ priv fn extract_face_boundary_ssi(
         let uc = lp.use_count.to_u64()
         for k in 0..uc {
             let eu = snap.edge_uses[u0 + k]
-            let .Some(edge) = snap.get_edge(eu.edge_id.to_u64()) else { continue }
+            let ei = eu.edge_id.to_u64()
+            if ei < e_bbs.len() && !bbox_overlaps(e_bbs[ei], target_bb, pad) { continue }
+            let .Some(edge) = snap.get_edge(ei) else { continue }
             if edge.degenerated { continue }
             let ci = edge.curve3_id.to_u64()
             if ci >= snap.curves3.len() { continue }
@@ -3251,6 +3256,60 @@ priv fn push_unique_angle(mut angs: Vec<f64>, raw: f64) {
     angs.push(a)
 }
 
+priv fn sort_and_dedup_angles(move raw: Vec<f64>) -> Vec<f64> {
+    let n = raw.len()
+    if n <= 1u64 { return raw }
+    // Iterative O(n log n) heapsort.
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        let root = start
+        while root * 2u64 + 1u64 < n {
+            let child = root * 2u64 + 1u64
+            let sw = root
+            if raw[sw] < raw[child] { sw = child }
+            if child + 1u64 < n && raw[sw] < raw[child + 1u64] { sw = child + 1u64 }
+            if sw == root { break }
+            let tmp = raw[root]; raw[root] = raw[sw]; raw[sw] = tmp
+            root = sw
+        }
+    }
+    let end = n - 1u64
+    while end > 0u64 {
+        let tmp = raw[end]; raw[end] = raw[0]; raw[0] = tmp
+        let root = 0u64
+        while root * 2u64 + 1u64 < end {
+            let child = root * 2u64 + 1u64
+            let sw = root
+            if raw[sw] < raw[child] { sw = child }
+            if child + 1u64 < end && raw[sw] < raw[child + 1u64] { sw = child + 1u64 }
+            if sw == root { break }
+            let t2 = raw[root]; raw[root] = raw[sw]; raw[sw] = t2
+            root = sw
+        }
+        end -= 1u64
+    }
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let a = raw[i]
+        if out.is_empty() {
+            out.push(a)
+        } else {
+            let prev = out[out.len() - 1u64]
+            if (a - prev) > 1e-7 {
+                out.push(a)
+            }
+        }
+    }
+    if out.len() >= 2u64 {
+        let d_wrap = std.f64.TAU - (out[out.len() - 1u64] - out[0])
+        if d_wrap <= 1e-7 {
+            let _ = try { out.pop()? } catch { std.NotFound { .. } => 0.0 }
+        }
+    }
+    out
+}
+
 priv fn sample_canonical_plane_circle_arc(
     center: d2cnc_brep_core.geom.Pt2,
     radius: f64,
@@ -3269,11 +3328,10 @@ priv fn sample_canonical_plane_circle_arc(
     let n_grid: u64 = 48
     let step = std.f64.TAU / n_grid.to_f64()
 
-    // Build a 100% span-invariant canonical angle set on [0, TAU) so ANY two arcs (short or
-    // full-circle) on the same analytic circle produce bit-identical vertices on their overlap.
-    let global_angs: Vec<f64> = []
+    // Build a 100% span-invariant canonical angle set on [0, TAU) in O(K log K).
+    let raw_global: Vec<f64> = Vec.with_capacity(n_grid + special_angles.len() + cc_angles.len() * 8u64 + 16u64)
     for k in 0..n_grid {
-        global_angs.push(k.to_f64() * step)
+        raw_global.push(k.to_f64() * step)
     }
     let max_dth = if canon_radius > 0.001 {
         let c_val = std.f64.clamp(1.0 - 0.0005 / canon_radius, -1.0, 1.0)
@@ -3281,71 +3339,87 @@ priv fn sample_canonical_plane_circle_arc(
     } else {
         step
     }
-    let spec_mod: Vec<f64> = []
+    let raw_spec: Vec<f64> = Vec.with_capacity(special_angles.len())
     for sa in special_angles {
         let a = wrap_into_range(sa, 0.0)
-        push_unique_angle(mut spec_mod, a)
-        push_unique_angle(mut global_angs, a)
+        raw_spec.push(a)
+        raw_global.push(a)
     }
-    // Local dyadic sagitta refinement around circle-circle & circle-line intersection angles
-    // (where large-radius chord sagitta could otherwise cross a tangent circle or straight flank).
     for ca in cc_angles {
         let a = wrap_into_range(ca, 0.0)
         let d_off = step * 0.5
         let lvl = 0u32
         while d_off >= max_dth && lvl < 4u32 {
-            push_unique_angle(mut global_angs, a - d_off)
-            push_unique_angle(mut global_angs, a + d_off)
+            raw_global.push(wrap_into_range(a - d_off, 0.0))
+            raw_global.push(wrap_into_range(a + d_off, 0.0))
             d_off *= 0.5
             lvl += 1u32
         }
     }
-    // Sort `spec_mod` ascending on [0, TAU) and guarantee >= 1 interior sample between EVERY
-    // adjacent pair of special angles (so every trimmed sub-arc has >= 2 chords for Circle fit).
-    for i in 1..spec_mod.len() {
-        let key = spec_mod[i]
-        let j = i
-        while j > 0 && spec_mod[j - 1] > key {
-            spec_mod[j] = spec_mod[j - 1]
-            j -= 1
-        }
-        spec_mod[j] = key
-    }
+    let spec_mod = sort_and_dedup_angles(move raw_spec)
+    let global_angs = sort_and_dedup_angles(move raw_global)
+
+    // Guarantee >= 1 interior sample between EVERY adjacent pair of special angles using
+    // O(log K) binary search into sorted `global_angs`.
     let ns = spec_mod.len()
+    let extra_mids: Vec<f64> = []
     if ns >= 2u64 {
+        let ng = global_angs.len()
         for i in 0..ns {
             let ta = spec_mod[i]
             let tb = if i + 1u64 < ns { spec_mod[i + 1u64] } else { spec_mod[0] + std.f64.TAU }
             if tb - ta <= 2e-5 { continue }
             let margin = std.f64.max(1e-6, 0.10 * (tb - ta))
-            let has_mid = for g in global_angs {
-                let gw = wrap_into_range(g, ta)
-                if gw > ta + margin && gw < tb - margin { break true }
-            } else { false }
+            let target_lo = ta + margin
+            let target_hi = tb - margin
+            let has_mid = false
+            if target_hi <= std.f64.TAU {
+                let b_lo = 0u64; let b_hi = ng
+                while b_lo < b_hi {
+                    let m = b_lo + (b_hi - b_lo) / 2u64
+                    if global_angs[m] <= target_lo { b_lo = m + 1u64 } else { b_hi = m }
+                }
+                if b_lo < ng && global_angs[b_lo] < target_hi {
+                    has_mid = true
+                }
+            } else {
+                // Straddles 2*PI wrap: check (target_lo, TAU) or [0, target_hi - TAU).
+                let b_lo = 0u64; let b_hi = ng
+                while b_lo < b_hi {
+                    let m = b_lo + (b_hi - b_lo) / 2u64
+                    if global_angs[m] <= target_lo { b_lo = m + 1u64 } else { b_hi = m }
+                }
+                if b_lo < ng {
+                    has_mid = true
+                } else if ng > 0u64 && global_angs[0] < target_hi - std.f64.TAU {
+                    has_mid = true
+                }
+            }
             if !has_mid {
-                push_unique_angle(mut global_angs, 0.5 * (ta + tb))
+                extra_mids.push(wrap_into_range(0.5 * (ta + tb), 0.0))
             }
         }
     }
+    if !extra_mids.is_empty() {
+        for em in extra_mids { global_angs.push(em) }
+        global_angs = sort_and_dedup_angles(move global_angs)
+    }
 
-    // Slice the global canonical angle set strictly into (lo + 1e-6, hi - 1e-6).
+    // Slice the sorted global canonical angle set strictly into (lo + 1e-6, hi - 1e-6).
     let inner: Vec<f64> = []
     for g in global_angs {
         let base = wrap_into_range(g, lo)
         for m in 0..2u64 {
             let th = base + m.to_f64() * std.f64.TAU
             if th > lo + 1e-6 && th < hi - 1e-6 {
-                let dup = for ex in inner {
-                    if (ex - th).abs() <= 1e-6 { break true }
-                } else { false }
-                if !dup { inner.push(th) }
+                inner.push(th)
             }
         }
     }
     if inner.is_empty() && (hi - lo).abs() > 1e-5 {
         inner.push(0.5 * (lo + hi))
     }
-    // Sort ascending.
+    // Sort ascending & dedup within 1e-6.
     for i in 1..inner.len() {
         let key = inner[i]
         let j = i
@@ -3354,6 +3428,15 @@ priv fn sample_canonical_plane_circle_arc(
             j -= 1
         }
         inner[j] = key
+    }
+    if inner.len() >= 2u64 {
+        let ded: Vec<f64> = [inner[0]]
+        for i in 1..inner.len() {
+            if inner[i] - ded[ded.len() - 1u64] > 1e-6 {
+                ded.push(inner[i])
+            }
+        }
+        inner = ded
     }
     let pts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(inner.len() + 2)
     let (s0, c0) = a_start.sin_cos()
@@ -3608,7 +3691,14 @@ priv fn snap_cutter_poly_endpoints_uv(
             let found = false
             let no = outer_uv.len()
             for k in 0..no {
-                let q = snap_pt_to_seg_preserving_iso(p, outer_uv[k], outer_uv[(k + 1u64) % no], keep_iso_v, keep_iso_u)
+                let oa = outer_uv[k]
+                let ob = outer_uv[(k + 1u64) % no]
+                let min_x = if oa.x < ob.x { oa.x } else { ob.x }
+                let max_x = if oa.x < ob.x { ob.x } else { oa.x }
+                let min_y = if oa.y < ob.y { oa.y } else { ob.y }
+                let max_y = if oa.y < ob.y { ob.y } else { oa.y }
+                if p.x < min_x - 0.05 || p.x > max_x + 0.05 || p.y < min_y - 0.05 || p.y > max_y + 0.05 { continue }
+                let q = snap_pt_to_seg_preserving_iso(p, oa, ob, keep_iso_v, keep_iso_u)
                 if p.distance(q) > 0.05 { continue }
                 if d2cnc_brep_core.curves_surfs.eval_surface_point(surf, q.x, q.y, []) is .Ok(q3) {
                     let d = p3.distance(q3)
@@ -3640,7 +3730,14 @@ priv fn snap_cutter_poly_endpoints_uv(
                 let h = holes_uv[hi].view_of()
                 let nh = h.len()
                 for k in 0..nh {
-                    let q = snap_pt_to_seg_preserving_iso(p, h[k], h[(k + 1u64) % nh], keep_iso_v, keep_iso_u)
+                    let ha = h[k]
+                    let hb = h[(k + 1u64) % nh]
+                    let min_x = if ha.x < hb.x { ha.x } else { hb.x }
+                    let max_x = if ha.x < hb.x { hb.x } else { ha.x }
+                    let min_y = if ha.y < hb.y { ha.y } else { hb.y }
+                    let max_y = if ha.y < hb.y { hb.y } else { ha.y }
+                    if p.x < min_x - 0.05 || p.x > max_x + 0.05 || p.y < min_y - 0.05 || p.y > max_y + 0.05 { continue }
+                    let q = snap_pt_to_seg_preserving_iso(p, ha, hb, keep_iso_v, keep_iso_u)
                     if p.distance(q) > 0.05 { continue }
                     if d2cnc_brep_core.curves_surfs.eval_surface_point(surf, q.x, q.y, []) is .Ok(q3) {
                         let d = p3.distance(q3)
@@ -3656,6 +3753,26 @@ priv fn snap_cutter_poly_endpoints_uv(
                 cutter_polys[ci][idx] = best_q
             }
         }
+    }
+
+    // Precompute cutter AABBs for O(1) rejection in Steps 1b and 1c.
+    let c_min_x: Vec<f64> = Vec.with_capacity(nc)
+    let c_max_x: Vec<f64> = Vec.with_capacity(nc)
+    let c_min_y: Vec<f64> = Vec.with_capacity(nc)
+    let c_max_y: Vec<f64> = Vec.with_capacity(nc)
+    for ci in 0..nc {
+        let poly = cutter_polys[ci].view_of()
+        if poly.is_empty() {
+            c_min_x.push(std.f64.INFINITY); c_max_x.push(std.f64.NEG_INFINITY)
+            c_min_y.push(std.f64.INFINITY); c_max_y.push(std.f64.NEG_INFINITY)
+            continue
+        }
+        let x0 = poly[0].x; let x1 = x0; let y0 = poly[0].y; let y1 = y0
+        for k in 1..poly.len() {
+            if poly[k].x < x0 { x0 = poly[k].x }; if poly[k].x > x1 { x1 = poly[k].x }
+            if poly[k].y < y0 { y0 = poly[k].y }; if poly[k].y > y1 { y1 = poly[k].y }
+        }
+        c_min_x.push(x0); c_max_x.push(x1); c_min_y.push(y0); c_max_y.push(y1)
     }
 
     // 1b. Snap open cutter endpoints onto any other cutter polyline segment within `tol3`
@@ -3681,10 +3798,19 @@ priv fn snap_cutter_poly_endpoints_uv(
             let found = false
             for cj in 0..nc {
                 if cj == ci { continue }
+                if p.x < c_min_x[cj] - 0.05 || p.x > c_max_x[cj] + 0.05
+                    || p.y < c_min_y[cj] - 0.05 || p.y > c_max_y[cj] + 0.05 { continue }
                 let other = cutter_polys[cj].view_of()
                 if other.len() < 2 { continue }
                 for k in 0..(other.len() - 1u64) {
-                    let q = snap_pt_to_seg_preserving_iso(p, other[k], other[k + 1u64], keep_iso_v, keep_iso_u)
+                    let oa = other[k]
+                    let ob = other[k + 1u64]
+                    let sx0 = if oa.x < ob.x { oa.x } else { ob.x }
+                    let sx1 = if oa.x < ob.x { ob.x } else { oa.x }
+                    let sy0 = if oa.y < ob.y { oa.y } else { ob.y }
+                    let sy1 = if oa.y < ob.y { ob.y } else { oa.y }
+                    if p.x < sx0 - 0.05 || p.x > sx1 + 0.05 || p.y < sy0 - 0.05 || p.y > sy1 + 0.05 { continue }
+                    let q = snap_pt_to_seg_preserving_iso(p, oa, ob, keep_iso_v, keep_iso_u)
                     if p.distance(q) > 0.05 { continue }
                     if d2cnc_brep_core.curves_surfs.eval_surface_point(surf, q.x, q.y, []) is .Ok(q3) {
                         let d = p3.distance(q3)
@@ -3698,6 +3824,10 @@ priv fn snap_cutter_poly_endpoints_uv(
             }
             if found {
                 cutter_polys[ci][idx] = best_q
+                if best_q.x < c_min_x[ci] { c_min_x[ci] = best_q.x }
+                if best_q.x > c_max_x[ci] { c_max_x[ci] = best_q.x }
+                if best_q.y < c_min_y[ci] { c_min_y[ci] = best_q.y }
+                if best_q.y > c_max_y[ci] { c_max_y[ci] = best_q.y }
             }
         }
     }
@@ -3725,7 +3855,14 @@ priv fn snap_cutter_poly_endpoints_uv(
                 let anchored = false
                 let no = outer_uv.len()
                 for k in 0..no {
-                    if p.distance(closest_pt_on_seg_2d(p, outer_uv[k], outer_uv[(k + 1u64) % no])) <= tol3 {
+                    let oa = outer_uv[k]
+                    let ob = outer_uv[(k + 1u64) % no]
+                    let sx0 = if oa.x < ob.x { oa.x } else { ob.x }
+                    let sx1 = if oa.x < ob.x { ob.x } else { oa.x }
+                    let sy0 = if oa.y < ob.y { oa.y } else { ob.y }
+                    let sy1 = if oa.y < ob.y { ob.y } else { oa.y }
+                    if p.x < sx0 - tol3 || p.x > sx1 + tol3 || p.y < sy0 - tol3 || p.y > sy1 + tol3 { continue }
+                    if p.distance(closest_pt_on_seg_2d(p, oa, ob)) <= tol3 {
                         anchored = true
                         break
                     }
@@ -3735,7 +3872,14 @@ priv fn snap_cutter_poly_endpoints_uv(
                         let h = holes_uv[hi].view_of()
                         let nh = h.len()
                         for k in 0..nh {
-                            if p.distance(closest_pt_on_seg_2d(p, h[k], h[(k + 1u64) % nh])) <= tol3 {
+                            let ha = h[k]
+                            let hb = h[(k + 1u64) % nh]
+                            let sx0 = if ha.x < hb.x { ha.x } else { hb.x }
+                            let sx1 = if ha.x < hb.x { hb.x } else { ha.x }
+                            let sy0 = if ha.y < hb.y { ha.y } else { hb.y }
+                            let sy1 = if ha.y < hb.y { hb.y } else { ha.y }
+                            if p.x < sx0 - tol3 || p.x > sx1 + tol3 || p.y < sy0 - tol3 || p.y > sy1 + tol3 { continue }
+                            if p.distance(closest_pt_on_seg_2d(p, ha, hb)) <= tol3 {
                                 anchored = true
                                 break
                             }
@@ -3746,10 +3890,19 @@ priv fn snap_cutter_poly_endpoints_uv(
                 if !anchored {
                     for cj in 0..nc {
                         if cj == ci { continue }
+                        if p.x < c_min_x[cj] - tol3 || p.x > c_max_x[cj] + tol3
+                            || p.y < c_min_y[cj] - tol3 || p.y > c_max_y[cj] + tol3 { continue }
                         let other = cutter_polys[cj].view_of()
                         if other.len() < 2 { continue }
                         for k in 0..(other.len() - 1u64) {
-                            if p.distance(closest_pt_on_seg_2d(p, other[k], other[k + 1u64])) <= tol3 {
+                            let oa = other[k]
+                            let ob = other[k + 1u64]
+                            let sx0 = if oa.x < ob.x { oa.x } else { ob.x }
+                            let sx1 = if oa.x < ob.x { ob.x } else { oa.x }
+                            let sy0 = if oa.y < ob.y { oa.y } else { ob.y }
+                            let sy1 = if oa.y < ob.y { ob.y } else { oa.y }
+                            if p.x < sx0 - tol3 || p.x > sx1 + tol3 || p.y < sy0 - tol3 || p.y > sy1 + tol3 { continue }
+                            if p.distance(closest_pt_on_seg_2d(p, oa, ob)) <= tol3 {
                                 anchored = true
                                 break
                             }
@@ -4556,6 +4709,46 @@ priv fn find_subface_witness_uv(fp: FacePiece) -> Result<d2cnc_brep_core.geom.Pt
         }
     }
 
+    // Fast O(N) interior probe for large planar polygons (`>= 128` outer verts, e.g. 1,200-vert
+    // gear/plate faces), requiring >= 0.05mm clearance from ALL edges & holes.
+    if (fp.surf is .Plane { .. }) && outer_uv.len() >= 128u64 {
+        let fast_grid: u64 = 5u64
+        for ix in 1..fast_grid {
+            let u = u_min + (ix.to_f64() / fast_grid.to_f64()) * (u_max - u_min)
+            for iy in 1..fast_grid {
+                let v = v_min + (iy.to_f64() / fast_grid.to_f64()) * (v_max - v_min)
+                let cand = d2cnc_brep_core.geom.Pt2.new(u, v)
+                if point_in_poly_loops(cand, outer_uv.view_of(), holes_uv.view_of(), 0.05) is .Inside {
+                    return .Ok(cand)
+                }
+            }
+        }
+        let no_f = outer_uv.len()
+        let area_s = if loop_signed_area_2d(outer_uv.view_of()) >= 0.0 { 1.0 } else { -1.0 }
+        let stride = std.f64.max(1.0, (no_f.to_f64() / 16.0).floor()).to_u64()
+        let f_eps: [f64; 3] = [0.08, 0.25, 0.75]
+        let idx = 0u64
+        while idx < no_f {
+            let a = outer_uv[idx]
+            let b = outer_uv[(idx + 1u64) % no_f]
+            let dx = b.x - a.x; let dy = b.y - a.y
+            let len = std.f64.hypot(dx, dy)
+            if len > 1e-4 {
+                let nx = -area_s * dy / len
+                let ny = area_s * dx / len
+                let mx = 0.5 * (a.x + b.x)
+                let my = 0.5 * (a.y + b.y)
+                for fi in 0..3u64 {
+                    let cand = d2cnc_brep_core.geom.Pt2.new(mx + nx * f_eps[fi], my + ny * f_eps[fi])
+                    if point_in_poly_loops(cand, outer_uv.view_of(), holes_uv.view_of(), 0.05) is .Inside {
+                        return .Ok(cand)
+                    }
+                }
+            }
+            idx += stride
+        }
+    }
+
     // Try exact triangulation largest-ear centroid (guaranteed strictly interior!).
     let holes_copy: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
     for hi in 0..holes_uv.len() { holes_copy.push(clone_pt2_vec(holes_uv[hi].view_of())) }
@@ -4809,7 +5002,32 @@ priv fn keep_subface_for_op(op: BooleanOp, is_a: bool, cls: SubFaceClass) -> (bo
 // Global T-Vertex Edge Splitting (Eliminates All T-Junctions Before Sewing)
 // ---------------------------------------------------------------------------
 
+priv fn grid_cell_coord(v: f64, inv_cell: f64) -> i64 {
+    std.f64.clamp((v * inv_cell).floor(), -1e12, 1e12).to_i64()
+}
+
+priv fn grid_hash_cell3(ix: i64, iy: i64, iz: i64, nb: u64) -> u64 {
+    let nbi = nb.to_i64()
+    let mx = ((ix % nbi) + nbi) % nbi
+    let my = ((iy % nbi) + nbi) % nbi
+    let mz = ((iz % nbi) + nbi) % nbi
+    (mx.to_u64() * 73856093u64 + my.to_u64() * 19349663u64 + mz.to_u64() * 83492791u64) % nb
+}
+
 priv fn collect_unique_vertices(pieces: [FacePiece], tol: f64) -> Vec<d2cnc_brep_core.geom.Pt3> {
+    let est_v: u64 = 0u64
+    for fi in 0..pieces.len() {
+        for li in 0..pieces[fi].loops.len() {
+            est_v += pieces[fi].loops[li].edges.len() * 2u64
+        }
+    }
+    let nb: u64 = if est_v < 256u64 { 257u64 } else if est_v < 2048u64 { 2053u64 } else if est_v < 8192u64 { 8209u64 } else { 32771u64 }
+    let buckets: Vec<Vec<u64>> = Vec.with_capacity(nb)
+    for _ in 0..nb { buckets.push([]) }
+    let cell = std.f64.max(tol * 2.0, 1e-4)
+    let inv_cell = 1.0 / cell
+    let tol_sq = tol * tol
+
     let out: Vec<d2cnc_brep_core.geom.Pt3> = []
     for fi in 0..pieces.len() {
         let fp = pieces[fi]
@@ -4820,14 +5038,37 @@ priv fn collect_unique_vertices(pieces: [FacePiece], tol: f64) -> Vec<d2cnc_brep
                 let ps: [d2cnc_brep_core.geom.Pt3; 2] = [e.p_start, e.p_end]
                 for pi in 0..2u64 {
                     let p = ps[pi]
-                    let found = for qi in 0..out.len() {
-                        if out[qi].distance(p) <= tol {
-                            break true
+                    let ix = grid_cell_coord(p.x, inv_cell)
+                    let iy = grid_cell_coord(p.y, inv_cell)
+                    let iz = grid_cell_coord(p.z, inv_cell)
+                    let found = false
+                    for dx in -1i64..=1i64 {
+                        for dy in -1i64..=1i64 {
+                            for dz in -1i64..=1i64 {
+                                let bi = grid_hash_cell3(ix + dx, iy + dy, iz + dz, nb)
+                                let bk = buckets[bi].view_of()
+                                for k in 0..bk.len() {
+                                    let q = out[bk[k]]
+                                    let ddx = p.x - q.x
+                                    let ddy = p.y - q.y
+                                    let ddz = p.z - q.z
+                                    if ddx * ddx + ddy * ddy + ddz * ddz <= tol_sq {
+                                        found = true
+                                        break
+                                    }
+                                }
+                                if found { break }
+                            }
+                            if found { break }
                         }
-                    } else {
-                        false
+                        if found { break }
                     }
-                    if !found { out.push(p) }
+                    if !found {
+                        let idx = out.len()
+                        out.push(p)
+                        let bi = grid_hash_cell3(ix, iy, iz, nb)
+                        buckets[bi].push(idx)
+                    }
                 }
             }
         }
@@ -5078,8 +5319,153 @@ priv fn split_piece_edge_at_params(
     sub_edges
 }
 
-priv fn split_all_t_junctions(pieces: [FacePiece], tol: f64) -> Vec<FacePiece> {
+priv fn piece_edge_conservative_aabb(e: PieceEdge, tol: f64) -> (f64, f64, f64, f64, f64, f64) {
+    match e.curve3 {
+        .Line { .. } => {
+            (
+                std.f64.min(e.p_start.x, e.p_end.x) - tol,
+                std.f64.max(e.p_start.x, e.p_end.x) + tol,
+                std.f64.min(e.p_start.y, e.p_end.y) - tol,
+                std.f64.max(e.p_start.y, e.p_end.y) + tol,
+                std.f64.min(e.p_start.z, e.p_end.z) - tol,
+                std.f64.max(e.p_start.z, e.p_end.z) + tol,
+            )
+        }
+        .Circle { frame, radius } => {
+            let pad = radius + tol
+            (
+                frame.origin.x - pad, frame.origin.x + pad,
+                frame.origin.y - pad, frame.origin.y + pad,
+                frame.origin.z - pad, frame.origin.z + pad,
+            )
+        }
+        .Ellipse { frame, major_r, minor_r } => {
+            let pad = std.f64.max(major_r, minor_r) + tol
+            (
+                frame.origin.x - pad, frame.origin.x + pad,
+                frame.origin.y - pad, frame.origin.y + pad,
+                frame.origin.z - pad, frame.origin.z + pad,
+            )
+        }
+        .Nurbs3 { poles, .. } => {
+            let pad = std.f64.max(tol, 0.02)
+            if poles.is_empty() {
+                (
+                    std.f64.min(e.p_start.x, e.p_end.x) - pad,
+                    std.f64.max(e.p_start.x, e.p_end.x) + pad,
+                    std.f64.min(e.p_start.y, e.p_end.y) - pad,
+                    std.f64.max(e.p_start.y, e.p_end.y) + pad,
+                    std.f64.min(e.p_start.z, e.p_end.z) - pad,
+                    std.f64.max(e.p_start.z, e.p_end.z) + pad,
+                )
+            } else {
+                let x0 = poles[0].x; let x1 = x0
+                let y0 = poles[0].y; let y1 = y0
+                let z0 = poles[0].z; let z1 = z0
+                for k in 1..poles.len() {
+                    let q = poles[k]
+                    if q.x < x0 { x0 = q.x }; if q.x > x1 { x1 = q.x }
+                    if q.y < y0 { y0 = q.y }; if q.y > y1 { y1 = q.y }
+                    if q.z < z0 { z0 = q.z }; if q.z > z1 { z1 = q.z }
+                }
+                (x0 - pad, x1 + pad, y0 - pad, y1 + pad, z0 - pad, z1 + pad)
+            }
+        }
+    }
+}
+
+priv fn sort_idx_by_f64_keys(keys: [f64], mut order: Vec<u64>) {
+    // Iterative O(N log N) heapsort — zero recursion depth risk, strictly deterministic.
+    let n = order.len()
+    if n < 2u64 { return }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        let root = start
+        while root * 2u64 + 1u64 < n {
+            let child = root * 2u64 + 1u64
+            let swap_i = root
+            if keys[order[swap_i]] < keys[order[child]] { swap_i = child }
+            if child + 1u64 < n && keys[order[swap_i]] < keys[order[child + 1u64]] { swap_i = child + 1u64 }
+            if swap_i == root { break }
+            let tmp = order[root]
+            order[root] = order[swap_i]
+            order[swap_i] = tmp
+            root = swap_i
+        }
+    }
+    let end = n - 1u64
+    while end > 0u64 {
+        let tmp = order[end]
+        order[end] = order[0]
+        order[0] = tmp
+        let root = 0u64
+        while root * 2u64 + 1u64 < end {
+            let child = root * 2u64 + 1u64
+            let swap_i = root
+            if keys[order[swap_i]] < keys[order[child]] { swap_i = child }
+            if child + 1u64 < end && keys[order[swap_i]] < keys[order[child + 1u64]] { swap_i = child + 1u64 }
+            if swap_i == root { break }
+            let t2 = order[root]
+            order[root] = order[swap_i]
+            order[swap_i] = t2
+            root = swap_i
+        }
+        end -= 1u64
+    }
+}
+
+priv fn split_all_t_junctions(
+    pieces: [FacePiece],
+    extra_verts: [d2cnc_brep_core.geom.Pt3],
+    tol: f64,
+) -> Vec<FacePiece> {
     let verts = collect_unique_vertices(pieces, tol)
+    for k in 0..extra_verts.len() {
+        verts.push(extra_verts[k])
+    }
+    let nv = verts.len()
+    // Build bounded 24x24x24 uniform spatial grid + X-sorted vertex array for O(1) edge queries.
+    let use_grid = nv > 32u64
+    let g_dim: u64 = 24u64
+    let g_cells: Vec<Vec<u64>> = []
+    let gx0 = 0.0; let gy0 = 0.0; let gz0 = 0.0
+    let inv_dx = 1.0; let inv_dy = 1.0; let inv_dz = 1.0
+    let vx_keys: Vec<f64> = []
+    let v_order: Vec<u64> = []
+    if use_grid {
+        gx0 = verts[0].x; let gx1 = gx0
+        gy0 = verts[0].y; let gy1 = gy0
+        gz0 = verts[0].z; let gz1 = gz0
+        for vi in 0..nv {
+            let p = verts[vi]
+            vx_keys.push(p.x)
+            v_order.push(vi)
+            if p.x < gx0 { gx0 = p.x }; if p.x > gx1 { gx1 = p.x }
+            if p.y < gy0 { gy0 = p.y }; if p.y > gy1 { gy1 = p.y }
+            if p.z < gz0 { gz0 = p.z }; if p.z > gz1 { gz1 = p.z }
+        }
+        sort_idx_by_f64_keys(vx_keys.view_of(), mut v_order)
+        let span_x = std.f64.max(gx1 - gx0, 1e-3)
+        let span_y = std.f64.max(gy1 - gy0, 1e-3)
+        let span_z = std.f64.max(gz1 - gz0, 1e-3)
+        inv_dx = g_dim.to_f64() / span_x
+        inv_dy = g_dim.to_f64() / span_y
+        inv_dz = g_dim.to_f64() / span_z
+        let n_cells = g_dim * g_dim * g_dim
+        g_cells = Vec.with_capacity(n_cells)
+        for _ in 0..n_cells { g_cells.push([]) }
+        let g_max_f = (g_dim - 1u64).to_f64()
+        for vi in 0..nv {
+            let p = verts[vi]
+            let cx = std.f64.clamp(((p.x - gx0) * inv_dx).floor(), 0.0, g_max_f).to_u64()
+            let cy = std.f64.clamp(((p.y - gy0) * inv_dy).floor(), 0.0, g_max_f).to_u64()
+            let cz = std.f64.clamp(((p.z - gz0) * inv_dz).floor(), 0.0, g_max_f).to_u64()
+            g_cells[(cx * g_dim + cy) * g_dim + cz].push(vi)
+        }
+    }
+
+    let g_max_f = (g_dim - 1u64).to_f64()
     let out: Vec<FacePiece> = Vec.with_capacity(pieces.len())
     for fi in 0..pieces.len() {
         let fp = pieces[fi]
@@ -5090,9 +5476,56 @@ priv fn split_all_t_junctions(pieces: [FacePiece], tol: f64) -> Vec<FacePiece> {
             for ei in 0..lp.edges.len() {
                 let e = lp.edges[ei]
                 let splits: Vec<(f64, d2cnc_brep_core.geom.Pt3)> = []
-                for vi in 0..verts.len() {
-                    if find_interior_edge_split_param(e, verts[vi], tol) is .Some(t) {
-                        splits.push((t, verts[vi]))
+                if !use_grid {
+                    for vi in 0..nv {
+                        if find_interior_edge_split_param(e, verts[vi], tol) is .Some(t) {
+                            splits.push((t, verts[vi]))
+                        }
+                    }
+                } else {
+                    let (ex0, ex1, ey0, ey1, ez0, ez1) = piece_edge_conservative_aabb(e, tol)
+                    let cx0 = std.f64.clamp(((ex0 - gx0) * inv_dx).floor(), 0.0, g_max_f).to_u64()
+                    let cx1 = std.f64.clamp(((ex1 - gx0) * inv_dx).floor(), 0.0, g_max_f).to_u64()
+                    let cy0 = std.f64.clamp(((ey0 - gy0) * inv_dy).floor(), 0.0, g_max_f).to_u64()
+                    let cy1 = std.f64.clamp(((ey1 - gy0) * inv_dy).floor(), 0.0, g_max_f).to_u64()
+                    let cz0 = std.f64.clamp(((ez0 - gz0) * inv_dz).floor(), 0.0, g_max_f).to_u64()
+                    let cz1 = std.f64.clamp(((ez1 - gz0) * inv_dz).floor(), 0.0, g_max_f).to_u64()
+                    let n_box = (cx1 - cx0 + 1u64) * (cy1 - cy0 + 1u64) * (cz1 - cz0 + 1u64)
+                    if n_box <= 64u64 {
+                        for cx in cx0..=cx1 {
+                            for cy in cy0..=cy1 {
+                                for cz in cz0..=cz1 {
+                                    let cell_vs = g_cells[(cx * g_dim + cy) * g_dim + cz].view_of()
+                                    for k in 0..cell_vs.len() {
+                                        let p = verts[cell_vs[k]]
+                                        if p.x < ex0 || p.x > ex1 || p.y < ey0 || p.y > ey1 || p.z < ez0 || p.z > ez1 { continue }
+                                        if find_interior_edge_split_param(e, p, tol) is .Some(t) {
+                                            splits.push((t, p))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        // Binary search `v_order` for first vertex with `x >= ex0`.
+                        let lo = 0u64
+                        let hi = nv
+                        while lo < hi {
+                            let mid = lo + (hi - lo) / 2u64
+                            if vx_keys[v_order[mid]] < ex0 { lo = mid + 1u64 } else { hi = mid }
+                        }
+                        let k = lo
+                        while k < nv {
+                            let vi = v_order[k]
+                            let p = verts[vi]
+                            if p.x > ex1 { break }
+                            if p.y >= ey0 && p.y <= ey1 && p.z >= ez0 && p.z <= ez1 {
+                                if find_interior_edge_split_param(e, p, tol) is .Some(t) {
+                                    splits.push((t, p))
+                                }
+                            }
+                            k += 1u64
+                        }
                     }
                 }
                 if splits.is_empty() {
@@ -5608,7 +6041,7 @@ pub fn merge_coplanar_planar_faces(
     }
 
     if !any_adj {
-        let cur = d2cnc_brep_core.topo.BrepSnapshot.deep_copy(snap)
+        let cur = snap
         for _ in 0..6u32 {
             if collapse_collinear_deg2_edges_once(cur, tol_mm) is .Some(nxt) {
                 cur = nxt
@@ -6061,6 +6494,84 @@ pub fn merge_coplanar_planar_faces(
 // Public API: `boolean_3d` and `union_all`
 // ---------------------------------------------------------------------------
 
+/// Computes edge AABBs, tight & strictly-conservative face AABBs, and solid AABB in ONE
+/// `O(E + F)` pass — zero redundant `compute_edge_bbox` calls and zero UV triangulation!
+/// Theorem: `.Plane`, `.Cylinder`, and `.Cone` are ruled (affine in `v`), so every coordinate
+/// extremum on ANY trimmed domain lies strictly on its boundary edges (`∂D`). Using exact O(1)
+/// analytical extrema for `.Line`/`.Circle`/`.Ellipse` edges + O(P) pole hull for `.Nurbs3`
+/// edges yields a 100% conservative, razor-tight AABB for every `.Plane`/`.Cylinder`/`.Cone`!
+priv fn compute_solid_edge_and_face_bbs_fast(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+) -> Result<(d2cnc_brep_core.geom.BBox3, Vec<d2cnc_brep_core.geom.BBox3>, Vec<d2cnc_brep_core.geom.BBox3>), d2cnc_brep_core.error.CadError> {
+    let ne = snap.edge_count()
+    let e_bbs: Vec<d2cnc_brep_core.geom.BBox3> = Vec.with_capacity(ne)
+    for ei in 0..ne {
+        let use_tight = if snap.get_edge(ei) is .Some(ed) {
+            let ci = ed.curve3_id.to_u64()
+            ci < snap.curves3.len() && !(snap.curves3[ci] is .Nurbs3 { .. })
+        } else {
+            false
+        }
+        e_bbs.push(d2cnc_brep_core.measure.compute_edge_bbox(snap, ei.to_u32(), use_tight)?)
+    }
+    let nf = snap.face_count()
+    let f_bbs: Vec<d2cnc_brep_core.geom.BBox3> = Vec.with_capacity(nf)
+    let solid_bb = d2cnc_brep_core.geom.BBox3.empty()
+    for fi in 0..nf {
+        let .Some(f) = snap.get_face(fi) else {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "compute_solid_edge_and_face_bbs_fast face out of bounds" }))
+        }
+        let bb = d2cnc_brep_core.geom.BBox3.empty()
+        let l0 = f.loop_start.to_u64()
+        let lc = f.loop_count.to_u64()
+        for li in l0..(l0 + lc) {
+            let lp = snap.loops[li]
+            let u0 = lp.use_start.to_u64()
+            let uc = lp.use_count.to_u64()
+            for k in 0..uc {
+                let ei = snap.edge_uses[u0 + k].edge_id.to_u64()
+                if ei < ne { bb = bb.union(e_bbs[ei]) }
+            }
+        }
+        let surf = snap.surfaces[f.surf_id.to_u64()]
+        match surf {
+            .Plane { .. } | .Cylinder { .. } | .Cone { .. } => {}
+            .Sphere { frame, radius } => {
+                let rv = d2cnc_brep_core.geom.Vec3.new(radius, radius, radius)
+                bb = bb.extend_point(frame.origin.add_vec(rv))
+                bb = bb.extend_point(frame.origin.sub_vec(rv))
+            }
+            .Torus { frame, major_r, minor_r } => {
+                let r_xy = major_r + minor_r
+                let rx = frame.x_dir.scale(r_xy)
+                let ry = frame.y_dir.scale(r_xy)
+                let rz = frame.z_dir.scale(minor_r)
+                for sx in 0..2u64 {
+                    let dx = if sx == 0u64 { rx } else { rx.neg() }
+                    for sy in 0..2u64 {
+                        let dy = if sy == 0u64 { ry } else { ry.neg() }
+                        for sz in 0..2u64 {
+                            let dz = if sz == 0u64 { rz } else { rz.neg() }
+                            bb = bb.extend_point(frame.origin.add_vec(dx).add_vec(dy).add_vec(dz))
+                        }
+                    }
+                }
+            }
+            .NurbsSurf { poles, .. } => {
+                for p in poles {
+                    if p.is_finite() { bb = bb.extend_point(p) }
+                }
+            }
+            _ => {
+                bb = d2cnc_brep_core.measure.compute_face_bbox(snap, fi.to_u32(), true)?
+            }
+        }
+        solid_bb = solid_bb.union(bb)
+        f_bbs.push(bb)
+    }
+    .Ok((solid_bb, f_bbs, e_bbs))
+}
+
 /// Computes the exact 3D B-Rep solid boolean `op(a, b)` (`Fuse`, `Cut`, or `Common`),
 /// preserving exact analytic surfaces & intersection curves and returning a sewn `UncheckedBrep`.
 pub fn boolean_3d(
@@ -6070,8 +6581,8 @@ pub fn boolean_3d(
     mut fuel: d2cnc_brep_core.error.CancelToken,
 ) -> Result<d2cnc_brep_core.validate.UncheckedBrep, d2cnc_brep_core.error.CadError> {
     fuel.consume(1, "boolean_3d")?
-    let bb_a = d2cnc_brep_core.measure.compute_bbox(a, true)?
-    let bb_b = d2cnc_brep_core.measure.compute_bbox(b, true)?
+    let (bb_a, f_bbs_a, e_bbs_a) = compute_solid_edge_and_face_bbs_fast(a.snap)?
+    let (bb_b, f_bbs_b, e_bbs_b) = compute_solid_edge_and_face_bbs_fast(b.snap)?
 
     // 1. Fast AABB disjoint check.
     if !bbox_overlaps(bb_a, bb_b, BBOX_PAD) {
@@ -6088,16 +6599,6 @@ pub fn boolean_3d(
 
     let nfa = a.snap.face_count()
     let nfb = b.snap.face_count()
-    let f_bbs_a: Vec<d2cnc_brep_core.geom.BBox3> = Vec.with_capacity(nfa)
-    for fa in 0..nfa { f_bbs_a.push(d2cnc_brep_core.measure.compute_face_bbox(a.snap, fa.to_u32(), true)?) }
-    let f_bbs_b: Vec<d2cnc_brep_core.geom.BBox3> = Vec.with_capacity(nfb)
-    for fb in 0..nfb { f_bbs_b.push(d2cnc_brep_core.measure.compute_face_bbox(b.snap, fb.to_u32(), true)?) }
-    let nea = a.snap.edge_count()
-    let e_bbs_a: Vec<d2cnc_brep_core.geom.BBox3> = Vec.with_capacity(nea)
-    for ea in 0..nea { e_bbs_a.push(d2cnc_brep_core.measure.compute_edge_bbox(a.snap, ea.to_u32(), false)?) }
-    let neb = b.snap.edge_count()
-    let e_bbs_b: Vec<d2cnc_brep_core.geom.BBox3> = Vec.with_capacity(neb)
-    for eb in 0..neb { e_bbs_b.push(d2cnc_brep_core.measure.compute_edge_bbox(b.snap, eb.to_u32(), false)?) }
 
     // 2. Pairwise face-face intersection (`PaveFiller`).
     let cutters_a: Vec<Vec<d2cnc_brep_core.ssi.SsiCurve>> = Vec.with_capacity(nfa)
@@ -6114,20 +6615,22 @@ pub fn boolean_3d(
     }
 
     for fa in 0..nfa {
+        if !bbox_overlaps(f_bbs_a[fa], bb_b, BBOX_PAD) { continue }
         for fb in 0..nfb {
             if !bbox_overlaps(f_bbs_a[fa], f_bbs_b[fb], BBOX_PAD) { continue }
             fuel.consume(1, "boolean_3d_ssi_pair")?
-            let res = d2cnc_brep_core.ssi.intersect_face_pair(
-                a.snap, fa.to_u32(), b.snap, fb.to_u32(), SSI_TOL_MM, mut fuel,
+            let res = d2cnc_brep_core.ssi.intersect_face_pair_with_bbs(
+                a.snap, fa.to_u32(), f_bbs_a[fa], b.snap, fb.to_u32(), f_bbs_b[fb], SSI_TOL_MM, mut fuel,
             )?
             match res {
                 .Empty => {}
                 .Overlap(ov) => {
                     overlaps_a[fa].push(OverlapRef { partner: fb.to_u32(), kind: ov })
                     overlaps_b[fb].push(OverlapRef { partner: fa.to_u32(), kind: ov })
-                    let b_edges = extract_face_boundary_ssi(b.snap, fb.to_u32())
+                    let ov_pad = 0.1
+                    let b_edges = extract_face_boundary_ssi_in_bbox(b.snap, fb.to_u32(), e_bbs_b.view_of(), f_bbs_a[fa], ov_pad)
                     for i in 0..b_edges.len() { cutters_a[fa].push(clone_ssi_curve(b_edges[i])) }
-                    let a_edges = extract_face_boundary_ssi(a.snap, fa.to_u32())
+                    let a_edges = extract_face_boundary_ssi_in_bbox(a.snap, fa.to_u32(), e_bbs_a.view_of(), f_bbs_b[fb], ov_pad)
                     for i in 0..a_edges.len() { cutters_b[fb].push(clone_ssi_curve(a_edges[i])) }
                 }
                 .Curves(cs) => {
@@ -6141,15 +6644,82 @@ pub fn boolean_3d(
     }
 
     // 3. Split faces into sub-faces & 4/5. Classify and select surviving faces.
-    let surviving: Vec<FacePiece> = []
+    // Untouched faces of `A` disjoint from `bb_b` by `> BBOX_PAD` stay frozen in `frozen_a`
+    // (skipping Piece extraction, T-junction splitting, and interior re-sewing!), EXCEPT any
+    // face sharing a curved/closed edge or sharing any edge with a curved active face (which
+    // may re-seam or subdivide its frontier edges during UV splitting).
+    let is_active_a: Vec<bool> = Vec.with_capacity(nfa)
+    for fa in 0..nfa {
+        let act = !cutters_a[fa].is_empty() || !overlaps_a[fa].is_empty() || bbox_overlaps(f_bbs_a[fa], bb_b, BBOX_PAD)
+        is_active_a.push(act)
+    }
+    let nea = a.snap.edge_count()
+    let e_needs_unfreeze: Vec<bool> = Vec.with_capacity(nea)
+    for _ in 0..nea { e_needs_unfreeze.push(false) }
+    for fa in 0..nfa {
+        if !is_active_a[fa] { continue }
+        let .Some(f) = a.snap.get_face(fa) else { continue }
+        let act_curved = !(a.snap.surfaces[f.surf_id.to_u64()] is .Plane { .. })
+        let l0 = f.loop_start.to_u64()
+        let lc = f.loop_count.to_u64()
+        for li in l0..(l0 + lc) {
+            let lp = a.snap.loops[li]
+            let u0 = lp.use_start.to_u64()
+            let uc = lp.use_count.to_u64()
+            for k in 0..uc {
+                let ei = a.snap.edge_uses[u0 + k].edge_id.to_u64()
+                if ei >= nea { continue }
+                if act_curved {
+                    e_needs_unfreeze[ei] = true
+                } else if a.snap.get_edge(ei) is .Some(ed) {
+                    if ed.closed || !(a.snap.curves3[ed.curve3_id.to_u64()] is .Line { .. }) {
+                        e_needs_unfreeze[ei] = true
+                    }
+                }
+            }
+        }
+    }
+    let force_unfreeze_a: Vec<bool> = Vec.with_capacity(nfa)
+    for fa in 0..nfa {
+        if is_active_a[fa] {
+            force_unfreeze_a.push(false)
+            continue
+        }
+        let unf = false
+        if a.snap.get_face(fa) is .Some(f) {
+            let l0 = f.loop_start.to_u64()
+            let lc = f.loop_count.to_u64()
+            for li in l0..(l0 + lc) {
+                let lp = a.snap.loops[li]
+                let u0 = lp.use_start.to_u64()
+                let uc = lp.use_count.to_u64()
+                for k in 0..uc {
+                    let ei = a.snap.edge_uses[u0 + k].edge_id.to_u64()
+                    if ei < nea && e_needs_unfreeze[ei] {
+                        unf = true
+                        break
+                    }
+                }
+                if unf { break }
+            }
+        }
+        force_unfreeze_a.push(unf)
+    }
+
+    let frozen_a: Vec<u64> = []
+    let active_pieces: Vec<FacePiece> = []
 
     for fa in 0..nfa {
-        if cutters_a[fa].is_empty() && overlaps_a[fa].is_empty() && !bbox_overlaps(f_bbs_a[fa], bb_b, BBOX_PAD) {
+        if !is_active_a[fa] {
             let (keep, flip) = keep_subface_for_op(op, true, .Outside)
             if keep {
-                let fp = extract_face_piece(a.snap, fa.to_u32())?
-                if flip { fp.forward = !fp.forward }
-                surviving.push(fp)
+                if !flip && !force_unfreeze_a[fa] {
+                    frozen_a.push(fa)
+                } else {
+                    let fp = extract_face_piece(a.snap, fa.to_u32())?
+                    if flip { fp.forward = !fp.forward }
+                    active_pieces.push(fp)
+                }
             }
             continue
         }
@@ -6162,7 +6732,7 @@ pub fn boolean_3d(
             let (keep, flip) = keep_subface_for_op(op, true, cls)
             if keep {
                 if flip { fp.forward = !fp.forward }
-                surviving.push(fp)
+                active_pieces.push(fp)
             }
         }
     }
@@ -6173,7 +6743,7 @@ pub fn boolean_3d(
             if keep {
                 let fp = extract_face_piece(b.snap, fb.to_u32())?
                 if flip { fp.forward = !fp.forward }
-                surviving.push(fp)
+                active_pieces.push(fp)
             }
             continue
         }
@@ -6186,42 +6756,90 @@ pub fn boolean_3d(
             let (keep, flip) = keep_subface_for_op(op, false, cls)
             if keep {
                 if flip { fp.forward = !fp.forward }
-                surviving.push(fp)
+                active_pieces.push(fp)
             }
         }
     }
 
-    if surviving.is_empty() {
+    if frozen_a.is_empty() && active_pieces.is_empty() {
         return .Err(.DegenerateGeometry("boolean result has no surviving faces"))
     }
 
-    // 6. Global T-vertex splitting, post-split backtrack (`e · e^-1`) & chord-arc detour pruning, & sewing.
-    let split_pieces = split_all_t_junctions(surviving.view_of(), SEW_TOL_MM)
-    let snaps: Vec<d2cnc_brep_core.topo.BrepSnapshot> = Vec.with_capacity(split_pieces.len())
-    for i in 0..split_pieces.len() {
-        let fp = clone_face_piece(split_pieces[i])
-        let is_plane = fp.surf is .Plane { .. }
-        let cleaned_loops: Vec<PieceLoop> = Vec.with_capacity(fp.loops.len())
-        let outer_collapsed = false
-        for li in 0..fp.loops.len() {
-            let raw_es: Vec<PieceEdge> = Vec.with_capacity(fp.loops[li].edges.len())
-            for ei in 0..fp.loops[li].edges.len() {
-                raw_es.push(clone_piece_edge(fp.loops[li].edges[ei]))
+    // 6. Global T-vertex splitting, post-split backtrack (`e · e^-1`) & chord-arc detour pruning,
+    //    ONLY on `active_pieces`, seeded with `frozen_a` frontier vertices so any collinear
+    //    frontier vertex dropped by `clean_closed_loop_2d` on an active planar face is cleanly
+    //    re-split to match `frozen_a` 1:1!
+    let frontier_verts: Vec<d2cnc_brep_core.geom.Pt3> = []
+    if !frozen_a.is_empty() && !active_pieces.is_empty() {
+        let e_fcnt: Vec<u32> = Vec.with_capacity(nea)
+        for _ in 0..nea { e_fcnt.push(0u32) }
+        for fi_i in 0..frozen_a.len() {
+            if a.snap.get_face(frozen_a[fi_i]) is .Some(f) {
+                let l0 = f.loop_start.to_u64()
+                let lc = f.loop_count.to_u64()
+                for li in l0..(l0 + lc) {
+                    let lp = a.snap.loops[li]
+                    let u0 = lp.use_start.to_u64()
+                    let uc = lp.use_count.to_u64()
+                    for k in 0..uc {
+                        let ei = a.snap.edge_uses[u0 + k].edge_id.to_u64()
+                        if ei < nea { e_fcnt[ei] += 1u32 }
+                    }
+                }
             }
-            let pruned = prune_chord_arc_detours(move raw_es, is_plane, false)
-            if pruned.is_empty() {
-                if li == 0u64 { outer_collapsed = true; break }
-                continue
-            }
-            cleaned_loops.push(PieceLoop { edges: pruned, is_outer: fp.loops[li].is_outer })
         }
-        if outer_collapsed || cleaned_loops.is_empty() { continue }
-        fp.loops = cleaned_loops
-        snaps.push(face_piece_to_snapshot(fp))
+        let nva = a.snap.vertex_count()
+        let v_seen: Vec<bool> = Vec.with_capacity(nva)
+        for _ in 0..nva { v_seen.push(false) }
+        for ei in 0..nea {
+            if e_fcnt[ei] == 1u32 {
+                if a.snap.get_edge(ei) is .Some(ed) {
+                    let vs = ed.v_start.to_u64()
+                    let ve = ed.v_end.to_u64()
+                    if vs < nva && !v_seen[vs] {
+                        v_seen[vs] = true
+                        if a.snap.vertex_pt3(vs) is .Some(p) { frontier_verts.push(p) }
+                    }
+                    if ve < nva && !v_seen[ve] {
+                        v_seen[ve] = true
+                        if a.snap.vertex_pt3(ve) is .Some(p) { frontier_verts.push(p) }
+                    }
+                }
+            }
+        }
+    }
+    let snaps: Vec<d2cnc_brep_core.topo.BrepSnapshot> = Vec.with_capacity(active_pieces.len())
+    if !active_pieces.is_empty() {
+        let split_pieces = split_all_t_junctions(active_pieces.view_of(), frontier_verts.view_of(), SEW_TOL_MM)
+        for i in 0..split_pieces.len() {
+            let fp = clone_face_piece(split_pieces[i])
+            let is_plane = fp.surf is .Plane { .. }
+            let cleaned_loops: Vec<PieceLoop> = Vec.with_capacity(fp.loops.len())
+            let outer_collapsed = false
+            for li in 0..fp.loops.len() {
+                let raw_es: Vec<PieceEdge> = Vec.with_capacity(fp.loops[li].edges.len())
+                for ei in 0..fp.loops[li].edges.len() {
+                    raw_es.push(clone_piece_edge(fp.loops[li].edges[ei]))
+                }
+                let pruned = prune_chord_arc_detours(move raw_es, is_plane, false)
+                if pruned.is_empty() {
+                    if li == 0u64 { outer_collapsed = true; break }
+                    continue
+                }
+                cleaned_loops.push(PieceLoop { edges: pruned, is_outer: fp.loops[li].is_outer })
+            }
+            if outer_collapsed || cleaned_loops.is_empty() { continue }
+            fp.loops = cleaned_loops
+            snaps.push(face_piece_to_snapshot(fp))
+        }
     }
 
     let _ = VERT_EPS
-    let sewn = d2cnc_brep_core.build.sew_faces(snaps, SEW_TOL_MM)?
+    let sewn = if !frozen_a.is_empty() {
+        d2cnc_brep_core.build.sew_frozen_and_active(a.snap, frozen_a.view_of(), snaps, SEW_TOL_MM)?
+    } else {
+        d2cnc_brep_core.build.sew_faces(snaps, SEW_TOL_MM)?
+    }
     .Ok(merge_coplanar_planar_faces(move sewn, SEW_TOL_MM))
 }
 

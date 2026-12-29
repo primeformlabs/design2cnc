@@ -1650,6 +1650,21 @@ priv fn point_in_face_3d(
     .Ok(!(cls is .Outside))
 }
 
+priv fn face_total_edge_uses(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face: d2cnc_brep_core.topo.FaceRow,
+) -> u64 {
+    let l0 = face.loop_start.to_u64()
+    let lc = face.loop_count.to_u64()
+    let total: u64 = 0u64
+    for li in l0..(l0 + lc) {
+        if li < snap.loops.len() {
+            total += snap.loops[li].use_count.to_u64()
+        }
+    }
+    total
+}
+
 priv fn point_in_both_faces(
     snap_a: d2cnc_brep_core.topo.BrepSnapshot,
     fa: u32,
@@ -1667,6 +1682,14 @@ priv fn point_in_both_faces(
 ) -> Result<bool, d2cnc_brep_core.error.CadError> {
     let .Ok(p) = d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, t) else {
         return .Ok(false)
+    }
+    // Check the face with fewer boundary edge uses first so a small 4-edge tool face
+    // immediately rejects out-of-range samples before scanning a 1,200-edge stock face!
+    if face_total_edge_uses(snap_b, face_b) < face_total_edge_uses(snap_a, face_a) {
+        if !point_in_face_3d(snap_b, fb, face_b, surf_b, p, tol_mm, uv_tol, mut fuel)? {
+            return .Ok(false)
+        }
+        return point_in_face_3d(snap_a, fa, face_a, surf_a, p, tol_mm, uv_tol, mut fuel)
     }
     if !point_in_face_3d(snap_a, fa, face_a, surf_a, p, tol_mm, uv_tol, mut fuel)? {
         return .Ok(false)
@@ -2123,14 +2146,14 @@ priv fn trim_curve_to_faces(
 }
 
 /// Computes the exact trimmed surface-surface intersection between face `fa` of `snap_a`
-/// and face `fb` of `snap_b`.
-/// Fast-rejects disjoint face AABBs, reconciles `Overlap` orientation by `FaceRow.forward`,
-/// and bisection-trims intersection curves to `classify_uv_in_face != .Outside` on both faces.
-pub fn intersect_face_pair(
+/// and face `fb` of `snap_b` using caller-provided conservative face AABBs `bbox_a` and `bbox_b`.
+pub fn intersect_face_pair_with_bbs(
     snap_a: d2cnc_brep_core.topo.BrepSnapshot,
     fa: u32,
+    bbox_a: d2cnc_brep_core.geom.BBox3,
     snap_b: d2cnc_brep_core.topo.BrepSnapshot,
     fb: u32,
+    bbox_b: d2cnc_brep_core.geom.BBox3,
     tol_mm: f64,
     mut fuel: d2cnc_brep_core.error.CancelToken,
 ) -> Result<SsiResult, d2cnc_brep_core.error.CadError> {
@@ -2146,8 +2169,6 @@ pub fn intersect_face_pair(
     if sa_i >= snap_a.surfaces.len() || sb_i >= snap_b.surfaces.len() {
         return .Err(.TopologyInvalid(.DanglingIndex { msg: "intersect_face_pair surf_id out of bounds" }))
     }
-    let bbox_a = d2cnc_brep_core.measure.compute_face_bbox(snap_a, fa, true)?
-    let bbox_b = d2cnc_brep_core.measure.compute_face_bbox(snap_b, fb, true)?
     if bbox_overlap_padded(bbox_a, bbox_b, tol) is .None {
         return .Ok(.Empty)
     }
@@ -2186,4 +2207,21 @@ pub fn intersect_face_pair(
             }
         }
     }
+}
+
+/// Computes the exact trimmed surface-surface intersection between face `fa` of `snap_a`
+/// and face `fb` of `snap_b`.
+/// Fast-rejects disjoint face AABBs, reconciles `Overlap` orientation by `FaceRow.forward`,
+/// and bisection-trims intersection curves to `classify_uv_in_face != .Outside` on both faces.
+pub fn intersect_face_pair(
+    snap_a: d2cnc_brep_core.topo.BrepSnapshot,
+    fa: u32,
+    snap_b: d2cnc_brep_core.topo.BrepSnapshot,
+    fb: u32,
+    tol_mm: f64,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<SsiResult, d2cnc_brep_core.error.CadError> {
+    let bbox_a = d2cnc_brep_core.measure.compute_face_bbox(snap_a, fa, true)?
+    let bbox_b = d2cnc_brep_core.measure.compute_face_bbox(snap_b, fb, true)?
+    intersect_face_pair_with_bbs(snap_a, fa, bbox_a, snap_b, fb, bbox_b, tol_mm, mut fuel)
 }

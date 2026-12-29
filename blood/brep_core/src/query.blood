@@ -504,8 +504,17 @@ priv fn try_exact_planar_loop_crossings(
     }
 
     let crossings: u64 = 0u64
-    let edge_starts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(uc)
-    let edge_ends: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(uc)
+    let px = p.x
+    let py = p.y
+    let gap_band = std.f64.max(tol, 1e-3)
+    let has_first = false
+    let first_near = false
+    let first_start = d2cnc_brep_core.geom.Pt2.origin()
+    let has_prev = false
+    let prev_near = false
+    let prev_end = d2cnc_brep_core.geom.Pt2.origin()
+    let tol_sq = tol * tol
+
     for k in 0..uc {
         let eu = snap.edge_uses[u0 + k]
         let .Some(edge) = snap.get_edge(eu.edge_id.to_u64()) else { return .None }
@@ -513,34 +522,123 @@ priv fn try_exact_planar_loop_crossings(
         if !eu.has_pcurve || eu.pcurve_id.to_u64() >= snap.curves2.len() { return .None }
         let c2 = snap.curves2[eu.pcurve_id.to_u64()]
         match c2 {
-            .Line2 { .. } => {
-                let .Ok(a) = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2, eu.p_t_min) else { return .None }
-                let .Ok(b) = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2, eu.p_t_max) else { return .None }
-                edge_starts.push(if eu.forward { a } else { b })
-                edge_ends.push(if eu.forward { b } else { a })
-                if point_to_seg_dist_2d(p, a, b) <= tol {
-                    return .Some((true, 0u64))
+            .Line2 { origin, dir } => {
+                let ax = origin.x + dir.x * eu.p_t_min
+                let ay = origin.y + dir.y * eu.p_t_min
+                let bx = origin.x + dir.x * eu.p_t_max
+                let by = origin.y + dir.y * eu.p_t_max
+                let sx = if eu.forward { ax } else { bx }
+                let sy = if eu.forward { ay } else { by }
+                let ex = if eu.forward { bx } else { ax }
+                let ey = if eu.forward { by } else { ay }
+                let cur_near = (sy - py).abs() <= gap_band || (ey - py).abs() <= gap_band
+                if !has_first {
+                    has_first = true
+                    first_near = (sy - py).abs() <= gap_band
+                    first_start = d2cnc_brep_core.geom.Pt2.new(sx, sy)
+                } else if prev_near || (sy - py).abs() <= gap_band {
+                    if prev_end.y != sy {
+                        if prev_end.y <= py && py < sy {
+                            if d2cnc_brep_core.robust_pred.orient2d(prev_end, d2cnc_brep_core.geom.Pt2.new(sx, sy), p) > 0.0 { crossings += 1u64 }
+                        } else if sy <= py && py < prev_end.y {
+                            if d2cnc_brep_core.robust_pred.orient2d(d2cnc_brep_core.geom.Pt2.new(sx, sy), prev_end, p) > 0.0 { crossings += 1u64 }
+                        }
+                    }
                 }
-                if a.y <= p.y && p.y < b.y {
-                    if d2cnc_brep_core.robust_pred.orient2d(a, b, p) > 0.0 { crossings += 1u64 }
-                } else if b.y <= p.y && p.y < a.y {
-                    if d2cnc_brep_core.robust_pred.orient2d(b, a, p) > 0.0 { crossings += 1u64 }
+                has_prev = true
+                prev_near = (ey - py).abs() <= gap_band
+                prev_end = d2cnc_brep_core.geom.Pt2.new(ex, ey)
+
+                let min_y = if ay < by { ay } else { by }
+                let max_y = if ay < by { by } else { ay }
+                if py < min_y - tol || py > max_y + tol {
+                    continue
                 }
+                let min_x = if ax < bx { ax } else { bx }
+                let max_x = if ax < bx { bx } else { ax }
+                if px >= min_x - tol && px <= max_x + tol {
+                    let dx = bx - ax
+                    let dy = by - ay
+                    let len_sq = dx * dx + dy * dy
+                    let dist_sq = if len_sq <= 1e-30 {
+                        let ddx = px - ax
+                        let ddy = py - ay
+                        ddx * ddx + ddy * ddy
+                    } else {
+                        let t = std.f64.clamp(((px - ax) * dx + (py - ay) * dy) / len_sq, 0.0, 1.0)
+                        let ddx = px - (ax + dx * t)
+                        let ddy = py - (ay + dy * t)
+                        ddx * ddx + ddy * ddy
+                    }
+                    if dist_sq <= tol_sq {
+                        return .Some((true, 0u64))
+                    }
+                }
+                if px <= max_x {
+                    if ay <= py && py < by {
+                        if d2cnc_brep_core.robust_pred.orient2d(d2cnc_brep_core.geom.Pt2.new(ax, ay), d2cnc_brep_core.geom.Pt2.new(bx, by), p) > 0.0 { crossings += 1u64 }
+                    } else if by <= py && py < ay {
+                        if d2cnc_brep_core.robust_pred.orient2d(d2cnc_brep_core.geom.Pt2.new(bx, by), d2cnc_brep_core.geom.Pt2.new(ax, ay), p) > 0.0 { crossings += 1u64 }
+                    }
+                }
+                let _ = cur_near
             }
             .Circle2 { center, x_axis, radius, ccw } => {
                 let t_lo = std.f64.min(eu.p_t_min, eu.p_t_max)
                 let t_hi = std.f64.max(eu.p_t_min, eu.p_t_max)
                 if t_hi - t_lo <= 1e-12 { continue }
-                let .Ok(p_lo) = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2, t_lo) else { return .None }
-                let .Ok(p_hi) = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2, t_hi) else { return .None }
-                let .Ok(p_min) = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2, eu.p_t_min) else { return .None }
-                let .Ok(p_max) = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2, eu.p_t_max) else { return .None }
-                edge_starts.push(if eu.forward { p_min } else { p_max })
-                edge_ends.push(if eu.forward { p_max } else { p_min })
-                // Exact distance from `p` to circular arc.
-                let x_ang = std.f64.atan2(x_axis.y, x_axis.x)
+                let dy_c = (py - center.y).abs()
+                let y_far = dy_c > radius + gap_band + 1e-2
+                // Fast O(1) circle Y-band reject: if circle cannot reach `py` within `gap_band`
+                // and previous edge endpoint is also outside `gap_band`, skip all trig completely!
+                if y_far && has_first && !prev_near && k + 1u64 < uc {
+                    prev_near = false
+                    continue
+                }
+                let xl = (x_axis.x * x_axis.x + x_axis.y * x_axis.y).sqrt()
+                if xl <= 1e-30 { return .None }
+                let ux = x_axis.x / xl
+                let uy = x_axis.y / xl
+                let vx = -uy
+                let vy = ux
                 let sgn = if ccw { 1.0 } else { -1.0 }
-                let raw_ang = std.f64.atan2(p.y - center.y, p.x - center.x)
+                let (s_min, c_min) = (eu.p_t_min * sgn).sin_cos()
+                let p_min = d2cnc_brep_core.geom.Pt2.new(
+                    center.x + radius * (ux * c_min + vx * s_min),
+                    center.y + radius * (uy * c_min + vy * s_min),
+                )
+                let (s_max, c_max) = (eu.p_t_max * sgn).sin_cos()
+                let p_max = d2cnc_brep_core.geom.Pt2.new(
+                    center.x + radius * (ux * c_max + vx * s_max),
+                    center.y + radius * (uy * c_max + vy * s_max),
+                )
+                let cur_start = if eu.forward { p_min } else { p_max }
+                let cur_end = if eu.forward { p_max } else { p_min }
+                if !has_first {
+                    has_first = true
+                    first_near = (cur_start.y - py).abs() <= gap_band
+                    first_start = cur_start
+                } else if prev_near || (cur_start.y - py).abs() <= gap_band {
+                    if prev_end.y != cur_start.y {
+                        if prev_end.y <= py && py < cur_start.y {
+                            if d2cnc_brep_core.robust_pred.orient2d(prev_end, cur_start, p) > 0.0 { crossings += 1u64 }
+                        } else if cur_start.y <= py && py < prev_end.y {
+                            if d2cnc_brep_core.robust_pred.orient2d(cur_start, prev_end, p) > 0.0 { crossings += 1u64 }
+                        }
+                    }
+                }
+                has_prev = true
+                prev_near = (cur_end.y - py).abs() <= gap_band
+                prev_end = cur_end
+
+                if dy_c > radius + tol || px > center.x + radius + tol {
+                    continue
+                }
+                let p_lo = if eu.p_t_min <= eu.p_t_max { p_min } else { p_max }
+                let p_hi = if eu.p_t_min <= eu.p_t_max { p_max } else { p_min }
+                // Exact distance from `p` to circular arc.
+                let x_ang = std.f64.atan2(uy, ux)
+                let raw_ang = std.f64.atan2(py - center.y, px - center.x)
                 let t_p = wrap_into_range((raw_ang - x_ang) * sgn, t_lo)
                 let d_arc = if t_p >= t_lo - 1e-12 && t_p <= t_hi + 1e-12 {
                     (p.distance(center) - radius).abs()
@@ -572,16 +670,19 @@ priv fn try_exact_planar_loop_crossings(
                 for si in 0..(ts.len() - 1) {
                     let ta = ts[si]; let tb = ts[si + 1]
                     if tb - ta <= 1e-12 { continue }
-                    let .Ok(pa) = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2, ta) else { return .None }
-                    let .Ok(pb) = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2, tb) else { return .None }
-                    let straddles = (pa.y <= p.y && p.y < pb.y) || (pb.y <= p.y && p.y < pa.y)
+                    let (sa, ca) = (ta * sgn).sin_cos()
+                    let pa_y = center.y + radius * (uy * ca + vy * sa)
+                    let (sb, cb) = (tb * sgn).sin_cos()
+                    let pb_y = center.y + radius * (uy * cb + vy * sb)
+                    let straddles = (pa_y <= py && py < pb_y) || (pb_y <= py && py < pa_y)
                     if !straddles { continue }
-                    let .Ok(pm) = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2, 0.5 * (ta + tb)) else { return .None }
-                    let dy = p.y - center.y
+                    let (sm, cm) = (0.5 * (ta + tb) * sgn).sin_cos()
+                    let pm_x = center.x + radius * (ux * cm + vx * sm)
+                    let dy = py - center.y
                     let dx_sq = std.f64.max(0.0, radius * radius - dy * dy)
                     let dx = dx_sq.sqrt()
-                    let x_hit = if pm.x >= center.x { center.x + dx } else { center.x - dx }
-                    if x_hit > p.x {
+                    let x_hit = if pm_x >= center.x { center.x + dx } else { center.x - dx }
+                    if x_hit > px {
                         crossings += 1u64
                     }
                 }
@@ -589,17 +690,13 @@ priv fn try_exact_planar_loop_crossings(
             _ => { return .None }
         }
     }
-    // Close any sub-tolerance vertex gaps between consecutive oriented edges so the Jordan loop
-    // is bit-for-bit closed and horizontal rays can never leak through a 1e-10mm endpoint seam!
-    let ne = edge_starts.len()
-    for k in 0..ne {
-        let a = edge_ends[k]
-        let b = edge_starts[(k + 1u64) % ne]
-        if a.y != b.y {
-            if a.y <= p.y && p.y < b.y {
-                if d2cnc_brep_core.robust_pred.orient2d(a, b, p) > 0.0 { crossings += 1u64 }
-            } else if b.y <= p.y && p.y < a.y {
-                if d2cnc_brep_core.robust_pred.orient2d(b, a, p) > 0.0 { crossings += 1u64 }
+    // Close final wrap-around micro-gap `(last_end -> first_start)`.
+    if has_first && has_prev && (prev_near || first_near) {
+        if prev_end.y != first_start.y {
+            if prev_end.y <= py && py < first_start.y {
+                if d2cnc_brep_core.robust_pred.orient2d(prev_end, first_start, p) > 0.0 { crossings += 1u64 }
+            } else if first_start.y <= py && py < prev_end.y {
+                if d2cnc_brep_core.robust_pred.orient2d(first_start, prev_end, p) > 0.0 { crossings += 1u64 }
             }
         }
     }
