@@ -13944,33 +13944,59 @@ pub fn synthesize_reverse_cam(
             // when one shares `(r_floor, z_band)` — preserves exact V-shaped lug root clearance with zero hacks!
             let ha_rad = sc.half_angle_deg * DEG_TO_RAD
             let used_exact_ax = false
+            let min_w_sc = 2.0 * r_in_sc * ha_rad.sin()
+            let td_sc = pick_standard_end_mill_dia(clamp_f(0.45 * min_w_sc, 3.0, 5.0), true)
+            let ha_draw_rad = if !used_exact_ax && sc.half_angle_deg > 18.0 {
+                // Compensate round-endmill corner pullback at tangent wide-bay fillet runouts
+                // (`0.20 * D / r_in`, capped <= 1.8 deg so adjacent lug walls stay untouched).
+                ha_rad + std.f64.min(0.0315, 0.20 * td_sc / r_in_sc)
+            } else {
+                ha_rad
+            }
             let sc_decl = "contour ${cname_sc} {\n  polygon points: [\n"
-            for oc in cavities {
-                if !oc.is_axial_prismatic_od || !oc.axial_access_from_rear || oc.axial_xy_contour.len() < 4u64 { continue }
-                if (oc.r_min_mm - r_in_sc).abs() <= 2.5 && oc.z_min_mach <= sz_lo + 2.0 && oc.z_max_mach >= sz_lo + 5.0 {
-                    for pi_oc in 0..oc.axial_xy_contour.len() {
-                        let pt_oc = oc.axial_xy_contour[pi_oc]
-                        if pi_oc > 0u64 { sc_decl.push(",\n") }
-                        sc_decl.push("    (${fmt_2(pt_oc.0)}mm, ${fmt_2(pt_oc.1)}mm)")
+            if sc.half_angle_deg <= 20.0 {
+                for oc in cavities {
+                    if !oc.is_axial_prismatic_od || !oc.axial_access_from_rear || oc.axial_xy_contour.len() < 4u64 { continue }
+                    if (oc.r_min_mm - r_in_sc).abs() <= 2.5 && oc.z_min_mach <= sz_lo + 2.0 && oc.z_max_mach >= sz_lo + 5.0 {
+                        for pi_oc in 0..oc.axial_xy_contour.len() {
+                            let pt_oc = oc.axial_xy_contour[pi_oc]
+                            if pi_oc > 0u64 { sc_decl.push(",\n") }
+                            sc_decl.push("    (${fmt_2(pt_oc.0)}mm, ${fmt_2(pt_oc.1)}mm)")
+                        }
+                        used_exact_ax = true
+                        break
                     }
-                    used_exact_ax = true
-                    break
                 }
             }
             if !used_exact_ax {
-                let n_arc = 7u64
-                sc_decl.push("    (${fmt_2(r_out_sc * (-ha_rad).cos())}mm, ${fmt_2(r_out_sc * (-ha_rad).sin())}mm),\n")
-                sc_decl.push("    (${fmt_2(r_out_sc * ha_rad.cos())}mm, ${fmt_2(r_out_sc * ha_rad.sin())}mm)")
-                for ai in 0..(n_arc + 1u64) {
-                    let frac = ai.to_f64() / n_arc.to_f64()
-                    let a_pt = ha_rad * (1.0 - 2.0 * frac)
-                    sc_decl.push(",\n    (${fmt_2(r_in_sc * a_pt.cos())}mm, ${fmt_2(r_in_sc * a_pt.sin())}mm)")
+                if sc.half_angle_deg > 18.0 {
+                    let n_arc_w = std.f64.ceil(2.0 * ha_draw_rad * RAD_TO_DEG / 3.0).to_u64()
+                    if n_arc_w < 12u64 { n_arc_w = 12u64 }
+                    if n_arc_w > 32u64 { n_arc_w = 32u64 }
+                    for ai in 0..(n_arc_w + 1u64) {
+                        let frac = ai.to_f64() / n_arc_w.to_f64()
+                        let a_pt = ha_draw_rad * (-1.0 + 2.0 * frac)
+                        if ai > 0u64 { sc_decl.push(",\n") }
+                        sc_decl.push("    (${fmt_2(r_out_sc * a_pt.cos())}mm, ${fmt_2(r_out_sc * a_pt.sin())}mm)")
+                    }
+                    for ai in 0..(n_arc_w + 1u64) {
+                        let frac = ai.to_f64() / n_arc_w.to_f64()
+                        let a_pt = ha_draw_rad * (1.0 - 2.0 * frac)
+                        sc_decl.push(",\n    (${fmt_2(r_in_sc * a_pt.cos())}mm, ${fmt_2(r_in_sc * a_pt.sin())}mm)")
+                    }
+                } else {
+                    let n_arc = 7u64
+                    sc_decl.push("    (${fmt_2(r_out_sc * (-ha_rad).cos())}mm, ${fmt_2(r_out_sc * (-ha_rad).sin())}mm),\n")
+                    sc_decl.push("    (${fmt_2(r_out_sc * ha_rad.cos())}mm, ${fmt_2(r_out_sc * ha_rad.sin())}mm)")
+                    for ai in 0..(n_arc + 1u64) {
+                        let frac = ai.to_f64() / n_arc.to_f64()
+                        let a_pt = ha_rad * (1.0 - 2.0 * frac)
+                        sc_decl.push(",\n    (${fmt_2(r_in_sc * a_pt.cos())}mm, ${fmt_2(r_in_sc * a_pt.sin())}mm)")
+                    }
                 }
             }
             sc_decl.push("\n  ]\n}\n")
             contour_decls.push(sc_decl)
-            let min_w_sc = 2.0 * r_in_sc * ha_rad.sin()
-            let td_sc = pick_standard_end_mill_dia(clamp_f(0.45 * min_w_sc, 3.0, 5.0), true)
             let req_rc_sc = dz_sc + 4.0
             let tname_sc = register_rotary_tool(mut tools, "em_ax", "flat_end_mill", td_sc, 4u32, req_rc_sc, "Axial inter-lug scallop end mill D${fmt_num(td_sc)}mm")
             for ti in 0..tools.len() {
@@ -13983,12 +14009,13 @@ pub fn synthesize_reverse_cam(
                     break
                 }
             }
+            let b180_off = if !used_exact_ax && sc.half_angle_deg > 18.0 { 180.0 } else { 0.0 }
             let motifs_sc: Vec<f64> = []
             for ma in sc.motif_angles_deg {
-                let ta = if flip_z { std.f64.rem_euclid(-ma, 360.0) } else { std.f64.rem_euclid(ma, 360.0) }
+                let ta = if flip_z { std.f64.rem_euclid(-ma + b180_off, 360.0) } else { std.f64.rem_euclid(ma + b180_off, 360.0) }
                 motifs_sc.push(ta)
             }
-            let ang0_sc = if flip_z { std.f64.rem_euclid(-sc.center_angle_deg, 360.0) } else { std.f64.rem_euclid(sc.center_angle_deg, 360.0) }
+            let ang0_sc = if flip_z { std.f64.rem_euclid(-sc.center_angle_deg + b180_off, 360.0) } else { std.f64.rem_euclid(sc.center_angle_deg + b180_off, 360.0) }
             lug_scallop_emits.push((cname_sc, tname_sc, sc.repeat_count, ang0_sc, motifs_sc, sz_lo, sz_hi, r_in_sc, r_out_sc, sc.half_angle_deg))
             // Pre-declare pure B-Rep upper sub-bay contours for any radial revolved_boss that splits
             // this scallop vertically with open stock remaining above it (zero hardcoded dims!).

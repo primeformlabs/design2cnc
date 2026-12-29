@@ -7254,6 +7254,102 @@ priv fn extract_axial_lug_scallops(
         repeat_count: s_bays.len().to_u32(),
         motif_angles_deg: s_bays,
     })
+
+    // Second pass: capture wide open barrel bays (`span_deg in (60°, 105°]`) bounded by
+    // concave/convex outer lug shoulders (`r_hi >= bay_r_floor + 0.3mm`), without disturbing
+    // the narrow inter-lug slots above.
+    let occ_w: Vec<bool> = Vec.with_capacity(n_bins)
+    for _ in 0..n_bins { occ_w.push(false) }
+    for fi in 0..nf {
+        let .Some(f) = snap.get_face(fi) else { continue }
+        let s = snap.surfaces[f.surf_id.to_u64()]
+        let is_lug_wall = match s {
+            .Cylinder { frame: cf, .. } => {
+                if cf.z_dir.dot(frame.z_dir).abs() < 0.996 {
+                    false
+                } else {
+                    d2cnc_defeature_cam.surface_graph.point_axis_dist(cf.origin, frame.origin, frame.z_dir) >= lin_tol
+                }
+            }
+            _ => false,
+        }
+        if !is_lug_wall { continue }
+        let pts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+        if pts.is_empty() { continue }
+        let r_lo_w = std.f64.INFINITY; let r_hi_w = std.f64.NEG_INFINITY
+        let z_lo_w = std.f64.INFINITY; let z_hi_w = std.f64.NEG_INFINITY
+        let th_ref_w = 0.0; let has_th_w = false
+        let th_lo_w = std.f64.INFINITY; let th_hi_w = std.f64.NEG_INFINITY
+        for p in pts {
+            let (rr, th, zz) = d2cnc_defeature_cam.surface_graph.world_to_cyl(frame, p)
+            if rr < r_lo_w { r_lo_w = rr }
+            if rr > r_hi_w { r_hi_w = rr }
+            if zz < z_lo_w { z_lo_w = zz }
+            if zz > z_hi_w { z_hi_w = zz }
+            if !has_th_w {
+                th_ref_w = th; has_th_w = true; th_lo_w = th; th_hi_w = th
+            } else {
+                let tu = d2cnc_defeature_cam.surface_graph.unwrap_angle_near(th, th_ref_w)
+                if tu < th_lo_w { th_lo_w = tu }
+                if tu > th_hi_w { th_hi_w = tu }
+            }
+        }
+        if r_hi_w < bay_r_floor + 0.35 || z_lo_w > stock.z_min_mm + 3.0 || z_hi_w - z_lo_w < 4.0 {
+            continue
+        }
+        if (th_hi_w - th_lo_w) > 1.05 { continue }
+        let b0w = (th_lo_w * (180.0 / std.f64.PI) / bin_deg).round().to_i64()
+        let b1w = (th_hi_w * (180.0 / std.f64.PI) / bin_deg).round().to_i64()
+        let bkw = b0w
+        while bkw <= b1w {
+            let wr = ((bkw % n_bins.to_i64()) + n_bins.to_i64()) % n_bins.to_i64()
+            occ_w[wr.to_u64()] = true
+            bkw += 1i64
+        }
+    }
+    let first_w: u64 = 0u64
+    let found_w = false
+    for i in 0..n_bins {
+        if occ_w[i] { first_w = i; found_w = true; break }
+    }
+    if found_w {
+        let w_cs: Vec<f64> = []
+        let w_hs: Vec<f64> = []
+        let iw: u64 = 0u64
+        while iw < n_bins {
+            let biw = (first_w + iw) % n_bins
+            if !occ_w[biw] {
+                let rs_w = iw
+                while iw < n_bins && !occ_w[(first_w + iw) % n_bins] {
+                    iw += 1u64
+                }
+                let span_w = (iw - rs_w).to_f64() * bin_deg
+                if span_w > 60.0 && span_w <= 105.0 {
+                    let cw_deg = std.f64.rem_euclid((first_w + rs_w).to_f64() * bin_deg + 0.5 * span_w, 360.0)
+                    w_cs.push(cw_deg)
+                    w_hs.push(0.5 * span_w)
+                }
+            } else {
+                iw += 1u64
+            }
+        }
+        if w_cs.len() >= 3u64 {
+            let wh_sum: f64 = 0.0
+            for wh in w_hs { wh_sum += wh }
+            let wh_avg = wh_sum / w_hs.len().to_f64()
+            let s_wbays = d2cnc_defeature_cam.surface_graph.sort_f64_asc(mut w_cs)
+            out.push(AxialLugScallopSpec {
+                z_start_mm: lug_z_lo,
+                z_end_mm: lug_z_hi,
+                r_floor_mm: bay_r_floor,
+                r_outer_mm: r_part,
+                center_angle_deg: s_wbays[0u64],
+                half_angle_deg: wh_avg,
+                repeat_count: s_wbays.len().to_u32(),
+                motif_angles_deg: s_wbays,
+            })
+        }
+    }
     out
 }
 
