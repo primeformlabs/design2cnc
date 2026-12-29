@@ -701,6 +701,25 @@ priv fn pick_standard_end_mill_dia(max_allowed_mm: f64, prefer_larger: bool) -> 
     2.0
 }
 
+/// Selects a Law-3-legal standard/micro flat end mill diameter for a closed-wall axial polygonal
+/// pocket of given inscribed diameter and depth (`depth + 1.1mm <= 8 * D`, `D <= 0.85 * insc_d`).
+priv fn pick_axial_poly_tool_dia(inscribed_dia_mm: f64, depth_mm: f64) -> f64 {
+    let td = pick_micro_or_std_end_mill_dia(clamp_f(0.30 * inscribed_dia_mm, 0.8, 4.0))
+    if td * 8.0 < depth_mm + 1.1 {
+        let td_min = (depth_mm + 1.1) / 8.0
+        if td_min <= 0.80 * inscribed_dia_mm {
+            let std_up: [f64; 10] = [1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0]
+            for du in std_up {
+                if du >= td_min && du <= 0.85 * inscribed_dia_mm {
+                    return du
+                }
+            }
+        }
+        return 0.0
+    }
+    td
+}
+
 priv fn pick_micro_or_std_end_mill_dia(max_allowed_mm: f64) -> f64 {
     let std_dias: [f64; 15] = [20.0, 16.0, 12.0, 10.0, 8.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.5, 1.0, 0.8, 0.5, 0.4]
     for d in std_dias {
@@ -3731,6 +3750,19 @@ priv fn rc_emit_mill_turn(
                 src.push("  tool d_rcb_${rcb_i + 1} { type: twist_drill, dia: ${fmt_num(d_dia_rcb)}mm, flute_len: ${fmt_2(fl_d_rcb)}mm, reach: ${fmt_2(rc_d_rcb)}mm, max_depth: ${fmt_2(fl_d_rcb)}mm, holder_dia: 12mm, holder_len: 40mm }\n")
             }
         }
+        for pp_i in 0..plan.axial_poly_pockets.len() {
+            let pp = plan.axial_poly_pockets[pp_i]
+            let is_front_pp = (pp.opens_at_z_max && !flip_z) || (!pp.opens_at_z_max && flip_z)
+            if (!is_front_pp && !use_sub_spindle) || pp.poly_xy.len() < 4u64 || pp.repeat_count < 2u32 { continue }
+            let pp_d = (pp.z_open_mm - pp.z_floor_mm).abs()
+            if pp_d < 1.0 { continue }
+            let td_pp = pick_axial_poly_tool_dia(pp.inscribed_dia_mm, pp_d)
+            if td_pp <= 0.0 { continue }
+            let (fl_pp, rc_pp) = law3_clamp_flute_reach(td_pp, std.f64.min(pp_d + 2.0, 5.0 * td_pp), std.f64.min(pp_d + 4.0, 8.0 * td_pp))
+            let hd_pp = std.f64.max(td_pp + 4.0, 6.0)
+            let gl_pp = std.f64.max(rc_pp + 48.0, 90.0)
+            src.push("  tool em_poly_${pp_i + 1} { type: flat_end_mill, dia: ${fmt_num(td_pp)}mm, flutes: 4, flute_len: ${fmt_2(fl_pp)}mm, reach: ${fmt_2(rc_pp)}mm, shank_dia: ${fmt_2(td_pp)}mm, holder_dia: ${fmt_2(hd_pp)}mm, holder_len: 40mm, gauge_len: ${fmt_2(gl_pp)}mm, center_cutting: true }\n")
+        }
         src.push("}\n\n")
 
         // Profiles (with real tapers & matched chamfer attributes!)
@@ -4218,6 +4250,34 @@ priv fn rc_emit_mill_turn(
                 }
                 src.push("\n  ]\n}\n\n")
             }
+        }
+        for pp_i in 0..plan.axial_poly_pockets.len() {
+            let pp = plan.axial_poly_pockets[pp_i]
+            let is_front_pp = (pp.opens_at_z_max && !flip_z) || (!pp.opens_at_z_max && flip_z)
+            if (!is_front_pp && !use_sub_spindle) || pp.poly_xy.len() < 4u64 || pp.repeat_count < 2u32 { continue }
+            let pp_d = (pp.z_open_mm - pp.z_floor_mm).abs()
+            if pp_d < 1.0 { continue }
+            let td_pp = pick_axial_poly_tool_dia(pp.inscribed_dia_mm, pp_d)
+            if td_pp <= 0.0 { continue }
+            src.push("contour poly_pkt_${pp_i + 1} {\n  polygon points: [\n")
+            let npp = pp.poly_xy.len()
+            if is_front_pp {
+                for pi in 0..npp {
+                    if pi > 0u64 { src.push(",\n") }
+                    src.push("    (${fmt_5(pp.poly_xy[pi][0])}mm, ${fmt_5(pp.poly_xy[pi][1])}mm)")
+                }
+            } else {
+                // Mirror y -> -y (reversed for CCW winding) for Op 2 B180 orientation.
+                let pi = npp
+                let first_m = true
+                while pi > 0u64 {
+                    pi -= 1u64
+                    if !first_m { src.push(",\n") }
+                    first_m = false
+                    src.push("    (${fmt_5(pp.poly_xy[pi][0])}mm, ${fmt_5(-pp.poly_xy[pi][1])}mm)")
+                }
+            }
+            src.push("\n  ]\n}\n\n")
         }
         for ob_i in 0..plan.radial_obround_slots.len() {
             let rs_o = plan.radial_obround_slots[ob_i]
@@ -6087,6 +6147,54 @@ priv fn rc_emit_mill_turn(
             )
         }
 
+        // Stage 7.95: Pure B-Rep closed-wall axial polygonal pockets (Op 1 B0).
+        for pp_i in 0..plan.axial_poly_pockets.len() {
+            let pp = plan.axial_poly_pockets[pp_i]
+            let is_front_pp = (pp.opens_at_z_max && !flip_z) || (!pp.opens_at_z_max && flip_z)
+            if !is_front_pp || pp.poly_xy.len() < 4u64 || pp.repeat_count < 2u32 { continue }
+            let pp_d = (pp.z_open_mm - pp.z_floor_mm).abs()
+            if pp_d < 1.0 { continue }
+            let td_pp = pick_axial_poly_tool_dia(pp.inscribed_dia_mm, pp_d)
+            if td_pp <= 0.0 { continue }
+            let n_pp = pp.repeat_count
+            let pitch_pp = 360.0 / n_pp.to_u64().to_f64()
+            let sa_raw_pp = if flip_z { -pp.start_angle_deg } else { pp.start_angle_deg }
+            let s_ang_pp = std.f64.rem_euclid(sa_raw_pp, pitch_pp)
+            let ang_pp = if s_ang_pp.abs() < 0.05 {
+                "i * (360deg / ${n_pp})"
+            } else {
+                "${fmt_5(s_ang_pp)}deg + i * (360deg / ${n_pp})"
+            }
+            let sd_pp = clamp_f(std.f64.min(td_pp * 0.8, 5.0 * td_pp), 0.25, pp_d)
+            let (rpm_pp, feed_pp) = calc_mill_rpm_feed(mat, td_pp, 4u32, false)
+            src.push("\n  step \"B0 Axial Polygonal Pockets ${pp_i + 1} (${n_pp}x, D${fmt_num(td_pp)}mm)\" {\n")
+            src.push("    repeat ${n_pp} as i {\n")
+            src.push("      work_plane (\n")
+            src.push("        tilt_b:   0deg,\n")
+            src.push("        rotate_c: ${ang_pp},\n")
+            src.push("        origin:   (0mm, 0mm, 0mm)\n")
+            src.push("      ) {\n")
+            src.push("        pocket {\n")
+            src.push("          tool:      em_poly_${pp_i + 1}\n")
+            src.push("          boundary:  poly_pkt_${pp_i + 1}\n")
+            src.push("          z_top:     1mm\n")
+            src.push("          z_bottom:  ${fmt_5(-pp_d)}mm\n")
+            src.push("          step_down: ${fmt_2(sd_pp)}mm\n")
+            src.push("          step_over: 45%\n")
+            src.push("          entry:     helix\n")
+            src.push("          speed:     ${fmt_int(rpm_pp)} rpm\n")
+            src.push("          feed:      ${fmt_int(feed_pp)} mm/min\n")
+            src.push("          coolant:   flood\n")
+            src.push("        }\n")
+            src.push("      }\n")
+            src.push("    }\n")
+            src.push("  }\n")
+            cum_vol = push_cam_step(
+                mut cam_steps, cum_vol, total_vol_removed,
+                0u32, "axial_poly_pocket", "em_poly_${pp_i + 1}", n_pp, 0.0,
+                "B0 ${n_pp}x axial polygonal pocket depth=${fmt_2(pp_d)}", "Closed-wall axial polygonal pocket",
+            )
+        }
         // Stage 7.9: Pure B-Rep open-rim axial bolt-circle counterbore scallops (+ deeper coaxial drill if collar-clamped)
         for rcb_i in 0..plan.axial_rim_counterbores.len() {
             let rcb = plan.axial_rim_counterbores[rcb_i]
@@ -6991,6 +7099,54 @@ priv fn rc_emit_mill_turn(
                     mut cam_steps, cum_vol, total_vol_removed,
                     0u32, "op2_rear_boss_valleys", rear_valley_tool_name.clone(), v_cnt, 0.0,
                     "Op 2 B180 ${v_cnt}x valleys R=${fmt_2(v_rmid)} Z=${fmt_2(v_zmid)}", "Clear inter-boss valleys",
+                )
+            }
+            // Pure B-Rep closed-wall axial polygonal pockets (Op 2 B180).
+            for pp_i in 0..plan.axial_poly_pockets.len() {
+                let pp = plan.axial_poly_pockets[pp_i]
+                let is_front_pp = (pp.opens_at_z_max && !flip_z) || (!pp.opens_at_z_max && flip_z)
+                if is_front_pp || pp.poly_xy.len() < 4u64 || pp.repeat_count < 2u32 { continue }
+                let pp_d = (pp.z_open_mm - pp.z_floor_mm).abs()
+                if pp_d < 1.0 { continue }
+                let td_pp = pick_axial_poly_tool_dia(pp.inscribed_dia_mm, pp_d)
+                if td_pp <= 0.0 { continue }
+                let n_pp = pp.repeat_count
+                let pitch_pp = 360.0 / n_pp.to_u64().to_f64()
+                let sa_raw_pp = if flip_z { -pp.start_angle_deg } else { pp.start_angle_deg }
+                let s_ang_pp = std.f64.rem_euclid(sa_raw_pp + 180.0, pitch_pp)
+                let ang_pp = if s_ang_pp.abs() < 0.05 {
+                    "i * (360deg / ${n_pp})"
+                } else {
+                    "${fmt_5(s_ang_pp)}deg + i * (360deg / ${n_pp})"
+                }
+                let sd_pp = clamp_f(std.f64.min(td_pp * 0.8, 5.0 * td_pp), 0.25, pp_d)
+                let (rpm_pp, feed_pp) = calc_mill_rpm_feed(mat, td_pp, 4u32, false)
+                src.push("\n  step \"Op 2 Rear-Face Axial Polygonal Pockets ${pp_i + 1} (${n_pp}x, D${fmt_num(td_pp)}mm)\" {\n")
+                src.push("    repeat ${n_pp} as i {\n")
+                src.push("      work_plane (\n")
+                src.push("        tilt_b:   180deg,\n")
+                src.push("        rotate_c: ${ang_pp},\n")
+                src.push("        origin:   (0mm, 0mm, ${fmt_5(-part_len)}mm)\n")
+                src.push("      ) {\n")
+                src.push("        pocket {\n")
+                src.push("          tool:      em_poly_${pp_i + 1}\n")
+                src.push("          boundary:  poly_pkt_${pp_i + 1}\n")
+                src.push("          z_top:     1mm\n")
+                src.push("          z_bottom:  ${fmt_5(-pp_d)}mm\n")
+                src.push("          step_down: ${fmt_2(sd_pp)}mm\n")
+                src.push("          step_over: 45%\n")
+                src.push("          entry:     helix\n")
+                src.push("          speed:     ${fmt_int(rpm_pp)} rpm\n")
+                src.push("          feed:      ${fmt_int(feed_pp)} mm/min\n")
+                src.push("          coolant:   flood\n")
+                src.push("        }\n")
+                src.push("      }\n")
+                src.push("    }\n")
+                src.push("  }\n")
+                cum_vol = push_cam_step(
+                    mut cam_steps, cum_vol, total_vol_removed,
+                    0u32, "op2_axial_poly_pocket", "em_poly_${pp_i + 1}", n_pp, 0.0,
+                    "Op 2 B180 ${n_pp}x axial polygonal pocket depth=${fmt_2(pp_d)}", "Op 2 closed-wall axial polygonal pocket",
                 )
             }
             for rcb_i in 0..plan.axial_rim_counterbores.len() {
