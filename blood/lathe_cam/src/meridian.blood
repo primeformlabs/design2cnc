@@ -58,6 +58,7 @@ priv struct MeridianSlab {
     is_groove: bool = false
     is_arc: bool = false
     arc_radius_mm: f64 = 0.0
+    is_coaxial: bool = false
     has_data: bool = false
 }
 
@@ -503,8 +504,8 @@ priv fn collect_brep_edge_envelope_sr(
         }
     }
 
-    // Add axial breakpoints for non-coaxial faces (plus smooth intermediate samples for curved
-    // non-axisymmetric protrusions such as rounded clevis-ear tops).
+    // Add axial breakpoints for non-coaxial faces (start/end only; non-coaxial OD runs are
+    // collapsed to clean straight cylinders for Stage 2 milling rather than staircase tapers).
     for fi in 0..m.tier0.faces.len() {
         let f = m.tier0.faces[fi]
         if is_face_coaxial(f, axis_origin, axis_dir) {
@@ -519,13 +520,6 @@ priv fn collect_brep_edge_envelope_sr(
         }
         breakpoints.push(f_lo)
         breakpoints.push(f_hi)
-        if f.kind != .Plane && f_hi - f_lo > 2.0 {
-            let n_sub: u64 = 4
-            let ds = (f_hi - f_lo) / n_sub.to_f64()
-            for k in 1..n_sub {
-                breakpoints.push(f_lo + k.to_f64() * ds)
-            }
-        }
     }
 }
 
@@ -770,6 +764,7 @@ priv fn build_raw_slabs(
         let best_r_b = 0.0
         let best_arc = false
         let best_arc_r = 0.0
+        let best_coaxial = false
 
         for sp in spans {
             if s_mid < sp.s_lo - 1e-4 || s_mid > sp.s_hi + 1e-4 {
@@ -790,6 +785,7 @@ priv fn build_raw_slabs(
                 best_r_b = span_radius_at(sp, sb)
                 best_arc = sp.is_arc
                 best_arc_r = sp.arc_radius_mm
+                best_coaxial = true
             }
         }
 
@@ -805,6 +801,7 @@ priv fn build_raw_slabs(
                         best_r_b = sample_section_seg_r_at_s(seg, sb) ?? rm
                         best_arc = false
                         best_arc_r = 0.0
+                        best_coaxial = false
                     }
                 }
             }
@@ -826,6 +823,7 @@ priv fn build_raw_slabs(
                 is_groove: false,
                 is_arc: best_arc,
                 arc_radius_mm: best_arc_r,
+                is_coaxial: best_coaxial,
                 has_data: true,
             })
         }
@@ -847,6 +845,50 @@ priv fn build_raw_slabs(
 
 priv fn slab_avg_r(s: MeridianSlab) -> f64 {
     0.5 * (s.r_front + s.r_back)
+}
+
+/// Collapses contiguous runs of non-coaxial OD slabs (e.g. clevis ears, lugs, flats) into
+/// a single clean constant-radius cylinder at the run's bounding radius, snapping smoothly to
+/// an immediately adjacent coaxial OD cylinder when that neighbor is within 15% larger.
+priv fn normalize_non_coaxial_od_slabs(mut slabs: Vec<MeridianSlab>) {
+    let n = slabs.len()
+    let i: u64 = 0
+    while i < n {
+        if slabs[i].is_coaxial {
+            i += 1
+            continue
+        }
+        let j = i
+        let run_max_r = std.f64.max(slabs[i].r_front, slabs[i].r_back)
+        while j + 1 < n && !slabs[j + 1].is_coaxial {
+            j += 1
+            let rm = std.f64.max(slabs[j].r_front, slabs[j].r_back)
+            if rm > run_max_r {
+                run_max_r = rm
+            }
+        }
+        if run_max_r > 0.05 {
+            if i > 0 && slabs[i - 1].is_coaxial {
+                let adj_r = slabs[i - 1].r_back
+                if adj_r >= run_max_r - 0.05 && adj_r <= run_max_r * 1.15 {
+                    run_max_r = std.f64.max(run_max_r, adj_r)
+                }
+            }
+            if j + 1 < n && slabs[j + 1].is_coaxial {
+                let adj_r = slabs[j + 1].r_front
+                if adj_r >= run_max_r - 0.05 && adj_r <= run_max_r * 1.15 {
+                    run_max_r = std.f64.max(run_max_r, adj_r)
+                }
+            }
+            for k in i..=j {
+                slabs[k].r_front = run_max_r
+                slabs[k].r_back = run_max_r
+                slabs[k].is_arc = false
+                slabs[k].arc_radius_mm = 0.0
+            }
+        }
+        i = j + 1
+    }
 }
 
 /// Detects recessed radial OD grooves (contiguous slab run bounded by higher OD shoulders).
@@ -1121,10 +1163,12 @@ pub fn extract_turning_meridian(
     // Evaluate both orientations (+axis_dir with front=s_max, -axis_dir with front=s_min)
     // and pick the chucking orientation that minimizes back-steps (larger end toward chuck).
     let slabs_fwd = build_raw_slabs(unique_s.view_of(), od_spans.view_of(), sec_segs.view_of(), true, s_max, true)
+    normalize_non_coaxial_od_slabs(mut slabs_fwd)
     mark_od_grooves(mut slabs_fwd, part_length_mm)
     let bs_fwd = count_back_steps(slabs_fwd.view_of())
 
     let slabs_rev = build_raw_slabs(unique_s.view_of(), od_spans.view_of(), sec_segs.view_of(), true, s_min, false)
+    normalize_non_coaxial_od_slabs(mut slabs_rev)
     mark_od_grooves(mut slabs_rev, part_length_mm)
     let bs_rev = count_back_steps(slabs_rev.view_of())
 

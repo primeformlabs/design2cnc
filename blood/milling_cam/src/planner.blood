@@ -1327,6 +1327,60 @@ priv fn loop_has_open_and_wall_edges(
 
 /// Extracts an open-shelf 2D boundary and expands ONLY non-wall (open-air) boundary vertices
 /// outward by `expand_mm`, keeping every vertex touching a raised wall (e.g. clevis ear or boss)
+priv fn orient2d_cross(
+    a: d2cnc_brep_core.geom.Pt2,
+    b: d2cnc_brep_core.geom.Pt2,
+    c: d2cnc_brep_core.geom.Pt2,
+) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+priv fn segments_properly_intersect_2d(
+    a: d2cnc_brep_core.geom.Pt2,
+    b: d2cnc_brep_core.geom.Pt2,
+    c: d2cnc_brep_core.geom.Pt2,
+    d: d2cnc_brep_core.geom.Pt2,
+) -> bool {
+    let eps = 1e-6
+    if std.f64.max(a.x, b.x) < std.f64.min(c.x, d.x) - eps
+        || std.f64.max(c.x, d.x) < std.f64.min(a.x, b.x) - eps
+        || std.f64.max(a.y, b.y) < std.f64.min(c.y, d.y) - eps
+        || std.f64.max(c.y, d.y) < std.f64.min(a.y, b.y) - eps
+    {
+        return false
+    }
+    let o1 = orient2d_cross(a, b, c)
+    let o2 = orient2d_cross(a, b, d)
+    let o3 = orient2d_cross(c, d, a)
+    let o4 = orient2d_cross(c, d, b)
+    (o1 * o2 < -eps) && (o3 * o4 < -eps)
+}
+
+priv fn contour_self_intersects_2d(c: d2cnc_milling_cam.types.Contour2D) -> bool {
+    let n = c.points.len()
+    if n < 4 {
+        return false
+    }
+    for i in 0..n {
+        let a = c.points[i]
+        let b = c.points[(i + 1) % n]
+        let j = i + 2
+        while j < n {
+            if i == 0 && j == n - 1 {
+                j += 1
+                continue
+            }
+            let p = c.points[j]
+            let q = c.points[(j + 1) % n]
+            if segments_properly_intersect_2d(a, b, p, q) {
+                return true
+            }
+            j += 1
+        }
+    }
+    false
+}
+
 /// pinned so ClearNC clears open rims completely without leaving paper-thin perimeter fins or
 /// gouging raised walls.
 priv fn extract_expanded_open_shelf_contour(
@@ -1335,6 +1389,7 @@ priv fn extract_expanded_open_shelf_contour(
     loop_idx: u64,
     shelf_z: f64,
     frame: d2cnc_brep_core.geom.Frame3,
+    stock: d2cnc_milling_cam.types.MillingStock,
     expand_mm: f64,
 ) -> Option<d2cnc_milling_cam.types.Contour2D> {
     let snap = m.tier0.brep.snap
@@ -1454,6 +1509,102 @@ priv fn extract_expanded_open_shelf_contour(
         return .Some(orig)
     }
 
+    // Fast, guaranteed-non-self-intersecting path for open shelves whose wall-pinned vertices
+    // lie along one clean axis-aligned separating line (e.g. crescent shelves flanking twin
+    // clevis ears along ±Y or ±X): emit a clean 4-vertex convex clearing rectangle on the open
+    // side of the wall band so ClearNC clears 100% of metal above the shelf with zero bow-ties.
+    let pin_x_min = std.f64.INFINITY
+    let pin_x_max = std.f64.NEG_INFINITY
+    let pin_y_min = std.f64.INFINITY
+    let pin_y_max = std.f64.NEG_INFINITY
+    let open_x_min = std.f64.INFINITY
+    let open_x_max = std.f64.NEG_INFINITY
+    let open_y_min = std.f64.INFINITY
+    let open_y_max = std.f64.NEG_INFINITY
+    let has_pin = false
+    let has_open = false
+    for i in 0..clean_pts.len() {
+        let pt = clean_pts[i]
+        if clean_pin[i] {
+            has_pin = true
+            if pt.x < pin_x_min { pin_x_min = pt.x }
+            if pt.x > pin_x_max { pin_x_max = pt.x }
+            if pt.y < pin_y_min { pin_y_min = pt.y }
+            if pt.y > pin_y_max { pin_y_max = pt.y }
+        } else {
+            has_open = true
+            if pt.x < open_x_min { open_x_min = pt.x }
+            if pt.x > open_x_max { open_x_max = pt.x }
+            if pt.y < open_y_min { open_y_min = pt.y }
+            if pt.y > open_y_max { open_y_max = pt.y }
+        }
+    }
+    if has_pin && has_open {
+        let hx = std.f64.max(stock.dx_mm * 0.5, 1.0) + expand_mm
+        let hy = std.f64.max(stock.dy_mm * 0.5, 1.0) + expand_mm
+        let wall_band_tol = 1.0
+        if (pin_y_max - pin_y_min) <= wall_band_tol
+            && open_y_min >= pin_y_min - 0.5
+            && open_y_max > pin_y_max + 2.0
+            && hy > pin_y_max + 1.0
+        {
+            return .Some(d2cnc_milling_cam.types.Contour2D {
+                points: [
+                    d2cnc_brep_core.geom.Pt2.new(-hx, pin_y_max),
+                    d2cnc_brep_core.geom.Pt2.new(hx, pin_y_max),
+                    d2cnc_brep_core.geom.Pt2.new(hx, hy),
+                    d2cnc_brep_core.geom.Pt2.new(-hx, hy),
+                ],
+                closed: true,
+            })
+        }
+        if (pin_y_max - pin_y_min) <= wall_band_tol
+            && open_y_max <= pin_y_max + 0.5
+            && open_y_min < pin_y_min - 2.0
+            && -hy < pin_y_min - 1.0
+        {
+            return .Some(d2cnc_milling_cam.types.Contour2D {
+                points: [
+                    d2cnc_brep_core.geom.Pt2.new(-hx, -hy),
+                    d2cnc_brep_core.geom.Pt2.new(hx, -hy),
+                    d2cnc_brep_core.geom.Pt2.new(hx, pin_y_min),
+                    d2cnc_brep_core.geom.Pt2.new(-hx, pin_y_min),
+                ],
+                closed: true,
+            })
+        }
+        if (pin_x_max - pin_x_min) <= wall_band_tol
+            && open_x_min >= pin_x_min - 0.5
+            && open_x_max > pin_x_max + 2.0
+            && hx > pin_x_max + 1.0
+        {
+            return .Some(d2cnc_milling_cam.types.Contour2D {
+                points: [
+                    d2cnc_brep_core.geom.Pt2.new(pin_x_max, -hy),
+                    d2cnc_brep_core.geom.Pt2.new(hx, -hy),
+                    d2cnc_brep_core.geom.Pt2.new(hx, hy),
+                    d2cnc_brep_core.geom.Pt2.new(pin_x_max, hy),
+                ],
+                closed: true,
+            })
+        }
+        if (pin_x_max - pin_x_min) <= wall_band_tol
+            && open_x_max <= pin_x_max + 0.5
+            && open_x_min < pin_x_min - 2.0
+            && -hx < pin_x_min - 1.0
+        {
+            return .Some(d2cnc_milling_cam.types.Contour2D {
+                points: [
+                    d2cnc_brep_core.geom.Pt2.new(-hx, -hy),
+                    d2cnc_brep_core.geom.Pt2.new(pin_x_min, -hy),
+                    d2cnc_brep_core.geom.Pt2.new(pin_x_min, hy),
+                    d2cnc_brep_core.geom.Pt2.new(-hx, hy),
+                ],
+                closed: true,
+            })
+        }
+    }
+
     let signed_area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(clean_pts.view_of())
     let ccw = signed_area >= 0.0
     let n = clean_pts.len()
@@ -1503,7 +1654,7 @@ priv fn extract_expanded_open_shelf_contour(
         points: exp_pts,
         closed: true,
     }
-    if contour_abs_area_mm2(expanded) > contour_abs_area_mm2(orig) {
+    if !contour_self_intersects_2d(expanded) && contour_abs_area_mm2(expanded) > contour_abs_area_mm2(orig) {
         .Some(expanded)
     } else {
         .Some(orig)
@@ -1520,6 +1671,7 @@ priv fn build_single_shelf_level_rough_op(
     z_bottom: f64,
     shelf_area: f64,
     frame: d2cnc_brep_core.geom.Frame3,
+    stock: d2cnc_milling_cam.types.MillingStock,
     crib: d2cnc_toolcat.cribs.ShopCrib,
     machine: d2cnc_milling_math.cutting_data.MachineSpec,
     group: d2cnc_milling_math.cutting_data.CncGroup,
@@ -1537,8 +1689,16 @@ priv fn build_single_shelf_level_rough_op(
     }
     let orig_w = contour_min_width_mm(raw_c)
     let is_open = loop_has_open_and_wall_edges(m, face_id, loop_idx, z_bottom, frame)
+    let eff_open_w = if is_open {
+        match extract_expanded_open_shelf_contour(m, face_id, loop_idx, z_bottom, frame, stock, 6.0) {
+            .Some(pc) => std.f64.max(orig_w, contour_min_width_mm(pc))
+            .None => orig_w
+        }
+    } else {
+        orig_w
+    }
     let max_dia = if is_open {
-        std.f64.clamp(std.f64.max(orig_w * 1.4, 6.0), 6.0, 12.0)
+        std.f64.clamp(std.f64.max(eff_open_w * 0.65, 6.0), 6.0, 12.0)
     } else {
         std.f64.max(orig_w * 0.75, 2.0)
     }
@@ -1547,8 +1707,8 @@ priv fn build_single_shelf_level_rough_op(
         return .None
     }
     let sc = if is_open {
-        let expand_mm = std.f64.min(slot.spec.diameter_mm * 0.75 + 1.5, 6.5)
-        match extract_expanded_open_shelf_contour(m, face_id, loop_idx, z_bottom, frame, expand_mm) {
+        let expand_mm = std.f64.min(slot.spec.diameter_mm * 0.75 + 1.5, 8.5)
+        match extract_expanded_open_shelf_contour(m, face_id, loop_idx, z_bottom, frame, stock, expand_mm) {
             .Some(ec) => ec
             .None => raw_c
         }
@@ -2762,7 +2922,7 @@ pub fn plan_milling_from_model_with_crib(
                     if !has_boss && shelf_local.z < -1e-3 {
                         if build_single_shelf_level_rough_op(
                             next_op_id, datum_code, shelf_op_count, m, fid, fr.outer_loop.to_u64(),
-                            shelf_local.z, shelf_f.area_mm2, frame, crib, machine, group, iso,
+                            shelf_local.z, shelf_f.area_mm2, frame, stock, crib, machine, group, iso,
                             seed, ins, mut warnings,
                         ) is .Some(lr_op) {
                             ops.push(lr_op)

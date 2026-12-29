@@ -7,6 +7,8 @@ priv const MIN_HOLE_SPAN_DEG: f64 = 175.0
 priv const HOLE_AXIS_DOT: f64 = 0.999
 priv const HOLE_AXIS_TOL_MM: f64 = 0.05
 priv const HOLE_AXIAL_GAP_TOL_MM: f64 = 0.25
+priv const HOLE_STEP_MAX_OVERLAP_MM: f64 = 0.35
+priv const HOLE_COUNTERBORE_MAX_RATIO: f64 = 2.6
 priv const CAP_NORMAL_DOT: f64 = 0.995
 priv const CAP_AXIAL_TOL_MM: f64 = 0.15
 priv const MIN_SHEET_THICKNESS_MM: f64 = 0.05
@@ -172,6 +174,37 @@ priv fn push_unique_radius(mut radii: Vec<f64>, r: f64) {
     radii.push(r)
 }
 
+priv fn coaxial_faces_can_merge(
+    fa: d2cnc_mfg_model.tier0.FaceSummary,
+    lo_a: f64,
+    hi_a: f64,
+    fb: d2cnc_mfg_model.tier0.FaceSummary,
+    lo_b: f64,
+    hi_b: f64,
+) -> bool {
+    let gap = std.f64.max(lo_a, lo_b) - std.f64.min(hi_a, hi_b)
+    if gap > HOLE_AXIAL_GAP_TOL_MM {
+        return false
+    }
+    if fa.kind == .Cylinder && fb.kind == .Cylinder {
+        if (fa.radius_mm - fb.radius_mm).abs() <= 0.05 {
+            return true
+        }
+        // Different coaxial radii only form a genuine stepped bore / counterbore when they
+        // abut axially without concentric nesting and have a plausible counterbore ratio.
+        let overlap = std.f64.min(hi_a, hi_b) - std.f64.max(lo_a, lo_b)
+        if overlap > HOLE_STEP_MAX_OVERLAP_MM {
+            return false
+        }
+        let r_min = std.f64.min(fa.radius_mm, fb.radius_mm)
+        let r_max = std.f64.max(fa.radius_mm, fb.radius_mm)
+        return r_min > 1e-6 && r_max <= r_min * HOLE_COUNTERBORE_MAX_RATIO
+    }
+    // Conical countersink / drill-point bottom must abut a bore end without overlapping the whole shell.
+    let overlap = std.f64.min(hi_a, hi_b) - std.f64.max(lo_a, lo_b)
+    overlap <= HOLE_STEP_MAX_OVERLAP_MM
+}
+
 /// Extracts cylindrical hole features (through, blind, counterbore, countersink)
 /// by grouping coaxial concave cylindrical/conical walls into axially connected
 /// intervals (so opposite coaxial blind holes separated by solid material or a
@@ -232,9 +265,9 @@ pub fn extract_holes(t0: d2cnc_mfg_model.tier0.Tier0Model) -> Vec<HoleFeature> {
         }
     }
 
-    // 2b. Partition each coaxial line group into axially connected clusters so
-    // disconnected coaxial holes (e.g. two opposite 18 mm blind holes on an 84 mm plate)
-    // remain separate features instead of merging across solid walls / cutouts.
+    // 2b. Partition each coaxial line group into connected clusters so disconnected coaxial
+    // holes AND concentrically nested features (e.g. a small center hole inside a wide housing
+    // cup overlapping in Z) never merge into a single bogus counterbore.
     let groups: Vec<HoleGroup> = []
     for li in 0..line_groups.len() {
         let lg = line_groups[li]
@@ -251,70 +284,57 @@ pub fn extract_holes(t0: d2cnc_mfg_model.tier0.Tier0Model) -> Vec<HoleFeature> {
             m_lo.push(flo)
             m_hi.push(fhi)
         }
-        // Insertion sort members by axial start coordinate ascending.
-        for a in 1..m_idx.len() {
-            let k_idx = m_idx[a]
-            let k_lo = m_lo[a]
-            let k_hi = m_hi[a]
-            let b: u64 = a
-            while b > 0 && m_lo[b - 1] > k_lo {
-                m_idx[b] = m_idx[b - 1]
-                m_lo[b] = m_lo[b - 1]
-                m_hi[b] = m_hi[b - 1]
-                b -= 1
-            }
-            m_idx[b] = k_idx
-            m_lo[b] = k_lo
-            m_hi[b] = k_hi
+        let nm = m_idx.len()
+        let visited: Vec<bool> = Vec.with_capacity(nm)
+        for _ in 0..nm {
+            visited.push(false)
         }
-
-        let cur_faces: Vec<u64> = []
-        let cur_radii: Vec<f64> = []
-        let cur_cone = false
-        let cur_span = 0.0
-        let cur_hi = std.f64.NEG_INFINITY
-        for mi in 0..m_idx.len() {
-            let fi_u64 = m_idx[mi]
-            let flo = m_lo[mi]
-            let fhi = m_hi[mi]
-            let f = faces[fi_u64]
-            if !cur_faces.is_empty() && flo > cur_hi + HOLE_AXIAL_GAP_TOL_MM {
-                if !cur_radii.is_empty() {
-                    groups.push(HoleGroup {
-                        axis_origin: lg.axis_origin,
-                        axis_dir: lg.axis_dir,
-                        face_indices: cur_faces,
-                        cyl_radii: cur_radii,
-                        has_cone: cur_cone,
-                        combined_span_deg: cur_span,
-                    })
+        for start in 0..nm {
+            if visited[start] {
+                continue
+            }
+            visited[start] = true
+            let queue: Vec<u64> = [start]
+            let qhead: u64 = 0
+            let cur_faces: Vec<u64> = []
+            let cur_radii: Vec<f64> = []
+            let cur_cone = false
+            let cur_span = 0.0
+            while qhead < queue.len() {
+                let cur = queue[qhead]
+                qhead += 1
+                let fi_u64 = m_idx[cur]
+                let f = faces[fi_u64]
+                cur_faces.push(fi_u64)
+                if f.kind == .Cylinder {
+                    push_unique_radius(mut cur_radii, f.radius_mm)
+                    cur_span += f.angular_span_deg
+                } else if f.kind == .Cone {
+                    cur_cone = true
                 }
-                cur_faces = []
-                cur_radii = []
-                cur_cone = false
-                cur_span = 0.0
-                cur_hi = std.f64.NEG_INFINITY
+                for nb in 0..nm {
+                    if visited[nb] {
+                        continue
+                    }
+                    if coaxial_faces_can_merge(
+                        f, m_lo[cur], m_hi[cur],
+                        faces[m_idx[nb]], m_lo[nb], m_hi[nb],
+                    ) {
+                        visited[nb] = true
+                        queue.push(nb)
+                    }
+                }
             }
-            cur_faces.push(fi_u64)
-            if f.kind == .Cylinder {
-                push_unique_radius(mut cur_radii, f.radius_mm)
-                cur_span += f.angular_span_deg
-            } else if f.kind == .Cone {
-                cur_cone = true
+            if !cur_faces.is_empty() && !cur_radii.is_empty() {
+                groups.push(HoleGroup {
+                    axis_origin: lg.axis_origin,
+                    axis_dir: lg.axis_dir,
+                    face_indices: cur_faces,
+                    cyl_radii: cur_radii,
+                    has_cone: cur_cone,
+                    combined_span_deg: cur_span,
+                })
             }
-            if fhi > cur_hi {
-                cur_hi = fhi
-            }
-        }
-        if !cur_faces.is_empty() && !cur_radii.is_empty() {
-            groups.push(HoleGroup {
-                axis_origin: lg.axis_origin,
-                axis_dir: lg.axis_dir,
-                face_indices: cur_faces,
-                cyl_radii: cur_radii,
-                has_cone: cur_cone,
-                combined_span_deg: cur_span,
-            })
         }
     }
 
@@ -333,12 +353,22 @@ pub fn extract_holes(t0: d2cnc_mfg_model.tier0.Tier0Model) -> Vec<HoleFeature> {
         for r in g.cyl_radii {
             if r < min_r { min_r = r }
         }
+        // Emit primary (smallest-radius) bore face(s) first so `face_ids[0]` always
+        // highlights the actual drilled hole rather than an outer counterbore/chamfer wall.
         for fi_u64 in g.face_indices {
             let f = faces[fi_u64]
-            fids.push(f.face_id)
+            if f.kind == .Cylinder && (f.radius_mm - min_r).abs() <= 0.05 {
+                fids.push(f.face_id)
+            }
             let (flo, fhi) = d2cnc_mfg_model.tier0.project_bbox_rel(f.bbox, g.axis_origin, g.axis_dir)
             if flo < ax_lo { ax_lo = flo }
             if fhi > ax_hi { ax_hi = fhi }
+        }
+        for fi_u64 in g.face_indices {
+            let f = faces[fi_u64]
+            if !(f.kind == .Cylinder && (f.radius_mm - min_r).abs() <= 0.05) {
+                fids.push(f.face_id)
+            }
         }
         if !(ax_lo.is_finite() && ax_hi.is_finite()) || ax_hi <= ax_lo + 1e-6 {
             continue
