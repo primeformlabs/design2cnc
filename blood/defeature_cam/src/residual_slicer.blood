@@ -291,16 +291,31 @@ pub fn rs_simplify_closed_outward_ccw(
     if out.len() >= 3 { out } else { work }
 }
 
+/// Rounds a coordinate to `1e-3mm` (matching `fmt_3` output precision) so simplicity checks
+/// catch near-parallel edges that would cross only after `.cnc` decimal formatting.
+priv fn rs_round_pt2_1e3(pts: [d2cnc_brep_core.geom.Pt2]) -> Vec<d2cnc_brep_core.geom.Pt2> {
+    let out: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(pts.len())
+    for p in pts {
+        let rx = if p.x >= 0.0 { (p.x * 1000.0 + 0.5).floor() / 1000.0 } else { (p.x * 1000.0 - 0.5).ceil() / 1000.0 }
+        let ry = if p.y >= 0.0 { (p.y * 1000.0 + 0.5).floor() / 1000.0 } else { (p.y * 1000.0 - 0.5).ceil() / 1000.0 }
+        out.push(d2cnc_brep_core.geom.Pt2.new(rx, ry))
+    }
+    out
+}
+
 /// Compensates tessellation chord sag strictly on smooth convex curved arcs of a CCW outer
 /// keep-out island (`0`-gouge theorem): shifts vertices outward along their edge-normal
 /// bisector by `pad_mm` ONLY when turning convex (`0.17°..60°`) with at least one short
 /// adjacent arc segment (`<= 1.5mm`). Flat walls, sharp corners, and concave walls stay exact.
+/// Rejects (returns `pts` unchanged) any loop that is already non-simple, exceeds `4096` verts,
+/// or becomes self-intersecting in float64 OR after `1e-3mm` (`fmt_3`) output rounding.
 pub fn rs_pad_convex_arc_ccw(
     pts: [d2cnc_brep_core.geom.Pt2],
     pad_mm: f64,
 ) -> Vec<d2cnc_brep_core.geom.Pt2> {
     let n = pts.len()
     if n < 3u64 || pad_mm <= 0.0 { return rs_clone_pt2_vec(pts) }
+    if !rs_is_simple_loop_strict(pts, 4096u64) { return rs_clone_pt2_vec(pts) }
     let out: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
     let moved = false
     for i in 0..n {
@@ -331,7 +346,11 @@ pub fn rs_pad_convex_arc_ccw(
         }
         out.push(p_cur)
     }
-    if moved && rs_is_simple_loop(out.view_of()) { out } else { rs_clone_pt2_vec(pts) }
+    if !moved { return rs_clone_pt2_vec(pts) }
+    if !rs_is_simple_loop_strict(out.view_of(), 4096u64) { return rs_clone_pt2_vec(pts) }
+    let rq = rs_round_pt2_1e3(out.view_of())
+    if !rs_is_simple_loop_strict(rq.view_of(), 4096u64) { return rs_clone_pt2_vec(pts) }
+    out
 }
 
 /// Conservatively insets a simple CCW hole-pocket boundary inward by `offset` mm (miter clamped
@@ -2060,6 +2079,27 @@ priv fn rs_loop_contained_in_union(
                 }
                 k += 1i64
             }
+        }
+    }
+    true
+}
+
+/// Returns true iff `lp` has zero strict non-adjacent edge crossings AND `lp.len() <= max_n`
+/// (fail-closed: never silently certifies oversized loops as simple).
+priv fn rs_is_simple_loop_strict(lp: [d2cnc_brep_core.geom.Pt2], max_n: u64) -> bool {
+    let n = lp.len()
+    if n < 4u64 { return true }
+    if n > max_n { return false }
+    for i in 0..n {
+        let a = lp[i]
+        let b = lp[(i + 1u64) % n]
+        let j = i + 2u64
+        while j < n {
+            if i == 0u64 && j + 1u64 == n { j += 1u64; continue }
+            if rs_segs_cross_strict(a, b, lp[j], lp[(j + 1u64) % n]) {
+                return false
+            }
+            j += 1u64
         }
     }
     true
