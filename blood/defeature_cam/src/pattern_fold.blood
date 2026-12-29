@@ -513,6 +513,7 @@ priv struct ContourDecl {
     rel_shape_key: str
     rel_pts: Vec<(f64, f64)>
     rel_arc_segs: Vec<(u8, f64, f64, f64, bool)>
+    arc_use_to_semi: bool
 }
 
 priv fn parse_contour_decls(lines: [str]) -> Vec<ContourDecl> {
@@ -569,6 +570,7 @@ priv fn parse_one_contour_shape(cname: str, sline: u64, eline: u64, move raw: Ve
                                         rel_shape_key: "circle:${fmt_pf(dia)}",
                                         rel_pts: [(0.0, 0.0)],
                                         rel_arc_segs: [],
+                                        arc_use_to_semi: false,
                                     }
                                 }
                             }
@@ -615,24 +617,33 @@ priv fn parse_one_contour_shape(cname: str, sline: u64, eline: u64, move raw: Ve
                         rel_shape_key: key,
                         rel_pts: rpts,
                         rel_arc_segs: [],
+                        arc_use_to_semi: false,
                     }
                 }
             }
         }
     }
-    // Check analytical `start (Xmm, Ymm)` / `line (Xmm, Ymm)` / `arc (Xmm, Ymm), rad: Rmm, cw|ccw` contour.
+    // Check analytical contours in either syntax:
+    //   - `start (Xmm, Ymm)` / `line (Xmm, Ymm)` / `arc (Xmm, Ymm), rad: Rmm, cw|ccw`
+    //   - `start (Xmm, Ymm);` / `line to (Xmm, Ymm);` / `arc to (Xmm, Ymm) rad Rmm cw|ccw;`
     let segs: Vec<(u8, f64, f64, f64, bool)> = []
     let arc_ok = true
     let has_start = false
+    let use_to_semi = false
     for ln in raw {
-        let t = trim_s(ln)
-        if t.is_empty() || t.starts_with("contour ") || t == "}" { continue }
+        let t_raw = trim_s(ln)
+        if t_raw.is_empty() || t_raw.starts_with("contour ") || t_raw == "}" { continue }
+        let had_semi = t_raw.ends_with(";")
+        let t = if had_semi { trim_s(t_raw[0u64..t_raw.len() - 1u64]) } else { t_raw }
+        if had_semi { use_to_semi = true }
         let kind: u8 = if t.starts_with("start ") {
             has_start = true
             0u8
         } else if t.starts_with("line ") {
+            if t.starts_with("line to ") { use_to_semi = true }
             1u8
         } else if t.starts_with("arc ") {
+            if t.starts_with("arc to ") { use_to_semi = true }
             2u8
         } else {
             arc_ok = false
@@ -641,6 +652,15 @@ priv fn parse_one_contour_shape(cname: str, sline: u64, eline: u64, move raw: Ve
         let lp = find_sub_from(t, "(", 0u64)
         let rp = find_sub_from(t, ")", 0u64)
         if lp < 0i64 || rp <= lp { arc_ok = false; break }
+        let prefix = trim_s(t[0u64..lp.to_u64()])
+        let pref_ok = if kind == 0u8 {
+            prefix == "start"
+        } else if kind == 1u8 {
+            prefix == "line" || prefix == "line to"
+        } else {
+            prefix == "arc" || prefix == "arc to"
+        }
+        if !pref_ok { arc_ok = false; break }
         let tup = t[lp.to_u64() + 1u64..rp.to_u64()]
         let cm = find_sub_from(tup, ",", 0u64)
         if cm < 0i64 { arc_ok = false; break }
@@ -649,17 +669,31 @@ priv fn parse_one_contour_shape(cname: str, sline: u64, eline: u64, move raw: Ve
         let rad = 0.0
         let is_cw = false
         if kind == 2u8 {
-            let ri = find_sub_from(t, "rad:", rp.to_u64())
-            if ri < 0i64 { arc_ok = false; break }
-            let after_r = trim_s(t[ri.to_u64() + 4u64..t.len()])
-            let rcm = find_sub_from(after_r, ",", 0u64)
-            if rcm < 0i64 { arc_ok = false; break }
-            let .Some(rv) = parse_mm_val(after_r[0u64..rcm.to_u64()]) else { arc_ok = false; break }
-            rad = rv
-            let dir_s = trim_s(after_r[rcm.to_u64() + 1u64..after_r.len()])
-            if dir_s == "cw" { is_cw = true }
-            else if dir_s == "ccw" { is_cw = false }
-            else { arc_ok = false; break }
+            let ri_col = find_sub_from(t, "rad:", rp.to_u64())
+            if ri_col >= 0i64 {
+                let after_r = trim_s(t[ri_col.to_u64() + 4u64..t.len()])
+                let rcm = find_sub_from(after_r, ",", 0u64)
+                if rcm < 0i64 { arc_ok = false; break }
+                let .Some(rv) = parse_mm_val(after_r[0u64..rcm.to_u64()]) else { arc_ok = false; break }
+                rad = rv
+                let dir_s = trim_s(after_r[rcm.to_u64() + 1u64..after_r.len()])
+                if dir_s == "cw" { is_cw = true }
+                else if dir_s == "ccw" { is_cw = false }
+                else { arc_ok = false; break }
+            } else {
+                let ri_sp = find_sub_from(t, "rad ", rp.to_u64())
+                if ri_sp < 0i64 { arc_ok = false; break }
+                let after_r = trim_s(t[ri_sp.to_u64() + 4u64..t.len()])
+                let sp = find_sub_from(after_r, " ", 0u64)
+                if sp < 0i64 { arc_ok = false; break }
+                let .Some(rv) = parse_mm_val(after_r[0u64..sp.to_u64()]) else { arc_ok = false; break }
+                rad = rv
+                let dir_s = trim_s(after_r[sp.to_u64() + 1u64..after_r.len()])
+                if dir_s == "cw" { is_cw = true }
+                else if dir_s == "ccw" { is_cw = false }
+                else { arc_ok = false; break }
+                use_to_semi = true
+            }
         }
         segs.push((kind, px, py, rad, is_cw))
     }
@@ -689,12 +723,14 @@ priv fn parse_one_contour_shape(cname: str, sline: u64, eline: u64, move raw: Ve
             rel_shape_key: key,
             rel_pts: [],
             rel_arc_segs: rsegs,
+            arc_use_to_semi: use_to_semi,
         }
     }
     ContourDecl {
         name: cname.clone(), start_line: sline, end_line: eline,
         raw_lines: raw, has_xy_pts: false, cx: 0.0, cy: 0.0,
         rel_shape_key: "", rel_pts: [], rel_arc_segs: [],
+        arc_use_to_semi: false,
     }
 }
 
@@ -1060,13 +1096,24 @@ priv fn fold_sibling_steps(lines: [str], mut stats: PatternFoldStats) -> Vec<str
                     } else if da.rel_shape_key.starts_with("arc:") {
                         let c_src = "contour ${cname} {\n"
                         for sg in da.rel_arc_segs {
-                            if sg.0 == 0u8 {
-                                c_src.push("  start (${fmt_pf(sg.1)}mm, ${fmt_pf(sg.2)}mm)\n")
-                            } else if sg.0 == 1u8 {
-                                c_src.push("  line  (${fmt_pf(sg.1)}mm, ${fmt_pf(sg.2)}mm)\n")
+                            if da.arc_use_to_semi {
+                                if sg.0 == 0u8 {
+                                    c_src.push("  start (${fmt_pf(sg.1)}mm, ${fmt_pf(sg.2)}mm);\n")
+                                } else if sg.0 == 1u8 {
+                                    c_src.push("  line to (${fmt_pf(sg.1)}mm, ${fmt_pf(sg.2)}mm);\n")
+                                } else {
+                                    let dw = if sg.4 { "cw" } else { "ccw" }
+                                    c_src.push("  arc to (${fmt_pf(sg.1)}mm, ${fmt_pf(sg.2)}mm) rad ${fmt_pf(sg.3)}mm ${dw};\n")
+                                }
                             } else {
-                                let dw = if sg.4 { "cw" } else { "ccw" }
-                                c_src.push("  arc   (${fmt_pf(sg.1)}mm, ${fmt_pf(sg.2)}mm), rad: ${fmt_pf(sg.3)}mm, ${dw}\n")
+                                if sg.0 == 0u8 {
+                                    c_src.push("  start (${fmt_pf(sg.1)}mm, ${fmt_pf(sg.2)}mm)\n")
+                                } else if sg.0 == 1u8 {
+                                    c_src.push("  line  (${fmt_pf(sg.1)}mm, ${fmt_pf(sg.2)}mm)\n")
+                                } else {
+                                    let dw = if sg.4 { "cw" } else { "ccw" }
+                                    c_src.push("  arc   (${fmt_pf(sg.1)}mm, ${fmt_pf(sg.2)}mm), rad: ${fmt_pf(sg.3)}mm, ${dw}\n")
+                                }
                             }
                         }
                         c_src.push("}\n")
