@@ -221,10 +221,46 @@ pub struct RigidToolSpec {
     pub is_ball: bool = false
 }
 
+/// Authoritative carbide milling end-mill Law 3 physical rigidity caps (`#2795`):
+/// `flute_len <= 5.0 * dia`, `reach <= 8.0 * dia`, and `flute_len <= reach`.
+pub const LAW3_MAX_MILL_FLUTE_LD: f64 = 5.0
+pub const LAW3_MAX_MILL_REACH_LD: f64 = 8.0
+
+/// Clamps milling end-mill `(flute_len, reach)` strictly to physical carbide Law 3 bounds:
+/// `2.0*D <= flute_len <= 5.0*D` and `flute_len <= reach <= 8.0*D`.
+pub fn law3_clamp_mill_lengths(dia: f64, req_flute: f64, req_reach: f64) -> (f64, f64) {
+    let d = std.f64.max(dia, 0.2)
+    let min_fl = d * 2.0
+    let max_fl = d * LAW3_MAX_MILL_FLUTE_LD
+    let max_rc = d * LAW3_MAX_MILL_REACH_LD
+    let fl = clamp_f64(std.f64.max(req_flute, min_fl), min_fl, max_fl)
+    let rc = clamp_f64(std.f64.max(req_reach, fl), fl, max_rc)
+    (fl, rc)
+}
+
+/// Picks the smallest standard metric flat end-mill diameter `>= min_dia_mm` that satisfies
+/// Law 3 (`req_flute_mm <= 5.0 * d` and `req_reach_mm <= 8.0 * d`).
+pub fn pick_rigid_dia_for_reach(min_dia_mm: f64, req_flute_mm: f64, req_reach_mm: f64) -> f64 {
+    let min_req = std.f64.max(
+        std.f64.max(min_dia_mm, 0.3),
+        std.f64.max(req_flute_mm / LAW3_MAX_MILL_FLUTE_LD, req_reach_mm / LAW3_MAX_MILL_REACH_LD),
+    )
+    let std_dias: [f64; 27] = [
+        0.3, 0.4, 0.5, 0.6, 0.8, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0,
+        12.0, 16.0, 20.0, 25.0, 32.0, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0,
+    ]
+    for d in std_dias {
+        if d + 1e-6 >= min_req {
+            return d
+        }
+    }
+    min_req.ceil()
+}
+
 /// Picks the stiffest standard metric end-mill diameter fitting within
 /// `[min_dia_mm, max_dia_mm * span_fill_ratio]`, sizes `flute_len` / `reach` / `gauge_len`
-/// to satisfy ClearNC `CNC-M05`/`CNC-M12`/`CNC-5X03`, evaluates stickout `L/D` rigidity,
-/// and clamps spindle RPM strictly to `<= machine_max_rpm` (`CNC-MC01`).
+/// strictly within Law 3 (`flute_len <= 5×D`, `reach <= 8×D`), evaluates stickout `L/D`
+/// rigidity, and clamps spindle RPM strictly to `<= machine_max_rpm` (`CNC-MC01`).
 pub fn pick_rigid_tool(req: ToolSizingRequest, pol: TolerancePolicy) -> RigidToolSpec {
     let min_d = std.f64.max(
         if req.min_dia_mm > 0.0 { req.min_dia_mm } else { pol.min_end_mill_dia_mm },
@@ -248,17 +284,20 @@ pub fn pick_rigid_tool(req: ToolSizingRequest, pol: TolerancePolicy) -> RigidToo
     }
 
     let dep = std.f64.max(req.cut_depth_mm, 0.5)
-    let flute_len = std.f64.max(
-        dep + 2.0,
+    let fl_pad = clamp_f64(dia * 0.5, 0.25, 2.0)
+    let rc_pad = clamp_f64(dia * 1.0, 0.50, 4.0)
+    let raw_flute = std.f64.max(
+        dep + fl_pad,
         dia * d2cnc_milling_math.deflection_relief.ASSUMED_FLUTE_RATIO,
     )
-    let reach = std.f64.max(
-        std.f64.max(dep + 4.0, flute_len + 4.0),
+    let raw_reach = std.f64.max(
+        std.f64.max(dep + rc_pad, raw_flute + fl_pad),
         dia * 4.5,
     )
+    let (flute_len, reach) = law3_clamp_mill_lengths(dia, raw_flute, raw_reach)
     let l_over_d = reach / std.f64.max(dia, 0.1)
     let max_ld = if req.max_l_over_d > 0.0 { req.max_l_over_d } else { pol.default_max_l_over_d }
-    let exceeds_ld = l_over_d > max_ld + 1e-6
+    let exceeds_ld = (dep + rc_pad > dia * LAW3_MAX_MILL_REACH_LD + 1e-6) || (l_over_d > max_ld + 1e-6)
 
     let holder_dia = std.f64.max(dia + 6.0, 10.0)
     let holder_len = 40.0
@@ -304,15 +343,15 @@ pub fn pick_rigid_tool(req: ToolSizingRequest, pol: TolerancePolicy) -> RigidToo
 pub fn intern_rigid_tool(mut tools: Vec<RigidToolSpec>, spec: RigidToolSpec) -> str {
     for i in 0..tools.len() {
         if tools[i].is_ball == spec.is_ball && (tools[i].dia_mm - spec.dia_mm).abs() < 0.02 {
-            if spec.flute_len_mm > tools[i].flute_len_mm {
-                tools[i].flute_len_mm = spec.flute_len_mm
-            }
-            if spec.reach_mm > tools[i].reach_mm {
-                tools[i].reach_mm = spec.reach_mm
-                tools[i].l_over_d = tools[i].reach_mm / std.f64.max(tools[i].dia_mm, 0.1)
-            }
-            if spec.gauge_len_mm > tools[i].gauge_len_mm {
-                tools[i].gauge_len_mm = spec.gauge_len_mm
+            let want_fl = std.f64.max(tools[i].flute_len_mm, spec.flute_len_mm)
+            let want_rc = std.f64.max(tools[i].reach_mm, spec.reach_mm)
+            let (c_fl, c_rc) = law3_clamp_mill_lengths(tools[i].dia_mm, want_fl, want_rc)
+            tools[i].flute_len_mm = c_fl
+            tools[i].reach_mm = c_rc
+            tools[i].l_over_d = c_rc / std.f64.max(tools[i].dia_mm, 0.1)
+            let want_gl = std.f64.max(c_rc + 50.0, 90.0)
+            if want_gl > tools[i].gauge_len_mm {
+                tools[i].gauge_len_mm = want_gl
             }
             if spec.rpm < tools[i].rpm {
                 tools[i].rpm = spec.rpm
@@ -323,8 +362,14 @@ pub fn intern_rigid_tool(mut tools: Vec<RigidToolSpec>, spec: RigidToolSpec) -> 
             return tools[i].dsl_name.clone()
         }
     }
-    let name = spec.dsl_name.clone()
-    tools.push(spec.clone())
+    let clamped = spec.clone()
+    let (c_fl0, c_rc0) = law3_clamp_mill_lengths(clamped.dia_mm, clamped.flute_len_mm, clamped.reach_mm)
+    clamped.flute_len_mm = c_fl0
+    clamped.reach_mm = c_rc0
+    clamped.l_over_d = c_rc0 / std.f64.max(clamped.dia_mm, 0.1)
+    clamped.gauge_len_mm = std.f64.max(c_rc0 + 50.0, 90.0)
+    let name = clamped.dsl_name.clone()
+    tools.push(clamped)
     name
 }
 

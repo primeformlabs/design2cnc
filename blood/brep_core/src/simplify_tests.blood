@@ -1,0 +1,180 @@
+/// Unit tests for `d2cnc_brep_core.simplify`: coplanar `.Plane`, coaxial `.Cylinder`
+/// (same & opposite `z_dir`, open sector & full 360° periodic band), coaxial `.Cone`
+/// face merging, and valence-2 collinear `.Line` / co-circular `.Circle` edge collapse.
+namespace d2cnc_brep_core.simplify_tests
+
+priv fn validate_full_ok(
+    move raw: d2cnc_brep_core.validate.UncheckedBrep,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> d2cnc_brep_core.validate.ValidatedBrep {
+    match d2cnc_brep_core.validate.validate_brep(move raw, .Full, mut fuel) {
+        .Ok(v) => {
+            assert v.is_manifold_closed
+            move v
+        }
+        .Err((bad, _)) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move bad)
+            assert false
+            d2cnc_brep_core.validate.ValidatedBrep {
+                snap: d2cnc_brep_core.topo.BrepBuilder.new().build().snap,
+                level: .Level0,
+                max_trim_gap_mm: 0.0,
+                is_manifold_closed: false,
+            }
+        }
+    }
+}
+
+priv fn count_surface_kinds(snap: d2cnc_brep_core.topo.BrepSnapshot) -> (u64, u64, u64) {
+    let np = 0u64
+    let nc = 0u64
+    let nk = 0u64
+    for fi in 0..snap.face_count() {
+        if snap.get_face(fi) is .Some(f) {
+            match snap.surfaces[f.surf_id.to_u64()] {
+                .Plane { .. } => np += 1u64
+                .Cylinder { .. } => nc += 1u64
+                .Cone { .. } => nk += 1u64
+                _ => {}
+            }
+        }
+    }
+    (np, nc, nk)
+}
+
+test "simplify_stacked_cylinders_opposite_z_dir" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let f_bot = d2cnc_brep_core.geom.Frame3.world()
+    let .Ok(raw_bot) = d2cnc_brep_core.build.make_cylinder(f_bot, 4.0, 5.0, std.f64.TAU) else { assert false; return }
+    let cyl_bot = validate_full_ok(move raw_bot, mut fuel)
+
+    // Opposite axis z_dir = -Z from z=10 down to z=5!
+    let f_top = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 10.0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y().neg(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z().neg(),
+    }
+    let .Ok(raw_top) = d2cnc_brep_core.build.make_cylinder(f_top, 4.0, 5.0, std.f64.TAU) else { assert false; return }
+    let cyl_top = validate_full_ok(move raw_top, mut fuel)
+
+    let .Ok(fused_raw) = d2cnc_brep_core.boolean3d.boolean_3d(cyl_bot, cyl_top, .Fuse, mut fuel) else { assert false; return }
+    let fused = validate_full_ok(move fused_raw, mut fuel)
+    let .Ok(mp_before) = d2cnc_brep_core.measure.compute_mass_properties(fused, 1e-5) else { assert false; return }
+
+    let simp = d2cnc_brep_core.simplify.simplify_validated_brep(fused, 1e-4, mut fuel)
+    let .Ok(mp_after) = d2cnc_brep_core.measure.compute_mass_properties(simp, 1e-5) else { assert false; return }
+    let (np, nc, _) = count_surface_kinds(simp.snap)
+
+    assert np == 2u64
+    assert nc == 1u64
+    assert simp.snap.face_count() == 3u64
+    assert simp.snap.edge_count() == 2u64
+    assert (mp_before.volume_mm3 - mp_after.volume_mm3).abs() < 1e-4
+}
+
+test "simplify_split_sector_cylinder_and_cocircular_collapse" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let f0 = d2cnc_brep_core.geom.Frame3.world()
+    let .Ok(raw0) = d2cnc_brep_core.build.make_cylinder(f0, 5.0, 6.0, 0.5 * std.f64.PI) else { assert false; return }
+    let w0 = validate_full_ok(move raw0, mut fuel)
+
+    let f1 = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.origin(),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_x().neg(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(raw1) = d2cnc_brep_core.build.make_cylinder(f1, 5.0, 6.0, 0.5 * std.f64.PI) else { assert false; return }
+    let w1 = validate_full_ok(move raw1, mut fuel)
+
+    let .Ok(fused_raw) = d2cnc_brep_core.boolean3d.boolean_3d(w0, w1, .Fuse, mut fuel) else { assert false; return }
+    let fused = validate_full_ok(move fused_raw, mut fuel)
+    let .Ok(mp_before) = d2cnc_brep_core.measure.compute_mass_properties(fused, 1e-5) else { assert false; return }
+
+    let simp = d2cnc_brep_core.simplify.simplify_validated_brep(fused, 1e-4, mut fuel)
+    let .Ok(mp_after) = d2cnc_brep_core.measure.compute_mass_properties(simp, 1e-5) else { assert false; return }
+    let (np, nc, _) = count_surface_kinds(simp.snap)
+
+    assert np == 3u64
+    assert nc == 1u64
+    assert simp.snap.face_count() == 4u64
+    assert simp.snap.edge_count() == 6u64
+    assert simp.snap.vertex_count() == 4u64
+    assert (mp_before.volume_mm3 - mp_after.volume_mm3).abs() < 1e-4
+}
+
+test "simplify_full_360_hole_from_opposing_coaxial_drills" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let f_box = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(-10.0, -10.0, 0.0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(raw_p) = d2cnc_brep_core.build.make_box(f_box, 20.0, 20.0, 4.0) else { assert false; return }
+    let plate = validate_full_ok(move raw_p, mut fuel)
+
+    let f_d1 = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -1.0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(raw_d1) = d2cnc_brep_core.build.make_cylinder(f_d1, 2.0, 3.0, std.f64.TAU) else { assert false; return }
+    let d1 = validate_full_ok(move raw_d1, mut fuel)
+    let .Ok(r1) = d2cnc_brep_core.boolean3d.boolean_3d(plate, d1, .Cut, mut fuel) else { assert false; return }
+    let after1 = validate_full_ok(move r1, mut fuel)
+
+    let f_d2 = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 5.0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y().neg(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z().neg(),
+    }
+    let .Ok(raw_d2) = d2cnc_brep_core.build.make_cylinder(f_d2, 2.0, 3.0, std.f64.TAU) else { assert false; return }
+    let d2 = validate_full_ok(move raw_d2, mut fuel)
+    let .Ok(r2) = d2cnc_brep_core.boolean3d.boolean_3d(after1, d2, .Cut, mut fuel) else { assert false; return }
+    let after2 = validate_full_ok(move r2, mut fuel)
+    let .Ok(mp_before) = d2cnc_brep_core.measure.compute_mass_properties(after2, 1e-5) else { assert false; return }
+
+    let simp = d2cnc_brep_core.simplify.simplify_validated_brep(after2, 1e-4, mut fuel)
+    let .Ok(mp_after) = d2cnc_brep_core.measure.compute_mass_properties(simp, 1e-5) else { assert false; return }
+    let (np, nc, _) = count_surface_kinds(simp.snap)
+
+    assert np == 6u64
+    assert nc == 1u64
+    assert simp.snap.face_count() == 7u64
+    assert simp.snap.edge_count() == 14u64
+    assert (mp_before.volume_mm3 - mp_after.volume_mm3).abs() < 1e-4
+}
+
+test "simplify_stacked_coaxial_cones" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let f_bot = d2cnc_brep_core.geom.Frame3.world()
+    let .Ok(raw_b) = d2cnc_brep_core.build.make_cone(f_bot, 5.0, 3.5, 3.0, std.f64.TAU) else { assert false; return }
+    let c_bot = validate_full_ok(move raw_b, mut fuel)
+
+    let f_top = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 3.0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(raw_t) = d2cnc_brep_core.build.make_cone(f_top, 3.5, 2.0, 3.0, std.f64.TAU) else { assert false; return }
+    let c_top = validate_full_ok(move raw_t, mut fuel)
+
+    let .Ok(fused_raw) = d2cnc_brep_core.boolean3d.boolean_3d(c_bot, c_top, .Fuse, mut fuel) else { assert false; return }
+    let fused = validate_full_ok(move fused_raw, mut fuel)
+    let .Ok(mp_before) = d2cnc_brep_core.measure.compute_mass_properties(fused, 1e-5) else { assert false; return }
+
+    let simp = d2cnc_brep_core.simplify.simplify_validated_brep(fused, 1e-4, mut fuel)
+    let .Ok(mp_after) = d2cnc_brep_core.measure.compute_mass_properties(simp, 1e-5) else { assert false; return }
+    let (np, _, nk) = count_surface_kinds(simp.snap)
+
+    assert np == 2u64
+    assert nk == 1u64
+    assert simp.snap.face_count() == 3u64
+    assert simp.snap.edge_count() == 2u64
+    assert (mp_before.volume_mm3 - mp_after.volume_mm3).abs() < 1e-4
+}

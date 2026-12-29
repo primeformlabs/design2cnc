@@ -1561,6 +1561,12 @@ priv fn delaunay_flip_curved_face_uv(
                 {
                     // Never trade a short-angle axial edge for a wide circumferential chord!
                     false
+                } else if (u_per && old_du > MAX_CURVED_ANG_RAD && new_du < old_du * 0.85)
+                    || (v_per && old_dv > MAX_CURVED_ANG_RAD && new_dv < old_dv * 0.85)
+                {
+                    // Always prefer shortening a wide periodic chord (> MAX_CURVED_ANG_RAD) across
+                    // a curved ring/torus/cylinder over keeping a ring-spanning fan diagonal.
+                    true
                 } else {
                     let sgn = if want_pos { 1.0 } else { -1.0 }
                     let q_old = std.f64.min(
@@ -1705,7 +1711,7 @@ priv fn refine_curved_face_2to4(
     }
     let pass_cap: u64 = MAX_DIAG_PASSES_PER_FACE
     let modified = delaunay_flip_curved_face_uv(
-        snap, face_idx, surf, curves3, boundary_keys, positions.view_of(), mut tris, mut tri_uvs, 6u64,
+        snap, face_idx, surf, curves3, boundary_keys, positions.view_of(), mut tris, mut tri_uvs, 64u64,
     )
     let face_fwd_ref = match snap.get_face(face_idx.to_u64()) {
         .Some(f) => f.forward
@@ -2552,6 +2558,76 @@ priv fn bboxes_overlap_2d(
     !(b_max_x < a_min_x - 1e-6 || b_min_x > a_max_x + 1e-6 || b_max_y < a_min_y - 1e-6 || b_min_y > a_max_y + 1e-6)
 }
 
+/// Returns `true` if `tri` on a periodic curved surface creates an interior triangle spanning
+/// an excessively wide angular chord (`> max(1.2 rad, 1.5 * max_boundary_edge_ang)`) — e.g.
+/// greedy ear-clipping shooting a 180° chord straight across the open center of a toroidal ring.
+priv fn tri_has_excessive_periodic_chord(
+    outer: [d2cnc_brep_core.geom.Pt2],
+    holes: [Vec<d2cnc_brep_core.geom.Pt2>],
+    tri: d2cnc_brep_core.quadrature.UvTriangulation,
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    inv_su: f64,
+    inv_sv: f64,
+) -> bool {
+    let (u_per, v_per) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
+    if !u_per && !v_per {
+        return false
+    }
+    let max_bnd = 0.0
+    let n0 = outer.len()
+    for i in 0..n0 {
+        let a = outer[i]
+        let b = outer[(i + 1) % n0]
+        if u_per {
+            let du = (b.x - a.x).abs() * inv_su
+            if du > max_bnd { max_bnd = du }
+        }
+        if v_per {
+            let dv = (b.y - a.y).abs() * inv_sv
+            if dv > max_bnd { max_bnd = dv }
+        }
+    }
+    for hi in 0..holes.len() {
+        let h = holes[hi]
+        let hn = h.len()
+        for i in 0..hn {
+            let a = h[i]
+            let b = h[(i + 1) % hn]
+            if u_per {
+                let du = (b.x - a.x).abs() * inv_su
+                if du > max_bnd { max_bnd = du }
+            }
+            if v_per {
+                let dv = (b.y - a.y).abs() * inv_sv
+                if dv > max_bnd { max_bnd = dv }
+            }
+        }
+    }
+    let ang_limit = std.f64.max(1.2, max_bnd * 1.5)
+    for t in tri.triangles {
+        let p0 = tri.points[t.i0.to_u64()]
+        let p1 = tri.points[t.i1.to_u64()]
+        let p2 = tri.points[t.i2.to_u64()]
+        if u_per {
+            let du0 = (p1.x - p0.x).abs() * inv_su
+            let du1 = (p2.x - p1.x).abs() * inv_su
+            let du2 = (p0.x - p2.x).abs() * inv_su
+            if du0 > ang_limit || du1 > ang_limit || du2 > ang_limit {
+                return true
+            }
+        }
+        if v_per {
+            let dv0 = (p1.y - p0.y).abs() * inv_sv
+            let dv1 = (p2.y - p1.y).abs() * inv_sv
+            let dv2 = (p0.y - p2.y).abs() * inv_sv
+            if dv0 > ang_limit || dv1 > ang_limit || dv2 > ang_limit {
+                return true
+            }
+        }
+    }
+    false
+}
+
 priv fn triangulate_uv_with_holes_scaled(
     outer: [d2cnc_brep_core.geom.Pt2],
     holes: Vec<Vec<d2cnc_brep_core.geom.Pt2>>,
@@ -2607,7 +2683,9 @@ priv fn triangulate_uv_with_holes_scaled(
     if all_in_bbox {
         let copy_holes_1 = clone_hole_vecs(holes.view_of())
         if d2cnc_brep_core.quadrature.triangulate_uv_polygon(outer, copy_holes_1) is .Ok(tri) {
-            if verify_uv_tri_homology(outer, holes.view_of(), tri, forbid_zero_area, use_3d, surf, curves3, positions, uv_to_vid, inv_su, inv_sv) {
+            if verify_uv_tri_homology(outer, holes.view_of(), tri, forbid_zero_area, use_3d, surf, curves3, positions, uv_to_vid, inv_su, inv_sv)
+                && (!use_3d || !tri_has_excessive_periodic_chord(outer, holes.view_of(), tri, surf, inv_su, inv_sv))
+            {
                 return .Ok(tri)
             }
         }
@@ -2691,7 +2769,9 @@ priv fn triangulate_uv_with_holes_scaled(
 
     let copy_holes_2 = clone_hole_vecs(kept_holes.view_of())
     if d2cnc_brep_core.quadrature.triangulate_uv_polygon(outer, copy_holes_2) is .Ok(tri) {
-        if verify_uv_tri_homology(outer, kept_holes.view_of(), tri, forbid_zero_area, eff_use_3d, surf, curves3, positions, uv_to_vid, inv_su, inv_sv) {
+        if verify_uv_tri_homology(outer, kept_holes.view_of(), tri, forbid_zero_area, eff_use_3d, surf, curves3, positions, uv_to_vid, inv_su, inv_sv)
+            && (!eff_use_3d || !tri_has_excessive_periodic_chord(outer, kept_holes.view_of(), tri, surf, inv_su, inv_sv))
+        {
             return .Ok(tri)
         }
     }
@@ -2717,7 +2797,9 @@ priv fn triangulate_uv_with_holes_scaled(
                 points: unrot,
                 triangles: tri.triangles,
             }
-            if verify_uv_tri_homology(outer, kept_holes.view_of(), cand, forbid_zero_area, eff_use_3d, surf, curves3, positions, uv_to_vid, inv_su, inv_sv) {
+            if verify_uv_tri_homology(outer, kept_holes.view_of(), cand, forbid_zero_area, eff_use_3d, surf, curves3, positions, uv_to_vid, inv_su, inv_sv)
+                && (!eff_use_3d || !tri_has_excessive_periodic_chord(outer, kept_holes.view_of(), cand, surf, inv_su, inv_sv))
+            {
                 return .Ok(cand)
             }
         }
@@ -3086,11 +3168,36 @@ priv fn bridge_and_earclip_multi_dir(
                 let align3d = if use_3d {
                     tri_param_normal_align_3d(surf, curves3, positions, uv_to_vid, inv_su, inv_sv, points.view_of(), prev, curr, next)
                 } else { 1.0 }
+                let ear_ang = if use_3d {
+                    let (u_per_e, v_per_e) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
+                    let ma = 0.0
+                    if u_per_e {
+                        let du0 = (b.x - a.x).abs() * inv_su
+                        let du1 = (c.x - b.x).abs() * inv_su
+                        let du2 = (a.x - c.x).abs() * inv_su
+                        if du0 > ma { ma = du0 }
+                        if du1 > ma { ma = du1 }
+                        if du2 > ma { ma = du2 }
+                    }
+                    if v_per_e {
+                        let dv0 = (b.y - a.y).abs() * inv_sv
+                        let dv1 = (c.y - b.y).abs() * inv_sv
+                        let dv2 = (a.y - c.y).abs() * inv_sv
+                        if dv0 > ma { ma = dv0 }
+                        if dv1 > ma { ma = dv1 }
+                        if dv2 > ma { ma = dv2 }
+                    }
+                    ma
+                } else { 0.0 }
                 if !use_3d || align3d > 0.05 {
-                    if use_rr && (!use_3d || align3d > 0.2) {
+                    if use_rr && q > 0.06 && (!use_3d || (align3d > 0.25 && ear_ang < 0.45)) {
                         found = true; best_pos = pos; scan_cursor = pos; break
                     }
-                    let score_q = if use_3d { q * (0.25 + 0.75 * align3d) } else { q }
+                    let score_q = if use_3d {
+                        (q * (0.25 + 0.75 * align3d)) / (1.0 + 8.0 * ear_ang * ear_ang)
+                    } else {
+                        q
+                    }
                     if !found || score_q > best_q {
                         found = true; best_pos = pos; best_q = score_q
                     }
@@ -4279,6 +4386,8 @@ priv fn triangulate_periodic_band_with_holes(
         boundary_keys.insert(undirected_edge_key(outer_vids[i], nxt), true)
     }
 
+    let (_, v_per) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
+    let v_mid_band = 0.5 * (v_lo + v_hi)
     let shift_base = std.f64.min(lo_u0, hi_u0)
     let hole_uvs: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
     for hi in 0..holes.len() {
@@ -4292,13 +4401,15 @@ priv fn triangulate_periodic_band_with_holes(
             reverse_loop_pair(mut hv, mut huv)
         }
         // Place hole inside the outer band's [shift_base, shift_base + TAU] periodic window
-        // (fixes wrapping past lo_u0 + TAU when hi_u0 > lo_u0!).
+        // (and wrap `v` near `v_mid_band` when `v_per == true`, e.g. toroidal faces).
         let h_mid_raw = 0.5 * (lp.u_min + lp.u_max)
         let h_mid_shifted = wrap_into_range(h_mid_raw, shift_base)
         let du = h_mid_shifted - h_mid_raw
+        let h_v_raw = 0.5 * (lp.v_min + lp.v_max)
+        let dv = if v_per { wrap_to_ref(h_v_raw, v_mid_band) - h_v_raw } else { 0.0 }
         let shifted: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(huv.len())
         for k in 0..hv.len() {
-            let sp = d2cnc_brep_core.geom.Pt2.new(huv[k].x + du, huv[k].y)
+            let sp = d2cnc_brep_core.geom.Pt2.new(huv[k].x + du, huv[k].y + dv)
             shifted.push(sp)
             uv_to_vid.push(hv[k])
             uv_by_vid.insert(hv[k].to_u64(), sp)
@@ -4475,18 +4586,22 @@ priv fn slit_clear_of_hole_rings(
     pa: d2cnc_brep_core.geom.Pt2,
     pb: d2cnc_brep_core.geom.Pt2,
     holes: [LoopChain],
+    v_per: bool,
+    v_mid: f64,
 ) -> bool {
     let shifts: [f64; 3] = [-std.f64.TAU, 0.0, std.f64.TAU]
     for hi in 0..holes.len() {
         let lp = holes[hi]
         let n = lp.uvs.len()
         if n < 3 { continue }
+        let h_v_raw = 0.5 * (lp.v_min + lp.v_max)
+        let dv = if v_per { wrap_to_ref(h_v_raw, v_mid) - h_v_raw } else { 0.0 }
         for si in 0..3u64 {
             let du = shifts[si]
             for i in 0..n {
                 let j = (i + 1) % n
-                let c0 = d2cnc_brep_core.geom.Pt2.new(lp.uvs[i].x + du, lp.uvs[i].y)
-                let c1 = d2cnc_brep_core.geom.Pt2.new(lp.uvs[j].x + du, lp.uvs[j].y)
+                let c0 = d2cnc_brep_core.geom.Pt2.new(lp.uvs[i].x + du, lp.uvs[i].y + dv)
+                let c1 = d2cnc_brep_core.geom.Pt2.new(lp.uvs[j].x + du, lp.uvs[j].y + dv)
                 if segs_cross_2d(pa, pb, c0, c1) {
                     return false
                 }
@@ -4497,9 +4612,10 @@ priv fn slit_clear_of_hole_rings(
 }
 
 /// Triangulates a periodic band with two `wraps_u` rings when at least one ring is non-monotone
-/// in `u` (e.g. deep keyhole/C-shaped bearing slots or vertical-walled notches). Preserves the exact
-/// cyclic edge order of both rings by cutting the band along an unobstructed slit into a single
-/// simple 2D polygon and calling `triangulate_uv_with_holes_robust`.
+/// in `u` or wavy/scalloped in `v` (e.g. deep keyhole/C-shaped bearing slots, scalloped torus
+/// fillets with holes, or vertical-walled notches). Preserves the exact cyclic edge order and true
+/// `(u, v)` coordinates of both rings by cutting the band along an unobstructed slit into a single
+/// simple 2D polygon and calling `triangulate_uv_with_holes_scaled`.
 priv fn triangulate_nonmonotone_periodic_band(
     surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
     curves3: [d2cnc_brep_core.curves_surfs.Curve3Geom],
@@ -4516,19 +4632,30 @@ priv fn triangulate_nonmonotone_periodic_band(
     let va_mean = sum_a / lp_a.uvs.len().to_f64()
     let vb_mean = sum_b / lp_b.uvs.len().to_f64()
 
-    let b_shift = if v_per {
-        let s = wrap_to_ref(vb_mean, va_mean) - vb_mean
-        s
+    let (lp_lo, lo_v_shift, lp_hi, hi_v_shift, v_mid) = if v_per && lp_a.du_net * lp_b.du_net < 0.0 {
+        // On a periodic-V surface (torus), `du_net > 0` is always the lower-v boundary (`lo`)
+        // and `du_net < 0` is the upper-v boundary (`hi`), with `hi` shifted strictly above `lo`.
+        if lp_a.du_net > 0.0 {
+            let hs = 0.0
+            while vb_mean + hs <= va_mean + 1e-10 { hs += std.f64.TAU }
+            while vb_mean + hs > va_mean + std.f64.TAU + 1e-10 { hs -= std.f64.TAU }
+            (clone_loop_chain(lp_a), 0.0f64, clone_loop_chain(lp_b), hs, 0.5 * (va_mean + vb_mean + hs))
+        } else {
+            let hs = 0.0
+            while va_mean + hs <= vb_mean + 1e-10 { hs += std.f64.TAU }
+            while va_mean + hs > vb_mean + std.f64.TAU + 1e-10 { hs -= std.f64.TAU }
+            (clone_loop_chain(lp_b), 0.0f64, clone_loop_chain(lp_a), hs, 0.5 * (vb_mean + va_mean + hs))
+        }
     } else {
-        0.0
-    }
-    let vb_adj = vb_mean + b_shift
-    let (lp_lo, lo_v_shift, lp_hi, hi_v_shift, v_mid) = if va_mean <= vb_adj {
-        let hi_s: f64 = if v_per && vb_adj <= va_mean + 1e-10 { b_shift + std.f64.TAU } else { b_shift }
-        (clone_loop_chain(lp_a), 0.0f64, clone_loop_chain(lp_b), hi_s, 0.5 * (va_mean + vb_mean + hi_s))
-    } else {
-        let lo_s: f64 = if v_per && va_mean <= vb_adj + 1e-10 { b_shift - std.f64.TAU } else { b_shift }
-        (clone_loop_chain(lp_b), lo_s, clone_loop_chain(lp_a), 0.0f64, 0.5 * (vb_mean + lo_s + va_mean))
+        let b_shift = if v_per { wrap_to_ref(vb_mean, va_mean) - vb_mean } else { 0.0 }
+        let vb_adj = vb_mean + b_shift
+        if va_mean <= vb_adj {
+            let hi_s: f64 = if v_per && vb_adj <= va_mean + 1e-10 { b_shift + std.f64.TAU } else { b_shift }
+            (clone_loop_chain(lp_a), 0.0f64, clone_loop_chain(lp_b), hi_s, 0.5 * (va_mean + vb_mean + hi_s))
+        } else {
+            let lo_s: f64 = if v_per && va_mean <= vb_adj + 1e-10 { b_shift - std.f64.TAU } else { b_shift }
+            (clone_loop_chain(lp_b), lo_s, clone_loop_chain(lp_a), 0.0f64, 0.5 * (vb_mean + lo_s + va_mean))
+        }
     }
 
     let (lo_vids, lo_uvs) = unroll_ring_positive_u(lp_lo, lo_v_shift)
@@ -4608,7 +4735,7 @@ priv fn triangulate_nonmonotone_periodic_band(
             let pb = hi_s[0]
             if slit_clear_of_unrolled_ring(pa, pb, lo_s.view_of())
                 && slit_clear_of_unrolled_ring(pa, pb, hi_s.view_of())
-                && slit_clear_of_hole_rings(pa, pb, holes)
+                && slit_clear_of_hole_rings(pa, pb, holes, v_per, v_mid)
             {
                 best_ia = ia
                 best_ib = ib
@@ -4666,7 +4793,8 @@ priv fn triangulate_nonmonotone_periodic_band(
         boundary_keys.insert(undirected_edge_key(outer_vids[i], nxt), true)
     }
 
-    let shift_base = std.f64.min(lo_u0, hi_u0)
+    let slit_pa = lo_s[0]
+    let slit_pb = hi_s[0]
     let hole_uvs: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
     for hi in 0..holes.len() {
         let lp = holes[hi]
@@ -4678,12 +4806,22 @@ priv fn triangulate_nonmonotone_periodic_band(
         if h_area > 0.0 {
             reverse_loop_pair(mut hv, mut huv)
         }
+        let h_v_raw = 0.5 * (lp.v_min + lp.v_max)
+        let dv = if v_per { wrap_to_ref(h_v_raw, v_mid) - h_v_raw } else { 0.0 }
+        let h_v_adj = h_v_raw + dv
+        let slit_dv = slit_pb.y - slit_pa.y
+        let slit_t = if slit_dv.abs() > 1e-12 {
+            std.f64.clamp((h_v_adj - slit_pa.y) / slit_dv, 0.0, 1.0)
+        } else {
+            0.5
+        }
+        let u_left = slit_pa.x + slit_t * (slit_pb.x - slit_pa.x)
         let h_mid_raw = 0.5 * (lp.u_min + lp.u_max)
-        let h_mid_shifted = wrap_into_range(h_mid_raw, shift_base)
+        let h_mid_shifted = wrap_into_range(h_mid_raw, u_left)
         let du = h_mid_shifted - h_mid_raw
         let shifted: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(huv.len())
         for k in 0..hv.len() {
-            let sp = d2cnc_brep_core.geom.Pt2.new(huv[k].x + du, huv[k].y)
+            let sp = d2cnc_brep_core.geom.Pt2.new(huv[k].x + du, huv[k].y + dv)
             shifted.push(sp)
             uv_to_vid.push(hv[k])
             uv_by_vid.insert(hv[k].to_u64(), sp)
@@ -5530,7 +5668,7 @@ priv fn evaluate_tessellation_inner(
         let other_empty = other_loops.is_empty()
         let band_is_wavy = wrap_loops.len() == 2 && (wrap_loops[0].v_span >= WRAP_TOL || wrap_loops[1].v_span >= WRAP_TOL)
         let band_is_nonmono = wrap_loops.len() == 2 && (!is_ring_u_monotone(wrap_loops[0]) || !is_ring_u_monotone(wrap_loops[1]))
-        if band_is_nonmono || (band_is_wavy && other_empty && (surf is .Cylinder { .. })) {
+        if band_is_nonmono || band_is_wavy {
             if triangulate_nonmonotone_periodic_band(
                 surf,
                 snap.curves3.view_of(),

@@ -2088,11 +2088,22 @@ priv fn synthesize_missed_cyl_bores_dsl(
         // fillets/corner arcs don't gouge surrounding walls.
         let min_cov: u64 = if is_pocket { 24u64 } else { 15u64 }
         if br.ang_cov < min_cov { continue }
-        let t_dia_raw = if is_pocket { std.f64.min(dia * 0.65, 12.0) } else { dia }
+        let t_dia_raw = if is_pocket {
+            let base_d = std.f64.min(dia * 0.65, 12.0)
+            if dep > 7.5 * base_d {
+                std.f64.min(dia * 0.85, 16.0)
+            } else {
+                base_d
+            }
+        } else {
+            dia
+        }
         let d_tag = (t_dia_raw * 100.0 + 0.5).floor().to_i64()
         let pa_tag = (tip_pa_deg + 0.5).floor().to_i64()
         let t_dia = d_tag.to_f64() / 100.0
-        let max_rigid_cut = if is_pocket { 12.0 * t_dia } else { 15.0 * t_dia }
+        // Law 3: carbide end mills strictly obey `reach <= 8*D`, `flute_len <= 5*D`;
+        // twist drills obey their axial `15*D` drill rigidity envelope.
+        let max_rigid_cut = if is_pocket { 7.75 * t_dia } else { 15.0 * t_dia }
         let max_cut_d: f64 = 0.0
         let hd = std.f64.max(t_dia + 2.0, 8.0)
         let t_type = if is_pocket { "flat_end_mill" } else { "twist_drill" }
@@ -2184,11 +2195,23 @@ priv fn synthesize_missed_cyl_bores_dsl(
                 }
             }
             if emit_op1 || emit_op2 || emit_mt2 {
-                // Size flute_len & reach strictly from the actual emitted max cut depth.
-                let req_fl = std.f64.max(max_cut_d + 4.0, t_dia * 2.0)
-                let r_bucket = ((req_fl + 4.0) / 20.0).ceil().to_i64() * 20i64
-                let rc = r_bucket.to_f64()
-                let fl = std.f64.max(rc - 4.0, t_dia * 2.0)
+                // Size flute_len & reach strictly from the actual emitted max cut depth,
+                // enforcing Law 3 (`flute_len <= 5*D`, `reach <= 8*D`, `flute_len <= reach`) on end mills.
+                let (r_bucket, rc, fl): (i64, f64, f64) = if is_pocket {
+                    let max_rc = ((8.0 * t_dia) * 100.0).floor() / 100.0
+                    let max_fl = ((5.0 * t_dia) * 100.0).floor() / 100.0
+                    let rc_raw = std.f64.min(std.f64.max(max_cut_d + std.f64.min(1.5, t_dia * 0.5), t_dia * 2.5), max_rc)
+                    let rc_q = (rc_raw * 100.0).floor() / 100.0
+                    let fl_raw = std.f64.min(std.f64.min(std.f64.max(max_cut_d + std.f64.min(1.0, t_dia * 0.25), t_dia * 2.0), max_fl), rc_q)
+                    let fl_q = (fl_raw * 100.0).floor() / 100.0
+                    ((rc_q * 10.0 + 0.5).floor().to_i64(), rc_q, fl_q)
+                } else {
+                    let req_fl = std.f64.max(max_cut_d + 4.0, t_dia * 2.0)
+                    let rb = ((req_fl + 4.0) / 20.0).ceil().to_i64() * 20i64
+                    let rc_d = rb.to_f64()
+                    let fl_d = std.f64.min(std.f64.max(rc_d - 4.0, t_dia * 2.0), rc_d)
+                    (rb, rc_d, fl_d)
+                }
                 let t_name = if is_pocket {
                     "em_cb_${d_tag}_r${r_bucket}"
                 } else if has_tip_cone {
@@ -2239,10 +2262,21 @@ priv fn synthesize_missed_cyl_bores_dsl(
         } else {
             let eff_3d = dep + tip_cone_h + (if !is_pocket && is_through { cone_h + 0.05 } else { 0.05 })
             if eff_3d > max_rigid_cut { continue }
-            let req_fl = std.f64.max(eff_3d + 4.0, t_dia * 2.0)
-            let r_bucket = ((req_fl + 4.0) / 20.0).ceil().to_i64() * 20i64
-            let rc = r_bucket.to_f64()
-            let fl = std.f64.max(rc - 4.0, t_dia * 2.0)
+            let (r_bucket, rc, fl): (i64, f64, f64) = if is_pocket {
+                let max_rc = ((8.0 * t_dia) * 100.0).floor() / 100.0
+                let max_fl = ((5.0 * t_dia) * 100.0).floor() / 100.0
+                let rc_raw = std.f64.min(std.f64.max(eff_3d + std.f64.min(1.5, t_dia * 0.5), t_dia * 2.5), max_rc)
+                let rc_q = (rc_raw * 100.0).floor() / 100.0
+                let fl_raw = std.f64.min(std.f64.min(std.f64.max(eff_3d + std.f64.min(1.0, t_dia * 0.25), t_dia * 2.0), max_fl), rc_q)
+                let fl_q = (fl_raw * 100.0).floor() / 100.0
+                ((rc_q * 10.0 + 0.5).floor().to_i64(), rc_q, fl_q)
+            } else {
+                let req_fl = std.f64.max(eff_3d + 4.0, t_dia * 2.0)
+                let rb = ((req_fl + 4.0) / 20.0).ceil().to_i64() * 20i64
+                let rc_d = rb.to_f64()
+                let fl_d = std.f64.min(std.f64.max(rc_d - 4.0, t_dia * 2.0), rc_d)
+                (rb, rc_d, fl_d)
+            }
             let t_name = if is_pocket {
                 "em_cb_${d_tag}_r${r_bucket}"
             } else if has_tip_cone {
@@ -2664,7 +2698,9 @@ priv fn synthesize_missed_cone_chamfers_dsl(
         let t_name = if is_45 { "ch_cb_${d_tag}" } else { "ch_cb_${d_tag}_a${inc_tag}" }
         let shank = std.f64.min(t_dia, 10.0)
         let hd = std.f64.max(t_dia + 2.0, 12.0)
-        let rc = std.f64.max(dz_clr + 15.0, 25.0)
+        let max_ch_rc = ((8.0 * t_dia) * 100.0).floor() / 100.0
+        if dz_clr + 1.0 > max_ch_rc { continue }
+        let rc = std.f64.min(std.f64.max(dz_clr + 15.0, 25.0), max_ch_rc)
         let gl = rc + 50.0
         let ang_s = if is_45 { "90" } else { fmt_cb_fixed(inc_deg, 1u32) }
         let tool_line = "  tool ${t_name} { type: chamfer_mill, dia: ${fmt_cb_fixed(t_dia, 2u32)}mm, angle: ${ang_s}deg, tip_rad: 0mm, reach: ${fmt_cb_fixed(rc, 2u32)}mm, shank_dia: ${fmt_cb_fixed(shank, 2u32)}mm, holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm, holder_len: 40mm, gauge_len: ${fmt_cb_fixed(gl, 2u32)}mm }\n"
@@ -2962,6 +2998,7 @@ priv fn synthesize_missed_vgrooves_dsl(
     for _ in 0..nc { used.push(false) }
 
     let tools_dsl = ""
+    let seen_vg_tools: Vec<str> = []
     let contours_dsl = ""
     let op1_dsl = ""
     let op2_dsl = ""
@@ -3110,17 +3147,27 @@ priv fn synthesize_missed_vgrooves_dsl(
         let open_neg = cb_vg_dir_clear(ca.face_idx, cb.face_idx, mesh, cpos, orig0, u_cs, v_cs, ax, t0, t1, t2, u_lo, u_hi, v_lo, v_hi, -far_s, s_min + 0.035)
         if !open_pos && !open_neg { continue }
 
-        // Size endmill radius from exact 90-deg-style apex leftover limit (< 0.044mm).
+        // Size endmill radius from apex leftover limit + Law 3 physical rigidity (`flute_len <= 5*D`, `reach <= 8*D`).
         let inc_rad = std.f64.acos(std.f64.clamp(-ca.n_out.dot(cb.n_out), -1.0, 1.0))
         let half_rad = 0.5 * inc_rad
-        let max_r = 0.044 / std.f64.max(1.0 - half_rad.sin(), 0.15)
-        let t_dia_raw = std.f64.clamp(2.0 * max_r, 0.20, 0.60)
-        let d_tag = (t_dia_raw * 100.0 + 0.5).floor().to_i64()
-        let t_dia = d_tag.to_f64() / 100.0
+        let denom_apex = std.f64.max(1.0 - half_rad.sin(), 0.15)
+        let max_r_crisp = 0.044 / denom_apex
+        let max_r_exact = 0.125 / denom_apex
+        let perim_tri = std.f64.hypot(t1.0 - t0.0, t1.1 - t0.1)
+            + std.f64.hypot(t2.0 - t1.0, t2.1 - t1.1)
+            + std.f64.hypot(t0.0 - t2.0, t0.1 - t2.1)
+        let max_d_inscribe = if perim_tri > 1e-6 { 4.0 * tri_area.abs() / perim_tri * 0.96 } else { 0.0 }
+        let max_d_vg = std.f64.min(2.0 * max_r_exact, max_d_inscribe)
+        let vg_tiers: [f64; 11] = [0.20, 0.25, 0.30, 0.40, 0.50, 0.60, 0.80, 1.00, 1.20, 1.50, 2.00]
+        let t_dia_raw = std.f64.clamp(2.0 * max_r_crisp, 0.20, 0.60)
+        let base_dia: f64 = 0.20
+        for vt in vg_tiers {
+            if vt <= t_dia_raw + 1e-6 { base_dia = vt }
+        }
 
-        // Choose entry direction (split deep through-grooves from both ends for rigidity).
+        // Choose entry direction (split through-grooves from both ends whenever depth exceeds 4*D for Law 3 rigidity).
         let app_dirs: Vec<(d2cnc_brep_core.geom.Vec3, f64, f64, bool)> = []
-        if open_pos && open_neg && depth > 14.0 {
+        if open_pos && open_neg && depth > std.f64.max(4.0 * base_dia, 2.5) {
             let s_mid = 0.5 * (s_min + s_max)
             app_dirs.push((ax, s_max, s_mid - 0.05, true))
             app_dirs.push((ax.neg(), -s_min, -s_mid - 0.05, true))
@@ -3144,15 +3191,38 @@ priv fn synthesize_missed_vgrooves_dsl(
             let is_thru = ad_e.3
             let cut_len = s_open - s_end
             if cut_len < 0.15 { continue }
-            let z_top = if is_thru { 0.45 } else { 0.45 }
+            let z_top = 0.15
             let z_bot = if is_thru { -cut_len - 0.05 } else { -cut_len + 0.005 }
-            let req_fl = std.f64.max(cut_len + 4.0, 12.0)
-            let r_bucket = ((req_fl + 4.0) / 10.0).ceil().to_i64() * 10i64
-            let rc = r_bucket.to_f64()
-            let fl = std.f64.max(rc - 4.0, 8.0)
+            let cut_z = z_top - z_bot
+            // Law 3: pick smallest standard tier >= max(base_dia, (cut_z + 0.05) / 7.8) that still fits the groove.
+            let d_need = (cut_z + 0.05) / 7.8
+            let t_dia: f64 = 0.0
+            for vt in vg_tiers {
+                if vt >= base_dia - 1e-6 && vt >= d_need - 1e-6 && vt <= max_d_vg + 1e-6 {
+                    t_dia = vt
+                    break
+                }
+            }
+            if t_dia <= 0.0 { continue }
+            let max_rc = ((8.0 * t_dia) * 100.0).floor() / 100.0
+            let max_fl = ((5.0 * t_dia) * 100.0).floor() / 100.0
+            if cut_z > max_rc - 0.01 { continue }
+            let rc_raw = std.f64.min(std.f64.max(cut_z + std.f64.min(0.5, t_dia * 0.5), t_dia * 3.0), max_rc)
+            let rc = (rc_raw * 100.0).floor() / 100.0
+            let fl_raw = std.f64.min(std.f64.min(std.f64.max(cut_z + std.f64.min(0.25, t_dia * 0.25), t_dia * 2.5), max_fl), rc)
+            let fl = (fl_raw * 100.0).floor() / 100.0
+            let d_tag: i64 = (t_dia * 100.0 + 0.5).floor().to_i64()
+            let r_bucket: i64 = (rc * 100.0 + 0.5).floor().to_i64()
             let t_name = "em_vg_${d_tag}_r${r_bucket}"
             let gl = rc + 50.0
-            tools_dsl.push("  tool ${t_name} { type: flat_end_mill, dia: ${fmt_cb_fixed(t_dia, 2u32)}mm, flutes: 2, center_cutting: true, flute_len: ${fmt_cb_fixed(fl, 2u32)}mm, reach: ${fmt_cb_fixed(rc, 2u32)}mm, shank_dia: 3.00mm, holder_dia: 10.00mm, holder_len: 40mm, gauge_len: ${fmt_cb_fixed(gl, 2u32)}mm }\n")
+            let dup_vg_t = false
+            for stn in seen_vg_tools {
+                if stn == t_name { dup_vg_t = true; break }
+            }
+            if !dup_vg_t {
+                seen_vg_tools.push(t_name.clone())
+                tools_dsl.push("  tool ${t_name} { type: flat_end_mill, dia: ${fmt_cb_fixed(t_dia, 2u32)}mm, flutes: 2, center_cutting: true, flute_len: ${fmt_cb_fixed(fl, 2u32)}mm, reach: ${fmt_cb_fixed(rc, 2u32)}mm, shank_dia: 3.00mm, holder_dia: 10.00mm, holder_len: 40mm, gauge_len: ${fmt_cb_fixed(gl, 2u32)}mm }\n")
+            }
 
             let use_op2 = app_d.z < -0.41 && has_op2
             let wp_w = if use_op2 { d2cnc_brep_core.geom.Vec3.new(app_d.x, -app_d.y, -app_d.z) } else { app_d }
@@ -3189,7 +3259,7 @@ priv fn synthesize_missed_vgrooves_dsl(
             let cnm = if use_op2 { "vg_c2_${emitted}" } else { "vg_c_${emitted}" }
             contours_dsl.push("contour ${cnm} {\n  polygon points: [ (0.000mm, 0.000mm), (${fmt_cb_fixed(p1_out.0, 3u32)}mm, ${fmt_cb_fixed(p1_out.1, 3u32)}mm), (${fmt_cb_fixed(p2_out.0, 3u32)}mm, ${fmt_cb_fixed(p2_out.1, 3u32)}mm) ]\n}\n\n")
             let wp_nm = if use_op2 { "VG_WP2_${emitted}" } else { "VG_WP_${emitted}" }
-            let sd_cut = z_top - z_bot
+            let sd_cut = std.f64.min(std.f64.min(z_top - z_bot, fl), std.f64.max(t_dia * 1.5, 0.15))
             let step_dsl = "\n  step \"Compound V-Groove ${emitted} (F${ca.face_idx}+F${cb.face_idx})\" {\n    work_plane \"${wp_nm}\" (tilt_a: ${fmt_cb_fixed(a_deg, 3u32)}deg, rotate_c: ${fmt_cb_fixed(c_deg, 3u32)}deg, origin: (${fmt_cb_fixed(w0_f.x, 3u32)}mm, ${fmt_cb_fixed(w0_f.y, 3u32)}mm, ${fmt_cb_fixed(w0_f.z, 3u32)}mm)) {\n      pocket {\n        tool:      ${t_name}\n        boundary:  ${cnm}\n        z_top:     ${fmt_cb_fixed(z_top, 3u32)}mm\n        z_bottom:  ${fmt_cb_fixed(z_bot, 3u32)}mm\n        step_down: ${fmt_cb_fixed(sd_cut, 3u32)}mm\n        step_over: 50%\n        speed:     12000 rpm\n        feed:      400 mm/min\n        coolant:   flood\n      }\n    }\n  }\n"
             if use_op2 { op2_dsl.push(step_dsl) } else { op1_dsl.push(step_dsl) }
         }
@@ -3652,6 +3722,7 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
     }
 
     cnc_out = upgrade_gantry_for_work_planes_dsl(cnc_out, sdx, sdy, sdz)
+    cnc_out = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns(cnc_out)
     if opts.cnc_only { return (0u8, "${cnc_out}") }
     (0u8, "${std.json.encode(CliCompoundCamJson { ok: true, uncut_input_faces: uncut_input, slicer_summary: slicer_sum, surface_tools: sf_tools_cnt, surface_patches: sf_patches_cnt, surface_covered_faces: sf_covered, clearnc_source: cnc_out })}\n")
 }
@@ -3667,6 +3738,7 @@ priv struct ResidualCamCliOpts {
     no_op2: bool
     no_surface: bool
     analytical_first: bool
+    universal_analytical: bool
     cnc_only: bool
 }
 
@@ -3680,6 +3752,495 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
         return err_out(1u8, "STEP file contains no solid bodies")
     }
     let body = placed[0]
+    if opts.universal_analytical && opts.audit_json.is_empty() {
+        let ua_frame = d2cnc_defeature_cam.prismatic_analytical.choose_prismatic_frame(body.brep.snap)
+        let ua_stock_vol = match d2cnc_brep_core.measure.compute_mass_properties_snap(body.brep.snap, 1e-4) {
+            .Ok(mp) => mp.volume_mm3.abs(),
+            .Err(_) => 0.0,
+        }
+        let ua_stock_opt: Option<d2cnc_defeature_cam.surface_graph.StockEnvelope> = .None
+        if d2cnc_defeature_cam.surface_graph.detect_stock_envelope(body.brep, 0.0, 0.0, ua_stock_vol) is .Ok(ua_stock) {
+            ua_frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(ua_stock)
+            ua_stock_opt = .Some(ua_stock)
+        }
+        let ua_cfg = d2cnc_defeature_cam.prismatic_analytical.AnalyticalPrismaticConfig {
+            stock_margin_xy_mm: opts.radial_allow_mm,
+            stock_margin_z_mm: opts.axial_allow_mm,
+            enable_side_axes: !opts.no_3p2,
+            emit_op2_flip: !opts.no_op2,
+            program_name: basename_stem(opts.path),
+        }
+        let ua_res = d2cnc_defeature_cam.prismatic_analytical.synthesize_analytical_prismatic(body.brep.snap, ua_frame, ua_cfg)
+        let ua_is_high_cov = ua_res.total_faces > 0u64
+            && ua_res.outer_tier_count > 0u64
+            && ua_res.covered_faces * 100u64 >= ua_res.total_faces * 80u64
+        if (ua_res.is_pure_prismatic && ua_res.outer_tier_count > 0u64) || ua_is_high_cov {
+            let ua_dsl_folded = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns(ua_res.dsl)
+            if opts.cnc_only {
+                return (0u8, "${ua_dsl_folded}")
+            }
+            let ua_sum = d2cnc_defeature_cam.residual_slicer.ResidualSlicerSummary {
+                op1_slabs: ua_res.outer_tier_count + ua_res.pocket_op_count,
+                total_hole_pockets: ua_res.hole_op_count,
+                cnc_bytes: ua_dsl_folded.len(),
+                stock_dx_mm: ua_res.stock_dx_mm,
+                stock_dy_mm: ua_res.stock_dy_mm,
+                stock_dz_mm: ua_res.stock_dz_mm,
+            }
+            return (0u8, "${std.json.encode(CliResidualCamJson { ok: true, slicer_summary: ua_sum, surface_covered_faces: ua_res.covered_faces.to_u32(), stock_frame_to_cnc: ua_res.stock_frame_to_cnc, clearnc_source: ua_dsl_folded })}\n")
+        }
+        if ua_res.total_faces > 0u64
+            && (ua_res.outer_tier_count > 0u64 || ua_res.hole_op_count > 0u64 || ua_res.pocket_op_count > 0u64)
+            && ua_res.covered_mask.len() == body.brep.snap.faces.len()
+        {
+            let ubb = match d2cnc_brep_core.measure.compute_bbox(body.brep, true) {
+                .Ok(b) => b,
+                .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+            }
+            let ua_rs_cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {
+                stock_margin_xy_mm: opts.radial_allow_mm,
+                stock_margin_z_mm: opts.axial_allow_mm,
+                enable_3p2_cardinal: !opts.no_3p2,
+                enable_3p2_tilted: !opts.no_3p2 && !opts.no_tilted,
+                enable_op2_flip: !opts.no_op2,
+            }
+            let utol = d2cnc_tess_core.mesh.MeshTolerance {
+                linear_deflection_mm: ua_rs_cfg.tess_deflection_mm,
+                angular_deflection_rad: ua_rs_cfg.tess_angle_rad,
+                relative: false,
+            }
+            let utp = match d2cnc_tess_core.mesh.plan_tessellation(body.brep, utol, ubb.diagonal()) {
+                .Ok(p) => move p,
+                .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+            }
+            let ucert = match d2cnc_tess_core.mesh.evaluate_tessellation(move utp, mut fuel) {
+                .Ok(c) => move c,
+                .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+            }
+            let um = ucert.mesh
+            let ufx = ua_frame.x_dir
+            let ufy = ua_frame.y_dir
+            let ufz = ua_frame.z_dir
+            let ufo = ua_frame.origin
+            let ux0 = std.f64.INFINITY; let ux1 = std.f64.NEG_INFINITY
+            let uy0 = std.f64.INFINITY; let uy1 = std.f64.NEG_INFINITY
+            let uz0 = std.f64.INFINITY; let uz1 = std.f64.NEG_INFINITY
+            let ufpos: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(um.positions.len())
+            for pw in um.positions {
+                let d = pw.sub_pt(ufo)
+                let pf = d2cnc_brep_core.geom.Pt3.new(d.dot(ufx), d.dot(ufy), d.dot(ufz))
+                if pf.x < ux0 { ux0 = pf.x }
+                if pf.x > ux1 { ux1 = pf.x }
+                if pf.y < uy0 { uy0 = pf.y }
+                if pf.y > uy1 { uy1 = pf.y }
+                if pf.z < uz0 { uz0 = pf.z }
+                if pf.z > uz1 { uz1 = pf.z }
+                ufpos.push(pf)
+            }
+            let ucx = 0.5 * (ux0 + ux1)
+            let ucy = 0.5 * (uy0 + uy1)
+            let utop = opts.axial_allow_mm
+            let un_pos = ufpos.len()
+            let un_tri = um.triangles.len()
+            let usnap = body.brep.snap
+            let unf = usnap.faces.len()
+            let ucpos: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(un_pos)
+            for pf in ufpos {
+                ucpos.push(d2cnc_brep_core.geom.Pt3.new(pf.x - ucx, pf.y - ucy, (pf.z - uz1) - utop))
+            }
+            let tri_is_planar: Vec<bool> = Vec.with_capacity(un_tri)
+            for _ in 0..un_tri { tri_is_planar.push(false) }
+            for fr_p in um.face_triangle_ranges {
+                let fi_p = fr_p.face_id.idx.to_u64()
+                if fi_p >= unf { continue }
+                let .Some(frec_p) = usnap.get_face(fi_p) else { continue }
+                let sid_p = frec_p.surf_id.to_u64()
+                if sid_p >= usnap.surfaces.len() { continue }
+                if usnap.surfaces[sid_p] is .Plane { .. } {
+                    let s0_p = fr_p.start.to_u64(); let c0_p = fr_p.count.to_u64()
+                    for kp in 0..c0_p {
+                        let tip = s0_p + kp
+                        if tip < un_tri { tri_is_planar[tip] = true }
+                    }
+                }
+            }
+            let utris_rs: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = Vec.with_capacity(un_tri)
+            let utris_sf: Vec<d2cnc_defeature_cam.residual_surface.TriCnc> = Vec.with_capacity(un_tri)
+            for ti_m in 0..un_tri {
+                let tri = um.triangles[ti_m]
+                let i0 = tri.v0.to_u64(); let i1 = tri.v1.to_u64(); let i2 = tri.v2.to_u64()
+                if i0 >= un_pos || i1 >= un_pos || i2 >= un_pos { continue }
+                let a = ucpos[i0]; let b = ucpos[i1]; let c = ucpos[i2]
+                let cr = b.sub_pt(a).cross(c.sub_pt(a))
+                let clen = cr.norm()
+                if clen > 1e-12 {
+                    utris_rs.push(d2cnc_defeature_cam.residual_slicer.Tri3 {
+                        a, b, c,
+                        normal: cr.scale(1.0 / clen),
+                        area: 0.5 * clen,
+                        is_planar: tri_is_planar[ti_m],
+                    })
+                }
+                utris_sf.push(d2cnc_defeature_cam.residual_surface.TriCnc {
+                    ax: a.x, ay: a.y, az: a.z,
+                    bx: b.x, by: b.y, bz: b.z,
+                    cx: c.x, cy: c.y, cz: c.z,
+                    face_id: 4294967295u32,
+                })
+            }
+            let uncut_bbs: Vec<(f64, f64, f64, f64, f64, f64)> = []
+            let upkts_sf: Vec<d2cnc_defeature_cam.residual_surface.UncutFacePacket> = []
+            let need_vg: Vec<bool> = Vec.with_capacity(unf)
+            for fi_v in 0..unf { need_vg.push(!ua_res.covered_mask[fi_v]) }
+            for fr in um.face_triangle_ranges {
+                let fi_u = fr.face_id.idx
+                let fi = fi_u.to_u64()
+                if fi >= unf || ua_res.covered_mask[fi] { continue }
+                let .Some(frec) = usnap.get_face(fi) else { continue }
+                let sid = frec.surf_id.to_u64()
+                if sid >= usnap.surfaces.len() { continue }
+                let surf = usnap.surfaces[sid]
+                let s0 = fr.start.to_u64(); let c0 = fr.count.to_u64()
+                if c0 == 0u64 { continue }
+                let bx0 = std.f64.INFINITY; let bx1 = std.f64.NEG_INFINITY
+                let by0 = std.f64.INFINITY; let by1 = std.f64.NEG_INFINITY
+                let bz0 = std.f64.INFINITY; let bz1 = std.f64.NEG_INFINITY
+                for k_b in 0..c0 {
+                    let ti_b = s0 + k_b
+                    if ti_b >= un_tri { continue }
+                    let tb = um.triangles[ti_b]
+                    for vi in [tb.v0.to_u64(), tb.v1.to_u64(), tb.v2.to_u64()] {
+                        if vi >= un_pos { continue }
+                        let pv = ufpos[vi]
+                        let qx = pv.x - ucx; let qy = pv.y - ucy; let qz = (pv.z - uz1) - utop
+                        if qx < bx0 { bx0 = qx }
+                        if qx > bx1 { bx1 = qx }
+                        if qy < by0 { by0 = qy }
+                        if qy > by1 { by1 = qy }
+                        if qz < bz0 { bz0 = qz }
+                        if qz > bz1 { bz1 = qz }
+                    }
+                }
+                if bx0 <= bx1 {
+                    uncut_bbs.push((bx0, bx1, by0, by1, bz0, bz1))
+                }
+                if !opts.no_surface {
+                    let pts_f: Vec<[f64; 3]> = []
+                    let norms_f: Vec<[f64; 3]> = []
+                    let sum_nz = 0.0; let cnt_n: u64 = 0u64
+                    let stride: u64 = if c0 <= 64u64 { 1u64 } else { (c0 + 63u64) / 64u64 }
+                    let k: u64 = 0u64
+                    while k < c0 {
+                        let ti = s0 + k
+                        if ti < un_tri {
+                            let t = um.triangles[ti]
+                            let i0 = t.v0.to_u64(); let i1 = t.v1.to_u64(); let i2 = t.v2.to_u64()
+                            if i0 < un_pos && i1 < un_pos && i2 < un_pos {
+                                let pa = ufpos[i0]; let pb = ufpos[i1]; let pc = ufpos[i2]
+                                let e1 = pb.sub_pt(pa); let e2 = pc.sub_pt(pa)
+                                let nw = e1.cross(e2); let nl = nw.norm()
+                                if nl > 1e-10 {
+                                    let nu = nw.scale(1.0 / nl)
+                                    let na = [nu.x, nu.y, nu.z]
+                                    pts_f.push([pa.x - ucx, pa.y - ucy, (pa.z - uz1) - utop]); norms_f.push(na)
+                                    pts_f.push([pb.x - ucx, pb.y - ucy, (pb.z - uz1) - utop]); norms_f.push(na)
+                                    pts_f.push([pc.x - ucx, pc.y - ucy, (pc.z - uz1) - utop]); norms_f.push(na)
+                                    sum_nz += nu.z; cnt_n += 1u64
+                                }
+                            }
+                        }
+                        k += stride
+                    }
+                    if cnt_n > 0u64 {
+                        let mean_nz = sum_nz / cnt_n.to_f64()
+                        if d2cnc_defeature_cam.residual_surface.is_freeform_or_3d_curved_surface(surf, mean_nz, true) {
+                            let min_r = d2cnc_defeature_cam.residual_surface.estimate_min_concave_radius(surf, frec.forward)
+                            upkts_sf.push(d2cnc_defeature_cam.residual_surface.UncutFacePacket {
+                                face_id: fi_u,
+                                is_curved_or_tilted: true,
+                                is_concave: !frec.forward,
+                                min_concave_r_mm: min_r,
+                                pts_cnc: pts_f,
+                                norms_cnc: norms_f,
+                            })
+                        }
+                    }
+                }
+            }
+
+            let s2a_tools = ""
+            let s2a_contours = ""
+            let s2a_op1 = ""
+            let s2a_op2 = ""
+            let s2a_slabs: u64 = 0u64
+            let s2a_holes: u64 = 0u64
+            if !uncut_bbs.is_empty() {
+                let op1_xf16: [f64; 16] = [
+                    1.0, 0.0, 0.0, -ucx,
+                    0.0, 1.0, 0.0, -ucy,
+                    0.0, 0.0, 1.0, -(uz1 + utop),
+                    0.0, 0.0, 0.0, 1.0,
+                ]
+                let s2a_opts = d2cnc_defeature_cam.residual_slicer.CompoundSlicerOptions {
+                    prefix: "rs2",
+                    has_custom_frame: true,
+                    stock_frame_to_cnc: op1_xf16,
+                    stock_dx_mm: ua_res.stock_dx_mm,
+                    stock_dy_mm: ua_res.stock_dy_mm,
+                    stock_dz_mm: ua_res.stock_dz_mm,
+                    op1_vise_top_z_mm: -(opts.axial_allow_mm + ua_res.part_dz_mm),
+                    op2_vise_top_z_mm: -(opts.axial_allow_mm + ua_res.part_dz_mm),
+                    uncut_face_bboxes_cnc: uncut_bbs,
+                }
+                let s2a_res = match ua_stock_opt {
+                    .Some(ua_stk) => d2cnc_defeature_cam.residual_slicer.synthesize_residual_slicer_for_targets(
+                        body.brep,
+                        ua_stk,
+                        ua_rs_cfg,
+                        s2a_opts,
+                        mut fuel,
+                    ),
+                    .None => d2cnc_defeature_cam.residual_slicer.extract_compound_fragment_from_tris(
+                        utris_rs.view_of(),
+                        ua_res.stock_dx_mm,
+                        ua_res.stock_dy_mm,
+                        ua_res.stock_dz_mm,
+                        ua_rs_cfg,
+                        s2a_opts,
+                    ),
+                }
+                if s2a_res is .Ok(frag) {
+                    s2a_tools = frag.tools_dsl
+                    s2a_contours = frag.contours_dsl
+                    s2a_op1 = frag.op1_steps_dsl
+                    s2a_op2 = frag.op2_steps_dsl
+                    s2a_slabs = frag.summary.op1_slabs + frag.summary.side_slabs + frag.summary.tilted_slabs + frag.summary.op2_slabs
+                    s2a_holes = frag.summary.total_hole_pockets
+                }
+            }
+
+            // Stage 2A-Oblique: exact analytical 3+2 flat-endmill clearing on uncovered oblique planes
+            // (eliminates ball-end `patch_rows` carpets on flat chamfers/ramps!).
+            let obl_tools = ""
+            let obl_contours = ""
+            let obl_op1 = ""
+            let obl_op2 = ""
+            let obl_cnt: u64 = 0u64
+            if !opts.no_3p2 && !opts.no_tilted && !utris_rs.is_empty() {
+                let obl_wp_orig = d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -0.5 * ua_res.stock_dz_mm)
+                let obl_vz = -(opts.axial_allow_mm + ua_res.part_dz_mm)
+                let seen_obl_t: Vec<str> = []
+                let empty_cyls: Vec<d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D> = []
+                let ops_o1 = d2cnc_defeature_cam.residual_slicer.extract_oblique_planar_ops(
+                    utris_rs.view_of(), obl_wp_orig, ua_res.stock_dx_mm, ua_res.stock_dy_mm, ua_res.stock_dz_mm, obl_vz, false, ua_rs_cfg,
+                )
+                for oi in 0..ops_o1.len() {
+                    let op = ops_o1[oi]
+                    let td = op.dia.max(0.5)
+                    let cut_d = (op.w_top - op.w_face).max(0.2)
+                    // Law 3 physical tool-rigidity gate (`flute_len <= 5*D`, `reach <= 8*D`).
+                    let b_mnx = 1e30; let b_mxx = -1e30; let b_mny = 1e30; let b_mxy = -1e30
+                    for bp in op.boundary {
+                        if bp.x < b_mnx { b_mnx = bp.x }; if bp.x > b_mxx { b_mxx = bp.x }
+                        if bp.y < b_mny { b_mny = bp.y }; if bp.y > b_mxy { b_mxy = bp.y }
+                    }
+                    let b_span = std.f64.min(b_mxx - b_mnx, b_mxy - b_mny)
+                    let d_need_o = (cut_d + 0.15) / 7.8
+                    if td < d_need_o {
+                        let std_o: [f64; 16] = [0.5, 0.6, 0.8, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0]
+                        let upgraded = 0.0
+                        for sd_v in std_o {
+                            if sd_v >= d_need_o - 1e-6 { upgraded = sd_v; break }
+                        }
+                        if upgraded <= 0.0 || upgraded > b_span * 0.96 { continue }
+                        td = upgraded
+                    }
+                    let max_rc_o = ((8.0 * td) * 100.0).floor() / 100.0
+                    let max_fl_o = ((5.0 * td) * 100.0).floor() / 100.0
+                    if cut_d > max_rc_o - 0.02 { continue }
+                    let rcf = (std.f64.min(std.f64.max(cut_d + std.f64.min(1.5, td * 0.5), td * 2.5), max_rc_o) * 100.0).floor() / 100.0
+                    let flf = (std.f64.min(std.f64.min(std.f64.max(cut_d + std.f64.min(1.0, td * 0.25), td * 2.0), max_fl_o), rcf) * 100.0).floor() / 100.0
+                    let dt_k = (td * 100.0 + 0.5).floor().to_i64()
+                    let rb_k = (rcf * 10.0 + 0.5).floor().to_i64()
+                    let tn = "ua_obl_em_${dt_k}_r${rb_k}"
+                    let dup_ot = false
+                    for s_t in seen_obl_t { if s_t == tn { dup_ot = true; break } }
+                    if !dup_ot {
+                        seen_obl_t.push(tn.clone())
+                        let hd = std.f64.max(td + 2.0, 6.0)
+                        obl_tools.push("  tool ${tn} { type: flat_end_mill, dia: ${fmt_cb_fixed(td, 2u32)}mm, flutes: 3, flute_len: ${fmt_cb_fixed(flf, 2u32)}mm, reach: ${fmt_cb_fixed(rcf, 2u32)}mm, shank_dia: ${fmt_cb_fixed(td, 2u32)}mm, holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm, holder_len: 40mm, gauge_len: ${fmt_cb_fixed(rcf + 50.0, 2u32)}mm, center_cutting: true }\n")
+                    }
+                    let bnm = "ua_obl1_f${oi + 1}"
+                    obl_contours.push(d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(bnm.clone(), op.boundary.view_of(), empty_cyls.view_of()))
+                    let isl_s = ""
+                    for ii in 0..op.islands.len() {
+                        let inm = "ua_obl1_f${oi + 1}_i${ii + 1}"
+                        obl_contours.push(d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(inm.clone(), op.islands[ii].view_of(), empty_cyls.view_of()))
+                        if ii > 0u64 { isl_s.push(", ") }
+                        isl_s.push(inm)
+                    }
+                    let sd = std.f64.clamp(std.f64.min(td * 0.65, cut_d), 0.2, cut_d)
+                    let rpm: i64 = if td <= 3.0 { 12000 } else if td <= 6.0 { 8000 } else { 5000 }
+                    let feed: i64 = if td <= 3.0 { 600 } else { 1000 }
+                    obl_op1.push("\n  step \"Universal Oblique OP1 Face ${oi + 1} (A${fmt_cb_fixed(op.axis.tilt_a_deg, 3u32)} C${fmt_cb_fixed(op.axis.rotate_c_deg, 3u32)})\" {\n")
+                    obl_op1.push("    work_plane \"UA_OBL1_${oi + 1}\" (tilt_a: ${fmt_cb_fixed(op.axis.tilt_a_deg, 3u32)}deg, rotate_c: ${fmt_cb_fixed(op.axis.rotate_c_deg, 3u32)}deg, origin: (0.000mm, 0.000mm, ${fmt_cb_fixed(obl_wp_orig.z, 3u32)}mm)) {\n")
+                    obl_op1.push("      pocket {\n        tool:      ${tn}\n        boundary:  ${bnm}\n")
+                    if !isl_s.is_empty() { obl_op1.push("        islands:   [${isl_s}]\n") }
+                    obl_op1.push("        z_top:     ${fmt_cb_fixed(op.w_top, 3u32)}mm\n        z_bottom:  ${fmt_cb_fixed(op.w_face, 3u32)}mm\n        step_down: ${fmt_cb_fixed(sd, 3u32)}mm\n        step_over: 55%\n        speed:     ${rpm} rpm\n        feed:      ${feed} mm/min\n        coolant:   flood\n      }\n    }\n  }\n")
+                    obl_cnt += 1u64
+                }
+                if !opts.no_op2 {
+                    let op2_tris_rs = d2cnc_defeature_cam.residual_slicer.flip_tris_front_to_back(utris_rs.view_of(), ua_res.stock_dz_mm)
+                    let ops_o2 = d2cnc_defeature_cam.residual_slicer.extract_oblique_planar_ops(
+                        op2_tris_rs.view_of(), obl_wp_orig, ua_res.stock_dx_mm, ua_res.stock_dy_mm, ua_res.stock_dz_mm, obl_vz, true, ua_rs_cfg,
+                    )
+                    for oi in 0..ops_o2.len() {
+                        let op = ops_o2[oi]
+                        let td = op.dia.max(0.5)
+                        let cut_d = (op.w_top - op.w_face).max(0.2)
+                        // Law 3 physical tool-rigidity gate (`flute_len <= 5*D`, `reach <= 8*D`).
+                        let b_mnx = 1e30; let b_mxx = -1e30; let b_mny = 1e30; let b_mxy = -1e30
+                        for bp in op.boundary {
+                            if bp.x < b_mnx { b_mnx = bp.x }; if bp.x > b_mxx { b_mxx = bp.x }
+                            if bp.y < b_mny { b_mny = bp.y }; if bp.y > b_mxy { b_mxy = bp.y }
+                        }
+                        let b_span = std.f64.min(b_mxx - b_mnx, b_mxy - b_mny)
+                        let d_need_o = (cut_d + 0.15) / 7.8
+                        if td < d_need_o {
+                            let std_o: [f64; 16] = [0.5, 0.6, 0.8, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0]
+                            let upgraded = 0.0
+                            for sd_v in std_o {
+                                if sd_v >= d_need_o - 1e-6 { upgraded = sd_v; break }
+                            }
+                            if upgraded <= 0.0 || upgraded > b_span * 0.96 { continue }
+                            td = upgraded
+                        }
+                        let max_rc_o = ((8.0 * td) * 100.0).floor() / 100.0
+                        let max_fl_o = ((5.0 * td) * 100.0).floor() / 100.0
+                        if cut_d > max_rc_o - 0.02 { continue }
+                        let rcf = (std.f64.min(std.f64.max(cut_d + std.f64.min(1.5, td * 0.5), td * 2.5), max_rc_o) * 100.0).floor() / 100.0
+                        let flf = (std.f64.min(std.f64.min(std.f64.max(cut_d + std.f64.min(1.0, td * 0.25), td * 2.0), max_fl_o), rcf) * 100.0).floor() / 100.0
+                        let dt_k = (td * 100.0 + 0.5).floor().to_i64()
+                        let rb_k = (rcf * 10.0 + 0.5).floor().to_i64()
+                        let tn = "ua_obl_em_${dt_k}_r${rb_k}"
+                        let dup_ot = false
+                        for s_t in seen_obl_t { if s_t == tn { dup_ot = true; break } }
+                        if !dup_ot {
+                            seen_obl_t.push(tn.clone())
+                            let hd = std.f64.max(td + 2.0, 6.0)
+                            obl_tools.push("  tool ${tn} { type: flat_end_mill, dia: ${fmt_cb_fixed(td, 2u32)}mm, flutes: 3, flute_len: ${fmt_cb_fixed(flf, 2u32)}mm, reach: ${fmt_cb_fixed(rcf, 2u32)}mm, shank_dia: ${fmt_cb_fixed(td, 2u32)}mm, holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm, holder_len: 40mm, gauge_len: ${fmt_cb_fixed(rcf + 50.0, 2u32)}mm, center_cutting: true }\n")
+                        }
+                        let bnm = "ua_obl2_f${oi + 1}"
+                        obl_contours.push(d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(bnm.clone(), op.boundary.view_of(), empty_cyls.view_of()))
+                        let isl_s = ""
+                        for ii in 0..op.islands.len() {
+                            let inm = "ua_obl2_f${oi + 1}_i${ii + 1}"
+                            obl_contours.push(d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(inm.clone(), op.islands[ii].view_of(), empty_cyls.view_of()))
+                            if ii > 0u64 { isl_s.push(", ") }
+                            isl_s.push(inm)
+                        }
+                        let sd = std.f64.clamp(std.f64.min(td * 0.65, cut_d), 0.2, cut_d)
+                        let rpm: i64 = if td <= 3.0 { 12000 } else if td <= 6.0 { 8000 } else { 5000 }
+                        let feed: i64 = if td <= 3.0 { 600 } else { 1000 }
+                        obl_op2.push("\n  step \"Universal Oblique OP2 Face ${oi + 1} (A${fmt_cb_fixed(op.axis.tilt_a_deg, 3u32)} C${fmt_cb_fixed(op.axis.rotate_c_deg, 3u32)})\" {\n")
+                        obl_op2.push("    work_plane \"UA_OBL2_${oi + 1}\" (tilt_a: ${fmt_cb_fixed(op.axis.tilt_a_deg, 3u32)}deg, rotate_c: ${fmt_cb_fixed(op.axis.rotate_c_deg, 3u32)}deg, origin: (0.000mm, 0.000mm, ${fmt_cb_fixed(obl_wp_orig.z, 3u32)}mm)) {\n")
+                        obl_op2.push("      pocket {\n        tool:      ${tn}\n        boundary:  ${bnm}\n")
+                        if !isl_s.is_empty() { obl_op2.push("        islands:   [${isl_s}]\n") }
+                        obl_op2.push("        z_top:     ${fmt_cb_fixed(op.w_top, 3u32)}mm\n        z_bottom:  ${fmt_cb_fixed(op.w_face, 3u32)}mm\n        step_down: ${fmt_cb_fixed(sd, 3u32)}mm\n        step_over: 55%\n        speed:     ${rpm} rpm\n        feed:      ${feed} mm/min\n        coolant:   flood\n      }\n    }\n  }\n")
+                        obl_cnt += 1u64
+                    }
+                }
+            }
+
+            // Stage 2A-VGroove: exact 3+2 axial clearing of uncovered concave V-groove / hex-socket pairs.
+            let (vg_tools, vg_contours, vg_op1, vg_op2, vg_cnt) = if !opts.no_3p2 && !opts.no_tilted {
+                synthesize_missed_vgrooves_dsl(
+                    usnap, ua_frame, need_vg.view_of(), um, ucpos.view_of(),
+                    1.0, 1.0, ua_res.stock_dx_mm, ua_res.stock_dy_mm, ua_res.stock_dz_mm,
+                    !opts.no_op2, false,
+                )
+            } else {
+                ("", "", "", "", 0u64)
+            }
+
+            let s2b_tools = ""
+            let s2b_op1 = ""
+            let s2b_op2 = ""
+            let sf_tools_u: u64 = 0u64
+            let sf_patches_u: u64 = 0u64
+            let sf_cov_u: u32 = ua_res.covered_faces.to_u32()
+            if !opts.no_surface && !upkts_sf.is_empty() {
+                let uvise_z = -(opts.axial_allow_mm + ua_res.part_dz_mm)
+                let usf_cfg = d2cnc_defeature_cam.residual_surface.ResidualSurfaceConfig {
+                    enable_tilted_axes: !opts.no_3p2 && !opts.no_tilted,
+                    op1_vise_top_z_mm: uvise_z,
+                    op2_vise_top_z_mm: uvise_z,
+                    vise_clearance_mm: 0.50,
+                    freeform_only: true,
+                }
+                let usf_plan = d2cnc_defeature_cam.residual_surface.plan_residual_surface_finish(
+                    upkts_sf.view_of(),
+                    utris_sf.view_of(),
+                    -ua_res.stock_dz_mm,
+                    usf_cfg,
+                )
+                sf_tools_u = usf_plan.tools.len()
+                sf_patches_u = usf_plan.patches.len()
+                sf_cov_u = ua_res.covered_faces.to_u32() + usf_plan.total_covered_faces
+                if sf_patches_u > 0u64 {
+                    s2b_tools = d2cnc_defeature_cam.residual_surface.render_residual_ball_tools_dsl(usf_plan.tools.view_of())
+                    s2b_op1 = d2cnc_defeature_cam.residual_surface.render_residual_surface_steps_dsl(usf_plan, false)
+                    s2b_op2 = d2cnc_defeature_cam.residual_surface.render_residual_surface_steps_dsl(usf_plan, true)
+                }
+            }
+
+            let safe_sphere = (ua_res.stock_dx_mm * ua_res.stock_dx_mm + ua_res.stock_dy_mm * ua_res.stock_dy_mm + ua_res.stock_dz_mm * ua_res.stock_dz_mm).sqrt() * 0.65 + 15.0
+            let u_dsl = "clearnc v1\n"
+            u_dsl.push("// Synthesized by Design2CNC Universal Analytical Mode (caps: [])\n")
+            u_dsl.push("// UNIVERSAL_STAGE1: covered=${ua_res.covered_faces}/${ua_res.total_faces} outer=${ua_res.outer_tier_count} holes=${ua_res.hole_op_count} pockets=${ua_res.pocket_op_count} s2a_slabs=${s2a_slabs} obl=${obl_cnt} vg=${vg_cnt} s2b_patches=${sf_patches_u}\n\n")
+            u_dsl.push("program \"${basename_stem(opts.path)}\" {\n  flavor:   mill_5axis\n  units:    metric\n  material: \"6061-T6\" (95 HB)\n  author:   design2cnc\n}\n\n")
+            u_dsl.push("stock {\n  form: block\n  size: (${d2cnc_defeature_cam.cam_common.fmt_4(ua_res.stock_dx_mm)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(ua_res.stock_dy_mm)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(ua_res.stock_dz_mm)}mm)\n}\n\n")
+            u_dsl.push("tools {\n${ua_res.tools_dsl}${s2a_tools}${obl_tools}${vg_tools}${s2b_tools}}\n\n")
+            u_dsl.push("${ua_res.contours_dsl}${s2a_contours}${obl_contours}${vg_contours}")
+            u_dsl.push("setup \"Op 1 - Analytical Prismatic Features\" (axis: +Z) {\n")
+            u_dsl.push("  workholding {\n    type:         five_axis_vise\n    vise_top_z:   ${d2cnc_defeature_cam.cam_common.fmt_3(-(opts.axial_allow_mm + ua_res.part_dz_mm))}mm\n    riser_height: 25mm\n  }\n")
+            u_dsl.push("  datum {\n    work_offset: \"G54\"\n    x_zero:      stock_center\n    y_zero:      stock_center\n    z_zero:      stock_top\n  }\n")
+            u_dsl.push("  safety {\n    retract_z:            25mm\n    clearance_z:          3mm\n    clearance_sphere_rad: ${d2cnc_defeature_cam.cam_common.fmt_3(safe_sphere)}mm\n  }\n\n")
+            u_dsl.push("${ua_res.op1_steps_dsl}${s2a_op1}${obl_op1}${vg_op1}${s2b_op1}}\n")
+            let emit_op2 = ua_res.has_op2 || (!opts.no_op2 && (!s2a_op2.is_empty() || !obl_op2.is_empty() || !vg_op2.is_empty() || !s2b_op2.is_empty()))
+            if emit_op2 {
+                u_dsl.push("\nsetup \"Op 2 - Bottom Datum & Underside (Flipped)\" (axis: +Z) {\n")
+                u_dsl.push("  workholding {\n    type:         five_axis_vise\n    from_setup:   1\n    flip:         \"flip_front_to_back\"\n    vise_top_z:   ${d2cnc_defeature_cam.cam_common.fmt_3(-(opts.axial_allow_mm + ua_res.part_dz_mm))}mm\n    riser_height: 25mm\n  }\n")
+                u_dsl.push("  datum {\n    work_offset: \"G55\"\n    x_zero:      stock_center\n    y_zero:      stock_center\n    z_zero:      stock_top\n  }\n")
+                u_dsl.push("  safety {\n    retract_z:            25mm\n    clearance_z:          3mm\n    clearance_sphere_rad: ${d2cnc_defeature_cam.cam_common.fmt_3(safe_sphere)}mm\n  }\n\n")
+                u_dsl.push("${ua_res.op2_steps_dsl}${s2a_op2}${obl_op2}${vg_op2}${s2b_op2}}\n")
+            }
+            let u_xf_out: Vec<f64> = if emit_op2 && !ua_res.has_op2 && ua_res.stock_frame_to_cnc.len() == 16u64 {
+                let x0 = ua_res.stock_frame_to_cnc
+                [
+                    x0[0u64], x0[1u64], x0[2u64], x0[3u64],
+                    -x0[4u64], -x0[5u64], -x0[6u64], -x0[7u64],
+                    -x0[8u64], -x0[9u64], -x0[10u64], -x0[11u64] - ua_res.stock_dz_mm,
+                    x0[12u64], x0[13u64], x0[14u64], x0[15u64],
+                ]
+            } else {
+                ua_res.stock_frame_to_cnc.clone()
+            }
+            u_dsl = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns(u_dsl)
+            if opts.cnc_only {
+                return (0u8, "${u_dsl}")
+            }
+            let u_sum = d2cnc_defeature_cam.residual_slicer.ResidualSlicerSummary {
+                op1_slabs: ua_res.outer_tier_count + ua_res.pocket_op_count + s2a_slabs,
+                total_hole_pockets: ua_res.hole_op_count + s2a_holes,
+                cnc_bytes: u_dsl.len(),
+                stock_dx_mm: ua_res.stock_dx_mm,
+                stock_dy_mm: ua_res.stock_dy_mm,
+                stock_dz_mm: ua_res.stock_dz_mm,
+            }
+            return (0u8, "${std.json.encode(CliResidualCamJson { ok: true, slicer_summary: u_sum, surface_tools: sf_tools_u, surface_patches: sf_patches_u, surface_covered_faces: sf_cov_u, stock_frame_to_cnc: u_xf_out, clearnc_source: u_dsl })}\n")
+        }
+    }
     if opts.analytical_first && opts.audit_json.is_empty() {
         let pa_frame = d2cnc_defeature_cam.prismatic_analytical.choose_prismatic_frame(body.brep.snap)
         let pa_stock_vol = match d2cnc_brep_core.measure.compute_mass_properties_snap(body.brep.snap, 1e-4) {
@@ -3853,6 +4414,7 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                 }
             }
             if pa_res.is_pure_prismatic || pa_is_high_cov || sf_patches_h > 0u64 {
+                hyb_dsl = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns(hyb_dsl)
                 if opts.cnc_only {
                     return (0u8, "${hyb_dsl}")
                 }
@@ -4092,6 +4654,7 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
         }
     }
 
+    cnc_src = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns(cnc_src)
     if opts.cnc_only {
         return (0u8, "${cnc_src}")
     }
@@ -4556,6 +5119,7 @@ pub fn dispatch_pure(args: Vec<str>, step_source: Option<str>) -> (u8, str) {
             let no_op2 = false
             let no_surface = false
             let analytical_first = false
+            let universal_analytical = false
             let cnc_only = false
             let audit_json = ""
             let i: u64 = 2
@@ -4576,6 +5140,7 @@ pub fn dispatch_pure(args: Vec<str>, step_source: Option<str>) -> (u8, str) {
                     "--no-op2" => { no_op2 = true; i += 1 }
                     "--no-surface" => { no_surface = true; i += 1 }
                     "--analytical-first" => { analytical_first = true; i += 1 }
+                    "--universal-analytical" => { universal_analytical = true; i += 1 }
                     "--cnc-only" => { cnc_only = true; i += 1 }
                     "--audit-json" => {
                         if i + 1 >= args.len() { return err_out(2u8, "--audit-json requires JSON text") }
@@ -4598,6 +5163,7 @@ pub fn dispatch_pure(args: Vec<str>, step_source: Option<str>) -> (u8, str) {
                 no_op2,
                 no_surface,
                 analytical_first,
+                universal_analytical,
                 cnc_only,
             })
         }

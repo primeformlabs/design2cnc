@@ -592,6 +592,17 @@ priv fn block_face_dist_for_c_deg(is_cyl: bool, stock_dia: f64, stock_dx: f64, s
     std.f64.min(tx, ty) + 0.5
 }
 
+/// Law 3 Physical Tool-Rigidity Cap for carbide milling end mills:
+/// `flute_len <= 5.0 * dia`, `reach <= 8.0 * dia`, and `flute_len <= reach`.
+priv fn law3_clamp_flute_reach(dia_mm: f64, flute_len_mm: f64, reach_mm: f64) -> (f64, f64) {
+    let d = std.f64.max(dia_mm, 0.1)
+    let max_fl = d * 5.0
+    let max_rc = d * 8.0
+    let rc = std.f64.min(std.f64.max(reach_mm, 0.5), max_rc)
+    let fl = std.f64.min(std.f64.min(std.f64.max(flute_len_mm, 0.5), max_fl), rc)
+    (fl, rc)
+}
+
 priv fn register_rotary_tool(
     mut tools: Vec<PlannedTool>,
     prefix: str,
@@ -606,28 +617,25 @@ priv fn register_rotary_tool(
     } else {
         std.f64.max(round_01(raw_dia_mm), 1.0)
     }
-    // Drills support jobber/parabolic reach up to 10xD without milling chatter warnings;
-    // end mills stay stub-length rigid (L/D <= 6.0) to eliminate CNC-M14 deflection warnings.
+    // Drills support jobber/parabolic reach up to 12xD; milling end mills strictly obey Law 3
+    // (`flute_len <= 5.0 * dia`, `reach <= 8.0 * dia`, `flute_len <= reach`).
     let is_drill = tool_type == "twist_drill"
     let drill_max_flute = if dia > 38.0 {
         std.f64.max(dia * 3.0, 60.0)
     } else {
         std.f64.max(dia * 12.0, 40.0)
     }
-    let max_rigid_reach = if is_drill {
-        std.f64.min(std.f64.max(dia * 12.0, cut_depth_mm + 12.0), drill_max_flute + 16.0)
-    } else {
-        dia * 6.0
-    }
     let req_flute = if is_drill {
         clamp_f(cut_depth_mm + 4.0, dia * 2.0, drill_max_flute)
     } else {
-        clamp_f(cut_depth_mm + 4.0, dia * 1.5, max_rigid_reach - 3.0)
+        let (fl_l3, _rc_l3) = law3_clamp_flute_reach(dia, std.f64.max(cut_depth_mm + 4.0, dia * 1.5), std.f64.max(cut_depth_mm + 6.0, dia * 2.0))
+        fl_l3
     }
     let req_reach = if is_drill {
         std.f64.max(req_flute + 8.0, std.f64.min(cut_depth_mm + 12.0, drill_max_flute + 16.0))
     } else {
-        clamp_f(req_flute + 3.0, dia * 2.0, max_rigid_reach)
+        let (_fl_l3, rc_l3) = law3_clamp_flute_reach(dia, req_flute, std.f64.max(req_flute + 2.0, std.f64.max(cut_depth_mm + 4.0, dia * 2.0)))
+        rc_l3
     }
     let req_hd = std.f64.max(dia + 12.0, 22.0)
     let req_hl = 40.0
@@ -743,16 +751,19 @@ priv fn render_tool_decl(t: PlannedTool) -> str {
             }
         }
         "ball_end_mill" => {
-            let gl = std.f64.max(t.reach_mm + t.holder_len_mm + 8.0, 90.0)
-            "  tool ${t.dsl_name} { type: ball_end_mill, dia: ${fmt_num(t.dia_mm)}mm, flutes: ${t.flutes}, flute_len: ${fmt_num(t.flute_len_mm)}mm, reach: ${fmt_num(t.reach_mm)}mm, shank_dia: ${fmt_num(t.dia_mm)}mm, holder_dia: ${fmt_num(t.holder_dia_mm)}mm, holder_len: ${fmt_num(t.holder_len_mm)}mm, gauge_len: ${fmt_num(gl)}mm, center_cutting: true }\n"
+            let (fl_l3, rc_l3) = law3_clamp_flute_reach(t.dia_mm, t.flute_len_mm, t.reach_mm)
+            let gl = std.f64.max(rc_l3 + t.holder_len_mm + 8.0, 90.0)
+            "  tool ${t.dsl_name} { type: ball_end_mill, dia: ${fmt_num(t.dia_mm)}mm, flutes: ${t.flutes}, flute_len: ${fmt_num(fl_l3)}mm, reach: ${fmt_num(rc_l3)}mm, shank_dia: ${fmt_num(t.dia_mm)}mm, holder_dia: ${fmt_num(t.holder_dia_mm)}mm, holder_len: ${fmt_num(t.holder_len_mm)}mm, gauge_len: ${fmt_num(gl)}mm, center_cutting: true }\n"
         }
         "bull_end_mill" => {
-            let gl = std.f64.max(t.reach_mm + t.holder_len_mm + 8.0, 90.0)
+            let (fl_l3, rc_l3) = law3_clamp_flute_reach(t.dia_mm, t.flute_len_mm, t.reach_mm)
+            let gl = std.f64.max(rc_l3 + t.holder_len_mm + 8.0, 90.0)
             let cr = clamp_f(t.corner_rad_mm, 0.2, std.f64.max(0.5 * t.dia_mm - 0.1, 0.2))
-            "  tool ${t.dsl_name} { type: bull_end_mill, dia: ${fmt_num(t.dia_mm)}mm, corner_rad: ${fmt_num(cr)}mm, flutes: ${t.flutes}, flute_len: ${fmt_num(t.flute_len_mm)}mm, reach: ${fmt_num(t.reach_mm)}mm, shank_dia: ${fmt_num(t.dia_mm)}mm, holder_dia: ${fmt_num(t.holder_dia_mm)}mm, holder_len: ${fmt_num(t.holder_len_mm)}mm, gauge_len: ${fmt_num(gl)}mm, center_cutting: true }\n"
+            "  tool ${t.dsl_name} { type: bull_end_mill, dia: ${fmt_num(t.dia_mm)}mm, corner_rad: ${fmt_num(cr)}mm, flutes: ${t.flutes}, flute_len: ${fmt_num(fl_l3)}mm, reach: ${fmt_num(rc_l3)}mm, shank_dia: ${fmt_num(t.dia_mm)}mm, holder_dia: ${fmt_num(t.holder_dia_mm)}mm, holder_len: ${fmt_num(t.holder_len_mm)}mm, gauge_len: ${fmt_num(gl)}mm, center_cutting: true }\n"
         }
         "chamfer_mill" => {
-            "  tool ${t.dsl_name} { type: chamfer_mill, dia: ${fmt_num(t.dia_mm)}mm, flute_len: ${fmt_num(t.flute_len_mm)}mm, reach: ${fmt_num(t.reach_mm)}mm, shank_dia: ${fmt_num(t.dia_mm)}mm, holder_dia: ${fmt_num(t.holder_dia_mm)}mm, holder_len: ${fmt_num(t.holder_len_mm)}mm }\n"
+            let (fl_l3, rc_l3) = law3_clamp_flute_reach(t.dia_mm, t.flute_len_mm, t.reach_mm)
+            "  tool ${t.dsl_name} { type: chamfer_mill, dia: ${fmt_num(t.dia_mm)}mm, flute_len: ${fmt_num(fl_l3)}mm, reach: ${fmt_num(rc_l3)}mm, shank_dia: ${fmt_num(t.dia_mm)}mm, holder_dia: ${fmt_num(t.holder_dia_mm)}mm, holder_len: ${fmt_num(t.holder_len_mm)}mm }\n"
         }
         "corner_round" => {
             "  tool ${t.dsl_name} { type: corner_round, dia: ${fmt_num(t.dia_mm)}mm, reach: ${fmt_num(t.reach_mm)}mm, shank_dia: ${fmt_num(t.dia_mm)}mm, holder_dia: ${fmt_num(t.holder_dia_mm)}mm, holder_len: ${fmt_num(t.holder_len_mm)}mm }\n"
@@ -772,8 +783,9 @@ priv fn render_tool_decl(t: PlannedTool) -> str {
             "  tool ${t.dsl_name} { type: lollipop_mill, dia: ${fmt_num(t.dia_mm)}mm, neck_dia: ${fmt_num(nd)}mm, reach: ${fmt_num(t.reach_mm)}mm, holder_dia: ${fmt_num(t.holder_dia_mm)}mm, holder_len: ${fmt_num(t.holder_len_mm)}mm }\n"
         }
         _ => {
-            let gl = std.f64.max(t.reach_mm + t.holder_len_mm + 8.0, 90.0)
-            "  tool ${t.dsl_name} { type: flat_end_mill, dia: ${fmt_num(t.dia_mm)}mm, flutes: ${t.flutes}, flute_len: ${fmt_num(t.flute_len_mm)}mm, reach: ${fmt_num(t.reach_mm)}mm, shank_dia: ${fmt_num(t.dia_mm)}mm, holder_dia: ${fmt_num(t.holder_dia_mm)}mm, holder_len: ${fmt_num(t.holder_len_mm)}mm, gauge_len: ${fmt_num(gl)}mm, center_cutting: true }\n"
+            let (fl_l3, rc_l3) = law3_clamp_flute_reach(t.dia_mm, t.flute_len_mm, t.reach_mm)
+            let gl = std.f64.max(rc_l3 + t.holder_len_mm + 8.0, 90.0)
+            "  tool ${t.dsl_name} { type: flat_end_mill, dia: ${fmt_num(t.dia_mm)}mm, flutes: ${t.flutes}, flute_len: ${fmt_num(fl_l3)}mm, reach: ${fmt_num(rc_l3)}mm, shank_dia: ${fmt_num(t.dia_mm)}mm, holder_dia: ${fmt_num(t.holder_dia_mm)}mm, holder_len: ${fmt_num(t.holder_len_mm)}mm, gauge_len: ${fmt_num(gl)}mm, center_cutting: true }\n"
         }
     }
 }
@@ -3216,8 +3228,9 @@ priv fn rc_apply_slim_cavity_holders(mut tools: Vec<PlannedTool>, cavities: [Cav
                             tools[ti].holder_dia_mm = slim_hd_sm
                             // Provide modest collet-neck stickout for stepped-flange clearance.
                             if tools[ti].flute_len_mm < 18.0 + tools[ti].dia_mm {
-                                tools[ti].flute_len_mm += 4.0
-                                tools[ti].reach_mm += 5.0
+                                let (fl_sl, rc_sl) = law3_clamp_flute_reach(tools[ti].dia_mm, tools[ti].flute_len_mm + 4.0, tools[ti].reach_mm + 5.0)
+                                tools[ti].flute_len_mm = fl_sl
+                                tools[ti].reach_mm = rc_sl
                             }
                         }
                     }
@@ -3536,7 +3549,7 @@ priv fn rc_emit_mill_turn(
                 if tp.origin_mm.len() < 3u64 || tp.normal_mm.len() < 3u64 || tp.outline_segments.len() < 4u64 {
                     continue
                 }
-                if tp.z_top_mm < 0.5 || tp.z_top_mm > 28.0 { continue }
+                if tp.z_top_mm < 0.5 || tp.z_top_mm > 7.5 { continue }
                 let oz_ob = stock_z_to_mach(tp.origin_mm[2u64], z_min, z_max, flip_z)
                 if oz_ob < jaw_face_z + jaw_margin + 4.0 || oz_ob > -0.5 { continue }
                 ob_tp_indices.push(tpi)
@@ -3545,8 +3558,7 @@ priv fn rc_emit_mill_turn(
         }
         for t in tools { src.push(render_tool_decl(t)) }
         if !ob_tp_indices.is_empty() {
-            let ob_fl = std.f64.max(ob_max_zt + 4.0, 12.0)
-            let ob_rc = ob_fl + 4.0
+            let (ob_fl, ob_rc) = law3_clamp_flute_reach(1.5, std.f64.max(ob_max_zt + 4.0, 6.0), std.f64.max(ob_max_zt + 8.0, 10.0))
             let ob_gl = ob_rc + 50.0
             src.push("  tool em_ob_15 { type: flat_end_mill, dia: 1.50mm, flutes: 3, center_cutting: true, flute_len: ${fmt_2(ob_fl)}mm, reach: ${fmt_2(ob_rc)}mm, shank_dia: 3mm, holder_dia: 8mm, holder_len: 35mm, gauge_len: ${fmt_2(ob_gl)}mm }\n")
         }
@@ -3564,6 +3576,13 @@ priv fn rc_emit_mill_turn(
         let cv_has_cone = false
         let cv_cone_z_in_mach = 0.0
         let cv_cone_z_out_mach = 0.0
+        let cv_emit_root_ball = false
+        let cv_rb_dia = 0.0
+        let cv_rb_fl = 0.0
+        let cv_rb_rc = 0.0
+        let cv_rb_tb = 0.0
+        let cv_rb_apex_z_mach = 0.0
+        let cv_rb_z_top = 0.0
         if is_cyl {
             if plan.crown_v_coupling is .Some(cv) {
                 if cv.tooth_count >= 6u32 && cv.is_rear == flip_z && cv.v_angle_deg >= 20.0 && cv.v_angle_deg <= 150.0 {
@@ -3589,10 +3608,27 @@ priv fn rc_emit_mill_turn(
                         }
                         cv_apex_z_mach = stock_z_to_mach(cv.apex_z_mm, z_min, z_max, flip_z)
                         let cv_dia = std.f64.max(6.0, 2.0 * (zf_cv * tan_h_cv + 1.5))
-                        let cv_fl = std.f64.max(10.0, zf_cv + 4.0)
-                        let cv_rc = cv_fl + 4.0
+                        let (cv_fl, cv_rc) = law3_clamp_flute_reach(cv_dia, std.f64.max(10.0, zf_cv + 4.0), std.f64.max(14.0, zf_cv + 8.0))
                         let cv_hd = std.f64.max(cv_dia + 6.0, 12.0)
                         src.push("  tool crown_v_cut { type: chamfer_mill, dia: ${fmt_2(cv_dia)}mm, flute_len: ${fmt_2(cv_fl)}mm, reach: ${fmt_2(cv_rc)}mm, shank_dia: ${fmt_2(cv_dia)}mm, holder_dia: ${fmt_2(cv_hd)}mm, holder_len: 40mm, angle: ${fmt_2(cv_v_ang)}deg }\n")
+                        if cv.has_root_fillet && cv.root_fillet_rad_mm >= 0.12 && cv.root_fillet_rad_mm <= 2.5 {
+                            let rb_d = ((2.0 * cv.root_fillet_rad_mm * 50.0).round()) * 0.02
+                            if rb_d >= 0.24 {
+                                let (rb_fl, rb_rc) = law3_clamp_flute_reach(rb_d, rb_d * 5.0, rb_d * 8.0)
+                                let rb_zt = clamp_f(3.0 * cv.root_fillet_rad_mm, 0.5, std.f64.max(0.5, rb_fl - 0.1))
+                                if rb_zt <= rb_fl - 0.05 {
+                                    cv_emit_root_ball = true
+                                    cv_rb_dia = rb_d
+                                    cv_rb_fl = rb_fl
+                                    cv_rb_rc = rb_rc
+                                    cv_rb_tb = cv.root_tilt_b_deg
+                                    cv_rb_apex_z_mach = stock_z_to_mach(cv.root_apex_z_mm, z_min, z_max, flip_z)
+                                    cv_rb_z_top = rb_zt
+                                    let rb_hd = std.f64.max(rb_d + 3.0, 4.0)
+                                    src.push("  tool crown_v_ball { type: ball_end_mill, dia: ${fmt_2(rb_d)}mm, flutes: 2, flute_len: ${fmt_2(rb_fl)}mm, reach: ${fmt_2(rb_rc)}mm, shank_dia: ${fmt_2(rb_d)}mm, holder_dia: ${fmt_2(rb_hd)}mm, holder_len: 40mm, gauge_len: 90mm, center_cutting: true }\n")
+                                }
+                            }
+                        }
                         if cv.has_conical_crests && cv.crest_tilt_deg > 0.25 && cv.r_out_mm >= 0.5 * part_dia - 0.5 {
                             let tan_c_cv = std.f64.tan(cv.crest_tilt_deg * std.f64.PI / 180.0)
                             let s_nz_cv = if cv.is_rear { -1.0 } else { 1.0 }
@@ -3655,8 +3691,7 @@ priv fn rc_emit_mill_turn(
             let rs_t = rim_slots[r_i]
             let td_r = rs_t.7
             let depth_r = std.f64.max(rs_t.6 - rs_t.5 + 1.0, 2.0)
-            let fl_r = std.f64.max(depth_r + 6.0, 9.0)
-            let rc_r = fl_r + 4.0
+            let (fl_r, rc_r) = law3_clamp_flute_reach(td_r, std.f64.max(depth_r + 6.0, 9.0), std.f64.max(depth_r + 10.0, 13.0))
             let hd_r = std.f64.max(td_r + 4.0, 6.0)
             let gl_r = std.f64.max(rc_r + 48.0, 90.0)
             src.push("  tool em_rim_${r_i + 1} { type: flat_end_mill, dia: ${fmt_2(td_r)}mm, flutes: 4, flute_len: ${fmt_2(fl_r)}mm, reach: ${fmt_2(rc_r)}mm, shank_dia: ${fmt_2(td_r)}mm, holder_dia: ${fmt_2(hd_r)}mm, holder_len: 40mm, gauge_len: ${fmt_2(gl_r)}mm, center_cutting: true }\n")
@@ -3668,8 +3703,7 @@ priv fn rc_emit_mill_turn(
             let raw_td_o = if rs_o.corner_r_xy_mm >= 0.4 { 2.0 * rs_o.corner_r_xy_mm } else { 0.8 * rs_o.half_w_mm }
             let td_o = clamp_f(raw_td_o, 1.0, std.f64.min(6.0, 2.0 * rs_o.half_w_mm - 0.2))
             if cut_d_o <= 0.5 || cut_d_o > 2.8 * td_o || 2.0 * rs_o.half_w_mm < td_o + 0.15 { continue }
-            let fl_o = std.f64.max(cut_d_o + 6.0, 9.0)
-            let rc_o = fl_o + 4.0
+            let (fl_o, rc_o) = law3_clamp_flute_reach(td_o, std.f64.max(cut_d_o + 6.0, 9.0), std.f64.max(cut_d_o + 10.0, 13.0))
             let hd_o = std.f64.max(td_o + 4.0, 7.0)
             let gl_o = std.f64.max(rc_o + 48.0, 90.0)
             if rs_o.bottom_fillet_r_mm >= 0.2 && rs_o.bottom_fillet_r_mm < 0.5 * td_o - 0.05 {
@@ -3686,8 +3720,7 @@ priv fn rc_emit_mill_turn(
             let dr_d = (rcb.z_open_mm - rcb.z_drill_floor_mm).abs()
             if sc_d < 1.0 { continue }
             let td_rcb = clamp_f(((0.7 * 2.0 * rcb.cb_rad_mm * 10.0).round()) * 0.1, 2.0, 4.0)
-            let fl_rcb = std.f64.max(sc_d + 6.0, 9.0)
-            let rc_rcb = fl_rcb + 4.0
+            let (fl_rcb, rc_rcb) = law3_clamp_flute_reach(td_rcb, std.f64.max(sc_d + 6.0, 9.0), std.f64.max(sc_d + 10.0, 13.0))
             let hd_rcb = std.f64.max(td_rcb + 4.0, 8.0)
             let gl_rcb = std.f64.max(rc_rcb + 48.0, 90.0)
             src.push("  tool em_rcb_${rcb_i + 1} { type: flat_end_mill, dia: ${fmt_num(td_rcb)}mm, flutes: 4, flute_len: ${fmt_2(fl_rcb)}mm, reach: ${fmt_2(rc_rcb)}mm, shank_dia: ${fmt_2(td_rcb)}mm, holder_dia: ${fmt_2(hd_rcb)}mm, holder_len: 40mm, gauge_len: ${fmt_2(gl_rcb)}mm, center_cutting: true }\n")
@@ -4067,6 +4100,12 @@ priv fn rc_emit_mill_turn(
             src.push("    (${fmt_2(cv_r_out)}mm, ${fmt_2(cv_hw)}mm),\n")
             src.push("    (${fmt_2(cv_r_in)}mm, ${fmt_2(cv_hw)}mm)\n")
             src.push("  ]\n}\n\n")
+            if cv_emit_root_ball {
+                let rb_mid_r = 0.5 * (cv_r_in + cv_r_out)
+                let rb_len_x = (cv_r_out - cv_r_in) + cv_rb_dia
+                let rb_cr = 0.475 * cv_rb_dia
+                src.push("contour crown_v_root {\n  rect center: (${fmt_2(rb_mid_r)}mm, 0mm), size: (${fmt_2(rb_len_x)}mm, ${fmt_2(cv_rb_dia)}mm), corner_rad: ${fmt_2(rb_cr)}mm\n}\n\n")
+            }
         }
         for r_i in 0..rim_slots.len() {
             let rs_c = rim_slots[r_i]
@@ -4646,8 +4685,28 @@ priv fn rc_emit_mill_turn(
                 } else {
                     "${fmt_5(s_ang_ax)}deg + i * (360deg / ${cnt_ax})"
                 }
-                let dz_ax_cut = std.f64.max(c.z_max_mach - c.z_min_mach, 2.0) + if c.open_back && c.z_min_mach <= -part_len + 0.5 { 0.9 } else { 0.0 }
-                let sd_ax = clamp_f(std.f64.min(t_dia * 0.65, 2.5), 0.5, dz_ax_cut)
+                let raw_dz_ax = std.f64.max(c.z_max_mach - c.z_min_mach, 2.0)
+                let dz_ax_cut = raw_dz_ax + if c.open_back && c.z_min_mach <= -part_len + 0.5 { 0.9 } else { 0.0 }
+                let t_fl_ax = t_dia * 5.0
+                let t_rc_ax = t_dia * 8.0
+                for t_ax in tools {
+                    if t_ax.dsl_name == c.tool_name {
+                        t_fl_ax = t_ax.flute_len_mm
+                        t_rc_ax = t_ax.reach_mm
+                        break
+                    }
+                }
+                let max_dz_ax_1 = std.f64.max(0.5, t_rc_ax - 1.1)
+                let max_dz_ax_tight = std.f64.max(0.5, t_rc_ax - 0.25)
+                let is_thru_ax = (c.open_front && c.open_back) || (c.z_min_mach <= -part_len + 0.5 && c.z_max_mach >= -0.5)
+                let split_op1_op2 = is_thru_ax && dz_ax_cut > max_dz_ax_1 && (0.5 * raw_dz_ax + 0.25) <= max_dz_ax_tight
+                let z_top_ax = if dz_ax_cut > max_dz_ax_1 { 0.2 } else { 1.0 }
+                let dz_op1_ax = if split_op1_op2 {
+                    std.f64.min(0.5 * raw_dz_ax + 0.25, max_dz_ax_tight)
+                } else {
+                    std.f64.min(dz_ax_cut, if dz_ax_cut > max_dz_ax_1 { max_dz_ax_tight } else { max_dz_ax_1 })
+                }
+                let sd_ax = clamp_f(std.f64.min(t_dia * 0.65, 2.5), 0.25, std.f64.min(t_fl_ax, dz_op1_ax))
                 let gear_kind_lbl = if c.is_internal_axial_gear { "Internal Straight Spur Gear" } else { "Axial Spur Gear" }
                 src.push("\n  step \"${gear_kind_lbl} Zone ${ci + 1} (${cnt_ax}x, B0, D${fmt_num(t_dia)}mm)\" {\n")
                 src.push("    repeat ${cnt_ax} as i {\n")
@@ -4659,8 +4718,8 @@ priv fn rc_emit_mill_turn(
                 src.push("        pocket {\n")
                 src.push("          tool:      ${c.tool_name}\n")
                 src.push("          boundary:  ${c.contour_name}\n")
-                src.push("          z_top:     1mm\n")
-                src.push("          z_bottom:  ${fmt_2(-dz_ax_cut)}mm\n")
+                src.push("          z_top:     ${fmt_2(z_top_ax)}mm\n")
+                src.push("          z_bottom:  ${fmt_2(-dz_op1_ax)}mm\n")
                 src.push("          step_down: ${fmt_2(sd_ax)}mm\n")
                 src.push("          step_over: 45%\n")
                 src.push("          entry:     ramp\n")
@@ -4671,6 +4730,36 @@ priv fn rc_emit_mill_turn(
                 src.push("      }\n")
                 src.push("    }\n")
                 src.push("  }\n")
+                if split_op1_op2 {
+                    let s_ang_ax_o2 = std.f64.rem_euclid(180.0 + s_ang_ax, pitch_ax)
+                    let ang_expr_ax_o2 = if s_ang_ax_o2.abs() < 0.05 || (pitch_ax - s_ang_ax_o2).abs() < 0.05 {
+                        "i * (360deg / ${cnt_ax})"
+                    } else {
+                        "${fmt_5(s_ang_ax_o2)}deg + i * (360deg / ${cnt_ax})"
+                    }
+                    src.push("\n  step \"${gear_kind_lbl} Zone ${ci + 1} Op2 Back Half (${cnt_ax}x, B180, D${fmt_num(t_dia)}mm)\" {\n")
+                    src.push("    repeat ${cnt_ax} as i {\n")
+                    src.push("      work_plane (\n")
+                    src.push("        tilt_b:   180deg,\n")
+                    src.push("        rotate_c: ${ang_expr_ax_o2},\n")
+                    src.push("        origin:   (0mm, 0mm, ${fmt_2(c.z_min_mach)}mm)\n")
+                    src.push("      ) {\n")
+                    src.push("        pocket {\n")
+                    src.push("          tool:      ${c.tool_name}\n")
+                    src.push("          boundary:  ${c.contour_name}\n")
+                    src.push("          z_top:     ${fmt_2(z_top_ax)}mm\n")
+                    src.push("          z_bottom:  ${fmt_2(-dz_op1_ax)}mm\n")
+                    src.push("          step_down: ${fmt_2(sd_ax)}mm\n")
+                    src.push("          step_over: 45%\n")
+                    src.push("          entry:     ramp\n")
+                    src.push("          speed:     ${fmt_int(rpm)} rpm\n")
+                    src.push("          feed:      ${fmt_int(feed)} mm/min\n")
+                    src.push("          coolant:   flood\n")
+                    src.push("        }\n")
+                    src.push("      }\n")
+                    src.push("    }\n")
+                    src.push("  }\n")
+                }
                 cum_vol = push_cam_step(
                     mut cam_steps, cum_vol, total_vol_removed,
                     c.source_step, "axial_gear_pocket", c.tool_name.clone(), cnt_ax, c.volume_mm3,
@@ -5868,6 +5957,35 @@ priv fn rc_emit_mill_turn(
                 0u32, "radial_crown_v_coupling", "crown_v_cut", cv_count, 0.0,
                 "B=${fmt_2(cv_tilt_b)} ${cv_count}x crown V-teeth", "Analytical radial crown V-tooth coupling",
             )
+            if cv_emit_root_ball {
+                let rb_sd = clamp_f(std.f64.min(cv_rb_dia * 1.25, cv_rb_z_top), 0.2, cv_rb_z_top)
+                src.push("\n  step \"Radial Crown V-Root Fillet (${cv_count}x)\" {\n")
+                src.push("    repeat ${cv_count} as i {\n")
+                src.push("      work_plane (\n")
+                src.push("        tilt_b:   ${fmt_5(cv_rb_tb)}deg,\n")
+                src.push("        rotate_c: ${cv_ang_expr},\n")
+                src.push("        origin:   (0mm, 0mm, ${fmt_5(cv_rb_apex_z_mach)}mm)\n")
+                src.push("      ) {\n")
+                src.push("        pocket {\n")
+                src.push("          tool:      crown_v_ball\n")
+                src.push("          boundary:  crown_v_root\n")
+                src.push("          z_top:     ${fmt_2(cv_rb_z_top)}mm\n")
+                src.push("          z_bottom:  0mm\n")
+                src.push("          step_down: ${fmt_2(rb_sd)}mm\n")
+                src.push("          step_over: 45%\n")
+                src.push("          speed:     12000 rpm\n")
+                src.push("          feed:      240 mm/min\n")
+                src.push("          coolant:   flood\n")
+                src.push("        }\n")
+                src.push("      }\n")
+                src.push("    }\n")
+                src.push("  }\n")
+                cum_vol = push_cam_step(
+                    mut cam_steps, cum_vol, total_vol_removed,
+                    0u32, "radial_crown_v_root_fillet", "crown_v_ball", cv_count, 0.0,
+                    "B=${fmt_5(cv_rb_tb)} ${cv_count}x D${fmt_2(cv_rb_dia)}mm root fillet", "Ball end mill radial V-valley root-fillet finishing pass",
+                )
+            }
         }
 
         // Stage 7.7: Open-Rim Radial Slot Mouths paired with front-adjacent polar radial pockets
@@ -6176,7 +6294,18 @@ priv fn rc_emit_mill_turn(
                             if clipped < dz_ax_cut_r { dz_ax_cut_r = clipped }
                         }
                     }
-                    let sd_ax_r = clamp_f(std.f64.min(t_dia_rc * 0.65, 2.5), 0.5, dz_ax_cut_r)
+                    let t_fl_ax_r = t_dia_rc * 5.0
+                    let t_rc_ax_r = t_dia_rc * 8.0
+                    for t_ax_r in tools {
+                        if t_ax_r.dsl_name == c.tool_name {
+                            t_fl_ax_r = t_ax_r.flute_len_mm
+                            t_rc_ax_r = t_ax_r.reach_mm
+                            break
+                        }
+                    }
+                    let max_dz_ax_r = std.f64.max(0.5, t_rc_ax_r - 1.1)
+                    if dz_ax_cut_r > max_dz_ax_r { dz_ax_cut_r = max_dz_ax_r }
+                    let sd_ax_r = clamp_f(std.f64.min(t_dia_rc * 0.65, 2.5), 0.25, std.f64.min(t_fl_ax_r, dz_ax_cut_r))
                     src.push("\n  step \"Op 2 Axial Spur Gear Zone ${rci + 1} (${cnt_rc}x, B180, D${fmt_num(t_dia_rc)}mm)\" {\n")
                     src.push("    repeat ${cnt_rc} as i {\n")
                     src.push("      work_plane (\n")
@@ -6261,6 +6390,18 @@ priv fn rc_emit_mill_turn(
                 let r_mid_emit = 0.5 * (c.r_min_mm + c.r_max_mm)
                 let z_org_rc = if c.z_min_mach <= -part_len + 10.0 { -part_len } else { c.z_min_mach - 1.2 }
                 let z_bot_rc = if c.z_min_mach <= -part_len + 10.0 { c.depth_mm } else { c.depth_mm + 1.2 }
+                let t_fl_rc = t_dia_rc * 5.0
+                let t_rc_rc = t_dia_rc * 8.0
+                for t_rc in tools {
+                    if t_rc.dsl_name == c.tool_name {
+                        t_fl_rc = t_rc.flute_len_mm
+                        t_rc_rc = t_rc.reach_mm
+                        break
+                    }
+                }
+                let max_z_bot_rc = std.f64.max(0.5, t_rc_rc - 6.1)
+                if z_bot_rc > max_z_bot_rc { z_bot_rc = max_z_bot_rc }
+                if sd_rc > t_fl_rc { sd_rc = t_fl_rc }
                 let ig_org_expr = if is_rot_centered_ig {
                     "(0mm, 0mm, ${fmt_2(z_org_rc)}mm)"
                 } else {
@@ -6303,8 +6444,16 @@ priv fn rc_emit_mill_turn(
                 let (sc_cname, sc_tname, sc_cnt, sc_ang0, sc_motifs, sc_zlo, sc_zhi, sc_rin, sc_rout, sc_hang) = lug_scallop_emits[ls_i]
                 let sc_td = 4.0
                 let sc_fl = 4u32
+                let sc_fl_len = 20.0
+                let sc_rc_len = 32.0
                 for t in tools {
-                    if t.dsl_name == sc_tname { sc_td = t.dia_mm; sc_fl = t.flutes; break }
+                    if t.dsl_name == sc_tname {
+                        sc_td = t.dia_mm
+                        sc_fl = t.flutes
+                        sc_fl_len = t.flute_len_mm
+                        sc_rc_len = t.reach_mm
+                        break
+                    }
                 }
                 let (sc_rpm, sc_feed) = calc_mill_rpm_feed(mat, sc_td, sc_fl, false)
                 // Determine true rotational sector order from co-located radial bosses / motif holes
@@ -6371,7 +6520,9 @@ priv fn rc_emit_mill_turn(
                         }
                     }
                     let dz_bay = std.f64.max(bay_z_hi - sc_zlo, 1.5)
-                    let sd_bay = clamp_f(std.f64.min(sc_td * 0.65, 2.5), 0.5, dz_bay)
+                    let max_dz_bay = std.f64.max(0.5, sc_rc_len - 1.1)
+                    if dz_bay > max_dz_bay { dz_bay = max_dz_bay }
+                    let sd_bay = clamp_f(std.f64.min(sc_td * 0.65, 2.5), 0.25, std.f64.min(sc_fl_len, dz_bay))
                     let ang_expr_sc = if a_bay.abs() < 0.05 {
                         "i * (360deg / ${rep_n_eff})"
                     } else {
@@ -7229,7 +7380,8 @@ priv fn rc_emit_mill_5axis(
         }
         for t in tools { src.push(render_tool_decl(t)) }
         if !deep_tool_5.is_empty() {
-            src.push("  tool em_deep_20 { type: flat_end_mill, dia: 20mm, flutes: 4, flute_len: ${fmt_num(deep_reach_5)}mm, reach: ${fmt_num(deep_reach_5 + 4.0)}mm, shank_dia: 20mm, holder_dia: 30mm, holder_len: 40mm, gauge_len: ${fmt_num(deep_reach_5 + 50.0)}mm, center_cutting: true }\n")
+            let (dfl_5, drc_5) = law3_clamp_flute_reach(20.0, deep_reach_5, deep_reach_5 + 4.0)
+            src.push("  tool em_deep_20 { type: flat_end_mill, dia: 20mm, flutes: 4, flute_len: ${fmt_num(dfl_5)}mm, reach: ${fmt_num(drc_5)}mm, shank_dia: 20mm, holder_dia: 30mm, holder_len: 40mm, gauge_len: ${fmt_num(drc_5 + 46.0)}mm, center_cutting: true }\n")
         }
         let sil_cx_5 = box_cx_off
         let sil_cy_5 = box_cy_off
@@ -7457,14 +7609,17 @@ priv fn rc_emit_mill_5axis(
             }
         }
         if !prof_tier_tool_5.is_empty() {
-            src.push("  tool em_prof_16 { type: flat_end_mill, dia: 16mm, flutes: 4, flute_len: ${fmt_num(prof_tier_reach_5)}mm, reach: ${fmt_num(prof_tier_reach_5 + 4.0)}mm, shank_dia: 16mm, holder_dia: 26mm, holder_len: 40mm, gauge_len: ${fmt_num(prof_tier_reach_5 + 50.0)}mm, center_cutting: true }\n")
+            let (pfl_5, prc_5) = law3_clamp_flute_reach(16.0, prof_tier_reach_5, prof_tier_reach_5 + 4.0)
+            src.push("  tool em_prof_16 { type: flat_end_mill, dia: 16mm, flutes: 4, flute_len: ${fmt_num(pfl_5)}mm, reach: ${fmt_num(prc_5)}mm, shank_dia: 16mm, holder_dia: 26mm, holder_len: 40mm, gauge_len: ${fmt_num(prc_5 + 46.0)}mm, center_cutting: true }\n")
         }
         if !side_rough_tool_5.is_empty() {
-            src.push("  tool em_side_16 { type: flat_end_mill, dia: 16mm, flutes: 4, flute_len: ${fmt_num(side_reach_5)}mm, reach: ${fmt_num(side_reach_5 + 4.0)}mm, shank_dia: 16mm, holder_dia: 26mm, holder_len: 40mm, gauge_len: ${fmt_num(side_reach_5 + 50.0)}mm, center_cutting: true }\n")
+            let (srfl_5, srrc_5) = law3_clamp_flute_reach(16.0, side_reach_5, side_reach_5 + 4.0)
+            src.push("  tool em_side_16 { type: flat_end_mill, dia: 16mm, flutes: 4, flute_len: ${fmt_num(srfl_5)}mm, reach: ${fmt_num(srrc_5)}mm, shank_dia: 16mm, holder_dia: 26mm, holder_len: 40mm, gauge_len: ${fmt_num(srrc_5 + 46.0)}mm, center_cutting: true }\n")
         }
         if !side_tool_5.is_empty() {
+            let (sfl_5, src_5) = law3_clamp_flute_reach(side_dia_5, side_reach_5, side_reach_5 + 4.0)
             let side_hd_5 = std.f64.max(side_dia_5 + 10.0, 22.0)
-            src.push("  tool ${side_tool_5} { type: flat_end_mill, dia: ${fmt_num(side_dia_5)}mm, flutes: 4, flute_len: ${fmt_num(side_reach_5)}mm, reach: ${fmt_num(side_reach_5 + 4.0)}mm, shank_dia: ${fmt_num(side_dia_5)}mm, holder_dia: ${fmt_num(side_hd_5)}mm, holder_len: 40mm, gauge_len: ${fmt_num(side_reach_5 + 50.0)}mm, center_cutting: true }\n")
+            src.push("  tool ${side_tool_5} { type: flat_end_mill, dia: ${fmt_num(side_dia_5)}mm, flutes: 4, flute_len: ${fmt_num(sfl_5)}mm, reach: ${fmt_num(src_5)}mm, shank_dia: ${fmt_num(side_dia_5)}mm, holder_dia: ${fmt_num(side_hd_5)}mm, holder_len: 40mm, gauge_len: ${fmt_num(src_5 + 46.0)}mm, center_cutting: true }\n")
         }
         // Pillar 3 5-axis `swarf` gated off until Wave 23 holder/shank approach-clearance verifier is live
         // (`v50` showed 10/10 buried mid-body rails colliding on side entry).
@@ -7488,8 +7643,9 @@ priv fn rc_emit_mill_5axis(
             }
             if need_swarf_tool_5 {
                 swarf_dia_5 = pick_standard_end_mill_dia(swarf_dia_5, true)
+                let (swfl_5, swrc_5) = law3_clamp_flute_reach(swarf_dia_5, swarf_reach_5, swarf_reach_5 + 4.0)
                 let sw_hd_5 = std.f64.max(swarf_dia_5 + 8.0, 14.0)
-                src.push("  tool em_swarf_5 { type: flat_end_mill, dia: ${fmt_num(swarf_dia_5)}mm, flutes: 4, flute_len: ${fmt_num(swarf_reach_5)}mm, reach: ${fmt_num(swarf_reach_5 + 4.0)}mm, shank_dia: ${fmt_num(swarf_dia_5)}mm, holder_dia: ${fmt_num(sw_hd_5)}mm, holder_len: 40mm, gauge_len: ${fmt_num(swarf_reach_5 + 50.0)}mm, center_cutting: true }\n")
+                src.push("  tool em_swarf_5 { type: flat_end_mill, dia: ${fmt_num(swarf_dia_5)}mm, flutes: 4, flute_len: ${fmt_num(swfl_5)}mm, reach: ${fmt_num(swrc_5)}mm, shank_dia: ${fmt_num(swarf_dia_5)}mm, holder_dia: ${fmt_num(sw_hd_5)}mm, holder_len: 40mm, gauge_len: ${fmt_num(swrc_5 + 46.0)}mm, center_cutting: true }\n")
             }
         }
         let need_sf_tool_5 = false
@@ -7509,7 +7665,8 @@ priv fn rc_emit_mill_5axis(
             if need_sf_tool_5 {
                 sf_dia_5 = pick_standard_end_mill_dia(sf_dia_5, true)
                 let sf_r_5 = clamp_f(stock_dz * 0.5 + 10.0, 18.0, 48.0)
-                src.push("  tool bm_sf_5 { type: ball_end_mill, dia: ${fmt_num(sf_dia_5)}mm, flutes: 2, flute_len: ${fmt_num(sf_r_5)}mm, reach: ${fmt_num(sf_r_5 + 4.0)}mm, shank_dia: ${fmt_num(sf_dia_5)}mm, holder_dia: ${fmt_num(std.f64.max(sf_dia_5 + 8.0, 14.0))}mm, holder_len: 40mm, gauge_len: ${fmt_num(sf_r_5 + 50.0)}mm, center_cutting: true }\n")
+                let (sffl_5, sfrc_5) = law3_clamp_flute_reach(sf_dia_5, sf_r_5, sf_r_5 + 4.0)
+                src.push("  tool bm_sf_5 { type: ball_end_mill, dia: ${fmt_num(sf_dia_5)}mm, flutes: 2, flute_len: ${fmt_num(sffl_5)}mm, reach: ${fmt_num(sfrc_5)}mm, shank_dia: ${fmt_num(sf_dia_5)}mm, holder_dia: ${fmt_num(std.f64.max(sf_dia_5 + 8.0, 14.0))}mm, holder_len: 40mm, gauge_len: ${fmt_num(sfrc_5 + 46.0)}mm, center_cutting: true }\n")
             }
         }
         // Stage 3.5 (Wave 33b/34a, `#837` §1, `#859` §1): collect Op 1 (`nz > +0.05`) AND Op 2
@@ -9428,14 +9585,17 @@ priv fn rc_emit_mill_3axis(
         }
         for t in tools { src.push(render_tool_decl(t)) }
         if !deep_tool_3.is_empty() {
-            src.push("  tool em_deep_20 { type: flat_end_mill, dia: 20mm, flutes: 4, flute_len: ${fmt_num(deep_reach_3)}mm, reach: ${fmt_num(deep_reach_3 + 4.0)}mm, shank_dia: 20mm, holder_dia: 30mm, holder_len: 40mm, gauge_len: ${fmt_num(deep_reach_3 + 50.0)}mm, center_cutting: true }\n")
+            let (dfl_3, drc_3) = law3_clamp_flute_reach(20.0, deep_reach_3, deep_reach_3 + 4.0)
+            src.push("  tool em_deep_20 { type: flat_end_mill, dia: 20mm, flutes: 4, flute_len: ${fmt_num(dfl_3)}mm, reach: ${fmt_num(drc_3)}mm, shank_dia: 20mm, holder_dia: 30mm, holder_len: 40mm, gauge_len: ${fmt_num(drc_3 + 46.0)}mm, center_cutting: true }\n")
         }
         if !deep_arc_tool_3.is_empty() {
+            let (dafl_3, darc_3) = law3_clamp_flute_reach(deep_arc_dia_3, deep_arc_reach_3, deep_arc_reach_3 + 4.0)
             let da_hd_3 = std.f64.max(deep_arc_dia_3 + 6.0, 12.0)
-            src.push("  tool em_deep_arc { type: flat_end_mill, dia: ${fmt_num(deep_arc_dia_3)}mm, flutes: 4, flute_len: ${fmt_num(deep_arc_reach_3)}mm, reach: ${fmt_num(deep_arc_reach_3 + 4.0)}mm, shank_dia: ${fmt_num(deep_arc_dia_3)}mm, holder_dia: ${fmt_num(da_hd_3)}mm, holder_len: 40mm, gauge_len: ${fmt_num(deep_arc_reach_3 + 50.0)}mm, center_cutting: true }\n")
+            src.push("  tool em_deep_arc { type: flat_end_mill, dia: ${fmt_num(deep_arc_dia_3)}mm, flutes: 4, flute_len: ${fmt_num(dafl_3)}mm, reach: ${fmt_num(darc_3)}mm, shank_dia: ${fmt_num(deep_arc_dia_3)}mm, holder_dia: ${fmt_num(da_hd_3)}mm, holder_len: 40mm, gauge_len: ${fmt_num(darc_3 + 46.0)}mm, center_cutting: true }\n")
         }
         if !prof_tier_tool_3.is_empty() {
-            src.push("  tool em_prof_16 { type: flat_end_mill, dia: 16mm, flutes: 4, flute_len: ${fmt_num(prof_tier_reach_3)}mm, reach: ${fmt_num(prof_tier_reach_3 + 4.0)}mm, shank_dia: 16mm, holder_dia: 26mm, holder_len: 40mm, gauge_len: ${fmt_num(prof_tier_reach_3 + 50.0)}mm, center_cutting: true }\n")
+            let (pfl_3, prc_3) = law3_clamp_flute_reach(16.0, prof_tier_reach_3, prof_tier_reach_3 + 4.0)
+            src.push("  tool em_prof_16 { type: flat_end_mill, dia: 16mm, flutes: 4, flute_len: ${fmt_num(pfl_3)}mm, reach: ${fmt_num(prc_3)}mm, shank_dia: 16mm, holder_dia: 26mm, holder_len: 40mm, gauge_len: ${fmt_num(prc_3 + 46.0)}mm, center_cutting: true }\n")
         }
         // Pre-declare Pillar 3/5 tools for `mill_3axis`: `surface_finish` (`bm_sf_3`), `t_slot`/`dovetail_mill`, `engrave`.
         let need_sf_tool_3 = false
@@ -9455,7 +9615,8 @@ priv fn rc_emit_mill_3axis(
             if need_sf_tool_3 {
                 sf_dia_3 = pick_standard_end_mill_dia(sf_dia_3, true)
                 let sf_r_3 = clamp_f(sz + 6.0, 14.0, 50.0)
-                src.push("  tool bm_sf_3 { type: ball_end_mill, dia: ${fmt_num(sf_dia_3)}mm, flutes: 2, flute_len: ${fmt_num(sf_r_3)}mm, reach: ${fmt_num(sf_r_3 + 4.0)}mm, shank_dia: ${fmt_num(sf_dia_3)}mm, holder_dia: ${fmt_num(std.f64.max(sf_dia_3 + 8.0, 14.0))}mm, holder_len: 40mm, gauge_len: ${fmt_num(sf_r_3 + 50.0)}mm, center_cutting: true }\n")
+                let (sffl_3, sfrc_3) = law3_clamp_flute_reach(sf_dia_3, sf_r_3, sf_r_3 + 4.0)
+                src.push("  tool bm_sf_3 { type: ball_end_mill, dia: ${fmt_num(sf_dia_3)}mm, flutes: 2, flute_len: ${fmt_num(sffl_3)}mm, reach: ${fmt_num(sfrc_3)}mm, shank_dia: ${fmt_num(sf_dia_3)}mm, holder_dia: ${fmt_num(std.f64.max(sf_dia_3 + 8.0, 14.0))}mm, holder_len: 40mm, gauge_len: ${fmt_num(sfrc_3 + 46.0)}mm, center_cutting: true }\n")
             }
         }
         let uc_emit_indices_3: Vec<u64> = []
@@ -9497,7 +9658,7 @@ priv fn rc_emit_mill_3axis(
                 }
             }
             if need_engrave_tool_3 {
-                src.push("  tool em_engrave_3 { type: ball_end_mill, dia: 1mm, flutes: 2, flute_len: 6mm, reach: 10mm, shank_dia: 1mm, holder_dia: 10mm, holder_len: 40mm, gauge_len: 60mm, center_cutting: true }\n")
+                src.push("  tool em_engrave_3 { type: ball_end_mill, dia: 1mm, flutes: 2, flute_len: 5mm, reach: 8mm, shank_dia: 1mm, holder_dia: 10mm, holder_len: 40mm, gauge_len: 56mm, center_cutting: true }\n")
             }
         }
         // Pre-declare Pillar 4b `edge_break` tools (`chamfer_mill` + `corner_round`) from `EdgeBreakSpec.spine_segments` (`#695`)
@@ -12756,11 +12917,12 @@ pub fn synthesize_reverse_cam(
                         let d_tag_sp = fmt_num(t_d_sp).replace(".", "_")
                         let t_name_sp = "em_op2_${d_tag_sp}"
                         let found_sp = false
+                        let (fl_sp, rc_sp) = law3_clamp_flute_reach(t_d_sp, reach_sp, reach_sp + 2.0)
                         for ti in 0..tools.len() {
                             if tools[ti].dsl_name == t_name_sp {
-                                if reach_sp > tools[ti].flute_len_mm { tools[ti].flute_len_mm = reach_sp }
-                                if reach_sp + 2.0 > tools[ti].reach_mm { tools[ti].reach_mm = reach_sp + 2.0 }
-                                if reach_sp + 2.0 > tools[ti].max_depth_mm { tools[ti].max_depth_mm = reach_sp + 2.0 }
+                                if fl_sp > tools[ti].flute_len_mm { tools[ti].flute_len_mm = fl_sp }
+                                if rc_sp > tools[ti].reach_mm { tools[ti].reach_mm = rc_sp }
+                                if rc_sp > tools[ti].max_depth_mm { tools[ti].max_depth_mm = rc_sp }
                                 found_sp = true
                                 break
                             }
@@ -12771,9 +12933,9 @@ pub fn synthesize_reverse_cam(
                                 tool_type: "flat_end_mill",
                                 dia_mm: t_d_sp,
                                 flutes: 4u32,
-                                reach_mm: reach_sp + 2.0,
-                                flute_len_mm: reach_sp,
-                                max_depth_mm: reach_sp + 2.0,
+                                reach_mm: rc_sp,
+                                flute_len_mm: fl_sp,
+                                max_depth_mm: rc_sp,
                                 holder_dia_mm: std.f64.max(t_d_sp + 4.0, 10.0),
                                 holder_len_mm: 40.0,
                                 purpose: "Op 2 internal helical spline D${fmt_num(t_d_sp)}mm",
@@ -12880,11 +13042,12 @@ pub fn synthesize_reverse_cam(
                     let d_tag_rc = fmt_num(tool_d_rc).replace(".", "_")
                     let t_name_rc = "em_op2_${d_tag_rc}"
                     let already_rc = false
+                    let (fl_rc, rc_rc) = law3_clamp_flute_reach(tool_d_rc, std.f64.max(tool_reach_rc, tool_d_rc * 2.5), std.f64.max(tool_reach_rc + 2.0, tool_d_rc * 3.0))
                     for ti in 0..tools.len() {
                         if tools[ti].dsl_name == t_name_rc {
-                            if tool_reach_rc > tools[ti].flute_len_mm { tools[ti].flute_len_mm = tool_reach_rc }
-                            if tool_reach_rc + 2.0 > tools[ti].reach_mm { tools[ti].reach_mm = tool_reach_rc + 2.0 }
-                            if tool_reach_rc + 2.0 > tools[ti].max_depth_mm { tools[ti].max_depth_mm = tool_reach_rc + 2.0 }
+                            if fl_rc > tools[ti].flute_len_mm { tools[ti].flute_len_mm = fl_rc }
+                            if rc_rc > tools[ti].reach_mm { tools[ti].reach_mm = rc_rc }
+                            if rc_rc > tools[ti].max_depth_mm { tools[ti].max_depth_mm = rc_rc }
                             already_rc = true
                             break
                         }
@@ -12895,9 +13058,9 @@ pub fn synthesize_reverse_cam(
                             tool_type: "flat_end_mill",
                             dia_mm: tool_d_rc,
                             flutes: 4u32,
-                            reach_mm: std.f64.max(tool_reach_rc + 2.0, tool_d_rc * 3.0),
-                            flute_len_mm: std.f64.max(tool_reach_rc, tool_d_rc * 2.5),
-                            max_depth_mm: std.f64.max(tool_reach_rc + 2.0, tool_d_rc * 3.0),
+                            reach_mm: rc_rc,
+                            flute_len_mm: fl_rc,
+                            max_depth_mm: rc_rc,
                             holder_dia_mm: std.f64.max(tool_d_rc + 4.0, 10.0),
                             holder_len_mm: 40.0,
                             purpose: "Op 2 long-reach internal spline/tooth D${fmt_num(tool_d_rc)}mm",
@@ -13182,11 +13345,12 @@ pub fn synthesize_reverse_cam(
             let d_tag_ax = fmt_num(ax_d).replace(".", "_")
             let t_name_ax = "em_ax_${d_tag_ax}"
             let found_ax = false
+            let (fl_ax, rc_ax) = law3_clamp_flute_reach(ax_d, ax_reach, ax_reach + 2.0)
             for ti in 0..tools.len() {
                 if tools[ti].dsl_name == t_name_ax {
-                    if ax_reach > tools[ti].flute_len_mm { tools[ti].flute_len_mm = ax_reach }
-                    if ax_reach + 2.0 > tools[ti].reach_mm { tools[ti].reach_mm = ax_reach + 2.0 }
-                    if ax_reach + 2.0 > tools[ti].max_depth_mm { tools[ti].max_depth_mm = ax_reach + 2.0 }
+                    if fl_ax > tools[ti].flute_len_mm { tools[ti].flute_len_mm = fl_ax }
+                    if rc_ax > tools[ti].reach_mm { tools[ti].reach_mm = rc_ax }
+                    if rc_ax > tools[ti].max_depth_mm { tools[ti].max_depth_mm = rc_ax }
                     found_ax = true
                     break
                 }
@@ -13197,9 +13361,9 @@ pub fn synthesize_reverse_cam(
                     tool_type: "flat_end_mill",
                     dia_mm: ax_d,
                     flutes: 4u32,
-                    reach_mm: ax_reach + 2.0,
-                    flute_len_mm: ax_reach,
-                    max_depth_mm: ax_reach + 2.0,
+                    reach_mm: rc_ax,
+                    flute_len_mm: fl_ax,
+                    max_depth_mm: rc_ax,
                     holder_dia_mm: std.f64.max(ax_d + 4.0, 8.0),
                     holder_len_mm: 40.0,
                     purpose: "Axial 2.5D gear/spline end mill D${fmt_num(ax_d)}mm",
@@ -13347,28 +13511,25 @@ pub fn synthesize_reverse_cam(
             let r_tag_bl = fmt_num(eff_cr).replace(".", "_")
             let t_name_bl = "bull${d_tag_bl}_r${r_tag_bl}"
             let found_bl = false
+            let (req_fl_bl, req_rc_bl) = law3_clamp_flute_reach(eff_bd, safe_fd_bl + 4.0, safe_fd_bl + 6.0)
             for ti in 0..tools.len() {
                 if tools[ti].dsl_name == t_name_bl {
-                    let req_fl = clamp_f(safe_fd_bl + 4.0, eff_bd * 1.5, eff_bd * 6.0 - 3.0)
-                    let req_rc = clamp_f(req_fl + 3.0, eff_bd * 2.0, eff_bd * 6.0)
-                    if req_fl > tools[ti].flute_len_mm { tools[ti].flute_len_mm = req_fl }
-                    if req_rc > tools[ti].reach_mm { tools[ti].reach_mm = req_rc }
-                    if req_rc > tools[ti].max_depth_mm { tools[ti].max_depth_mm = req_rc }
+                    if req_fl_bl > tools[ti].flute_len_mm { tools[ti].flute_len_mm = req_fl_bl }
+                    if req_rc_bl > tools[ti].reach_mm { tools[ti].reach_mm = req_rc_bl }
+                    if req_rc_bl > tools[ti].max_depth_mm { tools[ti].max_depth_mm = req_rc_bl }
                     found_bl = true
                     break
                 }
             }
             if !found_bl {
-                let req_fl = clamp_f(safe_fd_bl + 4.0, eff_bd * 1.5, eff_bd * 6.0 - 3.0)
-                let req_rc = clamp_f(req_fl + 3.0, eff_bd * 2.0, eff_bd * 6.0)
                 tools.push(PlannedTool {
                     dsl_name: t_name_bl.clone(),
                     tool_type: "bull_end_mill",
                     dia_mm: eff_bd,
                     flutes: 4u32,
-                    reach_mm: req_rc,
-                    flute_len_mm: req_fl,
-                    max_depth_mm: std.f64.max(safe_fd_bl + 4.0, req_fl),
+                    reach_mm: req_rc_bl,
+                    flute_len_mm: req_fl_bl,
+                    max_depth_mm: std.f64.max(safe_fd_bl + 4.0, req_fl_bl),
                     holder_dia_mm: std.f64.max(eff_bd + 12.0, 22.0),
                     holder_len_mm: 40.0,
                     corner_rad_mm: eff_cr,
@@ -14363,9 +14524,9 @@ pub fn synthesize_reverse_cam(
             let tname_r = register_rotary_tool(mut tools, "em_rec", "flat_end_mill", td_r, 4u32, req_rc_r, "Stepped coaxial recess end mill D${fmt_num(td_r)}mm")
             for ti in 0..tools.len() {
                 if tools[ti].dsl_name == tname_r {
-                    let req_fl_r = z_top_r + rad_d_r + 1.0
+                    let (req_fl_r, req_rc_r2) = law3_clamp_flute_reach(tools[ti].dia_mm, z_top_r + rad_d_r + 1.0, req_rc_r)
                     if req_fl_r > tools[ti].flute_len_mm { tools[ti].flute_len_mm = req_fl_r }
-                    if req_rc_r > tools[ti].reach_mm { tools[ti].reach_mm = req_rc_r }
+                    if req_rc_r2 > tools[ti].reach_mm { tools[ti].reach_mm = req_rc_r2 }
                     let slim_hd_r = std.f64.max(tools[ti].dia_mm + 4.0, 8.0)
                     if slim_hd_r < tools[ti].holder_dia_mm { tools[ti].holder_dia_mm = slim_hd_r }
                     break
@@ -14401,7 +14562,8 @@ pub fn synthesize_reverse_cam(
             let ha_rad = sc.half_angle_deg * DEG_TO_RAD
             let used_exact_ax = false
             let min_w_sc = 2.0 * r_in_sc * ha_rad.sin()
-            let td_sc = pick_standard_end_mill_dia(clamp_f(0.45 * min_w_sc, 3.0, 5.0), true)
+            let max_td_sc_cap = clamp_f(std.f64.max(5.0, (dz_sc + 4.0) / 5.0 + 1.0), 5.0, 12.0)
+            let td_sc = pick_standard_end_mill_dia(clamp_f(0.45 * min_w_sc, 3.0, max_td_sc_cap), true)
             let ha_draw_rad = if !used_exact_ax && sc.half_angle_deg > 18.0 {
                 // Compensate round-endmill corner pullback at tangent wide-bay fillet runouts
                 // (`0.20 * D / r_in`, capped <= 1.8 deg so adjacent lug walls stay untouched).
@@ -14507,11 +14669,12 @@ pub fn synthesize_reverse_cam(
             let tname_sc = register_rotary_tool(mut tools, "em_ax", "flat_end_mill", td_sc, 4u32, req_rc_sc, "Axial inter-lug scallop end mill D${fmt_num(td_sc)}mm")
             for ti in 0..tools.len() {
                 if tools[ti].dsl_name == tname_sc {
+                    let (fl_sc, rc_sc) = law3_clamp_flute_reach(tools[ti].dia_mm, req_rc_sc, req_rc_sc + 2.0)
                     let slim_hd_sc = std.f64.max(tools[ti].dia_mm + 4.0, 9.0)
                     if slim_hd_sc < tools[ti].holder_dia_mm { tools[ti].holder_dia_mm = slim_hd_sc }
-                    if req_rc_sc > tools[ti].flute_len_mm { tools[ti].flute_len_mm = req_rc_sc }
-                    if req_rc_sc + 2.0 > tools[ti].reach_mm { tools[ti].reach_mm = req_rc_sc + 2.0 }
-                    if req_rc_sc + 2.0 > tools[ti].max_depth_mm { tools[ti].max_depth_mm = req_rc_sc + 2.0 }
+                    if fl_sc > tools[ti].flute_len_mm { tools[ti].flute_len_mm = fl_sc }
+                    if rc_sc > tools[ti].reach_mm { tools[ti].reach_mm = rc_sc }
+                    if rc_sc > tools[ti].max_depth_mm { tools[ti].max_depth_mm = rc_sc }
                     break
                 }
             }
@@ -14678,16 +14841,19 @@ pub fn synthesize_reverse_cam(
             let max_ld_reach = outer_sil_tool_dia * 8.0
             for ti in 0..tools.len() {
                 if tools[ti].dsl_name == outer_sil_tool_name {
-                    let req_fl_s = raw_outer_sil_depth + 2.0
-                    if outer_sil_tool_dia <= 4.0 && req_fl_s <= max_ld_reach && req_fl_s > tools[ti].flute_len_mm {
-                        tools[ti].flute_len_mm = req_fl_s
-                        tools[ti].reach_mm = req_fl_s + 2.0
-                        tools[ti].max_depth_mm = req_fl_s + 2.0
+                    let (req_fl_s, req_rc_s) = law3_clamp_flute_reach(outer_sil_tool_dia, raw_outer_sil_depth + 2.0, raw_outer_sil_depth + 4.0)
+                    if outer_sil_tool_dia <= 4.0 && req_rc_s <= max_ld_reach && req_rc_s > tools[ti].reach_mm {
+                        tools[ti].flute_len_mm = std.f64.max(tools[ti].flute_len_mm, req_fl_s)
+                        tools[ti].reach_mm = req_rc_s
+                        tools[ti].max_depth_mm = std.f64.max(tools[ti].max_depth_mm, req_rc_s)
                         let slim_hd_s = std.f64.max(outer_sil_tool_dia + 4.0, 6.0)
                         if slim_hd_s < tools[ti].holder_dia_mm {
                             tools[ti].holder_dia_mm = slim_hd_s
                         }
                     }
+                    let (cl_fl_s, cl_rc_s) = law3_clamp_flute_reach(tools[ti].dia_mm, tools[ti].flute_len_mm, tools[ti].reach_mm)
+                    tools[ti].flute_len_mm = cl_fl_s
+                    tools[ti].reach_mm = cl_rc_s
                     let max_ok_d = std.f64.min(tools[ti].flute_len_mm, tools[ti].reach_mm) - 0.5
                     if outer_sil_depth > max_ok_d {
                         outer_sil_depth = std.f64.max(max_ok_d, 1.5)
