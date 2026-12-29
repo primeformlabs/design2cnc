@@ -1013,3 +1013,54 @@ test "residual_slicer rs_pad_convex_arc_ccw leaves self-intersecting and fmt_3-c
     let tight_out = d2cnc_defeature_cam.residual_slicer.rs_pad_convex_arc_ccw(tight.view_of(), 0.015)
     assert(tight_out[2].y < -0.06)
 }
+
+test "residual_slicer fits exact full circles and line+arc stadium contours" {
+    // 24-vertex CCW circle centered at (12.5, -7.25) with radius 6.0mm.
+    let circ: Vec<d2cnc_brep_core.geom.Pt2> = []
+    for i in 0..24 {
+        let a = i.to_f64() * (2.0 * std.f64.PI / 24.0)
+        circ.push(d2cnc_brep_core.geom.Pt2.new(12.5 + 6.0 * a.cos(), -7.25 + 6.0 * a.sin()))
+    }
+    let (ok_h, cx_h, cy_h, r_h) = d2cnc_defeature_cam.residual_slicer.rs_try_fit_full_circle(circ.view_of(), 0.012, false)
+    assert(ok_h)
+    assert((cx_h - 12.5).abs() < 1e-4 && (cy_h + 7.25).abs() < 1e-4)
+    assert((r_h - 6.0).abs() < 1e-3)
+    let (ok_i, _cx_i, _cy_i, r_i) = d2cnc_defeature_cam.residual_slicer.rs_try_fit_full_circle(circ.view_of(), 0.012, true)
+    assert(ok_i && r_i >= r_h)
+
+    // Stadium slot: 2 straight edges (len 10mm) + 2 semicircular arcs (r=3.0mm, 12 segs each).
+    let stad: Vec<d2cnc_brep_core.geom.Pt2> = []
+    for i in 0..13 {
+        let a = -0.5 * std.f64.PI + i.to_f64() * (std.f64.PI / 12.0)
+        stad.push(d2cnc_brep_core.geom.Pt2.new(5.0 + 3.0 * a.cos(), 3.0 * a.sin()))
+    }
+    for i in 0..13 {
+        let a = 0.5 * std.f64.PI + i.to_f64() * (std.f64.PI / 12.0)
+        stad.push(d2cnc_brep_core.geom.Pt2.new(-5.0 + 3.0 * a.cos(), 3.0 * a.sin()))
+    }
+    let segs = d2cnc_defeature_cam.residual_slicer.rs_fit_line_arc_segments(stad.view_of(), 0.008)
+    assert(!segs.is_empty())
+    let arc_n: u64 = 0u64
+    let line_n: u64 = 0u64
+    for s in segs {
+        if s.is_arc {
+            arc_n += 1u64
+            assert(!s.cw)
+            assert((s.rad - 3.0).abs() < 0.02)
+        } else {
+            line_n += 1u64
+        }
+    }
+    assert(arc_n >= 2u64 && line_n >= 2u64)
+
+    // Pure sharp rectangle must return empty (keep plain polygon fallback).
+    let rect: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 6.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 6.0),
+    ]
+    let (ok_r, _rx, _ry, _rr) = d2cnc_defeature_cam.residual_slicer.rs_try_fit_full_circle(rect.view_of(), 0.012, false)
+    assert(!ok_r)
+    assert(d2cnc_defeature_cam.residual_slicer.rs_fit_line_arc_segments(rect.view_of(), 0.008).is_empty())
+}

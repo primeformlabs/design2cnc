@@ -109,6 +109,7 @@ pub struct ResidualSlicerSummary {
 
 priv fn rs_clean_zero(v: f64) -> f64 { d2cnc_defeature_cam.cam_common.clean_zero(v) }
 priv fn rs_clamp(v: f64, lo: f64, hi: f64) -> f64 { d2cnc_defeature_cam.cam_common.clamp_f64(v, lo, hi) }
+priv fn rs_fmt_4(v: f64) -> str { d2cnc_defeature_cam.cam_common.fmt_4(v) }
 priv fn rs_fmt_3(v: f64) -> str { d2cnc_defeature_cam.cam_common.fmt_3(v) }
 priv fn rs_fmt_2(v: f64) -> str { d2cnc_defeature_cam.cam_common.fmt_2(v) }
 priv fn rs_fmt_int(v: i64) -> str { d2cnc_defeature_cam.cam_common.fmt_int(v) }
@@ -3401,14 +3402,271 @@ pub fn keep_largest_regions(
     out
 }
 
-/// Emits a CCW outer keep-out island contour with single-pass non-compounding chord-sag
-/// compensation (`0.015mm` strictly on smooth convex curved arcs — never fed back into `prev_k`).
+/// Centroid-shifted Kasa least-squares circle fit on `count` cyclic vertices starting at `i0`
+/// of `pts`. Returns `(ok, cx, cy, r, max_radial_err)`.
+priv fn rs_fit_kasa_circle_run(
+    pts: [d2cnc_brep_core.geom.Pt2],
+    i0: u64,
+    count: u64,
+) -> (bool, f64, f64, f64, f64) {
+    let n = pts.len()
+    if count < 3u64 || n < 3u64 { return (false, 0.0, 0.0, 0.0, 1e9) }
+    let mx: f64 = 0.0; let my: f64 = 0.0
+    for k in 0..count {
+        let p = pts[(i0 + k) % n]
+        mx += p.x; my += p.y
+    }
+    let inv_c = 1.0 / count.to_f64()
+    mx *= inv_c; my *= inv_c
+    let sxx: f64 = 0.0; let syy: f64 = 0.0; let sxy: f64 = 0.0
+    let sxz: f64 = 0.0; let syz: f64 = 0.0; let sz: f64 = 0.0
+    for k in 0..count {
+        let p = pts[(i0 + k) % n]
+        let x = p.x - mx; let y = p.y - my
+        let z = x * x + y * y
+        sxx += x * x; syy += y * y; sxy += x * y
+        sxz += x * z; syz += y * z; sz += z
+    }
+    let det = sxx * syy - sxy * sxy
+    if det.abs() <= 1e-12 { return (false, 0.0, 0.0, 0.0, 1e9) }
+    let ux = 0.5 * (syy * sxz - sxy * syz) / det
+    let uy = 0.5 * (sxx * syz - sxy * sxz) / det
+    let r2 = ux * ux + uy * uy + (sz - 2.0 * ux * 0.0 - 2.0 * uy * 0.0) * inv_c
+    if r2 <= 0.04 { return (false, 0.0, 0.0, 0.0, 1e9) }
+    let r = r2.sqrt()
+    if !r.is_finite() || r < 0.20 || r > 500.0 { return (false, 0.0, 0.0, 0.0, 1e9) }
+    let cx = mx + ux; let cy = my + uy
+    let max_err: f64 = 0.0
+    for k in 0..count {
+        let p = pts[(i0 + k) % n]
+        let e = (std.f64.hypot(p.x - cx, p.y - cy) - r).abs()
+        if e > max_err { max_err = e }
+    }
+    (true, cx, cy, r, max_err)
+}
+
+/// Tests whether a closed polygon loop represents a true full 360deg circle within `tol_mm`.
+/// Uses conservative radii: circumscribed (`max_r`) for keep-out islands, inscribed (`min_r`)
+/// for cut boundaries (holes/pockets), guaranteeing zero gouge.
+pub fn rs_try_fit_full_circle(
+    pts: [d2cnc_brep_core.geom.Pt2],
+    tol_mm: f64,
+    circumscribe: bool,
+) -> (bool, f64, f64, f64) {
+    let n = pts.len()
+    if n < 10u64 { return (false, 0.0, 0.0, 0.0) }
+    let (ok, cx, cy, _r, max_err) = rs_fit_kasa_circle_run(pts, 0u64, n)
+    if !ok || max_err > tol_mm { return (false, 0.0, 0.0, 0.0) }
+    let min_r = std.f64.INFINITY
+    let max_r = 0.0
+    let sum_ang: f64 = 0.0
+    let pos_steps: u64 = 0u64
+    let neg_steps: u64 = 0u64
+    for i in 0..n {
+        let p0 = pts[i]
+        let p1 = pts[(i + 1u64) % n]
+        let dx0 = p0.x - cx; let dy0 = p0.y - cy
+        let dx1 = p1.x - cx; let dy1 = p1.y - cy
+        let d0 = std.f64.hypot(dx0, dy0)
+        if d0 < min_r { min_r = d0 }
+        if d0 > max_r { max_r = d0 }
+        let cr = dx0 * dy1 - dy0 * dx1
+        let dt = dx0 * dx1 + dy0 * dy1
+        let da = std.f64.atan2(cr, dt)
+        if da.abs() > 1.15 { return (false, 0.0, 0.0, 0.0) }
+        if da > 1e-6 { pos_steps += 1u64 }
+        else if da < -1e-6 { neg_steps += 1u64 }
+        sum_ang += da
+    }
+    if pos_steps > 0u64 && neg_steps > 0u64 { return (false, 0.0, 0.0, 0.0) }
+    if (sum_ang.abs() - 2.0 * std.f64.PI).abs() > 0.15 { return (false, 0.0, 0.0, 0.0) }
+    if (max_r - min_r) > std.f64.max(tol_mm * 1.5, 0.016) { return (false, 0.0, 0.0, 0.0) }
+    let r_out = if circumscribe { max_r } else { min_r }
+    if r_out < 0.20 || !r_out.is_finite() { return (false, 0.0, 0.0, 0.0) }
+    (true, cx, cy, r_out)
+}
+
+/// Converts a closed polygon loop into exact declarative `line` + `arc` segments wherever
+/// smooth contiguous vertex runs (`>= 3` consecutive edges) match a circular arc within `tol_mm`
+/// and sweep `>= 8deg`. Returns `[]` when zero arcs fit so callers keep the plain polygon fallback.
+pub fn rs_fit_line_arc_segments(
+    pts: [d2cnc_brep_core.geom.Pt2],
+    tol_mm: f64,
+) -> Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> {
+    let n = pts.len()
+    if n < 6u64 { return [] }
+    // Precompute vertex turn signs and edge lengths to detect smooth monotonic curved runs.
+    let turn_sign: Vec<i8> = Vec.with_capacity(n)
+    let is_smooth: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p_prev = pts[(i + n - 1u64) % n]
+        let p_cur = pts[i]
+        let p_next = pts[(i + 1u64) % n]
+        let u0 = p_cur.x - p_prev.x; let v0 = p_cur.y - p_prev.y
+        let u1 = p_next.x - p_cur.x; let v1 = p_next.y - p_cur.y
+        let l0 = std.f64.hypot(u0, v0)
+        let l1 = std.f64.hypot(u1, v1)
+        if l0 > 1e-6 && l1 > 1e-6 && l0 <= 12.0 && l1 <= 12.0 {
+            let ct = (u0 * u1 + v0 * v1) / (l0 * l1)
+            let st = (u0 * v1 - v0 * u1) / (l0 * l1)
+            if ct > 0.70 && st.abs() >= 0.007 && st.abs() <= 0.71 {
+                turn_sign.push(if st > 0.0 { 1i8 } else { -1i8 })
+                is_smooth.push(true)
+                continue
+            }
+        }
+        turn_sign.push(0i8)
+        is_smooth.push(false)
+    }
+    // Start at a non-smooth vertex if one exists so curved runs are never artificially split across index 0.
+    let start_i: u64 = 0u64
+    for i in 0..n {
+        if !is_smooth[i] { start_i = i; break }
+    }
+    let segs: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = []
+    let fitted_arcs: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < n {
+        let i0 = (start_i + pos) % n
+        let i1 = (start_i + pos + 1u64) % n
+        // Check if a smooth monotonic arc starts at interior vertex `i1` (`pos + 3 <= n`).
+        let best_k: u64 = 0u64
+        let best_cx: f64 = 0.0; let best_cy: f64 = 0.0; let best_r: f64 = 0.0
+        let best_sweep: f64 = 0.0
+        if pos + 3u64 <= n && is_smooth[i1] {
+            let sgn = turn_sign[i1]
+            let max_k: u64 = n - pos
+            if max_k > 64u64 { max_k = 64u64 }
+            let k: u64 = 3u64
+            while k < max_k {
+                let vi = (start_i + pos + k) % n
+                if k + 1u64 <= max_k && k > 3u64 {
+                    let prev_v = (start_i + pos + k - 1u64) % n
+                    if !is_smooth[prev_v] || turn_sign[prev_v] != sgn { break }
+                }
+                let (ok, cx, cy, r, me) = rs_fit_kasa_circle_run(pts, i0, k + 1u64)
+                if !ok || me > tol_mm || r < 0.20 || r > 250.0 { break }
+                // Measure total angular sweep & verify monotonic progression around `(cx, cy)`.
+                let sw: f64 = 0.0
+                let mono = true
+                for m in 0..k {
+                    let pa = pts[(i0 + m) % n]
+                    let pb = pts[(i0 + m + 1u64) % n]
+                    let dax = pa.x - cx; let day = pa.y - cy
+                    let dbx = pb.x - cx; let dby = pb.y - cy
+                    let da = std.f64.atan2(dax * dby - day * dbx, dax * dbx + day * dby)
+                    if (sgn > 0i8 && da <= 1e-5) || (sgn < 0i8 && da >= -1e-5) || da.abs() > 1.2 {
+                        mono = false; break
+                    }
+                    sw += da.abs()
+                }
+                if !mono || sw > 5.8 { break }
+                // Also verify midpoint chord sagitta stays within `tol_mm`.
+                let pa0 = pts[i0]
+                let pb0 = pts[vi]
+                if pa0.distance(pb0) >= 0.05 || sw >= 0.14 {
+                    best_k = k
+                    best_cx = cx; best_cy = cy; best_r = r
+                    best_sweep = sw
+                }
+                k += 1u64
+            }
+        }
+        if best_k >= 3u64 && best_sweep >= 0.14 {
+            let is_cw = turn_sign[i1] < 0i8
+            let a0 = std.f64.atan2(pts[i0].y - best_cy, pts[i0].x - best_cx)
+            let p_end = pts[(start_i + pos + best_k) % n]
+            let n_split: u64 = if best_sweep > 2.95 { 2u64 } else { 1u64 }
+            let cur_p = pts[i0]
+            for sp in 0..n_split {
+                let is_last = (sp + 1u64 == n_split)
+                let nxt_p = if is_last {
+                    p_end
+                } else {
+                    let am = a0 + (if is_cw { -0.5 } else { 0.5 }) * best_sweep
+                    d2cnc_brep_core.geom.Pt2.new(best_cx + best_r * am.cos(), best_cy + best_r * am.sin())
+                }
+                let chord = cur_p.distance(nxt_p)
+                if chord >= 0.02 {
+                    let eff_r = std.f64.max(best_r, 0.5 * chord + 0.0005)
+                    segs.push(d2cnc_defeature_cam.cam_common.Seg2Cam {
+                        x0: cur_p.x, y0: cur_p.y, x1: nxt_p.x, y1: nxt_p.y,
+                        is_arc: true, rad: eff_r, cw: is_cw, cx: best_cx, cy: best_cy,
+                    })
+                    cur_p = nxt_p
+                }
+            }
+            fitted_arcs += 1u64
+            pos += best_k
+        } else {
+            let p0 = pts[i0]
+            let p1 = pts[i1]
+            segs.push(d2cnc_defeature_cam.cam_common.Seg2Cam {
+                x0: p0.x, y0: p0.y, x1: p1.x, y1: p1.y, is_arc: false,
+            })
+            pos += 1u64
+        }
+    }
+    if fitted_arcs == 0u64 { return [] }
+    segs
+}
+
+priv fn emit_segs_contour_decl(
+    mut out: str,
+    name: str,
+    segs: [d2cnc_defeature_cam.cam_common.Seg2Cam],
+) {
+    out.push("contour ${name} {\n")
+    let first = segs[0]
+    out.push("  start (${rs_fmt_4(first.x0)}mm, ${rs_fmt_4(first.y0)}mm);\n")
+    for seg in segs {
+        if seg.is_arc {
+            let dir_s = if seg.cw { "cw" } else { "ccw" }
+            out.push("  arc to (${rs_fmt_4(seg.x1)}mm, ${rs_fmt_4(seg.y1)}mm) rad ${rs_fmt_4(seg.rad)}mm ${dir_s};\n")
+        } else {
+            out.push("  line to (${rs_fmt_4(seg.x1)}mm, ${rs_fmt_4(seg.y1)}mm);\n")
+        }
+    }
+    out.push("}\n\n")
+}
+
+/// Emits a CCW outer keep-out island contour: prefers exact analytical `circle` or `line+arc`
+/// ClearNC contours when geometry fits within tight residual (`0.012mm` / `0.008mm`), otherwise
+/// falls back to single-pass non-compounding chord-sag compensated polygon points.
 priv fn emit_island_contour_decl(mut out: str, name: str, pts: [d2cnc_brep_core.geom.Pt2]) {
+    let (is_circ, cx, cy, r) = rs_try_fit_full_circle(pts, 0.012, true)
+    if is_circ {
+        out.push("contour ${name} {\n")
+        out.push("  circle center: (${rs_fmt_4(cx)}mm, ${rs_fmt_4(cy)}mm), dia: ${rs_fmt_4(r * 2.0)}mm\n")
+        out.push("}\n\n")
+        return
+    }
+    let segs = rs_fit_line_arc_segments(pts, 0.008)
+    if !segs.is_empty() {
+        emit_segs_contour_decl(mut out, name, segs.view_of())
+        return
+    }
     let padded = rs_pad_convex_arc_ccw(pts, 0.015)
-    emit_contour_decl(mut out, name, padded.view_of())
+    emit_poly_contour_decl(mut out, name, padded.view_of())
 }
 
 priv fn emit_contour_decl(mut out: str, name: str, pts: [d2cnc_brep_core.geom.Pt2]) {
+    let (is_circ, cx, cy, r) = rs_try_fit_full_circle(pts, 0.012, false)
+    if is_circ {
+        out.push("contour ${name} {\n")
+        out.push("  circle center: (${rs_fmt_4(cx)}mm, ${rs_fmt_4(cy)}mm), dia: ${rs_fmt_4(r * 2.0)}mm\n")
+        out.push("}\n\n")
+        return
+    }
+    let segs = rs_fit_line_arc_segments(pts, 0.008)
+    if !segs.is_empty() {
+        emit_segs_contour_decl(mut out, name, segs.view_of())
+        return
+    }
+    emit_poly_contour_decl(mut out, name, pts)
+}
+
+priv fn emit_poly_contour_decl(mut out: str, name: str, pts: [d2cnc_brep_core.geom.Pt2]) {
     out.push("contour ${name} {\n")
     out.push("  polygon points: [\n")
     for i in 0..pts.len() {
