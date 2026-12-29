@@ -436,6 +436,7 @@ pub fn rs_strip_concave_spikes_ccw(pts: [d2cnc_brep_core.geom.Pt2]) -> Vec<d2cnc
         if n <= 4u64 { break }
         let out: Vec<d2cnc_brep_core.geom.Pt2> = []
         let dropped = false
+        let last_dropped = false
         for i in 0..n {
             let p_prev = work[(i + n - 1u64) % n]
             let p_cur = work[i]
@@ -444,13 +445,36 @@ pub fn rs_strip_concave_spikes_ccw(pts: [d2cnc_brep_core.geom.Pt2]) -> Vec<d2cnc
             let vx = p_next.x - p_cur.x; let vy = p_next.y - p_cur.y
             let cr = ux * vy - uy * vx
             let base_w = p_prev.distance(p_next)
-            if cr < -1e-6 && base_w < 0.80 {
+            if cr < -1e-6 && !last_dropped && base_w < 0.80 {
                 let depth = rs_point_to_seg_dist(p_cur, p_prev, p_next)
                 if depth >= 1.5 * base_w && depth >= 0.40 {
                     dropped = true
+                    last_dropped = true
                     continue
                 }
             }
+            // Sharp concave micro-hook collapse (`0`-gouge theorem): removes jagged mesh-slice
+            // inward hooks (`turn > 95°`, one tiny edge `<= 0.10mm`, adjacent edge `>= 4×` longer,
+            // shallow depth `<= 0.065mm`, short chord `<= 2.5mm`). Leaves smooth curves, `90°`
+            // orthogonal raster staircases, convex corners, and real walls 100% untouched.
+            if cr < -1e-6 && !last_dropped && base_w <= 2.5 {
+                let l0 = p_prev.distance(p_cur)
+                let l1 = p_cur.distance(p_next)
+                let min_e = std.f64.min(l0, l1)
+                let max_e = std.f64.max(l0, l1)
+                if min_e > 1e-9 && min_e <= 0.10 && max_e >= 4.0 * min_e {
+                    let cos_t = (ux * vx + uy * vy) / (l0 * l1)
+                    if cos_t < -0.10 {
+                        let depth = rs_point_to_seg_dist(p_cur, p_prev, p_next)
+                        if depth <= 0.065 {
+                            dropped = true
+                            last_dropped = true
+                            continue
+                        }
+                    }
+                }
+            }
+            last_dropped = false
             out.push(p_cur)
         }
         if !dropped || out.len() < 3u64 { break }
