@@ -3222,11 +3222,12 @@ priv fn rc_render_front_bore_block(
     pilot_drill_dia: f64,
     front_bore_tooth_cap_dia: f64,
     chamfers: [ChamferCluster],
+    min_blind_wall_mm: f64,
 ) -> str {
     let safe_fd = if fb.depth_mm >= part_len - 0.5 {
         part_len
     } else {
-        std.f64.min(fb.depth_mm, part_len - 4.0)
+        std.f64.min(fb.depth_mm, part_len - min_blind_wall_mm)
     }
     let z_floor_fb = -std.f64.max(safe_fd, 0.25)
     let fb_cap_d = if front_bore_tooth_cap_dia > 4.0 && front_bore_tooth_cap_dia < fb.dia_mm {
@@ -3595,6 +3596,57 @@ priv fn rc_emit_mill_turn(
                 }
             }
         }
+        let rim_slots: Vec<(u32, f64, f64, f64, f64, f64, f64, f64)> = []
+        if is_cyl {
+            for st_rs in plan.steps {
+                if st_rs.operator_kind != "cavity_envelope_fill" { continue }
+                let rep_rs = st_rs.repeat_count
+                if rep_rs < 6u32 || (rep_rs % 2u32) != 0u32 { continue }
+                let g_rs = st_rs.geom
+                if g_rs.width_mm <= 0.0 || g_rs.width_mm >= 1.0 { continue }
+                let z0_rs = stock_z_to_mach(g_rs.z_start_mm, z_min, z_max, flip_z)
+                let z1_rs = stock_z_to_mach(g_rs.z_end_mm, z_min, z_max, flip_z)
+                let z_hi_rs = std.f64.max(z0_rs, z1_rs)
+                let z_lo_rs = std.f64.min(z0_rs, z1_rs)
+                let z_sp_rs = z_hi_rs - z_lo_rs
+                if z_hi_rs < -0.05 || z_sp_rs < 0.25 || z_sp_rs > 2.5 { continue }
+                let r_in_rs = 0.5 * g_rs.dia_mm
+                let r_out_rs = 0.5 * g_rs.outer_dia_mm
+                if r_in_rs <= 1.0 || r_out_rs <= r_in_rs + 0.2 { continue }
+                let n_sl = rep_rs / 2u32
+                let pitch_sl = 360.0 / n_sl.to_u64().to_f64()
+                let s_ang_rs = if flip_z {
+                    std.f64.rem_euclid(-g_rs.start_angle_deg, 360.0)
+                } else {
+                    std.f64.rem_euclid(g_rs.start_angle_deg, 360.0)
+                }
+                for cb_rs in cavities {
+                    if cb_rs.is_helical || cb_rs.contour_name.is_empty() || cb_rs.repeat_count != n_sl { continue }
+                    if (cb_rs.r_min_mm - r_in_rs).abs() > 1.0 || (cb_rs.r_max_mm - r_out_rs).abs() > 1.0 { continue }
+                    if (z_lo_rs - cb_rs.z_max_mach).abs() > 0.15 { continue }
+                    let s_ang_cb = std.f64.rem_euclid(cb_rs.start_angle_deg, pitch_sl)
+                    let d_ang_rs = (std.f64.rem_euclid(s_ang_rs - s_ang_cb + 0.5 * pitch_sl, pitch_sl) - 0.5 * pitch_sl).abs()
+                    if d_ang_rs < 2.0 || d_ang_rs > 0.45 * pitch_sl { continue }
+                    let r_mid_rs = 0.5 * (r_in_rs + r_out_rs)
+                    let w_slot_rs = 2.0 * r_mid_rs * std.f64.sin(d_ang_rs * std.f64.PI / 180.0)
+                    let t_d_rs = clamp_f(std.f64.min(2.0, 0.45 * w_slot_rs), 1.0, 6.0)
+                    let sx_rs = std.f64.max(t_d_rs + 0.5, z_sp_rs + 1.0)
+                    let z_mid_rs = 0.5 * (z_hi_rs + z_lo_rs)
+                    rim_slots.push((n_sl, s_ang_cb, z_mid_rs, sx_rs, w_slot_rs, r_in_rs, r_out_rs, t_d_rs))
+                    break
+                }
+            }
+        }
+        for r_i in 0..rim_slots.len() {
+            let rs_t = rim_slots[r_i]
+            let td_r = rs_t.7
+            let depth_r = std.f64.max(rs_t.6 - rs_t.5 + 1.0, 2.0)
+            let fl_r = std.f64.max(depth_r + 6.0, 9.0)
+            let rc_r = fl_r + 4.0
+            let hd_r = std.f64.max(td_r + 4.0, 6.0)
+            let gl_r = std.f64.max(rc_r + 48.0, 90.0)
+            src.push("  tool em_rim_${r_i + 1} { type: flat_end_mill, dia: ${fmt_2(td_r)}mm, flutes: 4, flute_len: ${fmt_2(fl_r)}mm, reach: ${fmt_2(rc_r)}mm, shank_dia: ${fmt_2(td_r)}mm, holder_dia: ${fmt_2(hd_r)}mm, holder_len: 40mm, gauge_len: ${fmt_2(gl_r)}mm, center_cutting: true }\n")
+        }
         src.push("}\n\n")
 
         // Profiles (with real tapers & matched chamfer attributes!)
@@ -3643,8 +3695,9 @@ priv fn rc_emit_mill_turn(
             if cv_has_cone && fb.z_back_mach <= -part_len + 0.5 && fb.depth_mm < part_len {
                 eff_fb.depth_mm = part_len
             }
+            let min_wall_mt = if !rear_bores.is_empty() && part_len <= 16.0 { 0.4 } else { 4.0 }
             src.push(rc_render_front_bore_block(
-                eff_fb, front_bores.view_of(), part_len, pilot_drill_dia, front_bore_tooth_cap_dia, chamfers.view_of(),
+                eff_fb, front_bores.view_of(), part_len, pilot_drill_dia, front_bore_tooth_cap_dia, chamfers.view_of(), min_wall_mt,
             ))
         }
         let rear_od_pts: Vec<ProfilePt> = []
@@ -3737,6 +3790,10 @@ priv fn rc_emit_mill_turn(
             src.push("    (${fmt_2(cv_r_out)}mm, ${fmt_2(cv_hw)}mm),\n")
             src.push("    (${fmt_2(cv_r_in)}mm, ${fmt_2(cv_hw)}mm)\n")
             src.push("  ]\n}\n\n")
+        }
+        for r_i in 0..rim_slots.len() {
+            let rs_c = rim_slots[r_i]
+            src.push("contour rim_slot_${r_i + 1} {\n  rect center: (0mm, 0mm), size: (${fmt_2(rs_c.3)}mm, ${fmt_2(rs_c.4)}mm), corner_rad: 0mm\n}\n\n")
         }
         for oi_c in 0..ob_tp_indices.len() {
             let tp_c = plan.tilted_planes[ob_tp_indices[oi_c]]
@@ -5374,6 +5431,54 @@ priv fn rc_emit_mill_turn(
             )
         }
 
+        // Stage 7.7: Open-Rim Radial Slot Mouths paired with front-adjacent polar radial pockets
+        for r_i in 0..rim_slots.len() {
+            let rs_e = rim_slots[r_i]
+            let n_sl_e = rs_e.0
+            let s_ang_e = rs_e.1
+            let z_mid_e = rs_e.2
+            let sx_e = rs_e.3
+            let r_in_e = rs_e.5
+            let t_d_e = rs_e.7
+            let od_at_rim = max_in_proc_od_in_z_range(od_bins.view_of(), part_len, z_mid_e - 0.5 * sx_e, z_mid_e + 0.5 * sx_e, stock_dia)
+            let surf_r_e = 0.5 * od_at_rim + 0.5
+            let cut_d_e = clamp_f(surf_r_e - r_in_e, 1.0, std.f64.max(surf_r_e - 1.0, 1.0))
+            let sd_e = clamp_f(std.f64.min(t_d_e * 0.45, cut_d_e), 0.5, cut_d_e)
+            let (rpm_e, feed_e) = calc_mill_rpm_feed(mat, t_d_e, 4u32, false)
+            let ang_e = if s_ang_e.abs() < 0.05 {
+                "i * (360deg / ${n_sl_e})"
+            } else {
+                "${fmt_2(s_ang_e)}deg + i * (360deg / ${n_sl_e})"
+            }
+            src.push("\n  step \"Open-Rim Radial Slot Mouth ${r_i + 1} (${n_sl_e}x, D${fmt_num(t_d_e)}mm)\" {\n")
+            src.push("    repeat ${n_sl_e} as i {\n")
+            src.push("      work_plane (\n")
+            src.push("        tilt_b:   90deg,\n")
+            src.push("        rotate_c: ${ang_e},\n")
+            src.push("        origin:   (${fmt_2(surf_r_e)}mm * cos(${ang_e}), ${fmt_2(surf_r_e)}mm * sin(${ang_e}), ${fmt_2(z_mid_e)}mm)\n")
+            src.push("      ) {\n")
+            src.push("        pocket {\n")
+            src.push("          tool:      em_rim_${r_i + 1}\n")
+            src.push("          boundary:  rim_slot_${r_i + 1}\n")
+            src.push("          z_top:     0mm\n")
+            src.push("          z_bottom:  ${fmt_2(-cut_d_e)}mm\n")
+            src.push("          step_down: ${fmt_2(sd_e)}mm\n")
+            src.push("          step_over: 45%\n")
+            src.push("          entry:     ramp\n")
+            src.push("          speed:     ${fmt_int(rpm_e)} rpm\n")
+            src.push("          feed:      ${fmt_int(feed_e)} mm/min\n")
+            src.push("          coolant:   flood\n")
+            src.push("        }\n")
+            src.push("      }\n")
+            src.push("    }\n")
+            src.push("  }\n")
+            cum_vol = push_cam_step(
+                mut cam_steps, cum_vol, total_vol_removed,
+                0u32, "open_rim_radial_slot_mouth", "em_rim_${r_i + 1}", n_sl_e, 0.0,
+                "B90 ${n_sl_e}x open-rim slot mouth Z=${fmt_2(z_mid_e)}", "Open-rim radial slot mouth opening",
+            )
+        }
+
         // Stage 8: Automated Sub-Spindle Handoff + Op 2 Back-Face, Rear Stepped Bore & Rear-Face Holes
         if use_sub_spindle {
             let sub_grip = clamp_f(part_len * 0.25, 15.0, 25.0)
@@ -6272,7 +6377,7 @@ priv fn rc_emit_lathe(
         src.push("\n")
         if front_bore_opt is .Some(fb) {
             src.push(rc_render_front_bore_block(
-                fb, front_bores.view_of(), part_len, pilot_drill_dia, front_bore_tooth_cap_dia, chamfers.view_of(),
+                fb, front_bores.view_of(), part_len, pilot_drill_dia, front_bore_tooth_cap_dia, chamfers.view_of(), 4.0,
             ))
         }
         src.push("setup \"Op 1 Turning\" {\n")
