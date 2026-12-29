@@ -70,6 +70,37 @@ priv struct CliMeshJson {
 }
 
 @derive(Default, Eq, Show, std.Json)
+priv struct CliChordFaceAudit {
+    body_idx: u64 = 0
+    face_idx: u64 = 0
+    surf_kind: str = ""
+    loop_count: u32 = 0
+    tri_count: u32 = 0
+    bad_tri_count: u32 = 0
+    max_edge_mm: f64 = 0.0
+    max_cent_err_mm: f64 = 0.0
+    max_mid_err_mm: f64 = 0.0
+    max_err_mm: f64 = 0.0
+    worst_detail: str = ""
+}
+
+@derive(Default, Eq, Show, std.Json)
+priv struct CliAuditMeshJson {
+    ok: bool = true
+    preview: bool = false
+    deflection_mm: f64 = 0.28
+    tol_mm: f64 = 0.5
+    body_count: u64 = 0
+    total_faces: u64 = 0
+    total_tris: u64 = 0
+    open_boundary_edges: u32 = 0
+    inverted_triangles: u32 = 0
+    max_surf_err_mm: f64 = 0.0
+    bad_face_count: u64 = 0
+    bad_faces: Vec<CliChordFaceAudit> = []
+}
+
+@derive(Default, Eq, Show, std.Json)
 priv struct CliSectionLoop {
     closed: bool = false
     point_count: u64 = 0
@@ -352,6 +383,180 @@ priv fn run_mesh(step_src: str, deflection_mm: f64) -> (u8, str) {
     }
     let body_count = bodies.len()
     (0u8, "${std.json.encode(CliMeshJson { ok: true, deflection_mm, body_count, open_boundary_edges: total_open, inverted_triangles: total_inv, mesh_volume_mm3: total_vol, bodies })}\n")
+}
+
+priv fn surf_kind_tag(surf: d2cnc_brep_core.curves_surfs.SurfaceGeom) -> str {
+    match surf {
+        .Plane { .. } => "Plane",
+        .Cylinder { .. } => "Cylinder",
+        .Cone { .. } => "Cone",
+        .Sphere { .. } => "Sphere",
+        .Torus { .. } => "Torus",
+        .Extrusion { .. } => "Extrusion",
+        .Revolution { .. } => "Revolution",
+        .NurbsSurf { .. } => "NurbsSurf",
+    }
+}
+
+priv fn point_dist_to_surface(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    curves3: [d2cnc_brep_core.curves_surfs.Curve3Geom],
+    p: d2cnc_brep_core.geom.Pt3,
+) -> f64 {
+    match surf {
+        .Plane { frame } => p.sub_pt(frame.origin).dot(frame.z_dir).abs(),
+        .Cylinder { frame, radius } => {
+            let v = p.sub_pt(frame.origin)
+            let z = v.dot(frame.z_dir)
+            let r = std.f64.max(0.0, v.dot(v) - z * z).sqrt()
+            (r - radius).abs()
+        }
+        .Sphere { frame, radius } => (p.distance(frame.origin) - radius).abs(),
+        .Torus { frame, major_r, minor_r } => {
+            let v = p.sub_pt(frame.origin)
+            let z = v.dot(frame.z_dir)
+            let r = std.f64.max(0.0, v.dot(v) - z * z).sqrt()
+            let dr = r - major_r
+            ((dr * dr + z * z).sqrt() - minor_r).abs()
+        }
+        _ => {
+            if d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves(surf, curves3, p) is .Ok(uv) {
+                if d2cnc_brep_core.curves_surfs.eval_surface_point(surf, uv.x, uv.y, curves3) is .Ok(q) {
+                    return p.distance(q)
+                }
+            }
+            0.0
+        }
+    }
+}
+
+priv fn run_audit_mesh(step_src: str, deflection_mm: f64, preview: bool, tol_mm: f64) -> (u8, str) {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let (placed, _, _) = match d2cnc_step_core.step_brep.import_step_bodies(step_src, mut fuel) {
+        .Ok(res) => move res,
+        .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+    }
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: deflection_mm,
+        angular_deflection_rad: 0.25,
+        relative: false,
+    }
+    let total_faces: u64 = 0
+    let total_tris: u64 = 0
+    let total_open: u32 = 0u32
+    let total_inv: u32 = 0u32
+    let max_surf_err: f64 = 0.0
+    let bad_faces: Vec<CliChordFaceAudit> = []
+    for bi in 0..placed.len() {
+        let body = placed[bi]
+        let snap = body.brep.snap
+        let bb = match d2cnc_brep_core.measure.compute_bbox(body.brep, true) {
+            .Ok(b) => b,
+            .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+        }
+        let plan = match d2cnc_tess_core.mesh.plan_tessellation(body.brep, tol, bb.diagonal()) {
+            .Ok(p) => move p,
+            .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+        }
+        let cert = if preview {
+            match d2cnc_tess_core.mesh.evaluate_tessellation_preview(move plan, mut fuel) {
+                .Ok(c) => move c,
+                .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+            }
+        } else {
+            match d2cnc_tess_core.mesh.evaluate_tessellation(move plan, mut fuel) {
+                .Ok(c) => move c,
+                .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+            }
+        }
+        total_open += cert.open_boundary_edges
+        total_inv += cert.inverted_triangles
+        total_tris += cert.mesh.triangles.len()
+        total_faces += snap.face_count()
+
+        let curves3 = snap.curves3.view_of()
+        let pos = cert.mesh.positions.view_of()
+        let tris = cert.mesh.triangles.view_of()
+        for fr in cert.mesh.face_triangle_ranges {
+            let fi = fr.face_id.idx.to_u64()
+            let .Some(frow) = snap.get_face(fi) else { continue }
+            let si = frow.surf_id.to_u64()
+            if si >= snap.surfaces.len() { continue }
+            let surf = snap.surfaces[si]
+            let is_plane = surf is .Plane { .. }
+            let is_slow = (surf is .NurbsSurf { .. }) || (surf is .Extrusion { .. }) || (surf is .Revolution { .. })
+            let f_max_e: f64 = 0.0
+            let f_max_c: f64 = 0.0
+            let f_max_m: f64 = 0.0
+            let f_bad: u32 = 0u32
+            let f_worst_err: f64 = 0.0
+            let f_worst_str = ""
+            let s0 = fr.start.to_u64()
+            let c0 = fr.count.to_u64()
+            for ti in s0..(s0 + c0) {
+                let t = tris[ti]
+                let p0 = pos[t.v0.to_u64()]
+                let p1 = pos[t.v1.to_u64()]
+                let p2 = pos[t.v2.to_u64()]
+                let d01 = p0.distance(p1)
+                let d12 = p1.distance(p2)
+                let d20 = p2.distance(p0)
+                let me = std.f64.max(d01, std.f64.max(d12, d20))
+                if me > f_max_e { f_max_e = me }
+                if is_plane { continue }
+                // For NURBS/Extrusion/Revolution, skip tiny sub-tolerance edges (`me <= tol_mm * 0.75`).
+                if is_slow && me <= tol_mm * 0.75 { continue }
+                let cent = d2cnc_brep_core.geom.Pt3.new(
+                    (p0.x + p1.x + p2.x) / 3.0,
+                    (p0.y + p1.y + p2.y) / 3.0,
+                    (p0.z + p1.z + p2.z) / 3.0,
+                )
+                let ec = point_dist_to_surface(surf, curves3, cent)
+                let (ma, mb) = if d01 >= d12 && d01 >= d20 {
+                    (p0, p1)
+                } else if d12 >= d20 {
+                    (p1, p2)
+                } else {
+                    (p2, p0)
+                }
+                let mid = d2cnc_brep_core.geom.Pt3.lerp(ma, mb, 0.5)
+                let em = point_dist_to_surface(surf, curves3, mid)
+                if ec > f_max_c { f_max_c = ec }
+                if em > f_max_m { f_max_m = em }
+                let te = std.f64.max(ec, em)
+                if te > tol_mm {
+                    f_bad += 1u32
+                    if te > f_worst_err {
+                        f_worst_err = te
+                        let dv0 = point_dist_to_surface(surf, curves3, p0)
+                        let dv1 = point_dist_to_surface(surf, curves3, p1)
+                        let dv2 = point_dist_to_surface(surf, curves3, p2)
+                        f_worst_str = "v=(${t.v0},${t.v1},${t.v2}) e=(${d01},${d12},${d20}) vErr=(${dv0},${dv1},${dv2})"
+                    }
+                }
+            }
+            let f_err = std.f64.max(f_max_c, f_max_m)
+            if f_err > max_surf_err { max_surf_err = f_err }
+            if f_bad > 0u32 {
+                bad_faces.push(CliChordFaceAudit {
+                    body_idx: bi,
+                    face_idx: fi,
+                    surf_kind: surf_kind_tag(surf),
+                    loop_count: frow.loop_count,
+                    tri_count: fr.count,
+                    bad_tri_count: f_bad,
+                    max_edge_mm: f_max_e,
+                    max_cent_err_mm: f_max_c,
+                    max_mid_err_mm: f_max_m,
+                    max_err_mm: f_err,
+                    worst_detail: f_worst_str,
+                })
+            }
+        }
+    }
+    let body_count = placed.len()
+    let bad_face_count = bad_faces.len()
+    (0u8, "${std.json.encode(CliAuditMeshJson { ok: true, preview, deflection_mm, tol_mm, body_count, total_faces, total_tris, open_boundary_edges: total_open, inverted_triangles: total_inv, max_surf_err_mm: max_surf_err, bad_face_count, bad_faces })}\n")
 }
 
 priv fn run_section(step_src: str, z_mm: f64) -> (u8, str) {
@@ -4811,6 +5016,51 @@ pub fn dispatch_pure(args: Vec<str>, step_source: Option<str>) -> (u8, str) {
             }
             run_mesh(src, defl)
         }
+        "audit-mesh" => {
+            if args.len() < 2 {
+                return err_out(2u8, "audit-mesh requires <file.step> [--deflection <mm>] [--preview] [--tol <mm>]")
+            }
+            let defl = 0.28
+            let preview = false
+            let tol_mm = 0.5
+            let i: u64 = 2
+            while i < args.len() {
+                if args[i] == "--deflection" {
+                    if i + 1 >= args.len() {
+                        return err_out(2u8, "--deflection requires a numeric value")
+                    }
+                    let .Some(v) = parse_f64_flag(args[i + 1]) else {
+                        return err_out(2u8, "invalid --deflection value")
+                    }
+                    if v <= 0.0 {
+                        return err_out(2u8, "--deflection must be positive")
+                    }
+                    defl = v
+                    i += 2
+                } else if args[i] == "--tol" {
+                    if i + 1 >= args.len() {
+                        return err_out(2u8, "--tol requires a numeric value")
+                    }
+                    let .Some(v) = parse_f64_flag(args[i + 1]) else {
+                        return err_out(2u8, "invalid --tol value")
+                    }
+                    if v <= 0.0 {
+                        return err_out(2u8, "--tol must be positive")
+                    }
+                    tol_mm = v
+                    i += 2
+                } else if args[i] == "--preview" {
+                    preview = true
+                    i += 1
+                } else {
+                    return err_out(2u8, "unknown flag '${args[i]}'")
+                }
+            }
+            let .Some(src) = step_source else {
+                return err_out(1u8, "missing STEP source for audit-mesh")
+            }
+            run_audit_mesh(src, defl, preview, tol_mm)
+        }
         "section" => {
             if args.len() < 2 {
                 return err_out(2u8, "section requires <file.step> [--z <mm>]")
@@ -5489,7 +5739,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let step_src: Option<str> = .None
     if args.len() >= 2 {
         let cmd = args[0]
-        if cmd == "inspect" || cmd == "mesh" || cmd == "section" || cmd == "compile" || cmd == "defeature-plan" || cmd == "defeature-cam" || cmd == "residual-cam" || cmd == "audit-request" {
+        if cmd == "inspect" || cmd == "mesh" || cmd == "audit-mesh" || cmd == "section" || cmd == "compile" || cmd == "defeature-plan" || cmd == "defeature-cam" || cmd == "residual-cam" || cmd == "audit-request" {
             let path = args[1]
             let read_res: Result<str, str> = try {
                 let raw = std.sys.Fs.read(path)?
