@@ -531,17 +531,17 @@ priv fn project_point_and_normal_to_face(
     fi_u: u32,
     pw: d2cnc_brep_core.geom.Pt3,
     fallback_n: d2cnc_brep_core.geom.Vec3,
-) -> (d2cnc_brep_core.geom.Pt3, d2cnc_brep_core.geom.Vec3) {
-    let .Some(fr) = snap.get_face(fi_u.to_u64()) else { return (pw, fallback_n) }
+) -> Option<(d2cnc_brep_core.geom.Pt3, d2cnc_brep_core.geom.Vec3)> {
+    let .Some(fr) = snap.get_face(fi_u.to_u64()) else { return .Some((pw, fallback_n)) }
     let sid = fr.surf_id.to_u64()
-    if sid >= snap.surfaces.len() { return (pw, fallback_n) }
+    if sid >= snap.surfaces.len() { return .Some((pw, fallback_n)) }
     let surf = snap.surfaces[sid]
     let sign = if fr.forward { 1.0 } else { -1.0 }
     match surf {
         .Plane { frame: pf } => {
             let d = pw.sub_pt(pf.origin).dot(pf.z_dir)
             let pe = pw.sub_vec(pf.z_dir.scale(d))
-            (pe, pf.z_dir.scale(sign))
+            .Some((pe, pf.z_dir.scale(sign)))
         }
         .Cylinder { frame: cf, radius } => {
             let rel = pw.sub_pt(cf.origin)
@@ -551,9 +551,9 @@ priv fn project_point_and_normal_to_face(
             if rl > 1e-6 && radius > 1e-6 {
                 let ru = rad.scale(1.0 / rl)
                 let pe = cf.origin.add_vec(cf.z_dir.scale(zc)).add_vec(ru.scale(radius))
-                (pe, ru.scale(sign))
+                .Some((pe, ru.scale(sign)))
             } else {
-                (pw, fallback_n)
+                .None
             }
         }
         .Cone { frame: cf, semi_angle_rad, ref_radius } => {
@@ -572,13 +572,16 @@ priv fn project_point_and_normal_to_face(
                     let pe = cf.origin.add_vec(cf.z_dir.scale(z_ex)).add_vec(ru.scale(r_ex))
                     let nw = ru.scale(ca).sub(cf.z_dir.scale(sa))
                     let nl = nw.norm()
-                    let nu = if nl > 1e-9 { nw.scale(sign / nl) } else { fallback_n }
-                    (pe, nu)
+                    if nl > 1e-9 {
+                        .Some((pe, nw.scale(sign / nl)))
+                    } else {
+                        .None
+                    }
                 } else {
-                    (pw, fallback_n)
+                    .None
                 }
             } else {
-                (pw, fallback_n)
+                .None
             }
         }
         .Sphere { frame: sf, radius } => {
@@ -586,9 +589,9 @@ priv fn project_point_and_normal_to_face(
             let rl = rel.norm()
             if rl > 1e-6 && radius > 1e-6 {
                 let ru = rel.scale(1.0 / rl)
-                (sf.origin.add_vec(ru.scale(radius)), ru.scale(sign))
+                .Some((sf.origin.add_vec(ru.scale(radius)), ru.scale(sign)))
             } else {
-                (pw, fallback_n)
+                .None
             }
         }
         .Torus { frame: tf, major_r, minor_r } => {
@@ -602,15 +605,15 @@ priv fn project_point_and_normal_to_face(
                 let dl = d.norm()
                 if dl > 1e-6 {
                     let nu = d.scale(1.0 / dl)
-                    (ring_pt.add_vec(nu.scale(minor_r)), nu.scale(sign))
+                    .Some((ring_pt.add_vec(nu.scale(minor_r)), nu.scale(sign)))
                 } else {
-                    (pw, fallback_n)
+                    .None
                 }
             } else {
-                (pw, fallback_n)
+                .None
             }
         }
-        _ => (pw, fallback_n),
+        _ => .Some((pw, fallback_n)),
     }
 }
 
@@ -630,7 +633,7 @@ priv fn push_sample_if_valid(
     mut pts_f: Vec<Vec<f64>>,
     mut norms_f: Vec<Vec<f64>>,
 ) {
-    let (pe, nu) = project_point_and_normal_to_face(snap, fi_u, pw, tri_n)
+    let .Some((pe, nu)) = project_point_and_normal_to_face(snap, fi_u, pw, tri_n) else { return }
     if pe.is_finite() && nu.is_finite() {
         let rel = pe.sub_pt(frame.origin)
         pts_f.push([rel.dot(frame.x_dir), rel.dot(frame.y_dir), rel.dot(frame.z_dir)])
