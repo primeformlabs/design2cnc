@@ -1896,3 +1896,99 @@ test "boolean3d_wave10b_thin_concentric_annular_ring_bore" {
     let want_v = std.f64.PI * (31.03 * 31.03 * 2.0 + 40.0 * 40.0 * 8.0 - 31.0 * 31.0 * 6.0)
     assert approx(mp.volume_mm3, want_v, 1.0)
 }
+
+test "boolean3d_wave10c_mixed_nurbs_circle_planar_and_sequential_patches" {
+    // Annular disk cut sequentially by two curved NURBS heightfield patches crossing its
+    // circular rims and planar top face: exercises exact `.Nurbs2` planar crossing classification
+    // alongside `.Circle2` rims, reversed degree-1 `.Nurbs2` pcurve traversal, `(pu+1)x(pv+1)`
+    // support-cell AABB overlap, and reparameterized seam UV pcurve reconstruction.
+    let disk = make_cyl_z(0.0, 0.0, -10.0, 20.0, 10.0)
+    let bore = make_cyl_z(0.0, 0.0, -12.0, 8.0, 14.0)
+    let (ring, _) = run_bool_and_validate(disk, bore, .Cut)
+    assert ring.is_manifold_closed
+
+    let nr = 5u64
+    let nc = 5u64
+    let pts1: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(nr * nc)
+    for i in 0..nr {
+        let x = 6.0 + 16.0 * (i.to_f64() / (nr - 1u64).to_f64())
+        for j in 0..nc {
+            let y = -8.0 + 16.0 * (j.to_f64() / (nc - 1u64).to_f64())
+            let z = -2.0 - 0.04 * (x - 14.0) * (x - 14.0) - 0.02 * y * y
+            pts1.push(d2cnc_brep_core.geom.Pt3.new(x, y, z))
+        }
+    }
+    let .Ok(raw1) = d2cnc_brep_core.build.make_heightfield_patch_cutter(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.unit_x(),
+        d2cnc_brep_core.geom.Vec3.unit_y(),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        nr, nc, pts1.view_of(), 4.0, 0.005,
+    ) else { assert false; return }
+    let cut1 = validate_closed_full(move raw1)
+    let (s1, mp1) = run_bool_and_validate(ring, cut1, .Cut)
+    assert s1.is_manifold_closed
+
+    // Second curved patch cutting the opposite side + overlapping the mixed Circle2/Nurbs2 top face.
+    let pts2: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(nr * nc)
+    for i in 0..nr {
+        let x = -22.0 + 16.0 * (i.to_f64() / (nr - 1u64).to_f64())
+        for j in 0..nc {
+            let y = -8.0 + 16.0 * (j.to_f64() / (nc - 1u64).to_f64())
+            let z = -1.8 - 0.03 * (x + 14.0) * (x + 14.0) - 0.025 * y * y
+            pts2.push(d2cnc_brep_core.geom.Pt3.new(x, y, z))
+        }
+    }
+    let .Ok(raw2) = d2cnc_brep_core.build.make_heightfield_patch_cutter(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.unit_x(),
+        d2cnc_brep_core.geom.Vec3.unit_y(),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        nr, nc, pts2.view_of(), 4.0, 0.005,
+    ) else { assert false; return }
+    let cut2 = validate_closed_full(move raw2)
+    let (s2, mp2) = run_bool_and_validate(s1, cut2, .Cut)
+    assert s2.is_manifold_closed
+    assert mp2.volume_mm3 > 0.0 && mp2.volume_mm3 < mp1.volume_mm3 - 20.0
+}
+
+test "boolean3d_wave10c_conical_frustum_nurbs_patch_triple_point" {
+    // Revolved conical frustum + cylindrical step cut by a curved NURBS heightfield crossing
+    // the cone-cylinder rim and upper planar face: verifies curved-analytic NURBS chain
+    // refinement, axial rim-crossing roots, and 3-surface triple-point Newton polishing.
+    let rz_pts: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(12.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(18.0, -5.0),
+        d2cnc_brep_core.geom.Pt2.new(18.0, -10.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, -10.0),
+    ]
+    let .Ok(wire) = d2cnc_brep_core.build.ProfileWire2.from_polygon(rz_pts.view_of()) else { assert false; return }
+    let .Ok(raw_stock) = d2cnc_brep_core.build.make_revol(
+        d2cnc_brep_core.geom.Pt3.origin(), d2cnc_brep_core.geom.Vec3.unit_z(), wire, std.f64.TAU,
+    ) else { assert false; return }
+    let stock = validate_closed_full(move raw_stock)
+
+    let nr = 5u64
+    let nc = 5u64
+    let pts: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(nr * nc)
+    for i in 0..nr {
+        let x = 6.0 + 16.0 * (i.to_f64() / (nr - 1u64).to_f64())
+        for j in 0..nc {
+            let y = -10.0 + 20.0 * (j.to_f64() / (nc - 1u64).to_f64())
+            let z = -3.0 - 0.12 * (x - 10.0) - 0.015 * y * y
+            pts.push(d2cnc_brep_core.geom.Pt3.new(x, y, z))
+        }
+    }
+    let .Ok(raw_cut) = d2cnc_brep_core.build.make_heightfield_patch_cutter(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.unit_x(),
+        d2cnc_brep_core.geom.Vec3.unit_y(),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        nr, nc, pts.view_of(), 5.0, 0.005,
+    ) else { assert false; return }
+    let cutter = validate_closed_full(move raw_cut)
+    let (res, mp) = run_bool_and_validate(stock, cutter, .Cut)
+    assert res.is_manifold_closed
+    assert mp.volume_mm3 > 5000.0 && mp.volume_mm3 < 9000.0
+}

@@ -1781,8 +1781,13 @@ priv fn refine_nurbs_analytic_chain(
     let hu = std.f64.max(1e-6 * u_span, 1e-9)
     let hv = std.f64.max(1e-6 * v_span, 1e-9)
 
-    for _pass in 0..3u64 {
-        if cur_p3.len() >= 384u64 { break }
+    let is_plane_ana = analytic is .Plane { .. }
+    let max_passes: u64 = if is_plane_ana { 3u64 } else { 4u64 }
+    let max_pts: u64 = if is_plane_ana { 384u64 } else { 180u64 }
+    let min_seg: f64 = if is_plane_ana { 2e-3 } else { 5e-4 }
+    let tol_ref: f64 = if is_plane_ana { 2e-4 } else { 2e-5 }
+    for _pass in 0..max_passes {
+        if cur_p3.len() >= max_pts { break }
         let m = cur_p3.len()
         if m < 2u64 { break }
         let next_uv: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(m * 2u64)
@@ -1794,13 +1799,13 @@ priv fn refine_nurbs_analytic_chain(
             next_uv.push(uva)
             next_p3.push(pa)
             let seg_len = pa.distance(pb)
-            if seg_len <= 2e-3 { continue }
+            if seg_len <= min_seg { continue }
             let uvm_init = d2cnc_brep_core.geom.Pt2.new(0.5 * (uva.x + uvb.x), 0.5 * (uva.y + uvb.y))
             let pm_init = d2cnc_brep_core.curves_surfs.eval_surface_point(nurbs, uvm_init.x, uvm_init.y, [])?
             let gm_init = analytic_signed_dist(analytic, pm_init).unwrap_or(0.0)
             let chord_mid = d2cnc_brep_core.geom.Pt3.new(0.5 * (pa.x + pb.x), 0.5 * (pa.y + pb.y), 0.5 * (pa.z + pb.z))
             let sag = pm_init.distance(chord_mid)
-            if gm_init.abs() <= 2e-4 && sag <= 2e-4 { continue }
+            if gm_init.abs() <= tol_ref && sag <= tol_ref { continue }
 
             // Project `uvm_init` onto `g(u, v) = 0` via damped 2D gradient-Newton.
             let u = uvm_init.x
@@ -1926,17 +1931,35 @@ priv fn narrow_nurbs_uv_box(
         let iu_lo = n_u; let iu_hi = 0u64
         let iv_lo = n_v; let iv_hi = 0u64
         let found_p = false
-        for iu in 0..n_u {
-            for iv in 0..n_v {
-                let p = poles[iu * n_v + iv]
-                if p.x >= bb.min.x - pad_bb && p.x <= bb.max.x + pad_bb
-                    && p.y >= bb.min.y - pad_bb && p.y <= bb.max.y + pad_bb
-                    && p.z >= bb.min.z - pad_bb && p.z <= bb.max.z + pad_bb
+        // Check each `(pu+1) x (pv+1)` local B-spline support-cell pole AABB against `bb`!
+        // By the B-spline convex-hull property, any surface point inside `bb` MUST belong to a
+        // support cell whose pole AABB overlaps `bb`, whereas a per-pole point check misses
+        // steep spans whose poles straddle a thin horizontal plane (`bb.min.z == bb.max.z`).
+        let su_max = if n_u > pu { n_u - pu } else { 1u64 }
+        let sv_max = if n_v > pv { n_v - pv } else { 1u64 }
+        for iu in 0..su_max {
+            let iu_end = if iu + pu < n_u { iu + pu } else { n_u - 1u64 }
+            for iv in 0..sv_max {
+                let iv_end = if iv + pv < n_v { iv + pv } else { n_v - 1u64 }
+                let cx0 = std.f64.INFINITY; let cx1 = std.f64.NEG_INFINITY
+                let cy0 = std.f64.INFINITY; let cy1 = std.f64.NEG_INFINITY
+                let cz0 = std.f64.INFINITY; let cz1 = std.f64.NEG_INFINITY
+                for ku in iu..=iu_end {
+                    for kv in iv..=iv_end {
+                        let p = poles[ku * n_v + kv]
+                        if p.x < cx0 { cx0 = p.x }; if p.x > cx1 { cx1 = p.x }
+                        if p.y < cy0 { cy0 = p.y }; if p.y > cy1 { cy1 = p.y }
+                        if p.z < cz0 { cz0 = p.z }; if p.z > cz1 { cz1 = p.z }
+                    }
+                }
+                if cx1 >= bb.min.x - pad_bb && cx0 <= bb.max.x + pad_bb
+                    && cy1 >= bb.min.y - pad_bb && cy0 <= bb.max.y + pad_bb
+                    && cz1 >= bb.min.z - pad_bb && cz0 <= bb.max.z + pad_bb
                 {
                     if iu < iu_lo { iu_lo = iu }
-                    if iu > iu_hi { iu_hi = iu }
+                    if iu_end > iu_hi { iu_hi = iu_end }
                     if iv < iv_lo { iv_lo = iv }
-                    if iv > iv_hi { iv_hi = iv }
+                    if iv_end > iv_hi { iv_hi = iv_end }
                     found_p = true
                 }
             }
@@ -3233,6 +3256,7 @@ priv fn collect_ellipse_face_params(
     t_min: f64,
     t_max: f64,
     mut out_ts: Vec<f64>,
+    mut nurbs_roots: Vec<f64>,
 ) {
     if major_r <= 1e-9 || minor_r <= 1e-9 { return }
     match surf {
@@ -3249,6 +3273,54 @@ priv fn collect_ellipse_face_params(
                     let eu = snap.edge_uses[u0 + k]
                     let .Some(ed) = snap.get_edge(eu.edge_id.to_u64()) else { continue }
                     if ed.degenerated { continue }
+                    let c3 = snap.curves3[ed.curve3_id.to_u64()]
+                    if c3 is .Nurbs3 { degree, .. } && degree >= 2u8 {
+                        let t_lo = std.f64.min(ed.t_min, ed.t_max)
+                        let t_hi = std.f64.max(ed.t_min, ed.t_max)
+                        if t_hi - t_lo > 1e-12 {
+                            let n_s: u64 = 128u64
+                            let prev_u: f64 = t_lo
+                            let prev_f: f64 = 0.0
+                            let has_p = false
+                            for si in 0..=n_s {
+                                let u = t_lo + (si.to_f64() / n_s.to_f64()) * (t_hi - t_lo)
+                                if d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, u) is .Ok(p3) {
+                                    let l3 = ef.to_local_point(p3)
+                                    if l3.z.abs() > 2e-2 { has_p = false; continue }
+                                    let ux = l3.x * inv_a; let uy = l3.y * inv_b
+                                    let fv = ux * ux + uy * uy - 1.0
+                                    if has_p && ((prev_f <= 0.0 && fv >= 0.0) || (prev_f >= 0.0 && fv <= 0.0)) {
+                                        let a_u = prev_u; let b_u = u; let fa_u = prev_f
+                                        for _ in 0..36u64 {
+                                            let m_u = 0.5 * (a_u + b_u)
+                                            let .Ok(pm) = d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, m_u) else { break }
+                                            let lm = ef.to_local_point(pm)
+                                            let mx = lm.x * inv_a; let my = lm.y * inv_b
+                                            let fm = mx * mx + my * my - 1.0
+                                            if fm.abs() <= 1e-14 || (b_u - a_u).abs() <= 1e-14 {
+                                                a_u = m_u; b_u = m_u; break
+                                            }
+                                            if (fa_u < 0.0) == (fm < 0.0) { a_u = m_u; fa_u = fm } else { b_u = m_u }
+                                        }
+                                        if d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, 0.5 * (a_u + b_u)) is .Ok(pr) {
+                                            let lr = ef.to_local_point(pr)
+                                            let raw_t = std.f64.atan2(lr.y * inv_b, lr.x * inv_a)
+                                            let base = t_min + std.f64.rem_euclid(raw_t - t_min, std.f64.TAU)
+                                            if base >= t_min - 1e-9 && base <= t_max + 1e-9 {
+                                                let tc = std.f64.clamp(base, t_min, t_max)
+                                                out_ts.push(tc)
+                                                nurbs_roots.push(tc)
+                                            }
+                                        }
+                                    }
+                                    prev_u = u
+                                    prev_f = fv
+                                    has_p = true
+                                }
+                            }
+                        }
+                        continue
+                    }
                     let .Some(v0) = snap.get_vertex(ed.v_start.to_u64()) else { continue }
                     let .Some(v1) = snap.get_vertex(ed.v_end.to_u64()) else { continue }
                     let a3 = ef.to_local_point(d2cnc_brep_core.geom.Pt3.new(v0.px, v0.py, v0.pz))
@@ -3307,6 +3379,420 @@ priv fn collect_ellipse_face_params(
     }
 }
 
+/// Collects exact parameter values `t in [t_min, t_max]` where a `.Nurbs3` SSI curve crosses
+/// the axial rim planes (`v_min`, `v_max`) of a `.Cylinder` or `.Cone` face (e.g. narrow
+/// conical fillet rings `< span/64`), plus midpoints so `trim_curve_to_faces` never steps over
+/// thin toroidal/conical fillet bands.
+priv fn collect_nurbs3_face_rim_params(
+    face: d2cnc_brep_core.topo.FaceRow,
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    c3: d2cnc_brep_core.curves_surfs.Curve3Geom,
+    t_min: f64,
+    t_max: f64,
+    mut out_ts: Vec<f64>,
+) {
+    let (frame, z0, z1) = match surf {
+        .Cylinder { frame, .. } => (frame, face.v_min, face.v_max)
+        .Cone { frame, semi_angle_rad, .. } => {
+            let ca = semi_angle_rad.cos()
+            (frame, face.v_min * ca, face.v_max * ca)
+        }
+        _ => return,
+    }
+    let span = t_max - t_min
+    if span <= 1e-12 { return }
+    let targets: [f64; 2] = [z0, z1]
+    let n_s: u64 = 128u64
+    let ts_s: Vec<f64> = Vec.with_capacity(n_s + 1u64)
+    let zs_s: Vec<f64> = Vec.with_capacity(n_s + 1u64)
+    for k in 0..=n_s {
+        let t = t_min + (k.to_f64() / n_s.to_f64()) * span
+        if d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, t) is .Ok(p) {
+            ts_s.push(t)
+            zs_s.push(frame.to_local_point(p).z)
+        }
+    }
+    let m = ts_s.len()
+    if m < 2u64 { return }
+    for ti in 0..2u64 {
+        let zt = targets[ti]
+        for k in 0..(m - 1u64) {
+            let fa = zs_s[k] - zt
+            let fb = zs_s[k + 1u64] - zt
+            if (fa <= 0.0 && fb >= 0.0) || (fa >= 0.0 && fb <= 0.0) {
+                let a = ts_s[k]; let b = ts_s[k + 1u64]
+                let f_a = fa
+                for _ in 0..32u64 {
+                    let mid = 0.5 * (a + b)
+                    let .Ok(pm) = d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, mid) else { break }
+                    let fm = frame.to_local_point(pm).z - zt
+                    if fm.abs() <= 1e-13 || (b - a).abs() <= 1e-13 { a = mid; b = mid; break }
+                    if (f_a < 0.0) == (fm < 0.0) { a = mid; f_a = fm } else { b = mid }
+                }
+                out_ts.push(0.5 * (a + b))
+            }
+        }
+    }
+}
+
+/// Polishes a trimmed `Nurbs3` SSI endpoint `p_in` onto the exact 1e-13mm 3-surface triple point
+/// whenever `p_in` lies on:
+///   (a) an axial rim circle (`v_min` or `v_max`) of a `.Cylinder` or `.Cone` face (3x3 Newton on
+///       `S_nurbs(u, v) = C_rim(theta)` so adjacent coaxial fillet rings agree to 1e-13mm!), OR
+///   (b) a UV domain boundary curve (`u_min/u_max` or `v_min/v_max`) of the `.NurbsSurf` face
+///       (1D Newton on `analytic_signed_dist(surf_an, S_nurbs(u_bnd, v)) == 0` so `NurbsSurf ∩ Analytic`
+///       agrees with the adjacent planar patch wall's exact `Ellipse/Line ∩ Nurbs3` root to 1e-13mm!).
+priv fn polish_nurbs_analytic_triple_endpoint(
+    surf_ns: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    face_ns: d2cnc_brep_core.topo.FaceRow,
+    snap_an: d2cnc_brep_core.topo.BrepSnapshot,
+    surf_an: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    face_an: d2cnc_brep_core.topo.FaceRow,
+    p_in: d2cnc_brep_core.geom.Pt3,
+) -> Option<d2cnc_brep_core.geom.Pt3> {
+    let .NurbsSurf { u_deg, v_deg, u_knots, v_knots, nu, nv, .. } = surf_ns else { return .None }
+    let pu = u_deg.to_u64(); let pv = v_deg.to_u64()
+    let n_u = nu.to_u64(); let n_v = nv.to_u64()
+    if u_knots.len() <= n_u || v_knots.len() <= n_v { return .None }
+    let ku_lo = u_knots[pu]; let ku_hi = u_knots[n_u]
+    let kv_lo = v_knots[pv]; let kv_hi = v_knots[n_v]
+    let .Ok(uv0) = d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves(surf_ns, [], p_in) else { return .None }
+
+    // Case (a1): Cylinder/Cone axial rim circle `C(theta) = frame.to_world(r*cos(th), r*sin(th), z_rim)`.
+    let rim_opt: Option<(d2cnc_brep_core.geom.Frame3, f64, f64)> = match surf_an {
+        .Cylinder { frame, radius } => {
+            let loc = frame.to_local_point(p_in)
+            let d0 = (loc.z - face_an.v_min).abs()
+            let d1 = (loc.z - face_an.v_max).abs()
+            if d0 <= d1 && d0 <= 5e-3 {
+                .Some((frame, radius, face_an.v_min))
+            } else if d1 <= 5e-3 {
+                .Some((frame, radius, face_an.v_max))
+            } else {
+                .None
+            }
+        }
+        .Cone { frame, ref_radius, semi_angle_rad } => {
+            let ca = semi_angle_rad.cos()
+            let sa = semi_angle_rad.sin()
+            let z0 = face_an.v_min * ca
+            let z1 = face_an.v_max * ca
+            let loc = frame.to_local_point(p_in)
+            let d0 = (loc.z - z0).abs()
+            let d1 = (loc.z - z1).abs()
+            if d0 <= d1 && d0 <= 5e-3 {
+                let r0 = ref_radius + face_an.v_min * sa
+                if r0 > 1e-6 { .Some((frame, r0, z0)) } else { .None }
+            } else if d1 <= 5e-3 {
+                let r1 = ref_radius + face_an.v_max * sa
+                if r1 > 1e-6 { .Some((frame, r1, z1)) } else { .None }
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+    if rim_opt is .Some((cf, r_rim, z_rim)) {
+        let loc = cf.to_local_point(p_in)
+        let th = std.f64.atan2(loc.y, loc.x)
+        let u = std.f64.clamp(uv0.x, ku_lo, ku_hi)
+        let v = std.f64.clamp(uv0.y, kv_lo, kv_hi)
+        for _ in 0..12u64 {
+            let .Ok((ps, du, dv)) = d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf_ns, u, v) else { break }
+            let (st, ct) = th.sin_cos()
+            let pc = cf.to_world_point(d2cnc_brep_core.geom.Pt3.new(r_rim * ct, r_rim * st, z_rim))
+            let res = ps.sub_pt(pc)
+            if res.norm() <= 1e-12 {
+                if pc.distance(p_in) > 1e-9 && pc.distance(p_in) <= 3e-3 {
+                    return .Some(pc)
+                }
+                return .None
+            }
+            let dc_dth = cf.x_dir.scale(-r_rim * st).add(cf.y_dir.scale(r_rim * ct))
+            let jac = d2cnc_brep_core.geom.Mat3.from_cols(du, dv, dc_dth.neg())
+            let .Ok(inv_j) = jac.invert() else { break }
+            let delta = inv_j.mul_vec(res)
+            if !delta.is_finite() { break }
+            u = std.f64.clamp(u - delta.x, ku_lo, ku_hi)
+            v = std.f64.clamp(v - delta.y, kv_lo, kv_hi)
+            th -= delta.z
+        }
+        let .Ok((ps, _, _)) = d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf_ns, u, v) else { return .None }
+        let (st, ct) = th.sin_cos()
+        let pc = cf.to_world_point(d2cnc_brep_core.geom.Pt3.new(r_rim * ct, r_rim * st, z_rim))
+        if ps.distance(pc) <= 1e-9 && pc.distance(p_in) > 1e-9 && pc.distance(p_in) <= 3e-3 {
+            return .Some(pc)
+        }
+    }
+
+    // Case (a2): Universal 3-surface triple-point Newton solver `S_nurbs(u, v) = C_edge(t)` for any
+    // `.Line` or `.Nurbs3` boundary edge of `face_an` within `5e-3 mm` of `p_in`, guaranteeing both
+    // adjacent faces sharing that edge converge to the exact same 1e-13mm triple point!
+    let l0_a = face_an.loop_start.to_u64()
+    let lc_a = face_an.loop_count.to_u64()
+    for li in l0_a..(l0_a + lc_a) {
+        let lp = snap_an.loops[li]
+        let u0 = lp.use_start.to_u64()
+        let uc = lp.use_count.to_u64()
+        for k in 0..uc {
+            let eu = snap_an.edge_uses[u0 + k]
+            let .Some(ed) = snap_an.get_edge(eu.edge_id.to_u64()) else { continue }
+            if ed.degenerated { continue }
+            let c3 = snap_an.curves3[ed.curve3_id.to_u64()]
+            match c3 {
+                .Line { origin: lo, dir: ld } => {
+                    let l2 = ld.norm_sq()
+                    if l2 <= 1e-24 { continue }
+                    let t_lo = std.f64.min(ed.t_min, ed.t_max)
+                    let t_hi = std.f64.max(ed.t_min, ed.t_max)
+                    let t_proj = std.f64.clamp(p_in.sub_pt(lo).dot(ld) / l2, t_lo, t_hi)
+                    let q_proj = lo.add_vec(ld.scale(t_proj))
+                    if q_proj.distance(p_in) > 5e-3 { continue }
+                    let u = std.f64.clamp(uv0.x, ku_lo, ku_hi)
+                    let v = std.f64.clamp(uv0.y, kv_lo, kv_hi)
+                    let t = t_proj
+                    for _ in 0..12u64 {
+                        let .Ok((ps, du, dv)) = d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf_ns, u, v) else { break }
+                        let pc = lo.add_vec(ld.scale(t))
+                        let res = ps.sub_pt(pc)
+                        if res.norm() <= 1e-12 {
+                            if t >= t_lo - 1e-6 && t <= t_hi + 1e-6 && pc.distance(p_in) > 1e-9 && pc.distance(p_in) <= 3e-3 {
+                                return .Some(pc)
+                            }
+                            break
+                        }
+                        let jac = d2cnc_brep_core.geom.Mat3.from_cols(du, dv, ld.neg())
+                        let .Ok(inv_j) = jac.invert() else { break }
+                        let delta = inv_j.mul_vec(res)
+                        if !delta.is_finite() { break }
+                        u = std.f64.clamp(u - delta.x, ku_lo, ku_hi)
+                        v = std.f64.clamp(v - delta.y, kv_lo, kv_hi)
+                        t -= delta.z
+                    }
+                    if t >= t_lo - 1e-6 && t <= t_hi + 1e-6 {
+                        if d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf_ns, u, v) is .Ok((ps, _, _)) {
+                            let pc = lo.add_vec(ld.scale(t))
+                            if ps.distance(pc) <= 1e-9 && pc.distance(p_in) > 1e-9 && pc.distance(p_in) <= 3e-3 {
+                                return .Some(pc)
+                            }
+                        }
+                    }
+                }
+                .Nurbs3 { degree: 1u8, rational: false, knots, poles, .. } => {
+                    if poles.len() < 2u64 || knots.len() != poles.len() + 2u64 { continue }
+                    // Find closest segment `[a, b]` of this shared degree-1 edge within `5e-3 mm` of `p_in`.
+                    let best_d = 5e-3
+                    let best_seg: Option<(d2cnc_brep_core.geom.Pt3, d2cnc_brep_core.geom.Vec3, f64)> = .None
+                    for si in 0..(poles.len() - 1u64) {
+                        let a = poles[si]; let b = poles[si + 1u64]
+                        let ab = b.sub_pt(a)
+                        let l2 = ab.norm_sq()
+                        if l2 <= 1e-24 { continue }
+                        let frac = std.f64.clamp(p_in.sub_pt(a).dot(ab) / l2, 0.0, 1.0)
+                        let q = a.add_vec(ab.scale(frac))
+                        let d = q.distance(p_in)
+                        if d < best_d {
+                            best_d = d
+                            best_seg = .Some((a, ab, frac))
+                        }
+                    }
+                    if best_seg is .Some((a, ab, frac0)) {
+                        let u = std.f64.clamp(uv0.x, ku_lo, ku_hi)
+                        let v = std.f64.clamp(uv0.y, kv_lo, kv_hi)
+                        let t = frac0
+                        for _ in 0..12u64 {
+                            let .Ok((ps, du, dv)) = d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf_ns, u, v) else { break }
+                            let pc = a.add_vec(ab.scale(t))
+                            let res = ps.sub_pt(pc)
+                            if res.norm() <= 1e-12 {
+                                if t >= -0.05 && t <= 1.05 && pc.distance(p_in) > 1e-9 && pc.distance(p_in) <= 3e-3 {
+                                    return .Some(pc)
+                                }
+                                break
+                            }
+                            let jac = d2cnc_brep_core.geom.Mat3.from_cols(du, dv, ab.neg())
+                            let .Ok(inv_j) = jac.invert() else { break }
+                            let delta = inv_j.mul_vec(res)
+                            if !delta.is_finite() { break }
+                            u = std.f64.clamp(u - delta.x, ku_lo, ku_hi)
+                            v = std.f64.clamp(v - delta.y, kv_lo, kv_hi)
+                            t -= delta.z
+                        }
+                        if t >= -0.05 && t <= 1.05 {
+                            if d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf_ns, u, v) is .Ok((ps, _, _)) {
+                                let pc = a.add_vec(ab.scale(t))
+                                if ps.distance(pc) <= 1e-9 && pc.distance(p_in) > 1e-9 && pc.distance(p_in) <= 3e-3 {
+                                    return .Some(pc)
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Case (b): NurbsSurf UV boundary edge (`u = u_min/u_max` or `v = v_min/v_max`) ∩ analytic surface.
+    let u_sp = std.f64.max(face_ns.u_max - face_ns.u_min, 1e-9)
+    let v_sp = std.f64.max(face_ns.v_max - face_ns.v_min, 1e-9)
+    let du_lo = (uv0.x - face_ns.u_min).abs() / u_sp
+    let du_hi = (uv0.x - face_ns.u_max).abs() / u_sp
+    let dv_lo = (uv0.y - face_ns.v_min).abs() / v_sp
+    let dv_hi = (uv0.y - face_ns.v_max).abs() / v_sp
+    let best_rel = std.f64.min(std.f64.min(du_lo, du_hi), std.f64.min(dv_lo, dv_hi))
+    if best_rel <= 2e-2 {
+        let fix_u = std.f64.min(du_lo, du_hi) <= std.f64.min(dv_lo, dv_hi)
+        let u = if fix_u { if du_lo <= du_hi { face_ns.u_min } else { face_ns.u_max } } else { std.f64.clamp(uv0.x, ku_lo, ku_hi) }
+        let v = if !fix_u { if dv_lo <= dv_hi { face_ns.v_min } else { face_ns.v_max } } else { std.f64.clamp(uv0.y, kv_lo, kv_hi) }
+        let h_step = if fix_u { std.f64.max(1e-6 * v_sp, 1e-9) } else { std.f64.max(1e-6 * u_sp, 1e-9) }
+        for _ in 0..14u64 {
+            let .Ok(pc) = d2cnc_brep_core.curves_surfs.eval_surface_point(surf_ns, u, v, []) else { break }
+            let .Some(g) = analytic_signed_dist(surf_an, pc) else { break }
+            if g.abs() <= 1e-12 {
+                if pc.distance(p_in) > 1e-9 && pc.distance(p_in) <= 3e-3 {
+                    return .Some(pc)
+                }
+                return .None
+            }
+            let (gp, gm, dh) = if fix_u {
+                let vp = std.f64.clamp(v + h_step, kv_lo, kv_hi)
+                let vm = std.f64.clamp(v - h_step, kv_lo, kv_hi)
+                let .Ok(pp) = d2cnc_brep_core.curves_surfs.eval_surface_point(surf_ns, u, vp, []) else { break }
+                let .Ok(pm) = d2cnc_brep_core.curves_surfs.eval_surface_point(surf_ns, u, vm, []) else { break }
+                (analytic_signed_dist(surf_an, pp).unwrap_or(g), analytic_signed_dist(surf_an, pm).unwrap_or(g), vp - vm)
+            } else {
+                let up = std.f64.clamp(u + h_step, ku_lo, ku_hi)
+                let um = std.f64.clamp(u - h_step, ku_lo, ku_hi)
+                let .Ok(pp) = d2cnc_brep_core.curves_surfs.eval_surface_point(surf_ns, up, v, []) else { break }
+                let .Ok(pm) = d2cnc_brep_core.curves_surfs.eval_surface_point(surf_ns, um, v, []) else { break }
+                (analytic_signed_dist(surf_an, pp).unwrap_or(g), analytic_signed_dist(surf_an, pm).unwrap_or(g), up - um)
+            }
+            if dh <= 1e-14 { break }
+            let dg = (gp - gm) / dh
+            if dg.abs() <= 1e-12 { break }
+            let step = g / dg
+            if fix_u { v = std.f64.clamp(v - step, kv_lo, kv_hi) } else { u = std.f64.clamp(u - step, ku_lo, ku_hi) }
+        }
+        let .Ok(pc) = d2cnc_brep_core.curves_surfs.eval_surface_point(surf_ns, u, v, []) else { return .None }
+        if analytic_signed_dist(surf_an, pc) is .Some(g) && g.abs() <= 1e-9 {
+            if pc.distance(p_in) > 1e-9 && pc.distance(p_in) <= 3e-3 {
+                return .Some(pc)
+            }
+        }
+    }
+    .None
+}
+
+/// Polishes a trimmed `.Nurbs3` SSI endpoint `p_in` between a `.Plane` face (having a degree>=2
+/// `.Nurbs3` boundary edge, e.g. heightfield patch side wall) and a curved analytic face
+/// (`.Cylinder`/`.Cone`/`.Sphere`/`.Torus`) onto the exact `1e-13mm` intersection of that
+/// boundary `.Nurbs3` edge with the analytic surface (`analytic_signed_dist == 0`), matching
+/// `polish_nurbs_analytic_triple_endpoint` Case (b) to 13 decimal places!
+priv fn polish_plane_nurbs_edge_analytic_endpoint(
+    snap_p: d2cnc_brep_core.topo.BrepSnapshot,
+    face_p: d2cnc_brep_core.topo.FaceRow,
+    surf_an: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    p_in: d2cnc_brep_core.geom.Pt3,
+) -> Option<d2cnc_brep_core.geom.Pt3> {
+    let l0 = face_p.loop_start.to_u64()
+    let lc = face_p.loop_count.to_u64()
+    for li in l0..(l0 + lc) {
+        let lp = snap_p.loops[li]
+        let u0 = lp.use_start.to_u64()
+        let uc = lp.use_count.to_u64()
+        for k in 0..uc {
+            let eu = snap_p.edge_uses[u0 + k]
+            let .Some(ed) = snap_p.get_edge(eu.edge_id.to_u64()) else { continue }
+            if ed.degenerated { continue }
+            let c3 = snap_p.curves3[ed.curve3_id.to_u64()]
+            if !(c3 is .Nurbs3 { degree, .. } && degree >= 2u8) { continue }
+            let t_lo = std.f64.min(ed.t_min, ed.t_max)
+            let t_hi = std.f64.max(ed.t_min, ed.t_max)
+            if t_hi - t_lo <= 1e-12 { continue }
+            let n_s: u64 = 128u64
+            let best_u = t_lo
+            let best_d2 = std.f64.INFINITY
+            for si in 0..=n_s {
+                let u = t_lo + (si.to_f64() / n_s.to_f64()) * (t_hi - t_lo)
+                if d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, u) is .Ok(q) {
+                    let d2 = q.distance_sq(p_in)
+                    if d2 < best_d2 { best_d2 = d2; best_u = u }
+                }
+            }
+            let span_u = t_hi - t_lo
+            let seg_max = std.f64.max(0.05, 4.0 * span_u / n_s.to_f64())
+            if best_d2 > seg_max * seg_max { continue }
+            // Refine closest point `u` by local golden/secant search, then 1D Newton on `g(u) = 0`.
+            let u = best_u
+            let h_u = std.f64.max(1e-6 * span_u, 1e-9)
+            for _ in 0..14u64 {
+                let .Ok(pc) = d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, u) else { break }
+                let .Some(g) = analytic_signed_dist(surf_an, pc) else { break }
+                if g.abs() <= 1e-12 {
+                    if pc.distance(p_in) > 1e-9 && pc.distance(p_in) <= 3e-3 {
+                        return .Some(pc)
+                    }
+                    return .None
+                }
+                let up = std.f64.clamp(u + h_u, t_lo, t_hi)
+                let um = std.f64.clamp(u - h_u, t_lo, t_hi)
+                let dh = up - um
+                if dh <= 1e-14 { break }
+                let .Ok(pp) = d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, up) else { break }
+                let .Ok(pm) = d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, um) else { break }
+                let dg = (analytic_signed_dist(surf_an, pp).unwrap_or(g) - analytic_signed_dist(surf_an, pm).unwrap_or(g)) / dh
+                if dg.abs() <= 1e-12 { break }
+                u = std.f64.clamp(u - g / dg, t_lo, t_hi)
+            }
+            if d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, u) is .Ok(pc) {
+                if analytic_signed_dist(surf_an, pc) is .Some(g) && g.abs() <= 1e-9 {
+                    if pc.distance(p_in) > 1e-9 && pc.distance(p_in) <= 3e-3 {
+                        return .Some(pc)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn re_endpoint_nurbs3_ssi(
+    c3: d2cnc_brep_core.curves_surfs.Curve3Geom,
+    t0: f64,
+    t1: f64,
+    p0_new: d2cnc_brep_core.geom.Pt3,
+    p1_new: d2cnc_brep_core.geom.Pt3,
+) -> Option<SsiCurve> {
+    let pts: Vec<d2cnc_brep_core.geom.Pt3> = []
+    if c3 is .Nurbs3 { degree: 1u8, rational: false, knots, poles, .. } && poles.len() >= 2u64 && knots.len() == poles.len() + 2u64 {
+        pts.push(p0_new)
+        for pi in 1..(poles.len() - 1u64) {
+            let uk = knots[pi + 1u64]
+            if uk > t0 + 1e-9 && uk < t1 - 1e-9 {
+                let p = poles[pi]
+                if p.distance(p0_new) > 1e-5 && p.distance(p1_new) > 1e-5 {
+                    pts.push(p)
+                }
+            }
+        }
+        pts.push(p1_new)
+        return make_polyline_ssi(pts.view_of(), false)
+    }
+    let n_s: u64 = 48u64
+    pts.push(p0_new)
+    for k in 1..n_s {
+        let tt = t0 + (k.to_f64() / n_s.to_f64()) * (t1 - t0)
+        if d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, tt) is .Ok(p) {
+            if p.distance(p0_new) > 1e-5 && p.distance(p1_new) > 1e-5 {
+                pts.push(p)
+            }
+        }
+    }
+    pts.push(p1_new)
+    fit_nurbs_ssi(pts.view_of(), false)
+}
+
 priv fn trim_curve_to_faces(
     snap_a: d2cnc_brep_core.topo.BrepSnapshot,
     fa: u32,
@@ -3342,14 +3828,17 @@ priv fn trim_curve_to_faces(
             collect_circle_plane_edge_params(snap_b, face_b, surf_b, cf, radius, sc.t_min, sc.t_max, mut hit_ts)
         }
         .Ellipse { frame: ef, major_r, minor_r } => {
-            collect_ellipse_face_params(snap_a, face_a, surf_a, ef, major_r, minor_r, sc.t_min, sc.t_max, mut hit_ts)
-            collect_ellipse_face_params(snap_b, face_b, surf_b, ef, major_r, minor_r, sc.t_min, sc.t_max, mut hit_ts)
+            collect_ellipse_face_params(snap_a, face_a, surf_a, ef, major_r, minor_r, sc.t_min, sc.t_max, mut hit_ts, mut nurbs_line_roots)
+            collect_ellipse_face_params(snap_b, face_b, surf_b, ef, major_r, minor_r, sc.t_min, sc.t_max, mut hit_ts, mut nurbs_line_roots)
         }
         .Line { origin: lo, dir: ld } => {
             collect_line_plane_edge_params(snap_a, face_a, surf_a, lo, ld, sc.t_min, sc.t_max, mut hit_ts, mut nurbs_line_roots)
             collect_line_plane_edge_params(snap_b, face_b, surf_b, lo, ld, sc.t_min, sc.t_max, mut hit_ts, mut nurbs_line_roots)
         }
-        _ => {}
+        .Nurbs3 { .. } => {
+            collect_nurbs3_face_rim_params(face_a, surf_a, sc.curve3, sc.t_min, sc.t_max, mut hit_ts)
+            collect_nurbs3_face_rim_params(face_b, surf_b, sc.curve3, sc.t_min, sc.t_max, mut hit_ts)
+        }
     }
     if !hit_ts.is_empty() {
         for i in 1..hit_ts.len() {
@@ -3425,12 +3914,15 @@ priv fn trim_curve_to_faces(
         } else {
             ts[j]
         }
-        // Snap `.Line` trim endpoints that stopped on a discretized degree>=2 `.Nurbs3` wall boundary
-        // onto the exact 1e-15mm bisected Line ∩ Nurbs3 triple-point root!
+        // Snap `.Line` / `.Ellipse` trim endpoints that stopped on a discretized degree>=2 `.Nurbs3`
+        // wall boundary onto the exact 1e-14mm bisected triple-point root!
         if !nurbs_line_roots.is_empty() {
-            if sc.curve3 is .Line { dir: ld_snap, .. } {
-                let l_spd = std.f64.max(ld_snap.norm(), 1e-12)
-                let max_dt = 5e-3 / l_spd
+            let max_dt_opt: Option<f64> = match sc.curve3 {
+                .Line { dir: ld_snap, .. } => .Some(5e-3 / std.f64.max(ld_snap.norm(), 1e-12))
+                .Ellipse { major_r, minor_r, .. } => .Some(5e-3 / std.f64.max(std.f64.max(major_r, minor_r), 1e-6))
+                _ => .None
+            }
+            if max_dt_opt is .Some(max_dt) {
                 let best_ds = max_dt
                 for r in nurbs_line_roots {
                     let d = (r - t_start).abs()
@@ -3480,13 +3972,63 @@ priv fn trim_curve_to_faces(
             acc
         }
         if chord_len <= std.f64.max(tol_mm * 2.0, 1e-4) { continue }
-        out.push(SsiCurve {
-            curve3: d2cnc_brep_core.curves_surfs.clone_curve3(sc.curve3),
-            t_min: t0,
-            t_max: t1,
-            closed: false,
-            sample_pts: samples,
-        })
+        let pushed_polished = false
+        if sc.curve3 is .Nurbs3 { .. } {
+            let a_is_ns = surf_a is .NurbsSurf { .. }
+            let b_is_ns = surf_b is .NurbsSurf { .. }
+            if a_is_ns != b_is_ns {
+                let p0_pol = if a_is_ns {
+                    polish_nurbs_analytic_triple_endpoint(surf_a, face_a, snap_b, surf_b, face_b, p0)
+                } else {
+                    polish_nurbs_analytic_triple_endpoint(surf_b, face_b, snap_a, surf_a, face_a, p0)
+                }
+                let p1_pol = if a_is_ns {
+                    polish_nurbs_analytic_triple_endpoint(surf_a, face_a, snap_b, surf_b, face_b, p1)
+                } else {
+                    polish_nurbs_analytic_triple_endpoint(surf_b, face_b, snap_a, surf_a, face_a, p1)
+                }
+                if p0_pol is .Some(_) || p1_pol is .Some(_) {
+                    let q0 = p0_pol ?? p0
+                    let q1 = p1_pol ?? p1
+                    if re_endpoint_nurbs3_ssi(sc.curve3, t0, t1, q0, q1) is .Some(new_sc) {
+                        out.push(new_sc)
+                        pushed_polished = true
+                    }
+                }
+            } else if !a_is_ns && !b_is_ns {
+                let a_is_pl = surf_a is .Plane { .. }
+                let b_is_pl = surf_b is .Plane { .. }
+                if a_is_pl != b_is_pl {
+                    let p0_pol = if a_is_pl {
+                        polish_plane_nurbs_edge_analytic_endpoint(snap_a, face_a, surf_b, p0)
+                    } else {
+                        polish_plane_nurbs_edge_analytic_endpoint(snap_b, face_b, surf_a, p0)
+                    }
+                    let p1_pol = if a_is_pl {
+                        polish_plane_nurbs_edge_analytic_endpoint(snap_a, face_a, surf_b, p1)
+                    } else {
+                        polish_plane_nurbs_edge_analytic_endpoint(snap_b, face_b, surf_a, p1)
+                    }
+                    if p0_pol is .Some(_) || p1_pol is .Some(_) {
+                        let q0 = p0_pol ?? p0
+                        let q1 = p1_pol ?? p1
+                        if re_endpoint_nurbs3_ssi(sc.curve3, t0, t1, q0, q1) is .Some(new_sc) {
+                            out.push(new_sc)
+                            pushed_polished = true
+                        }
+                    }
+                }
+            }
+        }
+        if !pushed_polished {
+            out.push(SsiCurve {
+                curve3: d2cnc_brep_core.curves_surfs.clone_curve3(sc.curve3),
+                t_min: t0,
+                t_max: t1,
+                closed: false,
+                sample_pts: samples,
+            })
+        }
     }
     .Ok(out)
 }

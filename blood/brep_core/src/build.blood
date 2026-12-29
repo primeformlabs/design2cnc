@@ -2130,29 +2130,32 @@ priv fn match_open_nurbs_geometric(
     ce_curve: d2cnc_brep_core.curves_surfs.Curve3Geom,
     ce_t0: f64,
     ce_t1: f64,
-    ce_mid: d2cnc_brep_core.geom.Pt3,
-    pa: d2cnc_brep_core.geom.Pt3,
-    q1: d2cnc_brep_core.geom.Pt3,
-    mid: d2cnc_brep_core.geom.Pt3,
-    q3: d2cnc_brep_core.geom.Pt3,
-    pb: d2cnc_brep_core.geom.Pt3,
+    inc_curve: d2cnc_brep_core.curves_surfs.Curve3Geom,
+    inc_t0: f64,
+    inc_t1: f64,
     tol: f64,
 ) -> bool {
-    let span = ce_t1 - ce_t0
-    if span.abs() <= 1e-12 { return false }
-    let n_s: u64 = 16u64
+    let ce_span = ce_t1 - ce_t0
+    let inc_span = inc_t1 - inc_t0
+    if ce_span.abs() <= 1e-12 || inc_span.abs() <= 1e-12 { return false }
+    let n_s: u64 = 32u64
     let ce_pts: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(n_s + 1u64)
+    let inc_pts: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(n_s + 1u64)
     for k in 0..=n_s {
-        let t = ce_t0 + (k.to_f64() / n_s.to_f64()) * span
-        let .Ok(p) = d2cnc_brep_core.curves_surfs.eval_curve3_point(ce_curve, t) else { return false }
-        ce_pts.push(p)
+        let f = k.to_f64() / n_s.to_f64()
+        let .Ok(pc) = d2cnc_brep_core.curves_surfs.eval_curve3_point(ce_curve, ce_t0 + f * ce_span) else { return false }
+        let .Ok(pi) = d2cnc_brep_core.curves_surfs.eval_curve3_point(inc_curve, inc_t0 + f * inc_span) else { return false }
+        ce_pts.push(pc)
+        inc_pts.push(pi)
     }
     let tol2 = tol * tol
-    if pt3_to_poly_dist_sq(q1, ce_pts.view_of()) > tol2 { return false }
-    if pt3_to_poly_dist_sq(mid, ce_pts.view_of()) > tol2 { return false }
-    if pt3_to_poly_dist_sq(q3, ce_pts.view_of()) > tol2 { return false }
-    let inc_pts: [d2cnc_brep_core.geom.Pt3; 5] = [pa, q1, mid, q3, pb]
-    pt3_to_poly_dist_sq(ce_mid, inc_pts) <= tol2
+    let probes: [u64; 5] = [4u64, 10u64, 16u64, 22u64, 28u64]
+    for pi in 0..5u64 {
+        let idx = probes[pi]
+        if pt3_to_poly_dist_sq(inc_pts[idx], ce_pts.view_of()) > tol2 { return false }
+        if pt3_to_poly_dist_sq(ce_pts[idx], inc_pts.view_of()) > tol2 { return false }
+    }
+    true
 }
 
 priv fn planar_edge_uses_signed_area(
@@ -2321,6 +2324,7 @@ priv fn sew_append_active_parts(
         //    and whose interior stays within `tol_mm` of that vertex.
         let e_map: Vec<u32> = Vec.with_capacity(ne)
         let e_flip: Vec<bool> = Vec.with_capacity(ne)
+        let e_reparam: Vec<bool> = Vec.with_capacity(ne)
         let e_contracted: Vec<bool> = Vec.with_capacity(ne)
         for ei in 0..ne {
             let .Some(e) = part.get_edge(ei) else {
@@ -2341,6 +2345,7 @@ priv fn sew_append_active_parts(
                 })
                 e_map.push(new_e.idx)
                 e_flip.push(false)
+                e_reparam.push(false)
                 e_contracted.push(false)
                 continue
             }
@@ -2362,6 +2367,7 @@ priv fn sew_append_active_parts(
                 if q1.distance(pv) <= tol_mm && mid.distance(pv) <= tol_mm && q3.distance(pv) <= tol_mm {
                     e_map.push(0u32)
                     e_flip.push(false)
+                    e_reparam.push(false)
                     e_contracted.push(true)
                     continue
                 }
@@ -2370,6 +2376,7 @@ priv fn sew_append_active_parts(
             let match_id: Option<u32> = .None
             let match_ci: u64 = 0u64
             let match_flip = false
+            let match_reparam = false
             let match_score: u32 = 0u32
             let e_bi = sew_hash_edge_pair(va, vb, e_nb)
             let e_bk = e_buckets[e_bi].view_of()
@@ -2379,6 +2386,7 @@ priv fn sew_append_active_parts(
                 let both_loop = (ce.closed || ce.va == ce.vb) && (e.closed || va == vb)
                 if ce.closed != e.closed && !both_loop { continue }
                 let cand_flip: Option<bool> = .None
+                let cand_reparam = false
                 if ce.mid.distance(mid) <= tol_mm {
                     if ce.va == va && ce.vb == vb {
                         if ce.q1.distance(q1) <= tol_mm && ce.q3.distance(q3) <= tol_mm {
@@ -2402,10 +2410,11 @@ priv fn sew_append_active_parts(
                         let chord_len = pa_w.distance(pb_w)
                         let geo_tol = std.f64.clamp(0.35 * chord_len, tol_mm * 2.0, 0.12)
                         if match_open_nurbs_geometric(
-                            b.curves3[ce.c3_id.to_u64()], ce.t_min, ce.t_max, ce.mid,
-                            pa_w, q1, mid, q3, pb_w, geo_tol,
+                            b.curves3[ce.c3_id.to_u64()], ce.t_min, ce.t_max,
+                            c3, e.t_min, e.t_max, geo_tol,
                         ) {
                             cand_flip = .Some(ce.va == vb && ce.vb == va)
+                            cand_reparam = true
                         }
                     }
                 }
@@ -2417,6 +2426,7 @@ priv fn sew_append_active_parts(
                     cand_flip = match_closed_curve_geometric(
                         b.curves3[ce.c3_id.to_u64()], ce.t_min, ce.t_max, q1, mid, q3, geo_tol,
                     )
+                    if cand_flip is .Some(_) { cand_reparam = true }
                 }
                 if cand_flip is .Some(fl) {
                     let add_f = if fl { p_rev[ei] } else { p_fwd[ei] }
@@ -2437,6 +2447,7 @@ priv fn sew_append_active_parts(
                         match_id = .Some(ce.id)
                         match_ci = ci
                         match_flip = fl
+                        match_reparam = cand_reparam
                         if sc == 4u32 { break }
                     }
                 }
@@ -2449,6 +2460,7 @@ priv fn sew_append_active_parts(
                 canon_edges[match_ci].rev_cnt += add_r
                 e_map.push(cid)
                 e_flip.push(match_flip)
+                e_reparam.push(match_reparam)
                 e_contracted.push(false)
             } else {
                 let new_c3_id = e.curve3_id + c3_off
@@ -2473,6 +2485,7 @@ priv fn sew_append_active_parts(
                 e_buckets[e_bi].push(new_ci)
                 e_map.push(new_e.idx)
                 e_flip.push(false)
+                e_reparam.push(false)
                 e_contracted.push(false)
             }
         }
@@ -2505,13 +2518,14 @@ priv fn sew_append_active_parts(
                     let pt0 = if flip { eu.p_t_max } else { eu.p_t_min }
                     let pt1 = if flip { eu.p_t_min } else { eu.p_t_max }
                     let fwd = if flip { !eu.forward } else { eu.forward }
+                    let keep_pc = eu.has_pcurve && !e_reparam[ei]
                     raw_uses.push(d2cnc_brep_core.topo.EdgeUseEntry {
                         edge_id: e_map[ei],
                         face_id: b.faces.len().to_u32(),
-                        has_pcurve: eu.has_pcurve,
-                        pcurve_id: if eu.has_pcurve { eu.pcurve_id + c2_off } else { 0u32 },
-                        p_t_min: pt0,
-                        p_t_max: pt1,
+                        has_pcurve: keep_pc,
+                        pcurve_id: if keep_pc { eu.pcurve_id + c2_off } else { 0u32 },
+                        p_t_min: if keep_pc { pt0 } else { 0.0 },
+                        p_t_max: if keep_pc { pt1 } else { 1.0 },
                         forward: fwd,
                     })
                 }
