@@ -145,6 +145,12 @@ pub struct AxialLugScallopSpec {
     pub half_angle_deg: f64 = 0.0
     pub repeat_count: u32 = 0u32
     pub motif_angles_deg: Vec<f64> = []
+    pub has_s_curve_fillets: bool = false
+    pub sc_r_fil_in_mm: f64 = 0.0
+    pub sc_r_fil_out_mm: f64 = 0.0
+    pub sc_r_lug_mm: f64 = 0.0
+    pub sc_a1_deg: f64 = 0.0
+    pub sc_a2_deg: f64 = 0.0
 }
 
 /// One monotonic fill step in the pure-CAD de-feature-to-stock sequence.
@@ -7372,15 +7378,167 @@ priv fn extract_axial_lug_scallops(
             for wh in w_hs { wh_sum += wh }
             let wh_avg = wh_sum / w_hs.len().to_f64()
             let s_wbays = d2cnc_defeature_cam.surface_graph.sort_f64_asc(mut w_cs)
+            // Attempt exact analytical tangent S-curve refinement (concave floor fillet -> convex lug shoulder)
+            // across each wide barrel bay to eliminate 0.5-deg bin quantization and finish both walls cleanly.
+            let has_sc = false
+            let sc_r1: f64 = 0.0
+            let sc_r2: f64 = 0.0
+            let sc_rlug: f64 = 0.0
+            let sc_a1: f64 = 0.0
+            let sc_a2: f64 = 0.0
+            let exact_wbays: Vec<f64> = []
+            // Collect full-height concave floor fillets and convex lug shoulder fillets once.
+            let c1_angs: Vec<f64> = []
+            let c1_rs: Vec<f64> = []
+            let c1_xs: Vec<f64> = []
+            let c1_ys: Vec<f64> = []
+            let c2_angs: Vec<f64> = []
+            let c2_rs: Vec<f64> = []
+            let c2_xs: Vec<f64> = []
+            let c2_ys: Vec<f64> = []
+            let c2_rc: Vec<f64> = []
+            for fi_s in 0..nf {
+                let .Some(fr_s) = snap.get_face(fi_s) else { continue }
+                let sid_s = fr_s.surf_id.to_u64()
+                if sid_s >= snap.surfaces.len() { continue }
+                let .Cylinder { frame: cf_s, radius: rad_s } = snap.surfaces[sid_s] else { continue }
+                if cf_s.z_dir.dot(frame.z_dir).abs() < 0.996 { continue }
+                if rad_s < 1.5 || rad_s > 15.0 { continue }
+                let q_s = cf_s.origin.sub_pt(frame.origin)
+                let fx_s = q_s.dot(frame.x_dir)
+                let fy_s = q_s.dot(frame.y_dir)
+                let rc_s = std.f64.hypot(fx_s, fy_s)
+                if rc_s < 0.5 * bay_r_floor { continue }
+                let pts_s = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi_s.to_u32())
+                if pts_s.len() < 2u64 { continue }
+                let zlo_s = std.f64.INFINITY; let zhi_s = std.f64.NEG_INFINITY
+                for pw_s in pts_s {
+                    let lz_s = pw_s.sub_pt(frame.origin).dot(frame.z_dir)
+                    if lz_s < zlo_s { zlo_s = lz_s }
+                    if lz_s > zhi_s { zhi_s = lz_s }
+                }
+                if zlo_s > lug_z_lo + 2.0 || zhi_s < lug_z_hi - 2.0 { continue }
+                let ang_s = std.f64.rem_euclid(std.f64.atan2(fy_s, fx_s) * (180.0 / std.f64.PI), 360.0)
+                if !fr_s.forward {
+                    if (rc_s - (bay_r_floor + rad_s)).abs() <= 0.2 {
+                        c1_angs.push(ang_s)
+                        c1_rs.push(rad_s)
+                        c1_xs.push(fx_s)
+                        c1_ys.push(fy_s)
+                    }
+                } else {
+                    let r_top_s = rc_s + rad_s
+                    if r_top_s > bay_r_floor + 1.0 && r_top_s <= r_part + 0.2 {
+                        c2_angs.push(ang_s)
+                        c2_rs.push(rad_s)
+                        c2_xs.push(fx_s)
+                        c2_ys.push(fy_s)
+                        c2_rc.push(rc_s)
+                    }
+                }
+            }
+            if c1_angs.len() >= 2u64 && c2_angs.len() >= 2u64 {
+                let all_ok = true
+                let acc_r1: f64 = 0.0
+                let acc_r2: f64 = 0.0
+                let acc_rlug: f64 = 0.0
+                let acc_a1: f64 = 0.0
+                let acc_a2: f64 = 0.0
+                let matched_cnt: u64 = 0u64
+                for bi_w in 0..s_wbays.len() {
+                    let cw = s_wbays[bi_w]
+                    let fp_idx: i64 = -1i64
+                    let fn_idx: i64 = -1i64
+                    let fp_da: f64 = 999.0
+                    let fn_da: f64 = 999.0
+                    for k1 in 0..c1_angs.len() {
+                        let d_raw = std.f64.rem_euclid(c1_angs[k1] - cw + 180.0, 360.0) - 180.0
+                        if d_raw >= wh_avg - 8.0 && d_raw <= wh_avg + 10.0 && (d_raw - wh_avg).abs() < fp_da {
+                            fp_da = (d_raw - wh_avg).abs()
+                            fp_idx = k1.to_i64()
+                        } else if d_raw <= -(wh_avg - 8.0) && d_raw >= -(wh_avg + 10.0) && (-d_raw - wh_avg).abs() < fn_da {
+                            fn_da = (-d_raw - wh_avg).abs()
+                            fn_idx = k1.to_i64()
+                        }
+                    }
+                    if fp_idx < 0i64 || fn_idx < 0i64 { all_ok = false; break }
+                    let ip1 = fp_idx.to_u64()
+                    let in1 = fn_idx.to_u64()
+                    if (c1_rs[ip1] - c1_rs[in1]).abs() > 0.1 { all_ok = false; break }
+                    let d1p = std.f64.rem_euclid(c1_angs[ip1] - cw + 180.0, 360.0) - 180.0
+                    let d1n = std.f64.rem_euclid(c1_angs[in1] - cw + 180.0, 360.0) - 180.0
+                    if (d1p + d1n).abs() > 1.5 { all_ok = false; break }
+                    // Find tangent convex lug-shoulder cylinders for both + and - sides.
+                    let sp_idx: i64 = -1i64
+                    let sn_idx: i64 = -1i64
+                    for k2 in 0..c2_angs.len() {
+                        let dp2 = std.f64.hypot(c2_xs[k2] - c1_xs[ip1], c2_ys[k2] - c1_ys[ip1])
+                        if (dp2 - (c1_rs[ip1] + c2_rs[k2])).abs() <= 0.15 {
+                            let da2 = std.f64.rem_euclid(c2_angs[k2] - cw + 180.0, 360.0) - 180.0
+                            if da2 > d1p + 2.0 && da2 < d1p + 30.0 {
+                                sp_idx = k2.to_i64()
+                            }
+                        }
+                        let dn2 = std.f64.hypot(c2_xs[k2] - c1_xs[in1], c2_ys[k2] - c1_ys[in1])
+                        if (dn2 - (c1_rs[in1] + c2_rs[k2])).abs() <= 0.15 {
+                            let da2 = std.f64.rem_euclid(c2_angs[k2] - cw + 180.0, 360.0) - 180.0
+                            if da2 < d1n - 2.0 && da2 > d1n - 30.0 {
+                                sn_idx = k2.to_i64()
+                            }
+                        }
+                    }
+                    if sp_idx < 0i64 || sn_idx < 0i64 {
+                        // Allow 1-sided missing face only when another bay verified exact symmetry.
+                        exact_wbays.push(std.f64.rem_euclid(cw + 0.5 * (d1p + d1n), 360.0))
+                        continue
+                    }
+                    let ip2 = sp_idx.to_u64()
+                    let in2 = sn_idx.to_u64()
+                    if (c2_rs[ip2] - c2_rs[in2]).abs() > 0.1 { all_ok = false; break }
+                    let rlug_p = c2_rc[ip2] + c2_rs[ip2]
+                    let rlug_n = c2_rc[in2] + c2_rs[in2]
+                    if (rlug_p - rlug_n).abs() > 0.1 { all_ok = false; break }
+                    let d2p = std.f64.rem_euclid(c2_angs[ip2] - cw + 180.0, 360.0) - 180.0
+                    let d2n = std.f64.rem_euclid(c2_angs[in2] - cw + 180.0, 360.0) - 180.0
+                    let c_exact = std.f64.rem_euclid(cw + 0.5 * (d1p + d1n), 360.0)
+                    exact_wbays.push(c_exact)
+                    acc_r1 += 0.5 * (c1_rs[ip1] + c1_rs[in1])
+                    acc_r2 += 0.5 * (c2_rs[ip2] + c2_rs[in2])
+                    acc_rlug += 0.5 * (rlug_p + rlug_n)
+                    acc_a1 += 0.5 * (d1p - d1n)
+                    acc_a2 += 0.5 * (d2p - d2n)
+                    matched_cnt += 1u64
+                }
+                if all_ok && matched_cnt >= 1u64 && exact_wbays.len() == s_wbays.len() {
+                    let inv_m = 1.0 / matched_cnt.to_f64()
+                    has_sc = true
+                    sc_r1 = acc_r1 * inv_m
+                    sc_r2 = acc_r2 * inv_m
+                    sc_rlug = acc_rlug * inv_m
+                    sc_a1 = acc_a1 * inv_m
+                    sc_a2 = acc_a2 * inv_m
+                }
+            }
+            let final_wbays = if has_sc {
+                d2cnc_defeature_cam.surface_graph.sort_f64_asc(mut exact_wbays)
+            } else {
+                s_wbays
+            }
             out.push(AxialLugScallopSpec {
                 z_start_mm: lug_z_lo,
                 z_end_mm: lug_z_hi,
                 r_floor_mm: bay_r_floor,
                 r_outer_mm: r_part,
-                center_angle_deg: s_wbays[0u64],
+                center_angle_deg: final_wbays[0u64],
                 half_angle_deg: wh_avg,
-                repeat_count: s_wbays.len().to_u32(),
-                motif_angles_deg: s_wbays,
+                repeat_count: final_wbays.len().to_u32(),
+                motif_angles_deg: final_wbays,
+                has_s_curve_fillets: has_sc,
+                sc_r_fil_in_mm: sc_r1,
+                sc_r_fil_out_mm: sc_r2,
+                sc_r_lug_mm: sc_rlug,
+                sc_a1_deg: sc_a1,
+                sc_a2_deg: sc_a2,
             })
         }
     }
