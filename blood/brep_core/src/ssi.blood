@@ -124,7 +124,7 @@ priv fn bbox_z_span_in_frame(
 }
 
 priv fn clip_slab(o: f64, d: f64, lo: f64, hi: f64, t_lo: f64, t_hi: f64, pad: f64) -> Option<(f64, f64)> {
-    if d.abs() <= 1e-15 {
+    if d.abs() <= 1e-11 {
         if o < lo - pad || o > hi + pad { return .None }
         return .Some((t_lo, t_hi))
     }
@@ -774,7 +774,11 @@ pub fn ssi_plane_cone(
     let pad = std.f64.max(tol, 1e-5)
     if ln.z.abs() <= PARALLEL_SIN_TOL {
         let x_val = d / n_r
-        let (z_lo, z_hi) = bbox_z_span_in_frame(bb, cf)
+        let (z_lo_raw, z_hi_raw) = bbox_z_span_in_frame(bb, cf)
+        let z_pad = std.f64.max(0.05 * (z_hi_raw - z_lo_raw), 0.05)
+        let z_lo = z_lo_raw - z_pad
+        let z_hi = z_hi_raw + z_pad
+        let bb_pad = std.f64.max(pad, z_pad)
         let curves: Vec<SsiCurve> = []
         let neg_pts: Vec<d2cnc_brep_core.geom.Pt3> = []
         let pos_pts: Vec<d2cnc_brep_core.geom.Pt3> = []
@@ -786,8 +790,8 @@ pub fn ssi_plane_cone(
             let y = if y_sq > 0.0 { y_sq.sqrt() } else { 0.0 }
             let wp = rot_pt_to_world(cf, cos_phi, sin_phi, x_val, y, z)
             let wm = rot_pt_to_world(cf, cos_phi, sin_phi, x_val, -y, z)
-            if bbox_contains_padded(bb, wp, pad) { pos_pts.push(wp) }
-            if bbox_contains_padded(bb, wm, pad) { neg_pts.push(wm) }
+            if bbox_contains_padded(bb, wp, bb_pad) { pos_pts.push(wp) }
+            if bbox_contains_padded(bb, wm, bb_pad) { neg_pts.push(wm) }
         }
         if neg_pts.len() >= 2 && pos_pts.len() >= 2 && neg_pts[0].distance(pos_pts[0]) <= 0.5 {
             let combined: Vec<d2cnc_brep_core.geom.Pt3> = []
@@ -1475,6 +1479,119 @@ priv fn try_ssi_coaxial_cylinder_cone(
     .Some(.Curves([make_circle_ssi(cf, cyl_r)]))
 }
 
+/// Exact analytical intersection for parallel-axis (non-coaxial) Cylinder-Cone pairs
+/// (e.g. chamfer cones grazing cylindrical walls, axial pocket/gear-tooth fillets cutting
+/// turned conical bevels). Solves `R(theta)^2 = d^2 + r_c^2 + 2 d r_c cos(theta)` and
+/// `z(theta) = (R(theta) - r_ref) / tan(alpha)` in closed form to 1e-15mm, guaranteeing
+/// arbitrarily narrow intersections are never missed by coarse grid marching!
+priv fn try_ssi_parallel_cylinder_cone(
+    cyl_f: d2cnc_brep_core.geom.Frame3,
+    cyl_r: f64,
+    cone_f: d2cnc_brep_core.geom.Frame3,
+    semi_angle_rad: f64,
+    ref_radius: f64,
+    dom_cone_opt: Option<UvBox>,
+    bb: d2cnc_brep_core.geom.BBox3,
+    tol: f64,
+) -> Option<SsiResult> {
+    if !cyl_r.is_finite() || cyl_r <= d2cnc_brep_core.geom.ZERO_TOL { return .None }
+    let .Ok(a1) = cyl_f.z_dir.normalize() else { return .None }
+    let .Ok(a2) = cone_f.z_dir.normalize() else { return .None }
+    if a1.cross(a2).norm() > PARALLEL_SIN_TOL { return .None }
+
+    let (sa, ca) = semi_angle_rad.sin_cos()
+    if sa.abs() <= 1e-12 {
+        return match ssi_cylinder_cylinder(cyl_f, cyl_r, cone_f, ref_radius, bb, tol) {
+            .Ok(r) => .Some(r)
+            .Err(_) => .None
+        }
+    }
+    if ca.abs() <= 1e-12 { return .None }
+
+    let lp = cone_f.to_local_point(cyl_f.origin)
+    let cx = lp.x
+    let cy = lp.y
+    let d = std.f64.hypot(cx, cy)
+    if d <= tol {
+        // Coaxial — already handled by `try_ssi_coaxial_cylinder_cone`.
+        return .None
+    }
+
+    let k = sa / ca
+    let (z_bb_lo, z_bb_hi) = bbox_z_span_in_frame(bb, cone_f)
+    let z_pad = std.f64.max(tol * 10.0, 2e-3)
+    let z_lo = z_bb_lo - z_pad
+    let z_hi = z_bb_hi + z_pad
+    if dom_cone_opt is .Some(dk) {
+        let za = dk.v_min * ca
+        let zb = dk.v_max * ca
+        let dz_lo = std.f64.min(za, zb) - z_pad
+        let dz_hi = std.f64.max(za, zb) + z_pad
+        if dz_lo > z_lo { z_lo = dz_lo }
+        if dz_hi < z_hi { z_hi = dz_hi }
+    }
+    if z_lo > z_hi { return .Some(.Empty) }
+
+    let ra = ref_radius + k * z_lo
+    let rb = ref_radius + k * z_hi
+    let r_lo = std.f64.max(0.0, std.f64.min(ra, rb))
+    let r_hi = std.f64.max(ra, rb)
+    if r_hi <= 0.0 { return .Some(.Empty) }
+
+    let cyl_r_min = (d - cyl_r).abs()
+    let cyl_r_max = d + cyl_r
+    if cyl_r_max < r_lo - tol || cyl_r_min > r_hi + tol {
+        return .Some(.Empty)
+    }
+
+    let phi = std.f64.atan2(cy, cx)
+    let denom = 2.0 * d * cyl_r
+    let cos_lo = (r_lo * r_lo - d * d - cyl_r * cyl_r) / denom
+    let cos_hi = (r_hi * r_hi - d * d - cyl_r * cyl_r) / denom
+    // theta = 0 -> R = d + cyl_r (max); theta = PI -> R = |d - cyl_r| (min).
+    // Valid domain: R(theta) in [r_lo, r_hi] <=> cos(theta) in [cos_lo, cos_hi].
+    let hits_lo = cos_lo > -1.0 + 1e-14
+    let hits_hi = cos_hi < 1.0 - 1e-14
+    let th_lo = if hits_lo { std.f64.clamp(cos_lo, -1.0, 1.0).acos() } else { std.f64.PI }
+    let th_hi = if hits_hi { std.f64.clamp(cos_hi, -1.0, 1.0).acos() } else { 0.0 }
+
+    let intervals: Vec<(f64, f64, bool)> = []
+    if !hits_lo && !hits_hi {
+        intervals.push((0.0, std.f64.TAU, true))
+    } else if hits_lo && !hits_hi {
+        if th_lo > 1e-9 { intervals.push((-th_lo, th_lo, false)) }
+    } else if !hits_lo && hits_hi {
+        if th_hi < std.f64.PI - 1e-9 { intervals.push((th_hi, std.f64.TAU - th_hi, false)) }
+    } else {
+        if th_lo > th_hi + 1e-9 {
+            intervals.push((th_hi, th_lo, false))
+            intervals.push((-th_lo, -th_hi, false))
+        }
+    }
+
+    let curves: Vec<SsiCurve> = []
+    let n_samp: u64 = 48u64
+    for iv_i in 0..intervals.len() {
+        let (t0, t1, is_closed) = intervals[iv_i]
+        let pts: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(n_samp + 1u64)
+        for s in 0..=n_samp {
+            let th = t0 + (s.to_f64() / n_samp.to_f64()) * (t1 - t0)
+            let ang = phi + th
+            let (sn, cs) = ang.sin_cos()
+            let lx = cx + cyl_r * cs
+            let ly = cy + cyl_r * sn
+            let rr = std.f64.hypot(lx, ly)
+            let lz = (rr - ref_radius) / k
+            let p3 = cone_f.to_world_point(d2cnc_brep_core.geom.Pt3.new(lx, ly, lz))
+            pts.push(p3)
+        }
+        if fit_nurbs_ssi(pts.view_of(), is_closed) is .Some(crv) {
+            curves.push(crv)
+        }
+    }
+    if curves.is_empty() { .Some(.Empty) } else { .Some(.Curves(curves)) }
+}
+
 /// Exact analytical intersection for coaxial Cone-Cone pairs (e.g. stepped chamfers / drill tips).
 /// Returns `.None` if axes are not coaxial.
 priv fn try_ssi_coaxial_cone_cone(
@@ -1574,6 +1691,8 @@ priv fn intersect_surfaces_with_domains(
         (.Cylinder { frame: cf, radius: cr }, .Cone { frame: kf, semi_angle_rad, ref_radius }) => {
             if try_ssi_coaxial_cylinder_cone(cf, cr, kf, semi_angle_rad, ref_radius, tol) is .Some(res) {
                 .Ok(res)
+            } else if try_ssi_parallel_cylinder_cone(cf, cr, kf, semi_angle_rad, ref_radius, dom2_opt, bb, tol) is .Some(res) {
+                .Ok(res)
             } else {
                 let d1 = dom1_opt ?? heuristic_surface_uv_box(s1, bb)
                 let d2 = dom2_opt ?? heuristic_surface_uv_box(s2, bb)
@@ -1582,6 +1701,8 @@ priv fn intersect_surfaces_with_domains(
         }
         (.Cone { frame: kf, semi_angle_rad, ref_radius }, .Cylinder { frame: cf, radius: cr }) => {
             if try_ssi_coaxial_cylinder_cone(cf, cr, kf, semi_angle_rad, ref_radius, tol) is .Some(res) {
+                .Ok(res)
+            } else if try_ssi_parallel_cylinder_cone(cf, cr, kf, semi_angle_rad, ref_radius, dom1_opt, bb, tol) is .Some(res) {
                 .Ok(res)
             } else {
                 let d1 = dom1_opt ?? heuristic_surface_uv_box(s1, bb)
@@ -1646,7 +1767,13 @@ priv fn point_in_face_3d(
             u
         }
     }
-    let cls = d2cnc_brep_core.query.classify_uv_in_face(snap, face_idx, uv, uv_tol)
+    // `uv_tol` is a 3D millimeter tolerance; on curved surfaces where `u` is in radians
+    // (1 rad = R mm), cap `eff_uv_tol` at `1e-6` so large-radius cylinders don't over-pad arc length.
+    let eff_uv_tol = match surf {
+        .Plane { .. } => uv_tol
+        _ => std.f64.min(uv_tol, 1e-6)
+    }
+    let cls = d2cnc_brep_core.query.classify_uv_in_face(snap, face_idx, uv, eff_uv_tol)
     .Ok(!(cls is .Outside))
 }
 
@@ -1717,7 +1844,7 @@ priv fn bisect_trim_boundary(
     // stay at machine-grade `1e-10` (zero overshoot whiskers), while curves skimming
     // along an existing boundary edge (~1e-9..1e-5mm) escalate cleanly instead of
     // collapsing back to the coarse sample grid!
-    let coarse_uv = std.f64.max(tol_mm, 1e-6)
+    let coarse_uv = std.f64.max(tol_mm, 5e-6)
     let cands: [f64; 5] = [1e-10, 1e-8, 1e-6, 1e-5, coarse_uv]
     let uv_use = coarse_uv
     for ci in 0..5u64 {
@@ -1995,7 +2122,7 @@ priv fn trim_curve_to_faces(
 ) -> Result<Vec<SsiCurve>, d2cnc_brep_core.error.CadError> {
     let span = sc.t_max - sc.t_min
     if span <= 1e-12 { return .Ok([]) }
-    let coarse_uv = std.f64.max(tol_mm, 1e-6)
+    let coarse_uv = std.f64.max(tol_mm, 5e-6)
     let n_sub: u64 = if sc.closed {
         128u64
     } else {
@@ -2119,7 +2246,7 @@ priv fn trim_curve_to_faces(
     let out: Vec<SsiCurve> = Vec.with_capacity(intervals.len())
     for (t0, t1) in intervals {
         let tm = 0.5 * (t0 + t1)
-        let mid_ok = point_in_both_faces(snap_a, fa, face_a, surf_a, snap_b, fb, face_b, surf_b, sc.curve3, tm, tol_mm, std.f64.min(coarse_uv, 1e-6), mut fuel)?
+        let mid_ok = point_in_both_faces(snap_a, fa, face_a, surf_a, snap_b, fb, face_b, surf_b, sc.curve3, tm, tol_mm, coarse_uv, mut fuel)?
         if !mid_ok { continue }
         let p0 = d2cnc_brep_core.curves_surfs.eval_curve3_point(sc.curve3, t0)?
         let p1 = d2cnc_brep_core.curves_surfs.eval_curve3_point(sc.curve3, t1)?

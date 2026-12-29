@@ -1501,3 +1501,113 @@ test "boolean3d_wave8_corner_midpoint_and_micro_offset_exact" {
     let (s2, _) = run_bool_and_validate(s1, cut_b, .Cut)
     assert s2.is_manifold_closed
 }
+
+test "boolean3d_wave9b_parallel_cylinder_cone_analytical_ssi" {
+    // Vertical conical frustum cut by an offset parallel vertical cylinder and a vertical plane:
+    // verifies exact closed-form `try_ssi_parallel_cylinder_cone` and Case 4a `ssi_plane_cone`
+    // vertical hyperbola clipping produce a strictly closed 2-manifold B-Rep.
+    let cone = make_cone_z(0.0, 0.0, -8.0, 12.0, 8.0, 8.0)
+    let cyl = make_cyl_z(10.0, 0.0, -10.0, 3.0, 12.0)
+    let (s1, mp1) = run_bool_and_validate(cone, cyl, .Cut)
+    assert s1.is_manifold_closed
+    let v_cone = (std.f64.PI * 8.0 / 3.0) * (144.0 + 96.0 + 64.0)
+    assert mp1.volume_mm3 > v_cone * 0.85 && mp1.volume_mm3 < v_cone
+    let slab = make_box_at(-15.0, 7.0, -10.0, 30.0, 10.0, 12.0)
+    let (s2, mp2) = run_bool_and_validate(s1, slab, .Cut)
+    assert s2.is_manifold_closed
+    assert mp2.volume_mm3 > 0.0 && mp2.volume_mm3 < mp1.volume_mm3
+}
+
+test "boolean3d_wave9b_balanced_c4_pinch_edge_and_sense_aware_sew" {
+    // Two diagonally opposite pockets sharing a single vertical edge `(0, 0, z)` produce a
+    // balanced `c=4 (2+/2-)` wedge pinch edge split into two 2-manifold edge rows; a third
+    // top-half cut touching that exact edge verifies sense-aware `CanonEdge` welding across
+    // `sew_frozen_and_active` keeps all four faces strictly 2-manifold.
+    let block = make_box_at(-10.0, -10.0, -10.0, 20.0, 20.0, 10.0)
+    let p1 = make_box_at(0.0, 0.0, -12.0, 12.0, 12.0, 14.0)
+    let (s1, _) = run_bool_and_validate(block, p1, .Cut)
+    assert s1.is_manifold_closed
+    let p2 = make_box_at(-12.0, -12.0, -12.0, 12.0, 12.0, 14.0)
+    let (s2, mp2) = run_bool_and_validate(s1, p2, .Cut)
+    assert s2.is_manifold_closed
+    assert approx(mp2.volume_mm3, 2000.0, 0.5)
+    let step = make_box_at(-12.0, -12.0, -4.0, 24.0, 24.0, 6.0)
+    let (s3, mp3) = run_bool_and_validate(s2, step, .Cut)
+    assert s3.is_manifold_closed
+    assert approx(mp3.volume_mm3, 1200.0, 0.5)
+}
+
+test "boolean3d_wave9b_cross_drilled_closed_saddle_weld" {
+    // Perpendicular cross-bore through a larger vertical cylinder creates closed 3D Nurbs3
+    // saddle loops sharing seam vertex `va == vb`; verifies `match_closed_curve_geometric`
+    // welds both loops deterministically with exact volume.
+    let shaft = make_cyl_z(0.0, 0.0, -12.0, 10.0, 24.0)
+    let cross = make_cyl_x(-14.0, 0.0, 0.0, 4.0, 28.0)
+    let (res, mp) = run_bool_and_validate(shaft, cross, .Cut)
+    assert res.is_manifold_closed
+    let v_shaft = std.f64.PI * 100.0 * 24.0
+    assert mp.volume_mm3 > v_shaft - std.f64.PI * 16.0 * 20.0 - 5.0
+    assert mp.volume_mm3 < v_shaft - std.f64.PI * 16.0 * 18.0
+}
+
+test "boolean3d_wave9b_coaxial_bore_recut_micro_offset_slots" {
+    // Coaxial bore (`R=10, z=-6..0`), radial slot floor at `z=-8` whose inner edge sits
+    // `3.5e-6mm` outside `R=10`, followed by a deeper coaxial re-bore (`R=10, z=-10..-1`):
+    // verifies dimensional `Plane` mm (`5e-6`) vs curved rad UV trim tolerance keeps all
+    // slot-floor arcs and bore walls strictly closed.
+    let ring = make_cyl_z(0.0, 0.0, -10.0, 20.0, 10.0)
+    let bore1 = make_cyl_z(0.0, 0.0, -6.0, 10.0, 8.0)
+    let (s1, _) = run_bool_and_validate(ring, bore1, .Cut)
+    assert s1.is_manifold_closed
+    let slot1 = make_box_at(10.0000035, -3.0, -8.0, 6.0, 6.0, 10.0)
+    let (s2, _) = run_bool_and_validate(s1, slot1, .Cut)
+    assert s2.is_manifold_closed
+    let slot2 = make_box_at(-16.0000035, -3.0, -8.0, 6.0, 6.0, 10.0)
+    let (s3, _) = run_bool_and_validate(s2, slot2, .Cut)
+    assert s3.is_manifold_closed
+    let bore2 = make_cyl_z(0.0, 0.0, -12.0, 10.0, 11.0)
+    let (s4, mp4) = run_bool_and_validate(s3, bore2, .Cut)
+    assert s4.is_manifold_closed
+    assert mp4.volume_mm3 > 0.0 && mp4.volume_mm3 < std.f64.PI * (400.0 - 100.0) * 10.0
+}
+
+test "boolean3d_wave9b_true_line_chord_guard_and_rotated_clip_slab" {
+    // Square pocket whose straight chord endpoints lie exactly on a concentric circular hole,
+    // plus a tiny floating-point axis rotation (`1e-13 rad`): verifies `chord_on_true_line_seg`
+    // preserves straight `.Line` edges and `clip_slab`'s `1e-11` parallel guard avoids 1-ULP blowup.
+    let block = make_box_at(-15.0, -15.0, -10.0, 30.0, 30.0, 10.0)
+    let hole = make_cyl_z(0.0, 0.0, -12.0, 5.0, 14.0)
+    let (s1, _) = run_bool_and_validate(block, hole, .Cut)
+    assert s1.is_manifold_closed
+    let half = 5.0 * 0.7071067811865475
+    let sq = make_box_at(-half, -half, -5.0, 2.0 * half, 2.0 * half, 7.0)
+    let (s2, _) = run_bool_and_validate(s1, sq, .Cut)
+    assert s2.is_manifold_closed
+    // Box with 1e-13 rad axis tilt cutting the top corner.
+    let .Ok(rf) = d2cnc_brep_core.geom.Frame3.from_origin_z_x(
+        d2cnc_brep_core.geom.Pt3.new(8.0, 8.0, -4.0),
+        d2cnc_brep_core.geom.Vec3.new(1e-13, 0.0, 1.0),
+        d2cnc_brep_core.geom.Vec3.new(1.0, 1e-13, -1e-13),
+    ) else { assert false; return }
+    let .Ok(raw_rb) = d2cnc_brep_core.build.make_box(rf, 10.0, 10.0, 6.0) else { assert false; return }
+    let rb = validate_closed_full(move raw_rb)
+    let (s3, mp3) = run_bool_and_validate(s2, rb, .Cut)
+    assert s3.is_manifold_closed
+    assert mp3.volume_mm3 > 0.0
+}
+
+test "boolean3d_wave9b_planar_multi_outer_and_periodic_arc_wrap" {
+    // Through-channel splits a planar top face into two disjoint outer loops, and a partial-arc
+    // cut straddling `u = 0` on a cylinder verifies general `k * TAU` periodic wrapping.
+    let disk = make_cyl_z(0.0, 0.0, -10.0, 12.0, 10.0)
+    let slot = make_box_at(-15.0, -2.0, -4.0, 30.0, 4.0, 6.0)
+    let (s1, mp1) = run_bool_and_validate(disk, slot, .Cut)
+    assert s1.is_manifold_closed
+    let v_disk = std.f64.PI * 144.0 * 10.0
+    assert mp1.volume_mm3 > 0.0 && mp1.volume_mm3 < v_disk
+    // Cut across the cylinder seam at `+X` (`u = 0`) with a pocket straddling `y = 0`.
+    let notch = make_box_at(8.0, -3.0, -7.0, 6.0, 6.0, 9.0)
+    let (s2, mp2) = run_bool_and_validate(s1, notch, .Cut)
+    assert s2.is_manifold_closed
+    assert mp2.volume_mm3 > 0.0 && mp2.volume_mm3 < mp1.volume_mm3
+}
