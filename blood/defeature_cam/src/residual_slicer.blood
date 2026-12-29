@@ -231,6 +231,66 @@ priv fn rs_simplify_closed_collinear(pts: [d2cnc_brep_core.geom.Pt2], tol: f64, 
     if out.len() >= 3 { out } else { work }
 }
 
+/// Strictly-outward-safe running-anchor simplification for CCW outer keep-out islands:
+/// drops vertex `j` in `(anchor..=i)` ONLY when it lies on/inside (`d_left >= -0.0002`)
+/// chord `(p_a, p_b)` within `tol`, so convex arcs can never sag inward (`0`-gouge).
+pub fn rs_simplify_closed_outward_ccw(
+    pts: [d2cnc_brep_core.geom.Pt2],
+    tol: f64,
+    dedup_eps: f64,
+) -> Vec<d2cnc_brep_core.geom.Pt2> {
+    let dedup: Vec<d2cnc_brep_core.geom.Pt2> = []
+    for p in pts {
+        if !p.is_finite() { continue }
+        if dedup.is_empty() || dedup[dedup.len() - 1].distance(p) > dedup_eps {
+            dedup.push(p)
+        }
+    }
+    let valid_n = dedup.len()
+    while valid_n > 1 && dedup[valid_n - 1].distance(dedup[0]) <= dedup_eps {
+        valid_n -= 1
+    }
+    if valid_n < 3 { return [] }
+    let work: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(valid_n)
+    for i in 0..valid_n { work.push(dedup[i]) }
+    let n = work.len()
+    if n <= 3 { return work }
+    let out: Vec<d2cnc_brep_core.geom.Pt2> = [work[0]]
+    let anchor: u64 = 0u64
+    let i: u64 = 1u64
+    while i < n {
+        let nxt_idx = if i + 1u64 < n { i + 1u64 } else { 0u64 }
+        let p_a = work[anchor]
+        let p_b = work[nxt_idx]
+        let seg_len = p_a.distance(p_b)
+        let can_drop = (i - anchor) < 32u64 && seg_len <= 40.0
+        if can_drop {
+            let dx = p_b.x - p_a.x
+            let dy = p_b.y - p_a.y
+            let j = anchor + 1u64
+            while j <= i {
+                let pj = work[j]
+                let d_left = if seg_len > 1e-12 {
+                    (dx * (pj.y - p_a.y) - dy * (pj.x - p_a.x)) / seg_len
+                } else {
+                    0.0
+                }
+                if d_left < -0.0002 || rs_point_to_seg_dist(pj, p_a, p_b) > tol {
+                    can_drop = false
+                    break
+                }
+                j += 1u64
+            }
+        }
+        if !can_drop {
+            out.push(work[i])
+            anchor = i
+        }
+        i += 1u64
+    }
+    if out.len() >= 3 { out } else { work }
+}
+
 /// Conservatively insets a simple CCW hole-pocket boundary inward by `offset` mm (miter clamped
 /// to `2.0 * offset`). Used solely on `preview`-tessellated mega-meshes (`> 220k` tris) where
 /// coarse arc chords can sag `0.020..0.035mm` past true curved cylinder walls. Returns `[]` if
@@ -2714,7 +2774,8 @@ pub fn compute_upper_envelope_shadow_band(
     let dropped_slivers: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
     let dropped_sliver_area: f64 = 0.0
     for r in k_merged {
-        let simp0 = rs_simplify_closed_collinear(r.outer.view_of(), 0.012, 0.015)
+        let ccw0 = rs_ensure_winding(r.outer.view_of(), true)
+        let simp0 = rs_simplify_closed_outward_ccw(ccw0.view_of(), 0.012, 0.004)
         let use_lp = if simp0.len() >= 3 && rs_is_simple_loop(simp0.view_of()) {
             simp0
         } else if rs_is_simple_loop(r.outer.view_of()) {
