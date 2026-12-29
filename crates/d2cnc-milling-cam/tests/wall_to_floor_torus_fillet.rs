@@ -1,8 +1,8 @@
 use d2cnc_milling_cam::face_check::face_check;
 use d2cnc_milling_cam::milling_surface_extraction::CqShape;
 use d2cnc_milling_cam::milling_surface_finish::{
-    finish_operations, is_horizontal_wall_to_floor_torus_fillet, plan_faces,
-    sinker_edm_handoff_features_from_ops, surface_facts, FaceFacts, Samples,
+    face_plan, finish_operations, is_horizontal_wall_to_floor_torus_fillet, plan_faces,
+    sinker_edm_handoff_features_from_ops, surface_facts, FaceFacts, RadiusRow, Samples, SetupFacts,
 };
 use sc_occ::BRepBuilderAPI::{
     BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeWire,
@@ -330,4 +330,156 @@ fn solidcore_3d_open_bore_r02_torus_fillet_skips_ball_surfacing_and_passes_face_
         .expect("torus row in face_check");
     assert_eq!(row["status"], json!("made"), "wall-to-floor R0.2 fillet must be made by flat end mill: {row}");
     assert_eq!(row["by"], json!("milling"));
+}
+
+#[test]
+fn convex_outer_edge_break_saddle_torus_is_not_wall_to_floor_fillet_pt15259() {
+    // PT-015259 F64/F66/F68/F70/F79: R1 convex bottom outer edge-break wrapping around an R3
+    // concave vertical corner -> saddle torus with R_maj = 4.0, R_min = 1.0, Z = [0, 1].
+    // Its major curvature is concave (+1/3.0), but its minor cross-section is CONVEX (outward
+    // normal points AWAY from the minor-circle center at r = 4.0, z = 1.0).
+    let mut pts = Vec::new();
+    let mut norms = Vec::new();
+    for &theta_deg in &[15.0_f64, 45.0, 75.0] {
+        let th = theta_deg.to_radians();
+        for &phi_deg in &[15.0_f64, 45.0, 75.0] {
+            let ph = phi_deg.to_radians();
+            // Point on inner half of torus (r = 4 - 1*cos(phi), z = 1 - 1*sin(phi))
+            // Outward normal points radially inward (-cos(phi)) and down (-sin(phi)):
+            // vector from minor center (r=4, z=1) to p is (-cos(phi), -sin(phi)), so
+            // dot(n, p - C_minor) = +1.0 > 0 (convex minor arc!).
+            let r = 4.0 - 1.0 * ph.cos();
+            let z = 1.0 - 1.0 * ph.sin();
+            pts.push([r * th.cos(), r * th.sin(), z]);
+            norms.push([-ph.cos() * th.cos(), -ph.cos() * th.sin(), -ph.sin()]);
+        }
+    }
+    let n = pts.len();
+    let samples = Samples {
+        points: pts,
+        normals: norms,
+        concave: vec![1.0 / 3.0; n],
+        edge: vec![0.3; n],
+        min_abs_curvature: vec![Some(1.0 / 3.0); n],
+    };
+    assert!(
+        !is_horizontal_wall_to_floor_torus_fillet(
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            4.0,
+            1.0,
+            &samples,
+            Some([0.0, 0.0, 0.0, 4.0, 4.0, 1.0]),
+        ),
+        "convex R1 outer edge-break saddle torus around R3 vertical corner must NOT be classified as wall-to-floor fillet"
+    );
+}
+
+#[test]
+fn face_plan_short_reach_uses_min_covering_depth_not_long_leg_single_axis_pt15259() {
+    // PT-015259 F48 on an 86 x 82 x 34 mm L-shaped part:
+    // - >Y sees 100% of samples but requires 78.0 mm reach across the 86 mm horizontal base plate.
+    // - <Z (9.64 mm), <X (12.79 mm), and >Z (27.45 mm) collectively cover 100% of samples.
+    // With only a Ø1 mm ball end mill of reach 4 mm, `face_plan` must still refuse reach,
+    // reporting 27.45 mm (exact minimum covering depth across cardinal setups) rather than 78.0 mm.
+    let mut setups = IndexMap::new();
+    setups.insert(
+        ">Y".to_string(),
+        SetupFacts {
+            facing: vec![true, true, true, true],
+            radii: vec![RadiusRow {
+                radius_mm: 0.5,
+                reach_mm: Some(78.0),
+                stickout_mm: Some(78.04),
+                blocked: 0,
+                reached: vec![true, true, true, true],
+            }],
+        },
+    );
+    setups.insert(
+        ">Z".to_string(),
+        SetupFacts {
+            facing: vec![true, true, true, false],
+            radii: vec![RadiusRow {
+                radius_mm: 0.5,
+                reach_mm: Some(27.45),
+                stickout_mm: Some(27.48),
+                blocked: 0,
+                reached: vec![true, true, true, false],
+            }],
+        },
+    );
+    setups.insert(
+        "<X".to_string(),
+        SetupFacts {
+            facing: vec![true, true, false, false],
+            radii: vec![RadiusRow {
+                radius_mm: 0.5,
+                reach_mm: Some(12.79),
+                stickout_mm: Some(12.96),
+                blocked: 0,
+                reached: vec![true, true, false, false],
+            }],
+        },
+    );
+    setups.insert(
+        "<Z".to_string(),
+        SetupFacts {
+            facing: vec![false, false, false, true],
+            radii: vec![RadiusRow {
+                radius_mm: 0.5,
+                reach_mm: Some(9.64),
+                stickout_mm: Some(9.64),
+                blocked: 0,
+                reached: vec![false, false, false, true],
+            }],
+        },
+    );
+    let facts = FaceFacts {
+        area_mm2: 6.22,
+        concave_radius_mm: Some(0.6867),
+        concave: true,
+        turned: false,
+        wall_to_floor_fillet: false,
+        extruded_wall: None,
+        surface: json!({"kind": "bspline"}),
+        triangles: vec![],
+        setups,
+    };
+    let cutters = vec![json!({
+        "id": "ball-1",
+        "category": "ball_end_mill",
+        "diameter_mm": 1.0,
+        "flute_mm": 4.0,
+        "reach_mm": 4.0,
+        "overall_length_mm": 50.0,
+    })];
+    let plan = face_plan(&facts, &cutters, &json!("aluminum_6061"), None, None, None).expect("face_plan");
+    let limit = plan["limit"].as_array().expect("reach limit");
+    assert_eq!(limit[0], json!("reach"));
+    let reported_depth = limit[1].as_f64().expect("depth");
+    assert!(
+        (reported_depth - 27.45).abs() < 0.05,
+        "expected minimum covering depth ~27.45 mm, not 78.0 mm; got {reported_depth}"
+    );
+
+    // Negative check: a genuine single-axis 45 mm deep blind cavity with no other covering setup
+    // must still report 45.0 mm.
+    let mut blind_setups = IndexMap::new();
+    blind_setups.insert(
+        ">Z".to_string(),
+        SetupFacts {
+            facing: vec![true, true, true],
+            radii: vec![RadiusRow {
+                radius_mm: 0.5,
+                reach_mm: Some(45.0),
+                stickout_mm: Some(45.0),
+                blocked: 0,
+                reached: vec![true, true, true],
+            }],
+        },
+    );
+    let blind_facts = FaceFacts { setups: blind_setups, ..facts };
+    let blind_plan = face_plan(&blind_facts, &cutters, &json!("aluminum_6061"), None, None, None).expect("face_plan");
+    assert_eq!(blind_plan["limit"], json!(["reach", 45.0]));
 }

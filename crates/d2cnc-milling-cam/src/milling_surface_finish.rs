@@ -1333,6 +1333,7 @@ pub fn is_horizontal_wall_to_floor_torus_fillet(
     let mut max_rad_dot = f64::NEG_INFINITY;
     let mut min_ax_dot = f64::INFINITY;
     let mut max_ax_dot = f64::NEG_INFINITY;
+    let mut minor_concave_count = 0usize;
 
     for (p, n) in samples.points.iter().zip(&samples.normals) {
         let n_norm = norm3(n);
@@ -1354,6 +1355,13 @@ pub fn is_horizontal_wall_to_floor_torus_fillet(
         let r_unit = [radial[0] / r_dist, radial[1] / r_dist, radial[2] / r_dist];
         let r_dot = sc_np::np_dot(&nu, &r_unit);
         let a_dot = sc_np::np_dot(&nu, &axis);
+        // Verify the minor cross-section itself is concave (outward normal points toward the
+        // minor-circle center at r = major_r, along = 0), rejecting saddle-shaped convex outer
+        // edge-break rounds that wrap around a concave vertical corner (e.g. PT-015259).
+        let minor_outward_dot = (r_dist - major_r) * r_dot + along * a_dot;
+        if minor_outward_dot < -0.25 * minor_r {
+            minor_concave_count += 1;
+        }
 
         axial_min = axial_min.min(along);
         axial_max = axial_max.max(along);
@@ -1365,6 +1373,9 @@ pub fn is_horizontal_wall_to_floor_torus_fillet(
         max_ax_dot = max_ax_dot.max(a_dot);
     }
 
+    if minor_concave_count * 2 <= samples.points.len() {
+        return false;
+    }
     if (axial_max - axial_min) > max_quarter_span || (rad_max - rad_min) > max_quarter_span {
         return false;
     }
@@ -2017,7 +2028,7 @@ pub fn face_plan(
 ) -> ScResult<Value> {
     let mut best: IndexMap<String, SetupChoice> = IndexMap::new();
     let mut reach_of: IndexMap<String, f64> = IndexMap::new();
-    let mut short: Vec<(bool, f64)> = Vec::new();
+    let mut short: Vec<(bool, f64, &Vec<bool>)> = Vec::new();
     let count = |covers: &Vec<bool>| covers.iter().filter(|x| **x).count();
     for (selector, setup) in &facts.setups {
         for row in &setup.radii {
@@ -2032,7 +2043,7 @@ pub fn face_plan(
                 None => {
                     let local_ok = _choose_with_stickout(cutters, row.radius_mm, reach, reach, material, None)?.is_some();
                     let failed_depth = if local_ok { stickout } else { reach };
-                    short.push((row.reached.iter().all(|x| *x), failed_depth));
+                    short.push((row.reached.iter().all(|x| *x), failed_depth, &row.reached));
                     continue;
                 }
             };
@@ -2138,12 +2149,41 @@ pub fn face_plan(
         }
     }
     if !short.is_empty() {
-        let min_of = |values: Vec<f64>| values.iter().copied().fold(values[0], |a, b| if b < a { b } else { a });
-        let reach = if short.iter().any(|(whole, _)| *whole) {
-            min_of(short.iter().filter(|(whole, _)| *whole).map(|(_, v)| *v).collect())
-        } else {
-            min_of(short.iter().map(|(_, v)| *v).collect())
-        };
+        // Exact minimum reach threshold needed to cover 100% of samples across cardinal setups:
+        // sort all available setups (`best` + `short`) by required depth ascending and stop at the
+        // first depth whose cumulative union covers every sample. This avoids reporting an
+        // L-shaped part's long-leg single-axis reach (e.g. 78 mm along +Y on a 34 mm tall part)
+        // when shorter orthogonal setups (<Z, <X, >Z) cover 100% of the face.
+        let mut ranked: Vec<(f64, &Vec<bool>)> = short
+            .iter()
+            .map(|(_, d, r)| (*d, *r))
+            .collect();
+        for (sel, item) in &best {
+            let db = reach_of.get(sel).copied().unwrap_or(0.0);
+            ranked.push((db, &item.1));
+        }
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut reach: Option<f64> = None;
+        if let Some((_, first_mask)) = ranked.first() {
+            let mut covered = vec![false; first_mask.len()];
+            for (d, mask) in &ranked {
+                if mask.len() == covered.len() {
+                    for (c, m) in covered.iter_mut().zip(mask.iter()) {
+                        *c |= *m;
+                    }
+                    if covered.iter().all(|x| *x) {
+                        reach = Some(*d);
+                        break;
+                    }
+                }
+            }
+        }
+        let reach = reach.unwrap_or_else(|| {
+            short
+                .iter()
+                .map(|(_, v, _)| *v)
+                .fold(f64::INFINITY, |a, b| if b < a { b } else { a })
+        });
         return Ok(json!({"limit": ["reach", num_f(reach)]}));
     }
     Ok(json!({"limit": ["covered", null]}))
