@@ -324,6 +324,20 @@ pub struct ZTierSilhouette {
     pub outline_segments: Vec<ContourSeg2> = []
 }
 
+/// Exact coaxial convex `.Torus` crown arc on a turned OD flange/sprocket shoulder.
+@derive(Default, Eq, Show, std.Json)
+pub struct OdTorusCrownSpec {
+    pub r_major_mm: f64 = 0.0
+    pub r_minor_mm: f64 = 0.0
+    /// Stock-frame axial Z of the flat shoulder tangent (`z_center ± r_minor`).
+    pub z_shoulder_mm: f64 = 0.0
+    /// Stock-frame axial Z where the crown meets `part_dia` (`z_shoulder ∓ dz`).
+    pub z_rim_mm: f64 = 0.0
+    /// True when the crown tapers inward toward `+Z` (front of part when `!flip_z`).
+    pub faces_z_max: bool = false
+    pub r_outer_mm: f64 = 0.0
+}
+
 /// Pure analytical B-Rep descriptor for a radial crown V-tooth coupling (e.g. Hirth face teeth).
 @derive(Default, Eq, Show, std.Json)
 pub struct CrownVCouplingSpec {
@@ -408,6 +422,8 @@ pub struct DefeaturePlan {
     pub exact_od_z_stations_mm: Vec<f64> = []
     /// Pure analytical radial crown V-tooth coupling descriptor (e.g. Hirth face teeth).
     pub crown_v_coupling: Option<CrownVCouplingSpec> = .None
+    /// Exact coaxial convex `.Torus` crown arcs on turned OD shoulders (e.g. sprockets/crowned pulleys).
+    pub od_torus_crowns: Vec<OdTorusCrownSpec> = []
 }
 
 // ---------------------------------------------------------------------------
@@ -12505,6 +12521,7 @@ pub fn plan_defeature_to_stock(
     }
 
     let crown_v_coupling = extract_radial_crown_v_coupling(init_snap, frame, stock)
+    let od_torus_crowns = extract_od_torus_crowns(init_snap, frame, stock)
 
     .Ok(DefeaturePlan {
         stock,
@@ -12548,6 +12565,7 @@ pub fn plan_defeature_to_stock(
         sculpted_surfaces,
         exact_od_z_stations_mm,
         crown_v_coupling,
+        od_torus_crowns,
     })
 }
 
@@ -12945,6 +12963,93 @@ priv fn extract_radial_crown_v_coupling(
     best_spec
 }
 
+/// Extracts exact coaxial convex `.Torus` crown arcs on turned OD flange/sprocket shoulders
+/// so `mill_turn` turning profiles emit exact `arc` segments instead of flat 90° shoulders.
+priv fn extract_od_torus_crowns(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+    stock: d2cnc_defeature_cam.surface_graph.StockEnvelope,
+) -> Vec<OdTorusCrownSpec> {
+    let out: Vec<OdTorusCrownSpec> = []
+    if stock.kind != "cylinder" || stock.part_dia_mm < 4.0 {
+        return out
+    }
+    let part_r = 0.5 * stock.part_dia_mm
+    let counts: Vec<u32> = []
+    for fi in 0..snap.faces.len() {
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        if !fr.forward { continue }
+        let sid = fr.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        match snap.surfaces[sid] {
+            .Torus { frame: tf, major_r, minor_r } => {
+                if tf.z_dir.dot(frame.z_dir).abs() < 0.99 { continue }
+                if minor_r < 2.5 || major_r < 0.25 * part_r || major_r >= part_r - 0.5 { continue }
+                let dr = part_r - major_r
+                if dr <= 0.0 || dr >= minor_r - 0.05 { continue }
+                let dz = minor_r - std.f64.sqrt(std.f64.max(minor_r * minor_r - dr * dr, 0.0))
+                if dz < 0.3 || dz > 0.5 * stock.part_length_mm { continue }
+                let pts_w = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+                if pts_w.len() < 3 { continue }
+                let z_c = tf.origin.sub_pt(frame.origin).dot(frame.z_dir)
+                let r_in = std.f64.INFINITY
+                let r_out = std.f64.NEG_INFINITY
+                let z_lo = std.f64.INFINITY
+                let z_hi = std.f64.NEG_INFINITY
+                for pw in pts_w {
+                    let q = pw.sub_pt(frame.origin)
+                    let lx = q.dot(frame.x_dir)
+                    let ly = q.dot(frame.y_dir)
+                    let lz = q.dot(frame.z_dir)
+                    let rr = std.f64.hypot(lx, ly)
+                    if rr < r_in { r_in = rr }
+                    if rr > r_out { r_out = rr }
+                    if lz < z_lo { z_lo = lz }
+                    if lz > z_hi { z_hi = lz }
+                }
+                if r_out < part_r - 1.5 || r_out - r_in < 1.5 { continue }
+                let z_mid = 0.5 * (z_lo + z_hi)
+                let faces_z_max = z_mid > z_c
+                let z_shoulder = if faces_z_max { z_c + minor_r } else { z_c - minor_r }
+                let z_ext = if faces_z_max { z_hi } else { z_lo }
+                if (z_ext - z_shoulder).abs() > 0.2 { continue }
+                let z_rim = if faces_z_max { z_shoulder - dz } else { z_shoulder + dz }
+                let dup = false
+                for oi in 0..out.len() {
+                    if out[oi].faces_z_max == faces_z_max
+                        && (out[oi].r_major_mm - major_r).abs() <= 0.15
+                        && (out[oi].r_minor_mm - minor_r).abs() <= 0.15
+                        && (out[oi].z_shoulder_mm - z_shoulder).abs() <= 0.15
+                    {
+                        counts[oi] += 1u32
+                        dup = true
+                        break
+                    }
+                }
+                if !dup {
+                    out.push(OdTorusCrownSpec {
+                        r_major_mm: major_r,
+                        r_minor_mm: minor_r,
+                        z_shoulder_mm: z_shoulder,
+                        z_rim_mm: z_rim,
+                        faces_z_max,
+                        r_outer_mm: part_r,
+                    })
+                    counts.push(1u32)
+                }
+            }
+            _ => {}
+        }
+    }
+    let filtered: Vec<OdTorusCrownSpec> = []
+    for oi in 0..out.len() {
+        if counts[oi] >= 2u32 {
+            filtered.push(out[oi].clone())
+        }
+    }
+    filtered
+}
+
 priv struct BlindConeTipCand {
     cx: f64
     cy: f64
@@ -13036,8 +13141,6 @@ priv fn annotate_blind_drill_tips(
         }
     }
     if cones.is_empty() { return }
-    let is_cyl = stock.kind == "cylinder"
-    let _ = is_cyl
 
     for si in 0..steps.len() {
         let opk = steps[si].operator_kind

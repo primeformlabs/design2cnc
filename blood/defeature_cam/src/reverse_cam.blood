@@ -3678,6 +3678,45 @@ priv fn rc_emit_mill_turn(
         )
         let od_snap_tol = std.f64.max(1.65 * part_len / N_STOCK_BINS.to_f64(), 0.30)
         snap_profile_shoulders_to_exact_zs(mut od_pts, exact_od_step_zs.view_of(), od_snap_tol)
+        // Apply exact coaxial convex `.Torus` crown arcs (e.g. ISO sprocket tooth crowns) to front OD shoulders.
+        if is_cyl && !plan.od_torus_crowns.is_empty() {
+            for tc_f in plan.od_torus_crowns {
+                let z_sh_f = stock_z_to_mach(tc_f.z_shoulder_mm, z_min, z_max, flip_z)
+                let z_rim_f = stock_z_to_mach(tc_f.z_rim_mm, z_min, z_max, flip_z)
+                if z_sh_f <= z_rim_f + 0.25 { continue }
+                let d_tan_f = 2.0 * tc_f.r_major_mm
+                let d_out_f = 2.0 * tc_f.r_outer_mm
+                let applied_f = false
+                for ki in 1..od_pts.len() {
+                    if (od_pts[ki - 1u64].z_mm - z_sh_f).abs() <= 0.25
+                        && (od_pts[ki].z_mm - z_sh_f).abs() <= 0.25
+                        && od_pts[ki - 1u64].dia_mm < d_tan_f - 0.1
+                        && od_pts[ki].dia_mm >= d_out_f - 0.8
+                    {
+                        let rep_od: Vec<ProfilePt> = []
+                        for kj in 0..ki { rep_od.push(od_pts[kj].clone()) }
+                        rep_od.push(ProfilePt { dia_mm: d_tan_f, z_mm: z_sh_f, chamfer_mm: 0.0, fillet_mm: 0.0 })
+                        rep_od.push(ProfilePt {
+                            dia_mm: d_out_f,
+                            z_mm: z_rim_f,
+                            chamfer_mm: 0.0,
+                            fillet_mm: 0.0,
+                            arc_rad_mm: tc_f.r_minor_mm,
+                            arc_cw: false,
+                        })
+                        for kj in (ki + 1u64)..od_pts.len() {
+                            if od_pts[kj].z_mm < z_rim_f - 0.05 {
+                                rep_od.push(od_pts[kj].clone())
+                            }
+                        }
+                        od_pts = rep_od
+                        applied_f = true
+                        break
+                    }
+                }
+                if applied_f { break }
+            }
+        }
         if cv_has_cone {
             if plan.crown_v_coupling is .Some(cv_c) {
                 let d_in_c = 2.0 * cv_c.r_in_mm
@@ -3732,11 +3771,36 @@ priv fn rc_emit_mill_turn(
                 min_rear_od_fl,
                 chamfers.view_of(),
             )
+            if rear_od_pts.is_empty() && !plan.od_torus_crowns.is_empty() {
+                for tc_r in plan.od_torus_crowns {
+                    let z_sh_r = stock_z_to_mach(tc_r.z_shoulder_mm, z_min, z_max, flip_z)
+                    let z_rim_r = stock_z_to_mach(tc_r.z_rim_mm, z_min, z_max, flip_z)
+                    if z_sh_r < z_rim_r - 0.25 && z_sh_r <= -part_len + 0.5 {
+                        rear_od_pts = [
+                            ProfilePt { dia_mm: 2.0 * tc_r.r_major_mm, z_mm: z_sh_r, chamfer_mm: 0.0, fillet_mm: 0.0 },
+                            ProfilePt {
+                                dia_mm: 2.0 * tc_r.r_outer_mm,
+                                z_mm: z_rim_r,
+                                chamfer_mm: 0.0,
+                                fillet_mm: 0.0,
+                                arc_rad_mm: tc_r.r_minor_mm,
+                                arc_cw: true,
+                            },
+                        ]
+                        break
+                    }
+                }
+            }
             if !rear_od_pts.is_empty() {
                 snap_profile_shoulders_to_exact_zs(mut rear_od_pts, exact_od_step_zs.view_of(), od_snap_tol)
                 src.push("profile rear_od (side: od) {\n")
                 for bi in 0..rear_od_pts.len() {
                     let p = rear_od_pts[bi]
+                    if bi > 0u64 && p.arc_rad_mm >= 2.0 {
+                        let dir_s_r = if p.arc_cw { "cw" } else { "ccw" }
+                        src.push("  arc   dia ${fmt_2(p.dia_mm)}mm, z ${fmt_2(p.z_mm)}mm, rad ${fmt_2(p.arc_rad_mm)}mm, ${dir_s_r}\n")
+                        continue
+                    }
                     let kw = if bi == 0u64 { "start" } else { "line " }
                     let attr = if p.chamfer_mm >= 0.3 {
                         ", chamfer ${fmt_2(p.chamfer_mm)}mm"
@@ -11624,7 +11688,18 @@ pub fn synthesize_reverse_cam(
             break
         }
     }
-    let use_sub_spindle = flavor == "mill_turn" && (!rear_bores.is_empty() || has_rear_internal_notch || has_rear_csk) && part_len <= 400.0
+    let has_rear_od_crown = false
+    if flavor == "mill_turn" && is_cyl && !plan.od_torus_crowns.is_empty() {
+        for tc_s in plan.od_torus_crowns {
+            let z_sh_s = stock_z_to_mach(tc_s.z_shoulder_mm, z_min, z_max, flip_z)
+            let z_rim_s = stock_z_to_mach(tc_s.z_rim_mm, z_min, z_max, flip_z)
+            if z_sh_s < z_rim_s - 0.25 && z_sh_s <= -part_len + 0.5 {
+                has_rear_od_crown = true
+                break
+            }
+        }
+    }
+    let use_sub_spindle = flavor == "mill_turn" && (!rear_bores.is_empty() || has_rear_internal_notch || has_rear_csk || has_rear_od_crown) && part_len <= 400.0
 
     // Bridge axial gaps between deep coaxial front_bore and Op 2 rear_bore (<= 12mm generally,
     // or <= 35mm when matching diameters indicate a split through-bore truncated by a rear shelf)
