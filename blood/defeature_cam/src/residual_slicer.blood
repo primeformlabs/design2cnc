@@ -1692,7 +1692,7 @@ priv fn rs_emit_oblique_planar_ops(
         let inms: Vec<str> = []
         for ii in 0..op.islands.len() {
             let inm = "rs_obl_${setup_tag}_${oi + 1}_i${ii + 1}"
-            emit_contour_decl(mut contours, inm.clone(), op.islands[ii].view_of())
+            emit_island_contour_decl(mut contours, inm.clone(), op.islands[ii].view_of())
             inms.push(inm)
         }
         steps.push("\n  step \"Residual Oblique ${setup_tag} Face ${oi + 1} (A${rs_fmt_3(op.axis.tilt_a_deg)} C${rs_fmt_3(op.axis.rotate_c_deg)})\" {\n")
@@ -3579,9 +3579,12 @@ pub fn rs_fit_line_arc_segments(
                 }
                 let (ok, cx, cy, r, me) = rs_fit_kasa_circle_run(pts, i0, k + 1u64)
                 if !ok || me > tol_mm || r < 0.20 || r > 250.0 { break }
-                // Measure total angular sweep & verify monotonic progression around `(cx, cy)`.
+                // Measure total angular sweep, verify monotonic progression, AND verify every
+                // sub-chord midpoint stays close to the fitted circle (prevents swallowing a
+                // long straight edge into a shallow arc whose bulge gouges adjacent walls).
                 let sw: f64 = 0.0
                 let mono = true
+                let chord_mid_tol = std.f64.max(tol_mm * 2.0, 0.016)
                 for m in 0..k {
                     let pa = pts[(i0 + m) % n]
                     let pb = pts[(i0 + m + 1u64) % n]
@@ -3591,9 +3594,23 @@ pub fn rs_fit_line_arc_segments(
                     if (sgn > 0i8 && da <= 1e-5) || (sgn < 0i8 && da >= -1e-5) || da.abs() > 1.2 {
                         mono = false; break
                     }
+                    let pmx = 0.5 * (pa.x + pb.x); let pmy = 0.5 * (pa.y + pb.y)
+                    if (std.f64.hypot(pmx - cx, pmy - cy) - r).abs() > chord_mid_tol {
+                        mono = false; break
+                    }
                     sw += da.abs()
                 }
                 if !mono || sw > 5.8 { break }
+                // Reject runs whose first or last chord is disproportionately long compared to its
+                // neighbor (signature of a straight tangent wall accidentally absorbed into an arc).
+                let l_first = pts[i0].distance(pts[(i0 + 1u64) % n])
+                let l_second = pts[(i0 + 1u64) % n].distance(pts[(i0 + 2u64) % n])
+                let l_last = pts[(i0 + k - 1u64) % n].distance(pts[(i0 + k) % n])
+                let l_prev = pts[(i0 + k - 2u64) % n].distance(pts[(i0 + k - 1u64) % n])
+                if (l_second > 1e-4 && l_first > 2.5 * l_second) || (l_prev > 1e-4 && l_last > 2.5 * l_prev) {
+                    k += 1u64
+                    continue
+                }
                 // Verify chord midpoint sagitta on the fitted arc stays bounded by `tol_mm`.
                 let pa0 = pts[i0]
                 let pb0 = pts[vi]
@@ -3671,6 +3688,7 @@ priv fn rs_snap_circle_to_brep(
     cy: f64,
     r: f64,
     cyls: [d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D],
+    circumscribe: bool,
 ) -> (f64, f64, f64, bool) {
     let best_d = 1e30
     let best_cx = cx; let best_cy = cy; let best_r = r
@@ -3678,7 +3696,10 @@ priv fn rs_snap_circle_to_brep(
     for c in cyls {
         let dc = std.f64.hypot(cx - c.cx, cy - c.cy)
         let dr = (r - c.r).abs()
-        if dc <= 0.025 && dr <= 0.045 {
+        // One-sided safety: keep-out islands (`circumscribe=true`) never shrink onto a smaller
+        // chamfer/step cylinder; hole/cut boundaries never expand onto a larger one.
+        let side_ok = if circumscribe { c.r >= r - 0.005 } else { c.r <= r + 0.005 }
+        if side_ok && dc <= 0.020 && dr <= 0.020 {
             let sc = dc + dr
             if sc < best_d {
                 best_d = sc; best_cx = c.cx; best_cy = c.cy; best_r = c.r; hit = true
@@ -3688,15 +3709,191 @@ priv fn rs_snap_circle_to_brep(
     (best_cx, best_cy, best_r, hit)
 }
 
+priv fn rs_parse_num_after(bs: [u8], pos: u64) -> (f64, u64, bool) {
+    let n = bs.len()
+    let i = pos
+    while i < n && (bs[i] == 32u8 || bs[i] == 9u8) { i += 1u64 }
+    if i >= n { return (0.0, i, false) }
+    let neg = false
+    if bs[i] == 45u8 { neg = true; i += 1u64 }
+    else if bs[i] == 43u8 { i += 1u64 }
+    let int_p: f64 = 0.0
+    let saw = false
+    while i < n && bs[i] >= 48u8 && bs[i] <= 57u8 {
+        int_p = int_p * 10.0 + (bs[i] - 48u8).to_f64()
+        i += 1u64
+        saw = true
+    }
+    let frac: f64 = 0.0
+    let scale: f64 = 1.0
+    if i < n && bs[i] == 46u8 {
+        i += 1u64
+        while i < n && bs[i] >= 48u8 && bs[i] <= 57u8 {
+            scale *= 0.1
+            frac += (bs[i] - 48u8).to_f64() * scale
+            i += 1u64
+            saw = true
+        }
+    }
+    if !saw { return (0.0, i, false) }
+    let v = int_p + frac
+    (if neg { -v } else { v }, i, true)
+}
+
+priv fn rs_bytes_match_at(bs: [u8], pos: u64, pat: [u8]) -> bool {
+    if pos + pat.len() > bs.len() { return false }
+    for j in 0..pat.len() {
+        if bs[pos + j] != pat[j] { return false }
+    }
+    true
+}
+
+priv fn rs_pt_seg_dist(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let vx = bx - ax; let vy = by - ay
+    let l2 = vx * vx + vy * vy
+    if l2 <= 1e-12 { return std.f64.hypot(px - ax, py - ay) }
+    let t = ((px - ax) * vx + (py - ay) * vy) / l2
+    if t < 0.0 { t = 0.0 }
+    else if t > 1.0 { t = 1.0 }
+    std.f64.hypot(px - (ax + t * vx), py - (ay + t * vy))
+}
+
+priv fn rs_min_dist_to_poly(px: f64, py: f64, pts: [d2cnc_brep_core.geom.Pt2]) -> f64 {
+    let n = pts.len()
+    let best = 1e30
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1u64) % n]
+        let d = rs_pt_seg_dist(px, py, a.x, a.y, b.x, b.y)
+        if d < best { best = d }
+    }
+    best
+}
+
+/// Conservatively verifies a rendered ClearNC `start/line/arc` contour DSL stays within
+/// `max_tol` mm bidirectionally of the source polygon `pts` (rejects drifted B-Rep arc snaps
+/// and tangent-intersection shifts that could gouge adjacent faces).
+priv fn rs_dsl_matches_poly_safe(
+    dsl: str,
+    pts: [d2cnc_brep_core.geom.Pt2],
+    max_tol: f64,
+) -> bool {
+    if pts.len() < 3u64 { return false }
+    let bs = std.bytes.of_str(dsl)
+    let p_start = std.bytes.of_str("start (")
+    let p_line  = std.bytes.of_str("line to (")
+    let p_arc   = std.bytes.of_str("arc to (")
+    let p_rad   = std.bytes.of_str(") rad ")
+    let p_cw    = std.bytes.of_str(" cw;")
+    let p_ccw   = std.bytes.of_str(" ccw;")
+    let sampled: Vec<d2cnc_brep_core.geom.Pt2> = []
+    let cx: f64 = 0.0; let cy: f64 = 0.0
+    let have_start = false
+    let i: u64 = 0u64
+    let n = bs.len()
+    while i < n {
+        if rs_bytes_match_at(bs, i, p_start) {
+            let (x0, j1, ok1) = rs_parse_num_after(bs, i + p_start.len())
+            if !ok1 { return false }
+            while j1 < n && bs[j1] != 44u8 { j1 += 1u64 }
+            if j1 >= n { return false }
+            let (y0, j2, ok2) = rs_parse_num_after(bs, j1 + 1u64)
+            if !ok2 { return false }
+            cx = x0; cy = y0; have_start = true
+            sampled.push(d2cnc_brep_core.geom.Pt2.new(cx, cy))
+            i = j2
+            continue
+        }
+        if have_start && rs_bytes_match_at(bs, i, p_line) {
+            let (x1, j1, ok1) = rs_parse_num_after(bs, i + p_line.len())
+            if !ok1 { return false }
+            while j1 < n && bs[j1] != 44u8 { j1 += 1u64 }
+            if j1 >= n { return false }
+            let (y1, j2, ok2) = rs_parse_num_after(bs, j1 + 1u64)
+            if !ok2 { return false }
+            let seg_len = std.f64.hypot(x1 - cx, y1 - cy)
+            let steps: u64 = if seg_len > 2.0 { 4u64 } else { 2u64 }
+            for k in 1..=steps {
+                let t = k.to_f64() / steps.to_f64()
+                sampled.push(d2cnc_brep_core.geom.Pt2.new(cx + (x1 - cx) * t, cy + (y1 - cy) * t))
+            }
+            cx = x1; cy = y1
+            i = j2
+            continue
+        }
+        if have_start && rs_bytes_match_at(bs, i, p_arc) {
+            let (x1, j1, ok1) = rs_parse_num_after(bs, i + p_arc.len())
+            if !ok1 { return false }
+            while j1 < n && bs[j1] != 44u8 { j1 += 1u64 }
+            if j1 >= n { return false }
+            let (y1, j2, ok2) = rs_parse_num_after(bs, j1 + 1u64)
+            if !ok2 { return false }
+            let j3 = j2
+            while j3 < n && !rs_bytes_match_at(bs, j3, p_rad) { j3 += 1u64 }
+            if j3 >= n { return false }
+            let (r, j4, ok3) = rs_parse_num_after(bs, j3 + p_rad.len())
+            if !ok3 || r <= 0.05 { return false }
+            let is_cw = false
+            let saw_dir = false
+            let j5 = j4
+            while j5 < n && bs[j5] != 10u8 {
+                if rs_bytes_match_at(bs, j5, p_cw) { is_cw = true; saw_dir = true; break }
+                if rs_bytes_match_at(bs, j5, p_ccw) { is_cw = false; saw_dir = true; break }
+                j5 += 1u64
+            }
+            if !saw_dir { return false }
+            let dx = x1 - cx; let dy = y1 - cy
+            let d = std.f64.hypot(dx, dy)
+            if d < 1e-6 || d > 2.0 * r + 0.01 { return false }
+            let eff_r = std.f64.max(r, 0.5 * d)
+            let h2 = eff_r * eff_r - 0.25 * d * d
+            let h = if h2 > 0.0 { h2.sqrt() } else { 0.0 }
+            let mx = 0.5 * (cx + x1); let my = 0.5 * (cy + y1)
+            let nx = -dy / d; let ny = dx / d
+            let ocx = if is_cw { mx - nx * h } else { mx + nx * h }
+            let ocy = if is_cw { my - ny * h } else { my + ny * h }
+            let a0 = std.f64.atan2(cy - ocy, cx - ocx)
+            let a1 = std.f64.atan2(y1 - ocy, x1 - ocx)
+            let da = if is_cw { a0 - a1 } else { a1 - a0 }
+            while da <= 0.0 { da += std.f64.TAU }
+            let steps = (da / 0.12).ceil().to_u64()
+            if steps < 4u64 { steps = 4u64 }
+            if steps > 48u64 { steps = 48u64 }
+            let sgn = if is_cw { -1.0 } else { 1.0 }
+            for k in 1..=steps {
+                let a = a0 + sgn * da * (k.to_f64() / steps.to_f64())
+                sampled.push(d2cnc_brep_core.geom.Pt2.new(ocx + eff_r * a.cos(), ocy + eff_r * a.sin()))
+            }
+            cx = x1; cy = y1
+            i = j5
+            continue
+        }
+        i += 1u64
+    }
+    if !have_start || sampled.len() < 4u64 { return false }
+    // Direction 1: every sampled point of the rendered DSL must stay within `max_tol` of `pts`.
+    for sp in sampled {
+        if rs_min_dist_to_poly(sp.x, sp.y, pts) > max_tol { return false }
+    }
+    // Direction 2: every vertex of `pts` must stay within `max_tol` of the sampled DSL loop.
+    let sview = sampled.view_of()
+    for p in pts {
+        if rs_min_dist_to_poly(p.x, p.y, sview) > max_tol { return false }
+    }
+    true
+}
+
 priv fn rs_dsl_is_polygon_fallback(dsl: str) -> bool {
     let bs = std.bytes.of_str(dsl)
-    if bs.len() < 7u64 { return true }
+    if bs.len() < 14u64 { return true }
     let i: u64 = 0u64
-    let lim = bs.len() - 7u64
+    let lim = bs.len() - 14u64
     while i <= lim {
         if bs[i] == 112u8 && bs[i + 1u64] == 111u8 && bs[i + 2u64] == 108u8 &&
            bs[i + 3u64] == 121u8 && bs[i + 4u64] == 103u8 && bs[i + 5u64] == 111u8 &&
-           bs[i + 6u64] == 110u8 {
+           bs[i + 6u64] == 110u8 && bs[i + 7u64] == 32u8 && bs[i + 8u64] == 112u8 &&
+           bs[i + 9u64] == 111u8 && bs[i + 10u64] == 105u8 && bs[i + 11u64] == 110u8 &&
+           bs[i + 12u64] == 116u8 && bs[i + 13u64] == 115u8 {
             return true
         }
         i += 1u64
@@ -3716,7 +3913,7 @@ priv fn emit_island_contour_decl_cyls(
     let (is_circ, cx, cy, r) = rs_try_fit_full_circle(pts, 0.012, true)
     if is_circ {
         let (scx, scy, sr, _sn) = if !brep_cyls.is_empty() {
-            rs_snap_circle_to_brep(cx, cy, r, brep_cyls)
+            rs_snap_circle_to_brep(cx, cy, r, brep_cyls, true)
         } else {
             (cx, cy, r, false)
         }
@@ -3727,7 +3924,7 @@ priv fn emit_island_contour_decl_cyls(
     }
     if !brep_cyls.is_empty() {
         let snapped_dsl = d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(name.clone(), pts, brep_cyls)
-        if !rs_dsl_is_polygon_fallback(snapped_dsl.clone()) {
+        if !rs_dsl_is_polygon_fallback(snapped_dsl.clone()) && rs_dsl_matches_poly_safe(snapped_dsl.clone(), pts, 0.016) {
             out.push(snapped_dsl)
             return
         }
@@ -3754,7 +3951,7 @@ priv fn emit_contour_decl_cyls(
     let (is_circ, cx, cy, r) = rs_try_fit_full_circle(pts, 0.012, false)
     if is_circ {
         let (scx, scy, sr, _sn) = if !brep_cyls.is_empty() {
-            rs_snap_circle_to_brep(cx, cy, r, brep_cyls)
+            rs_snap_circle_to_brep(cx, cy, r, brep_cyls, false)
         } else {
             (cx, cy, r, false)
         }
@@ -3765,7 +3962,7 @@ priv fn emit_contour_decl_cyls(
     }
     if !brep_cyls.is_empty() {
         let snapped_dsl = d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(name.clone(), pts, brep_cyls)
-        if !rs_dsl_is_polygon_fallback(snapped_dsl.clone()) {
+        if !rs_dsl_is_polygon_fallback(snapped_dsl.clone()) && rs_dsl_matches_poly_safe(snapped_dsl.clone(), pts, 0.016) {
             out.push(snapped_dsl)
             return
         }
@@ -4819,7 +5016,7 @@ pub fn synthesize_residual_slicer_from_tris_with_cyls(
         let h_isl_names: Vec<str> = []
         for hii in 0..ch.islands.len() {
             let inm = "rs_op1_h${hi + 1}_i${hii + 1}"
-            emit_contour_decl_cyls(mut contours, inm.clone(), ch.islands[hii].view_of(), op1_cyls)
+            emit_island_contour_decl_cyls(mut contours, inm.clone(), ch.islands[hii].view_of(), op1_cyls)
             h_isl_names.push(inm)
         }
         let ht = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, ch.dia, req_fl, req_rc)
@@ -4920,7 +5117,7 @@ pub fn synthesize_residual_slicer_from_tris_with_cyls(
             let h_isl_names: Vec<str> = []
             for hii in 0..ch.islands.len() {
                 let inm = "rs_${ax.name}_h${hi + 1}_i${hii + 1}"
-                emit_contour_decl(mut contours, inm.clone(), ch.islands[hii].view_of())
+                emit_island_contour_decl(mut contours, inm.clone(), ch.islands[hii].view_of())
                 h_isl_names.push(inm)
             }
             let ht = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, ch.dia, req_fl, req_rc)
@@ -5029,7 +5226,7 @@ pub fn synthesize_residual_slicer_from_tris_with_cyls(
         let h_isl_names: Vec<str> = []
         for hii in 0..ch.islands.len() {
             let inm = "rs_op2_h${hi + 1}_i${hii + 1}"
-            emit_contour_decl_cyls(mut contours, inm.clone(), ch.islands[hii].view_of(), op2_cyls)
+            emit_island_contour_decl_cyls(mut contours, inm.clone(), ch.islands[hii].view_of(), op2_cyls)
             h_isl_names.push(inm)
         }
         let ht = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, ch.dia, req_fl, req_rc)
