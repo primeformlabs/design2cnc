@@ -2051,11 +2051,22 @@ priv fn synthesize_missed_cyl_bores_dsl(
         // fillets/corner arcs don't gouge surrounding walls.
         let min_cov: u64 = if is_pocket { 24u64 } else { 15u64 }
         if br.ang_cov < min_cov { continue }
-        let t_dia_raw = if is_pocket { std.f64.min(dia * 0.65, 12.0) } else { dia }
+        let t_dia_raw = if is_pocket {
+            let base_d = std.f64.min(dia * 0.65, 12.0)
+            if dep > 7.5 * base_d {
+                std.f64.min(dia * 0.85, 16.0)
+            } else {
+                base_d
+            }
+        } else {
+            dia
+        }
         let d_tag = (t_dia_raw * 100.0 + 0.5).floor().to_i64()
         let pa_tag = (tip_pa_deg + 0.5).floor().to_i64()
         let t_dia = d_tag.to_f64() / 100.0
-        let max_rigid_cut = if is_pocket { 12.0 * t_dia } else { 15.0 * t_dia }
+        // Law 3: carbide end mills strictly obey `reach <= 8*D`, `flute_len <= 5*D`;
+        // twist drills obey their axial `15*D` drill rigidity envelope.
+        let max_rigid_cut = if is_pocket { 7.75 * t_dia } else { 15.0 * t_dia }
         let max_cut_d: f64 = 0.0
         let hd = std.f64.max(t_dia + 2.0, 8.0)
         let t_type = if is_pocket { "flat_end_mill" } else { "twist_drill" }
@@ -2147,11 +2158,23 @@ priv fn synthesize_missed_cyl_bores_dsl(
                 }
             }
             if emit_op1 || emit_op2 || emit_mt2 {
-                // Size flute_len & reach strictly from the actual emitted max cut depth.
-                let req_fl = std.f64.max(max_cut_d + 4.0, t_dia * 2.0)
-                let r_bucket = ((req_fl + 4.0) / 20.0).ceil().to_i64() * 20i64
-                let rc = r_bucket.to_f64()
-                let fl = std.f64.max(rc - 4.0, t_dia * 2.0)
+                // Size flute_len & reach strictly from the actual emitted max cut depth,
+                // enforcing Law 3 (`flute_len <= 5*D`, `reach <= 8*D`, `flute_len <= reach`) on end mills.
+                let (r_bucket, rc, fl): (i64, f64, f64) = if is_pocket {
+                    let max_rc = ((8.0 * t_dia) * 100.0).floor() / 100.0
+                    let max_fl = ((5.0 * t_dia) * 100.0).floor() / 100.0
+                    let rc_raw = std.f64.min(std.f64.max(max_cut_d + std.f64.min(1.5, t_dia * 0.5), t_dia * 2.5), max_rc)
+                    let rc_q = (rc_raw * 100.0).floor() / 100.0
+                    let fl_raw = std.f64.min(std.f64.min(std.f64.max(max_cut_d + std.f64.min(1.0, t_dia * 0.25), t_dia * 2.0), max_fl), rc_q)
+                    let fl_q = (fl_raw * 100.0).floor() / 100.0
+                    ((rc_q * 10.0 + 0.5).floor().to_i64(), rc_q, fl_q)
+                } else {
+                    let req_fl = std.f64.max(max_cut_d + 4.0, t_dia * 2.0)
+                    let rb = ((req_fl + 4.0) / 20.0).ceil().to_i64() * 20i64
+                    let rc_d = rb.to_f64()
+                    let fl_d = std.f64.min(std.f64.max(rc_d - 4.0, t_dia * 2.0), rc_d)
+                    (rb, rc_d, fl_d)
+                }
                 let t_name = if is_pocket {
                     "em_cb_${d_tag}_r${r_bucket}"
                 } else if has_tip_cone {
@@ -2202,10 +2225,21 @@ priv fn synthesize_missed_cyl_bores_dsl(
         } else {
             let eff_3d = dep + tip_cone_h + (if !is_pocket && is_through { cone_h + 0.05 } else { 0.05 })
             if eff_3d > max_rigid_cut { continue }
-            let req_fl = std.f64.max(eff_3d + 4.0, t_dia * 2.0)
-            let r_bucket = ((req_fl + 4.0) / 20.0).ceil().to_i64() * 20i64
-            let rc = r_bucket.to_f64()
-            let fl = std.f64.max(rc - 4.0, t_dia * 2.0)
+            let (r_bucket, rc, fl): (i64, f64, f64) = if is_pocket {
+                let max_rc = ((8.0 * t_dia) * 100.0).floor() / 100.0
+                let max_fl = ((5.0 * t_dia) * 100.0).floor() / 100.0
+                let rc_raw = std.f64.min(std.f64.max(eff_3d + std.f64.min(1.5, t_dia * 0.5), t_dia * 2.5), max_rc)
+                let rc_q = (rc_raw * 100.0).floor() / 100.0
+                let fl_raw = std.f64.min(std.f64.min(std.f64.max(eff_3d + std.f64.min(1.0, t_dia * 0.25), t_dia * 2.0), max_fl), rc_q)
+                let fl_q = (fl_raw * 100.0).floor() / 100.0
+                ((rc_q * 10.0 + 0.5).floor().to_i64(), rc_q, fl_q)
+            } else {
+                let req_fl = std.f64.max(eff_3d + 4.0, t_dia * 2.0)
+                let rb = ((req_fl + 4.0) / 20.0).ceil().to_i64() * 20i64
+                let rc_d = rb.to_f64()
+                let fl_d = std.f64.min(std.f64.max(rc_d - 4.0, t_dia * 2.0), rc_d)
+                (rb, rc_d, fl_d)
+            }
             let t_name = if is_pocket {
                 "em_cb_${d_tag}_r${r_bucket}"
             } else if has_tip_cone {
@@ -2627,7 +2661,9 @@ priv fn synthesize_missed_cone_chamfers_dsl(
         let t_name = if is_45 { "ch_cb_${d_tag}" } else { "ch_cb_${d_tag}_a${inc_tag}" }
         let shank = std.f64.min(t_dia, 10.0)
         let hd = std.f64.max(t_dia + 2.0, 12.0)
-        let rc = std.f64.max(dz_clr + 15.0, 25.0)
+        let max_ch_rc = ((8.0 * t_dia) * 100.0).floor() / 100.0
+        if dz_clr + 1.0 > max_ch_rc { continue }
+        let rc = std.f64.min(std.f64.max(dz_clr + 15.0, 25.0), max_ch_rc)
         let gl = rc + 50.0
         let ang_s = if is_45 { "90" } else { fmt_cb_fixed(inc_deg, 1u32) }
         let tool_line = "  tool ${t_name} { type: chamfer_mill, dia: ${fmt_cb_fixed(t_dia, 2u32)}mm, angle: ${ang_s}deg, tip_rad: 0mm, reach: ${fmt_cb_fixed(rc, 2u32)}mm, shank_dia: ${fmt_cb_fixed(shank, 2u32)}mm, holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm, holder_len: 40mm, gauge_len: ${fmt_cb_fixed(gl, 2u32)}mm }\n"
@@ -3074,30 +3110,27 @@ priv fn synthesize_missed_vgrooves_dsl(
         let open_neg = cb_vg_dir_clear(ca.face_idx, cb.face_idx, mesh, cpos, orig0, u_cs, v_cs, ax, t0, t1, t2, u_lo, u_hi, v_lo, v_hi, -far_s, s_min + 0.035)
         if !open_pos && !open_neg { continue }
 
-        // Size endmill radius from exact 90-deg-style apex leftover limit (< 0.044mm),
-        // snapped strictly downward to standard shop-floor micro-mill tiers to prevent tool sprawl.
+        // Size endmill radius from apex leftover limit + Law 3 physical rigidity (`flute_len <= 5*D`, `reach <= 8*D`).
         let inc_rad = std.f64.acos(std.f64.clamp(-ca.n_out.dot(cb.n_out), -1.0, 1.0))
         let half_rad = 0.5 * inc_rad
-        let max_r = 0.044 / std.f64.max(1.0 - half_rad.sin(), 0.15)
-        let t_dia_raw = std.f64.clamp(2.0 * max_r, 0.20, 0.60)
-        let t_dia: f64 = if t_dia_raw >= 0.60 {
-            0.60
-        } else if t_dia_raw >= 0.50 {
-            0.50
-        } else if t_dia_raw >= 0.40 {
-            0.40
-        } else if t_dia_raw >= 0.30 {
-            0.30
-        } else if t_dia_raw >= 0.25 {
-            0.25
-        } else {
-            0.20
+        let denom_apex = std.f64.max(1.0 - half_rad.sin(), 0.15)
+        let max_r_crisp = 0.044 / denom_apex
+        let max_r_exact = 0.125 / denom_apex
+        let perim_tri = std.f64.hypot(t1.0 - t0.0, t1.1 - t0.1)
+            + std.f64.hypot(t2.0 - t1.0, t2.1 - t1.1)
+            + std.f64.hypot(t0.0 - t2.0, t0.1 - t2.1)
+        let max_d_inscribe = if perim_tri > 1e-6 { 4.0 * tri_area.abs() / perim_tri * 0.96 } else { 0.0 }
+        let max_d_vg = std.f64.min(2.0 * max_r_exact, max_d_inscribe)
+        let vg_tiers: [f64; 11] = [0.20, 0.25, 0.30, 0.40, 0.50, 0.60, 0.80, 1.00, 1.20, 1.50, 2.00]
+        let t_dia_raw = std.f64.clamp(2.0 * max_r_crisp, 0.20, 0.60)
+        let base_dia: f64 = 0.20
+        for vt in vg_tiers {
+            if vt <= t_dia_raw + 1e-6 { base_dia = vt }
         }
-        let d_tag: i64 = (t_dia * 100.0 + 0.5).floor().to_i64()
 
-        // Choose entry direction (split deep through-grooves from both ends for rigidity).
+        // Choose entry direction (split through-grooves from both ends whenever depth exceeds 4*D for Law 3 rigidity).
         let app_dirs: Vec<(d2cnc_brep_core.geom.Vec3, f64, f64, bool)> = []
-        if open_pos && open_neg && depth > 14.0 {
+        if open_pos && open_neg && depth > std.f64.max(4.0 * base_dia, 2.5) {
             let s_mid = 0.5 * (s_min + s_max)
             app_dirs.push((ax, s_max, s_mid - 0.05, true))
             app_dirs.push((ax.neg(), -s_min, -s_mid - 0.05, true))
@@ -3121,12 +3154,28 @@ priv fn synthesize_missed_vgrooves_dsl(
             let is_thru = ad_e.3
             let cut_len = s_open - s_end
             if cut_len < 0.15 { continue }
-            let z_top = if is_thru { 0.45 } else { 0.45 }
+            let z_top = 0.15
             let z_bot = if is_thru { -cut_len - 0.05 } else { -cut_len + 0.005 }
-            let req_fl = std.f64.max(cut_len + 4.0, 12.0)
-            let r_bucket = ((req_fl + 4.0) / 10.0).ceil().to_i64() * 10i64
-            let rc = r_bucket.to_f64()
-            let fl = std.f64.max(rc - 4.0, 8.0)
+            let cut_z = z_top - z_bot
+            // Law 3: pick smallest standard tier >= max(base_dia, (cut_z + 0.05) / 7.8) that still fits the groove.
+            let d_need = (cut_z + 0.05) / 7.8
+            let t_dia: f64 = 0.0
+            for vt in vg_tiers {
+                if vt >= base_dia - 1e-6 && vt >= d_need - 1e-6 && vt <= max_d_vg + 1e-6 {
+                    t_dia = vt
+                    break
+                }
+            }
+            if t_dia <= 0.0 { continue }
+            let max_rc = ((8.0 * t_dia) * 100.0).floor() / 100.0
+            let max_fl = ((5.0 * t_dia) * 100.0).floor() / 100.0
+            if cut_z > max_rc - 0.01 { continue }
+            let rc_raw = std.f64.min(std.f64.max(cut_z + std.f64.min(0.5, t_dia * 0.5), t_dia * 3.0), max_rc)
+            let rc = (rc_raw * 100.0).floor() / 100.0
+            let fl_raw = std.f64.min(std.f64.min(std.f64.max(cut_z + std.f64.min(0.25, t_dia * 0.25), t_dia * 2.5), max_fl), rc)
+            let fl = (fl_raw * 100.0).floor() / 100.0
+            let d_tag: i64 = (t_dia * 100.0 + 0.5).floor().to_i64()
+            let r_bucket: i64 = (rc * 100.0 + 0.5).floor().to_i64()
             let t_name = "em_vg_${d_tag}_r${r_bucket}"
             let gl = rc + 50.0
             let dup_vg_t = false
@@ -3173,7 +3222,7 @@ priv fn synthesize_missed_vgrooves_dsl(
             let cnm = if use_op2 { "vg_c2_${emitted}" } else { "vg_c_${emitted}" }
             contours_dsl.push("contour ${cnm} {\n  polygon points: [ (0.000mm, 0.000mm), (${fmt_cb_fixed(p1_out.0, 3u32)}mm, ${fmt_cb_fixed(p1_out.1, 3u32)}mm), (${fmt_cb_fixed(p2_out.0, 3u32)}mm, ${fmt_cb_fixed(p2_out.1, 3u32)}mm) ]\n}\n\n")
             let wp_nm = if use_op2 { "VG_WP2_${emitted}" } else { "VG_WP_${emitted}" }
-            let sd_cut = z_top - z_bot
+            let sd_cut = std.f64.min(std.f64.min(z_top - z_bot, fl), std.f64.max(t_dia * 1.5, 0.15))
             let step_dsl = "\n  step \"Compound V-Groove ${emitted} (F${ca.face_idx}+F${cb.face_idx})\" {\n    work_plane \"${wp_nm}\" (tilt_a: ${fmt_cb_fixed(a_deg, 3u32)}deg, rotate_c: ${fmt_cb_fixed(c_deg, 3u32)}deg, origin: (${fmt_cb_fixed(w0_f.x, 3u32)}mm, ${fmt_cb_fixed(w0_f.y, 3u32)}mm, ${fmt_cb_fixed(w0_f.z, 3u32)}mm)) {\n      pocket {\n        tool:      ${t_name}\n        boundary:  ${cnm}\n        z_top:     ${fmt_cb_fixed(z_top, 3u32)}mm\n        z_bottom:  ${fmt_cb_fixed(z_bot, 3u32)}mm\n        step_down: ${fmt_cb_fixed(sd_cut, 3u32)}mm\n        step_over: 50%\n        speed:     12000 rpm\n        feed:      400 mm/min\n        coolant:   flood\n      }\n    }\n  }\n"
             if use_op2 { op2_dsl.push(step_dsl) } else { op1_dsl.push(step_dsl) }
         }
@@ -3952,17 +4001,35 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                     let op = ops_o1[oi]
                     let td = op.dia.max(0.5)
                     let cut_d = (op.w_top - op.w_face).max(0.2)
-                    let fl = std.f64.max(cut_d + 4.0, td * 2.0)
-                    let rc = fl + 2.0
+                    // Law 3 physical tool-rigidity gate (`flute_len <= 5*D`, `reach <= 8*D`).
+                    let b_mnx = 1e30; let b_mxx = -1e30; let b_mny = 1e30; let b_mxy = -1e30
+                    for bp in op.boundary {
+                        if bp.x < b_mnx { b_mnx = bp.x }; if bp.x > b_mxx { b_mxx = bp.x }
+                        if bp.y < b_mny { b_mny = bp.y }; if bp.y > b_mxy { b_mxy = bp.y }
+                    }
+                    let b_span = std.f64.min(b_mxx - b_mnx, b_mxy - b_mny)
+                    let d_need_o = (cut_d + 0.15) / 7.8
+                    if td < d_need_o {
+                        let std_o: [f64; 16] = [0.5, 0.6, 0.8, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0]
+                        let upgraded = 0.0
+                        for sd_v in std_o {
+                            if sd_v >= d_need_o - 1e-6 { upgraded = sd_v; break }
+                        }
+                        if upgraded <= 0.0 || upgraded > b_span * 0.96 { continue }
+                        td = upgraded
+                    }
+                    let max_rc_o = ((8.0 * td) * 100.0).floor() / 100.0
+                    let max_fl_o = ((5.0 * td) * 100.0).floor() / 100.0
+                    if cut_d > max_rc_o - 0.02 { continue }
+                    let rcf = (std.f64.min(std.f64.max(cut_d + std.f64.min(1.5, td * 0.5), td * 2.5), max_rc_o) * 100.0).floor() / 100.0
+                    let flf = (std.f64.min(std.f64.min(std.f64.max(cut_d + std.f64.min(1.0, td * 0.25), td * 2.0), max_fl_o), rcf) * 100.0).floor() / 100.0
                     let dt_k = (td * 100.0 + 0.5).floor().to_i64()
-                    let rb_k = ((rc + 4.0) / 10.0).ceil().to_i64() * 10i64
+                    let rb_k = (rcf * 10.0 + 0.5).floor().to_i64()
                     let tn = "ua_obl_em_${dt_k}_r${rb_k}"
                     let dup_ot = false
                     for s_t in seen_obl_t { if s_t == tn { dup_ot = true; break } }
                     if !dup_ot {
                         seen_obl_t.push(tn.clone())
-                        let rcf = rb_k.to_f64()
-                        let flf = std.f64.max(rcf - 2.0, td * 2.0)
                         let hd = std.f64.max(td + 2.0, 6.0)
                         obl_tools.push("  tool ${tn} { type: flat_end_mill, dia: ${fmt_cb_fixed(td, 2u32)}mm, flutes: 3, flute_len: ${fmt_cb_fixed(flf, 2u32)}mm, reach: ${fmt_cb_fixed(rcf, 2u32)}mm, shank_dia: ${fmt_cb_fixed(td, 2u32)}mm, holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm, holder_len: 40mm, gauge_len: ${fmt_cb_fixed(rcf + 50.0, 2u32)}mm, center_cutting: true }\n")
                     }
@@ -3994,17 +4061,35 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                         let op = ops_o2[oi]
                         let td = op.dia.max(0.5)
                         let cut_d = (op.w_top - op.w_face).max(0.2)
-                        let fl = std.f64.max(cut_d + 4.0, td * 2.0)
-                        let rc = fl + 2.0
+                        // Law 3 physical tool-rigidity gate (`flute_len <= 5*D`, `reach <= 8*D`).
+                        let b_mnx = 1e30; let b_mxx = -1e30; let b_mny = 1e30; let b_mxy = -1e30
+                        for bp in op.boundary {
+                            if bp.x < b_mnx { b_mnx = bp.x }; if bp.x > b_mxx { b_mxx = bp.x }
+                            if bp.y < b_mny { b_mny = bp.y }; if bp.y > b_mxy { b_mxy = bp.y }
+                        }
+                        let b_span = std.f64.min(b_mxx - b_mnx, b_mxy - b_mny)
+                        let d_need_o = (cut_d + 0.15) / 7.8
+                        if td < d_need_o {
+                            let std_o: [f64; 16] = [0.5, 0.6, 0.8, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0]
+                            let upgraded = 0.0
+                            for sd_v in std_o {
+                                if sd_v >= d_need_o - 1e-6 { upgraded = sd_v; break }
+                            }
+                            if upgraded <= 0.0 || upgraded > b_span * 0.96 { continue }
+                            td = upgraded
+                        }
+                        let max_rc_o = ((8.0 * td) * 100.0).floor() / 100.0
+                        let max_fl_o = ((5.0 * td) * 100.0).floor() / 100.0
+                        if cut_d > max_rc_o - 0.02 { continue }
+                        let rcf = (std.f64.min(std.f64.max(cut_d + std.f64.min(1.5, td * 0.5), td * 2.5), max_rc_o) * 100.0).floor() / 100.0
+                        let flf = (std.f64.min(std.f64.min(std.f64.max(cut_d + std.f64.min(1.0, td * 0.25), td * 2.0), max_fl_o), rcf) * 100.0).floor() / 100.0
                         let dt_k = (td * 100.0 + 0.5).floor().to_i64()
-                        let rb_k = ((rc + 4.0) / 10.0).ceil().to_i64() * 10i64
+                        let rb_k = (rcf * 10.0 + 0.5).floor().to_i64()
                         let tn = "ua_obl_em_${dt_k}_r${rb_k}"
                         let dup_ot = false
                         for s_t in seen_obl_t { if s_t == tn { dup_ot = true; break } }
                         if !dup_ot {
                             seen_obl_t.push(tn.clone())
-                            let rcf = rb_k.to_f64()
-                            let flf = std.f64.max(rcf - 2.0, td * 2.0)
                             let hd = std.f64.max(td + 2.0, 6.0)
                             obl_tools.push("  tool ${tn} { type: flat_end_mill, dia: ${fmt_cb_fixed(td, 2u32)}mm, flutes: 3, flute_len: ${fmt_cb_fixed(flf, 2u32)}mm, reach: ${fmt_cb_fixed(rcf, 2u32)}mm, shank_dia: ${fmt_cb_fixed(td, 2u32)}mm, holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm, holder_len: 40mm, gauge_len: ${fmt_cb_fixed(rcf + 50.0, 2u32)}mm, center_cutting: true }\n")
                         }
