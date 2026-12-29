@@ -77,7 +77,16 @@ priv fn find_sub_from(s: str, needle: str, start: u64) -> i64 {
     if nl == 0u64 || start + nl > s.len() { return -1i64 }
     let i = start
     while i + nl <= s.len() {
-        if s[i..i + nl] == needle { return i.to_i64() }
+        let matched = true
+        let k: u64 = 0u64
+        while k < nl {
+            if s.byte(i + k) != needle.byte(k) {
+                matched = false
+                break
+            }
+            k += 1u64
+        }
+        if matched { return i.to_i64() }
         i += 1u64
     }
     -1i64
@@ -739,6 +748,7 @@ priv struct SimpleWpStep {
     start_line: u64
     end_line: u64
     indent: str
+    has_wp: bool
     wp_header_prefix: str
     ox: f64
     oy: f64
@@ -795,12 +805,14 @@ priv fn try_parse_simple_wp_step(lines: [str], setup_id: u32, sline: u64, eline:
     if eline <= sline + 4u64 { return .None }
     let t0 = trim_s(lines[sline])
     if !t0.starts_with("step ") || !t0.ends_with("{") { return .None }
-    // Must contain strictly ONE `work_plane ... {` with strictly ONE `pocket` or `contour_mill` op (no nested `repeat`/`apply`).
+    // Must contain strictly ONE `pocket` or `contour_mill` op, either inside strictly ONE
+    // `work_plane ... {` or bare directly inside `step { ... }` (no nested `repeat`/`apply`).
     let wp_line: u64 = 0u64
     let wp_cnt: u32 = 0u32
     let op_cnt: u32 = 0u32
     let op_start: u64 = 0u64
     let op_end: u64 = 0u64
+    let other_stmt_cnt: u32 = 0u32
     let k = sline + 1u64
     while k < eline {
         let tk = trim_s(lines[k])
@@ -821,21 +833,36 @@ priv fn try_parse_simple_wp_step(lines: [str], setup_id: u32, sline: u64, eline:
             op_end = m
             k = m
             continue
+        } else if !tk.is_empty() && tk != "}" && !tk.starts_with("//") {
+            other_stmt_cnt += 1u32
         }
         k += 1u64
     }
-    if wp_cnt != 1u32 || op_cnt != 1u32 { return .None }
-    let wp_hdr = trim_s(lines[wp_line])
-    let .Some((wp_pref, ox, oy, oz)) = parse_wp_origin(wp_hdr) else { return .None }
+    if op_cnt != 1u32 || other_stmt_cnt != 0u32 || (wp_cnt != 0u32 && wp_cnt != 1u32) { return .None }
+    let has_wp = wp_cnt == 1u32
+    let wp_pref = ""
+    let wp_hdr = ""
+    let ox = 0.0
+    let oy = 0.0
+    let oz = 0.0
     let has_rot_c = false
     let rot_c = 0.0
-    let wp_before = wp_pref.clone()
+    let wp_before = ""
     let wp_after = ""
-    if parse_wp_rotate_c(wp_pref) is .Some((rc, bef, aft)) {
-        has_rot_c = true
-        rot_c = rc
-        wp_before = bef
-        wp_after = aft
+    if has_wp {
+        wp_hdr = trim_s(lines[wp_line])
+        let .Some((wp_p, ox0, oy0, oz0)) = parse_wp_origin(wp_hdr) else { return .None }
+        wp_pref = wp_p
+        ox = ox0
+        oy = oy0
+        oz = oz0
+        wp_before = wp_pref.clone()
+        if parse_wp_rotate_c(wp_pref) is .Some((rc, bef, aft)) {
+            has_rot_c = true
+            rot_c = rc
+            wp_before = bef
+            wp_after = aft
+        }
     }
     let op_kind = if trim_s(lines[op_start]).starts_with("pocket") { "pocket" } else { "contour_mill" }
     let boundary_name = ""
@@ -864,8 +891,9 @@ priv fn try_parse_simple_wp_step(lines: [str], setup_id: u32, sline: u64, eline:
         start_line: sline,
         end_line: eline,
         indent: leading_spaces(lines[sline]).clone(),
+        has_wp,
         wp_header_prefix: wp_pref,
-        ox, oy, oz, has_origin: true,
+        ox, oy, oz, has_origin: has_wp,
         op_kind,
         boundary_name,
         has_islands,
@@ -977,12 +1005,13 @@ priv fn fold_sibling_steps(lines: [str], mut stats: PatternFoldStats) -> Vec<str
     for a in 0..steps.len() {
         if step_skip[a] { continue }
         let sa = steps[a]
-        if sa.boundary_name.is_empty() { continue }
+        if !sa.has_wp || sa.boundary_name.is_empty() { continue }
         let grp: Vec<u64> = [a]
         for b in (a + 1u64)..steps.len() {
             if step_skip[b] { continue }
             let sb = steps[b]
-            if sb.setup_id == sa.setup_id
+            if sb.has_wp
+                && sb.setup_id == sa.setup_id
                 && sb.wp_header_prefix == sa.wp_header_prefix
                 && (sb.ox - sa.ox).abs() <= FOLD_POS_TOL_MM
                 && (sb.oy - sa.oy).abs() <= FOLD_POS_TOL_MM
@@ -1067,6 +1096,7 @@ priv fn fold_sibling_steps(lines: [str], mut stats: PatternFoldStats) -> Vec<str
             let sb = steps[b]
             if sb.has_islands || sb.boundary_name.is_empty() { continue }
             if sb.setup_id != sa.setup_id
+                || sb.has_wp != sa.has_wp
                 || sb.wp_header_prefix != sa.wp_header_prefix
                 || (sb.ox - sa.ox).abs() > FOLD_POS_TOL_MM
                 || (sb.oy - sa.oy).abs() > FOLD_POS_TOL_MM
@@ -1122,22 +1152,36 @@ priv fn fold_sibling_steps(lines: [str], mut stats: PatternFoldStats) -> Vec<str
                         extra_contours.push("contour ${cname} {\n  polygon points: ${fmt_pts_list(da.rel_pts.view_of())}\n}\n")
                     }
                     let ind = sa.indent
-                    let repl: Vec<str> = [
-                        "${ind}step \"Patterned ${sa.op_kind} (${grp.len()}x)\" {",
-                        "${ind}  work_plane (${wp_params_with_origin(sa.wp_header_prefix, sa.ox, sa.oy, sa.oz)}) {",
-                        "${ind}    apply ${fp.transform_dsl} {",
-                    ]
-                    for ol in sa.op_lines_no_boundary {
-                        if ol == "__BOUNDARY__" {
-                            let kw = if sa.op_kind == "pocket" { "boundary:" } else { "path:" }
-                            repl.push("${ind}        ${kw} ${cname}")
-                        } else {
-                            repl.push("${ind}      ${ol}")
+                    let repl: Vec<str> = []
+                    if sa.has_wp {
+                        repl.push("${ind}step \"Patterned ${sa.op_kind} (${grp.len()}x)\" {")
+                        repl.push("${ind}  work_plane (${wp_params_with_origin(sa.wp_header_prefix, sa.ox, sa.oy, sa.oz)}) {")
+                        repl.push("${ind}    apply ${fp.transform_dsl} {")
+                        for ol in sa.op_lines_no_boundary {
+                            if ol == "__BOUNDARY__" {
+                                let kw = if sa.op_kind == "pocket" { "boundary:" } else { "path:" }
+                                repl.push("${ind}        ${kw} ${cname}")
+                            } else {
+                                repl.push("${ind}      ${ol}")
+                            }
                         }
+                        repl.push("${ind}    }")
+                        repl.push("${ind}  }")
+                        repl.push("${ind}}")
+                    } else {
+                        repl.push("${ind}step \"Patterned ${sa.op_kind} (${grp.len()}x)\" {")
+                        repl.push("${ind}  apply ${fp.transform_dsl} {")
+                        for ol in sa.op_lines_no_boundary {
+                            if ol == "__BOUNDARY__" {
+                                let kw = if sa.op_kind == "pocket" { "boundary:" } else { "path:" }
+                                repl.push("${ind}      ${kw} ${cname}")
+                            } else {
+                                repl.push("${ind}    ${ol}")
+                            }
+                        }
+                        repl.push("${ind}  }")
+                        repl.push("${ind}}")
                     }
-                    repl.push("${ind}    }")
-                    repl.push("${ind}  }")
-                    repl.push("${ind}}")
                     step_repl_lines[grp[0]] = repl
                     step_has_repl[grp[0]] = true
                     step_skip[grp[0]] = true
@@ -1163,13 +1207,14 @@ priv fn fold_sibling_steps(lines: [str], mut stats: PatternFoldStats) -> Vec<str
     for a in 0..steps.len() {
         if step_skip[a] { continue }
         let sa = steps[a]
-        if !sa.has_rot_c || sa.boundary_name.is_empty() { continue }
+        if !sa.has_wp || !sa.has_rot_c || sa.boundary_name.is_empty() { continue }
         let grp: Vec<u64> = [a]
         let angs: Vec<f64> = [sa.rotate_c_deg]
         for b in (a + 1u64)..steps.len() {
             if step_skip[b] { continue }
             let sb = steps[b]
             if sb.setup_id != sa.setup_id
+                || !sb.has_wp
                 || !sb.has_rot_c
                 || sb.wp_tilt_rot_before != sa.wp_tilt_rot_before
                 || sb.wp_tilt_rot_after != sa.wp_tilt_rot_after
