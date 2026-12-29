@@ -3661,6 +3661,23 @@ priv fn rc_emit_mill_turn(
             let gl_r = std.f64.max(rc_r + 48.0, 90.0)
             src.push("  tool em_rim_${r_i + 1} { type: flat_end_mill, dia: ${fmt_2(td_r)}mm, flutes: 4, flute_len: ${fmt_2(fl_r)}mm, reach: ${fmt_2(rc_r)}mm, shank_dia: ${fmt_2(td_r)}mm, holder_dia: ${fmt_2(hd_r)}mm, holder_len: 40mm, gauge_len: ${fmt_2(gl_r)}mm, center_cutting: true }\n")
         }
+        for ob_i in 0..plan.radial_obround_slots.len() {
+            let rs_o = plan.radial_obround_slots[ob_i]
+            let r_surf_o = std.f64.max(rs_o.r_outer_mm, 0.5 * part_dia) + 0.5
+            let cut_d_o = r_surf_o - rs_o.r_floor_mm
+            let raw_td_o = if rs_o.corner_r_xy_mm >= 0.4 { 2.0 * rs_o.corner_r_xy_mm } else { 0.8 * rs_o.half_w_mm }
+            let td_o = clamp_f(raw_td_o, 1.0, std.f64.min(6.0, 2.0 * rs_o.half_w_mm - 0.2))
+            if cut_d_o <= 0.5 || cut_d_o > 2.8 * td_o || 2.0 * rs_o.half_w_mm < td_o + 0.15 { continue }
+            let fl_o = std.f64.max(cut_d_o + 6.0, 9.0)
+            let rc_o = fl_o + 4.0
+            let hd_o = std.f64.max(td_o + 4.0, 7.0)
+            let gl_o = std.f64.max(rc_o + 48.0, 90.0)
+            if rs_o.bottom_fillet_r_mm >= 0.2 && rs_o.bottom_fillet_r_mm < 0.5 * td_o - 0.05 {
+                src.push("  tool em_rslot_${ob_i + 1} { type: bull_end_mill, dia: ${fmt_num(td_o)}mm, corner_rad: ${fmt_num(rs_o.bottom_fillet_r_mm)}mm, flutes: 4, flute_len: ${fmt_2(fl_o)}mm, reach: ${fmt_2(rc_o)}mm, shank_dia: ${fmt_2(std.f64.max(td_o, 3.0))}mm, holder_dia: ${fmt_2(hd_o)}mm, holder_len: 40mm, gauge_len: ${fmt_2(gl_o)}mm, center_cutting: true }\n")
+            } else {
+                src.push("  tool em_rslot_${ob_i + 1} { type: flat_end_mill, dia: ${fmt_num(td_o)}mm, flutes: 4, flute_len: ${fmt_2(fl_o)}mm, reach: ${fmt_2(rc_o)}mm, shank_dia: ${fmt_2(std.f64.max(td_o, 3.0))}mm, holder_dia: ${fmt_2(hd_o)}mm, holder_len: 40mm, gauge_len: ${fmt_2(gl_o)}mm, center_cutting: true }\n")
+            }
+        }
         src.push("}\n\n")
 
         // Profiles (with real tapers & matched chamfer attributes!)
@@ -3949,6 +3966,40 @@ priv fn rc_emit_mill_turn(
         for r_i in 0..rim_slots.len() {
             let rs_c = rim_slots[r_i]
             src.push("contour rim_slot_${r_i + 1} {\n  rect center: (0mm, 0mm), size: (${fmt_2(rs_c.3)}mm, ${fmt_2(rs_c.4)}mm), corner_rad: 0mm\n}\n\n")
+        }
+        for ob_i in 0..plan.radial_obround_slots.len() {
+            let rs_o = plan.radial_obround_slots[ob_i]
+            let r_surf_o = std.f64.max(rs_o.r_outer_mm, 0.5 * part_dia) + 0.5
+            let cut_d_o = r_surf_o - rs_o.r_floor_mm
+            let raw_td_o = if rs_o.corner_r_xy_mm >= 0.4 { 2.0 * rs_o.corner_r_xy_mm } else { 0.8 * rs_o.half_w_mm }
+            let td_o = clamp_f(raw_td_o, 1.0, std.f64.min(6.0, 2.0 * rs_o.half_w_mm - 0.2))
+            if cut_d_o <= 0.5 || cut_d_o > 2.8 * td_o || 2.0 * rs_o.half_w_mm < td_o + 0.15 { continue }
+            let z0_m = stock_z_to_mach(rs_o.z_lo_mm, z_min, z_max, flip_z)
+            let z1_m = stock_z_to_mach(rs_o.z_hi_mm, z_min, z_max, flip_z)
+            let half_l = 0.5 * (z1_m - z0_m).abs()
+            let r_end = if rs_o.corner_r_xy_mm >= 0.2 {
+                std.f64.min(rs_o.corner_r_xy_mm, std.f64.min(rs_o.half_w_mm - 0.05, half_l - 0.05))
+            } else {
+                std.f64.min(0.5 * td_o, std.f64.min(rs_o.half_w_mm - 0.05, half_l - 0.05))
+            }
+            let cx_o = half_l - r_end
+            let cy_o = rs_o.half_w_mm - r_end
+            let cxs: [f64; 4] = [cx_o, cx_o, -cx_o, -cx_o]
+            let cys: [f64; 4] = [-cy_o, cy_o, cy_o, -cy_o]
+            let a0s: [f64; 4] = [-0.5 * std.f64.PI, 0.0, 0.5 * std.f64.PI, std.f64.PI]
+            src.push("contour rslot_${ob_i + 1} {\n  polygon points: [\n")
+            let first_pt = true
+            for qc in 0..4u64 {
+                for si in 0..6u64 {
+                    let ang = a0s[qc] + (0.5 * std.f64.PI) * (si.to_f64() / 5.0)
+                    let px = cxs[qc] + r_end * ang.cos()
+                    let py = cys[qc] + r_end * ang.sin()
+                    if !first_pt { src.push(",\n") }
+                    first_pt = false
+                    src.push("    (${fmt_5(px)}mm, ${fmt_5(py)}mm)")
+                }
+            }
+            src.push("\n  ]\n}\n\n")
         }
         for oi_c in 0..ob_tp_indices.len() {
             let tp_c = plan.tilted_planes[ob_tp_indices[oi_c]]
@@ -5651,6 +5702,57 @@ priv fn rc_emit_mill_turn(
                 mut cam_steps, cum_vol, total_vol_removed,
                 0u32, "open_rim_radial_slot_mouth", "em_rim_${r_i + 1}", n_sl_e, 0.0,
                 "B90 ${n_sl_e}x open-rim slot mouth Z=${fmt_2(z_mid_e)}", "Open-rim radial slot mouth opening",
+            )
+        }
+
+        // Stage 7.8: Pure B-Rep blind radial obround/filleted slot polar patterns (`bull_end_mill` when filleted)
+        for ob_i in 0..plan.radial_obround_slots.len() {
+            let rs_o = plan.radial_obround_slots[ob_i]
+            let r_surf_o = std.f64.max(rs_o.r_outer_mm, 0.5 * part_dia) + 0.5
+            let cut_d_o = r_surf_o - rs_o.r_floor_mm
+            let raw_td_o = if rs_o.corner_r_xy_mm >= 0.4 { 2.0 * rs_o.corner_r_xy_mm } else { 0.8 * rs_o.half_w_mm }
+            let td_o = clamp_f(raw_td_o, 1.0, std.f64.min(6.0, 2.0 * rs_o.half_w_mm - 0.2))
+            if cut_d_o <= 0.5 || cut_d_o > 2.8 * td_o || 2.0 * rs_o.half_w_mm < td_o + 0.15 { continue }
+            let z0_m = stock_z_to_mach(rs_o.z_lo_mm, z_min, z_max, flip_z)
+            let z1_m = stock_z_to_mach(rs_o.z_hi_mm, z_min, z_max, flip_z)
+            let z_mid_o = 0.5 * (z0_m + z1_m)
+            let n_ob = rs_o.repeat_count
+            let pitch_ob = 360.0 / n_ob.to_u64().to_f64()
+            let sa_raw = if flip_z { -rs_o.start_angle_deg } else { rs_o.start_angle_deg }
+            let s_ang_o = std.f64.rem_euclid(sa_raw, pitch_ob)
+            let ang_o = if s_ang_o.abs() < 0.05 {
+                "i * (360deg / ${n_ob})"
+            } else {
+                "${fmt_2(s_ang_o)}deg + i * (360deg / ${n_ob})"
+            }
+            let sd_o = clamp_f(std.f64.min(td_o * 0.5, cut_d_o), 0.5, cut_d_o)
+            let (rpm_o, feed_o) = calc_mill_rpm_feed(mat, td_o, 4u32, false)
+            src.push("\n  step \"Radial Obround Slot Pattern ${ob_i + 1} (${n_ob}x, B90, D${fmt_num(td_o)}mm)\" {\n")
+            src.push("    repeat ${n_ob} as i {\n")
+            src.push("      work_plane (\n")
+            src.push("        tilt_b:   90deg,\n")
+            src.push("        rotate_c: ${ang_o},\n")
+            src.push("        origin:   (${fmt_5(r_surf_o)}mm * cos(${ang_o}), ${fmt_5(r_surf_o)}mm * sin(${ang_o}), ${fmt_5(z_mid_o)}mm)\n")
+            src.push("      ) {\n")
+            src.push("        pocket {\n")
+            src.push("          tool:      em_rslot_${ob_i + 1}\n")
+            src.push("          boundary:  rslot_${ob_i + 1}\n")
+            src.push("          z_top:     0mm\n")
+            src.push("          z_bottom:  ${fmt_5(-cut_d_o)}mm\n")
+            src.push("          step_down: ${fmt_2(sd_o)}mm\n")
+            src.push("          step_over: 45%\n")
+            src.push("          entry:     ramp\n")
+            src.push("          speed:     ${fmt_int(rpm_o)} rpm\n")
+            src.push("          feed:      ${fmt_int(feed_o)} mm/min\n")
+            src.push("          coolant:   flood\n")
+            src.push("        }\n")
+            src.push("      }\n")
+            src.push("    }\n")
+            src.push("  }\n")
+            cum_vol = push_cam_step(
+                mut cam_steps, cum_vol, total_vol_removed,
+                0u32, "radial_obround_slot", "em_rslot_${ob_i + 1}", n_ob, 0.0,
+                "B90 ${n_ob}x radial obround slot Z=${fmt_2(z_mid_o)}", "Blind radial obround slot pattern",
             )
         }
 

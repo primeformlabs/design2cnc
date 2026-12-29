@@ -350,6 +350,20 @@ pub struct OdRevolvedSeg {
     pub arc_concave: bool = false
 }
 
+/// Pure analytical B-Rep descriptor for a polar pattern of blind radial obround/filleted slots.
+@derive(Default, Eq, Show, std.Json)
+pub struct RadialObroundSlotSpec {
+    pub r_floor_mm: f64 = 0.0
+    pub r_outer_mm: f64 = 0.0
+    pub half_w_mm: f64 = 0.0
+    pub z_lo_mm: f64 = 0.0
+    pub z_hi_mm: f64 = 0.0
+    pub corner_r_xy_mm: f64 = 0.0
+    pub bottom_fillet_r_mm: f64 = 0.0
+    pub start_angle_deg: f64 = 0.0
+    pub repeat_count: u32 = 0u32
+}
+
 /// Pure analytical B-Rep descriptor for a radial crown V-tooth coupling (e.g. Hirth face teeth).
 @derive(Default, Eq, Show, std.Json)
 pub struct CrownVCouplingSpec {
@@ -438,6 +452,8 @@ pub struct DefeaturePlan {
     pub od_torus_crowns: Vec<OdTorusCrownSpec> = []
     /// Exact analytical coaxial `.Cylinder` + `.Torus` OD turning meridian when continuous full-360° coverage exists.
     pub od_revolved_meridian: Vec<OdRevolvedSeg> = []
+    /// Exact pure B-Rep polar patterns of blind radial obround/rounded-bottom slots on cylindrical barrels.
+    pub radial_obround_slots: Vec<RadialObroundSlotSpec> = []
 }
 
 // ---------------------------------------------------------------------------
@@ -12633,6 +12649,7 @@ pub fn plan_defeature_to_stock(
     let crown_v_coupling = extract_radial_crown_v_coupling(init_snap, frame, stock)
     let od_torus_crowns = extract_od_torus_crowns(init_snap, frame, stock)
     let od_revolved_meridian = extract_od_revolved_meridian(init_snap, frame, stock)
+    let radial_obround_slots = extract_radial_obround_slots(init_snap, frame, stock)
 
     .Ok(DefeaturePlan {
         stock,
@@ -12678,6 +12695,7 @@ pub fn plan_defeature_to_stock(
         crown_v_coupling,
         od_torus_crowns,
         od_revolved_meridian,
+        radial_obround_slots,
     })
 }
 
@@ -13415,6 +13433,212 @@ priv fn extract_od_revolved_meridian(
         arc_rad_mm: if last_seg.is_arc { last_seg.r_min } else { 0.0 },
         arc_concave: last_seg.is_concave,
     })
+    out
+}
+
+priv struct RSlotOne {
+    r_floor: f64
+    half_w: f64
+    z_lo: f64
+    z_hi: f64
+    corner_r_xy: f64
+    bottom_fillet_r: f64
+    ang_deg: f64
+}
+
+/// Extracts polar patterns (`N >= 2`, equal pitch within ±1.5°) of blind radial obround slots
+/// strictly from analytical planar floors, parallel tangential side walls, opposing axial end walls,
+/// and concave XY corner / bottom fillet cylinders.
+priv fn extract_radial_obround_slots(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+    stock: d2cnc_defeature_cam.surface_graph.StockEnvelope,
+) -> Vec<RadialObroundSlotSpec> {
+    let out: Vec<RadialObroundSlotSpec> = []
+    if stock.kind != "cylinder" || stock.part_dia_mm < 12.0 || stock.part_length_mm < 6.0 {
+        return out
+    }
+    let part_r = 0.5 * stock.part_dia_mm
+    let z_min_s = stock.z_min_mm
+    let z_max_s = stock.z_max_mm
+    let singles: Vec<RSlotOne> = []
+    let nf = snap.face_count()
+    for fi in 0..nf {
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        let sid = fr.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        let .Plane { frame: pf } = snap.surfaces[sid] else { continue }
+        let n_w = if fr.forward { pf.z_dir } else { pf.z_dir.scale(-1.0) }
+        let nx = n_w.dot(frame.x_dir)
+        let ny = n_w.dot(frame.y_dir)
+        let nz = n_w.dot(frame.z_dir)
+        if nz.abs() > 0.04 { continue }
+        let pts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+        if pts.len() < 3u64 { continue }
+        let cx = 0.0; let cy = 0.0
+        let z_lo_f = std.f64.INFINITY; let z_hi_f = std.f64.NEG_INFINITY
+        for pw in pts {
+            let q = pw.sub_pt(frame.origin)
+            let lx = q.dot(frame.x_dir)
+            let ly = q.dot(frame.y_dir)
+            let lz = q.dot(frame.z_dir)
+            cx += lx; cy += ly
+            if lz < z_lo_f { z_lo_f = lz }
+            if lz > z_hi_f { z_hi_f = lz }
+        }
+        cx = cx / pts.len().to_f64()
+        cy = cy / pts.len().to_f64()
+        let r_c = std.f64.hypot(cx, cy)
+        if r_c < 0.70 * part_r || r_c > part_r - 0.8 { continue }
+        if z_lo_f < z_min_s + 1.0 || z_hi_f > z_max_s - 1.0 || z_hi_f - z_lo_f < 1.5 { continue }
+        let ur_x = cx / r_c
+        let ur_y = cy / r_c
+        if nx * ur_x + ny * ur_y < 0.98 { continue }
+        let pq = pf.origin.sub_pt(frame.origin)
+        let r_floor = pq.dot(frame.x_dir) * ur_x + pq.dot(frame.y_dir) * ur_y
+        if r_floor < 0.70 * part_r || r_floor > part_r - 0.8 { continue }
+        let ut_x = -ur_y
+        let ut_y = ur_x
+        let ang_deg = std.f64.rem_euclid(std.f64.atan2(ur_y, ur_x) * (180.0 / std.f64.PI), 360.0)
+
+        let hw_pos = std.f64.INFINITY
+        let hw_neg = std.f64.INFINITY
+        let z_lo_w = std.f64.NEG_INFINITY
+        let z_hi_w = std.f64.INFINITY
+        for fj in 0..nf {
+            if fj == fi { continue }
+            let .Some(fr2) = snap.get_face(fj) else { continue }
+            let sid2 = fr2.surf_id.to_u64()
+            if sid2 >= snap.surfaces.len() { continue }
+            let .Plane { frame: pf2 } = snap.surfaces[sid2] else { continue }
+            let n2 = if fr2.forward { pf2.z_dir } else { pf2.z_dir.scale(-1.0) }
+            let n2x = n2.dot(frame.x_dir)
+            let n2y = n2.dot(frame.y_dir)
+            let n2z = n2.dot(frame.z_dir)
+            let pts2 = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fj.to_u32())
+            if pts2.len() < 2u64 { continue }
+            let c2x = 0.0; let c2y = 0.0; let c2z = 0.0
+            for pw2 in pts2 {
+                let q2 = pw2.sub_pt(frame.origin)
+                c2x += q2.dot(frame.x_dir)
+                c2y += q2.dot(frame.y_dir)
+                c2z += q2.dot(frame.z_dir)
+            }
+            let inv2 = 1.0 / pts2.len().to_f64()
+            c2x *= inv2; c2y *= inv2; c2z *= inv2
+            let rr2 = c2x * ur_x + c2y * ur_y
+            let tt2 = c2x * ut_x + c2y * ut_y
+            if rr2 < r_floor - 0.5 || rr2 > part_r + 0.5 { continue }
+            if n2z.abs() <= 0.04 {
+                let nt2 = n2x * ut_x + n2y * ut_y
+                if nt2.abs() >= 0.98 && c2z >= z_lo_f - 2.0 && c2z <= z_hi_f + 2.0 {
+                    if tt2 > 0.4 && tt2 <= 12.0 && nt2 <= -0.98 && tt2 < hw_pos {
+                        hw_pos = tt2
+                    } else if tt2 < -0.4 && tt2 >= -12.0 && nt2 >= 0.98 && (-tt2) < hw_neg {
+                        hw_neg = -tt2
+                    }
+                }
+            } else if n2z.abs() >= 0.98 && tt2.abs() <= 12.0 {
+                if c2z < z_lo_f + 0.5 && c2z >= z_min_s + 1.0 && n2z >= 0.98 && c2z > z_lo_w {
+                    z_lo_w = c2z
+                } else if c2z > z_hi_f - 0.5 && c2z <= z_max_s - 1.0 && n2z <= -0.98 && c2z < z_hi_w {
+                    z_hi_w = c2z
+                }
+            }
+        }
+        if !hw_pos.is_finite() || !hw_neg.is_finite() || (hw_pos - hw_neg).abs() > 0.15 { continue }
+        if !z_lo_w.is_finite() || !z_hi_w.is_finite() || z_hi_w - z_lo_w < 2.0 { continue }
+        let hw = 0.5 * (hw_pos + hw_neg)
+        let corner_r_xy = 0.0
+        let bottom_fillet_r = 0.0
+        let cxy_hits: u32 = 0u32
+        let bfil_hits: u32 = 0u32
+        for fj in 0..nf {
+            let .Some(fr2) = snap.get_face(fj) else { continue }
+            if fr2.forward { continue }
+            let sid2 = fr2.surf_id.to_u64()
+            if sid2 >= snap.surfaces.len() { continue }
+            let .Cylinder { frame: cf2, radius: rad2 } = snap.surfaces[sid2] else { continue }
+            let ax_r = (cf2.z_dir.dot(frame.x_dir) * ur_x + cf2.z_dir.dot(frame.y_dir) * ur_y).abs()
+            let ax_z = cf2.z_dir.dot(frame.z_dir).abs()
+            let cq2 = cf2.origin.sub_pt(frame.origin)
+            let cr2 = cq2.dot(frame.x_dir) * ur_x + cq2.dot(frame.y_dir) * ur_y
+            let ct2 = cq2.dot(frame.x_dir) * ut_x + cq2.dot(frame.y_dir) * ut_y
+            let cz2 = cq2.dot(frame.z_dir)
+            if ax_r >= 0.98 && rad2 >= 0.3 && rad2 <= hw - 0.05 {
+                let pts2 = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fj.to_u32())
+                if pts2.is_empty() { continue }
+                let q2 = pts2[0].sub_pt(frame.origin)
+                let rr2 = q2.dot(frame.x_dir) * ur_x + q2.dot(frame.y_dir) * ur_y
+                let tt2 = q2.dot(frame.x_dir) * ut_x + q2.dot(frame.y_dir) * ut_y
+                let zz2 = q2.dot(frame.z_dir)
+                if rr2 >= r_floor - 0.2 && rr2 <= part_r + 0.5 && tt2.abs() <= hw + 0.25 && zz2 >= z_lo_w - 0.25 && zz2 <= z_hi_w + 0.25 {
+                    corner_r_xy = rad2
+                    cxy_hits += 1u32
+                }
+            } else if ax_z >= 0.98 && rad2 >= 0.2 && rad2 <= 1.5 && cr2 >= r_floor - 0.15 && cr2 <= r_floor + 1.6 && ct2.abs() <= hw + 0.25 {
+                let pts2 = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fj.to_u32())
+                if pts2.is_empty() { continue }
+                let q2 = pts2[0].sub_pt(frame.origin)
+                let zz2 = q2.dot(frame.z_dir)
+                if zz2 >= z_lo_w - 0.25 && zz2 <= z_hi_w + 0.25 && cz2 >= z_min_s - 5.0 {
+                    bottom_fillet_r = rad2
+                    bfil_hits += 1u32
+                }
+            }
+        }
+        if cxy_hits < 2u32 { corner_r_xy = 0.0 }
+        if bfil_hits == 0u32 { bottom_fillet_r = 0.0 }
+        singles.push(RSlotOne {
+            r_floor, half_w: hw, z_lo: z_lo_w, z_hi: z_hi_w, corner_r_xy, bottom_fillet_r, ang_deg,
+        })
+    }
+    let used: Vec<bool> = []
+    for _ in 0..singles.len() { used.push(false) }
+    for i in 0..singles.len() {
+        if used[i] { continue }
+        used[i] = true
+        let s0 = singles[i]
+        let angs: Vec<f64> = [s0.ang_deg]
+        for j in (i + 1u64)..singles.len() {
+            if used[j] { continue }
+            let sj = singles[j]
+            if (sj.r_floor - s0.r_floor).abs() <= 0.15
+                && (sj.half_w - s0.half_w).abs() <= 0.15
+                && (sj.z_lo - s0.z_lo).abs() <= 0.25
+                && (sj.z_hi - s0.z_hi).abs() <= 0.25
+                && (sj.corner_r_xy - s0.corner_r_xy).abs() <= 0.15
+                && (sj.bottom_fillet_r - s0.bottom_fillet_r).abs() <= 0.15
+            {
+                used[j] = true
+                angs.push(sj.ang_deg)
+            }
+        }
+        if angs.len() < 2u64 { continue }
+        rev_od_sort_f64(mut angs)
+        let n_p = angs.len()
+        let pitch = 360.0 / n_p.to_f64()
+        let eq_ok = true
+        for k in 0..n_p {
+            let nxt = if k + 1u64 < n_p { angs[k + 1u64] } else { angs[0] + 360.0 }
+            if ((nxt - angs[k]) - pitch).abs() > 1.5 {
+                eq_ok = false
+                break
+            }
+        }
+        if !eq_ok { continue }
+        out.push(RadialObroundSlotSpec {
+            r_floor_mm: s0.r_floor,
+            r_outer_mm: part_r,
+            half_w_mm: s0.half_w,
+            z_lo_mm: s0.z_lo,
+            z_hi_mm: s0.z_hi,
+            corner_r_xy_mm: s0.corner_r_xy,
+            bottom_fillet_r_mm: s0.bottom_fillet_r,
+            start_angle_deg: angs[0],
+            repeat_count: n_p.to_u32(),
+        })
+    }
     out
 }
 
