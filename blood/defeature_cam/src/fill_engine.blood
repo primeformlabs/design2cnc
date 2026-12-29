@@ -5776,13 +5776,38 @@ priv fn extract_axial_prismatic_gullet_xy(
     let x_out = r_hi + std.f64.min(3.0, std.f64.max(0.5, 0.3 * (r_hi - r_lo) + 0.5))
     let y_start = prof_pts[0u64].1
     let y_end = prof_pts[prof_pts.len() - 1u64].1
-    let contour: Vec<Vec<f64>> = Vec.with_capacity(prof_pts.len() + 2u64)
+    let contour: Vec<Vec<f64>> = Vec.with_capacity(prof_pts.len() + 26u64)
     contour.push([x_out, y_start])
     contour.push([x_out, y_end])
     let ri = prof_pts.len()
     while ri > 0u64 {
         ri -= 1u64
-        contour.push([prof_pts[ri].0, prof_pts[ri].1])
+        let pa = prof_pts[ri]
+        contour.push([pa.0, pa.1])
+        // Preserve circular hub arcs on wide-pitch scalloped flanges: when a single gap between
+        // adjacent flank endpoints spans across `y = 0` near `r_lo` with sagitta > 0.03mm,
+        // interpolate along the exact circle of radius `0.5 * (r_a + r_b)` so a straight chord
+        // never slices into the inner hub or bolt circle.
+        if ri > 0u64 {
+            let pb = prof_pts[ri - 1u64]
+            if pa.1 > 0.1 && pb.1 < -0.1 {
+                let ra = std.f64.hypot(pa.0, pa.1)
+                let rb = std.f64.hypot(pb.0, pb.1)
+                if (ra - rb).abs() <= 0.3 && (ra - r_lo).abs() <= 0.5 {
+                    let aa = std.f64.atan2(pa.1, pa.0)
+                    let ab = std.f64.atan2(pb.1, pb.0)
+                    let r_arc = 0.5 * (ra + rb)
+                    let sag = r_arc * (1.0 - (0.5 * (aa - ab)).cos())
+                    if sag > 0.03 {
+                        let n_seg = std.f64.clamp(((aa - ab).abs() / (std.f64.PI / 90.0)).ceil(), 4.0, 32.0).to_u64()
+                        for si_a in 1..n_seg {
+                            let ang = aa + (ab - aa) * (si_a.to_f64() / n_seg.to_f64())
+                            contour.push([r_arc * ang.cos(), r_arc * ang.sin()])
+                        }
+                    }
+                }
+            }
+        }
     }
 
     (true, contour, refined_ang)
