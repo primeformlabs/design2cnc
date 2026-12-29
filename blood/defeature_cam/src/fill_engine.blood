@@ -472,6 +472,8 @@ pub struct DefeaturePlan {
     pub crown_v_coupling: Option<CrownVCouplingSpec> = .None
     /// Exact coaxial convex `.Torus` crown arcs on turned OD shoulders (e.g. sprockets/crowned pulleys).
     pub od_torus_crowns: Vec<OdTorusCrownSpec> = []
+    /// Exact coaxial convex `.Torus` OD corner fillets (including interrupted rims on bolted flanges).
+    pub od_torus_fillets: Vec<OdTorusCrownSpec> = []
     /// Exact analytical coaxial `.Cylinder` + `.Torus` OD turning meridian when continuous full-360° coverage exists.
     pub od_revolved_meridian: Vec<OdRevolvedSeg> = []
     /// Exact pure B-Rep polar patterns of blind radial obround/rounded-bottom slots on cylindrical barrels.
@@ -12824,6 +12826,7 @@ pub fn plan_defeature_to_stock(
 
     let crown_v_coupling = extract_radial_crown_v_coupling(init_snap, frame, stock)
     let od_torus_crowns = extract_od_torus_crowns(init_snap, frame, stock)
+    let od_torus_fillets = extract_od_torus_fillets(init_snap, frame, stock)
     let od_revolved_meridian = extract_od_revolved_meridian(init_snap, frame, stock)
     let radial_obround_slots = extract_radial_obround_slots(init_snap, frame, stock)
     let axial_rim_counterbores = extract_axial_rim_counterbores(init_snap, frame, stock)
@@ -12871,6 +12874,7 @@ pub fn plan_defeature_to_stock(
         exact_od_z_stations_mm,
         crown_v_coupling,
         od_torus_crowns,
+        od_torus_fillets,
         od_revolved_meridian,
         radial_obround_slots,
         axial_rim_counterbores,
@@ -13356,6 +13360,82 @@ priv fn extract_od_torus_crowns(
         }
     }
     filtered
+}
+
+/// Extracts coaxial convex `.Torus` OD corner fillets (`minor_r >= 1.0mm`, including interrupted rims
+/// on bolted/scalloped flanges) so `mill_turn` lathe profiles turn smooth circular fillets directly
+/// in `part_od` before milling notches, instead of dropping them into sharp 90° corners + `patch_rows`.
+priv fn extract_od_torus_fillets(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+    stock: d2cnc_defeature_cam.surface_graph.StockEnvelope,
+) -> Vec<OdTorusCrownSpec> {
+    let out: Vec<OdTorusCrownSpec> = []
+    if stock.kind != "cylinder" || stock.part_dia_mm < 4.0 || stock.part_length_mm < 4.0 {
+        return out
+    }
+    let part_r = 0.5 * stock.part_dia_mm
+    let nf = snap.face_count()
+    for fi in 0..nf {
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        if !fr.forward { continue }
+        let sid = fr.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        match snap.surfaces[sid] {
+            .Torus { frame: tf, major_r, minor_r } => {
+                if tf.z_dir.dot(frame.z_dir).abs() < 0.99 { continue }
+                if minor_r < 1.0 || minor_r > 6.0 || major_r < 0.35 * part_r { continue }
+                let tq = tf.origin.sub_pt(frame.origin)
+                if std.f64.hypot(tq.dot(frame.x_dir), tq.dot(frame.y_dir)) > 0.05 { continue }
+                let r_out = major_r + minor_r
+                if r_out > part_r + 0.15 { continue }
+                let pts_w = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+                if pts_w.len() < 3u64 { continue }
+                let z_c = tq.dot(frame.z_dir)
+                let r_lo = std.f64.INFINITY; let r_hi = std.f64.NEG_INFINITY
+                let z_lo = std.f64.INFINITY; let z_hi = std.f64.NEG_INFINITY
+                for pw in pts_w {
+                    let q = pw.sub_pt(frame.origin)
+                    let rr = std.f64.hypot(q.dot(frame.x_dir), q.dot(frame.y_dir))
+                    let lz = q.dot(frame.z_dir)
+                    if rr < r_lo { r_lo = rr }
+                    if rr > r_hi { r_hi = rr }
+                    if lz < z_lo { z_lo = lz }
+                    if lz > z_hi { z_hi = lz }
+                }
+                // Convex outer quarter-round only (reject concave grooves and narrow slivers).
+                if 0.5 * (r_lo + r_hi) < major_r { continue }
+                if r_hi < r_out - 0.15 || r_hi - r_lo < 0.3 * minor_r || z_hi - z_lo < 0.3 * minor_r { continue }
+                let faces_z_max = 0.5 * (z_lo + z_hi) > z_c
+                let z_shoulder = if faces_z_max { z_c + minor_r } else { z_c - minor_r }
+                let z_ext = if faces_z_max { z_hi } else { z_lo }
+                if (z_ext - z_shoulder).abs() > 0.2 { continue }
+                let dup = false
+                for oi in 0..out.len() {
+                    if out[oi].faces_z_max == faces_z_max
+                        && (out[oi].r_major_mm - major_r).abs() <= 0.1
+                        && (out[oi].r_minor_mm - minor_r).abs() <= 0.1
+                        && (out[oi].z_shoulder_mm - z_shoulder).abs() <= 0.1
+                    {
+                        dup = true
+                        break
+                    }
+                }
+                if !dup {
+                    out.push(OdTorusCrownSpec {
+                        r_major_mm: major_r,
+                        r_minor_mm: minor_r,
+                        z_shoulder_mm: z_shoulder,
+                        z_rim_mm: z_c,
+                        faces_z_max,
+                        r_outer_mm: r_out,
+                    })
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 priv struct RevOdCand {

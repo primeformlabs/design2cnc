@@ -3799,6 +3799,71 @@ priv fn rc_emit_mill_turn(
                 if applied_f { break }
             }
         }
+        if is_cyl && !cv_has_cone && plan.od_revolved_meridian.len() < 4u64 && !plan.od_torus_fillets.is_empty() {
+            for tf_i in 0..plan.od_torus_fillets.len() {
+                let tf = plan.od_torus_fillets[tf_i]
+                let z_sh_m = stock_z_to_mach(tf.z_shoulder_mm, z_min, z_max, flip_z)
+                let z_rim_m = stock_z_to_mach(tf.z_rim_mm, z_min, z_max, flip_z)
+                let d_tan = 2.0 * tf.r_major_mm
+                let d_out = 2.0 * tf.r_outer_mm
+                if z_sh_m.abs() <= 0.15 && z_rim_m < z_sh_m - 0.25 && !od_pts.is_empty() {
+                    let p0 = od_pts[0]
+                    if (p0.dia_mm - d_out).abs() <= 0.4 && (p0.z_mm - z_sh_m).abs() <= 0.15 {
+                        let rep_f: Vec<ProfilePt> = [
+                            ProfilePt { dia_mm: d_tan, z_mm: z_sh_m, chamfer_mm: 0.0, fillet_mm: 0.0 },
+                            ProfilePt {
+                                dia_mm: d_out,
+                                z_mm: z_rim_m,
+                                chamfer_mm: 0.0,
+                                fillet_mm: 0.0,
+                                arc_rad_mm: tf.r_minor_mm,
+                                arc_cw: false,
+                            },
+                        ]
+                        for kj in 1..od_pts.len() {
+                            if od_pts[kj].z_mm < z_rim_m - 0.05 {
+                                rep_f.push(od_pts[kj].clone())
+                            }
+                        }
+                        od_pts = rep_f
+                    }
+                } else if z_sh_m < -0.5 && z_rim_m < z_sh_m - 0.25 && od_pts.len() >= 2u64 {
+                    for ki in 1..od_pts.len() {
+                        if od_pts[ki - 1u64].dia_mm < d_tan - 0.1
+                            && (od_pts[ki].dia_mm - d_out).abs() <= 0.4
+                            && (od_pts[ki].z_mm - z_sh_m).abs() <= 0.35
+                        {
+                            let has_wall = false
+                            for kw in (ki + 1u64)..od_pts.len() {
+                                if od_pts[kw].z_mm <= z_rim_m - 0.05 && od_pts[kw].dia_mm >= d_out - 0.4 {
+                                    has_wall = true
+                                    break
+                                }
+                            }
+                            if !has_wall { continue }
+                            let rep_s: Vec<ProfilePt> = []
+                            for kj in 0..ki { rep_s.push(od_pts[kj].clone()) }
+                            rep_s.push(ProfilePt { dia_mm: d_tan, z_mm: z_sh_m, chamfer_mm: 0.0, fillet_mm: 0.0 })
+                            rep_s.push(ProfilePt {
+                                dia_mm: d_out,
+                                z_mm: z_rim_m,
+                                chamfer_mm: 0.0,
+                                fillet_mm: 0.0,
+                                arc_rad_mm: tf.r_minor_mm,
+                                arc_cw: false,
+                            })
+                            for kj in (ki + 1u64)..od_pts.len() {
+                                if od_pts[kj].z_mm < z_rim_m - 0.05 {
+                                    rep_s.push(od_pts[kj].clone())
+                                }
+                            }
+                            od_pts = rep_s
+                            break
+                        }
+                    }
+                }
+            }
+        }
         if cv_has_cone {
             if plan.crown_v_coupling is .Some(cv_c) {
                 let d_in_c = 2.0 * cv_c.r_in_mm
