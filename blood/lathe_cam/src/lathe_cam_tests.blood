@@ -304,3 +304,45 @@ test "step_integration_turning_and_turnmill_parts" {
         assert p1_al.total_cycle_seconds > 0.0
     }
 }
+
+priv fn make_box_at(x0: f64, y0: f64, z0: f64, dx: f64, dy: f64, dz: f64) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let f = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(x0, y0, z0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let .Ok(raw) = d2cnc_brep_core.build.make_box(f, dx, dy, dz) else {
+        assert false
+        return validate_closed(d2cnc_brep_core.topo.make_unit_box_unchecked(1.0, 1.0, 1.0))
+    }
+    validate_closed(move raw)
+}
+
+test "synthetic_turnmill_clevis_ears_preserves_full_od_and_clamps_id_bore" {
+    // Flanged base (OD 45, ID 35, height 16) + two upright clevis ears at X=+-13..20, Y=-10..10, Z=0..44.
+    let base_od = make_cyl_z(0.0, 0.0, 0.0, 22.5, 16.0)
+    let base_id = make_cyl_z(0.0, 0.0, -1.0, 17.5, 18.0)
+    let ring = bool_op(base_od, base_id, .Cut)
+    let ear_l = make_box_at(-20.0, -10.0, 0.0, 7.0, 20.0, 44.0)
+    let ear_r = make_box_at(13.0, -10.0, 0.0, 7.0, 20.0, 44.0)
+    let part = bool_op(bool_op(ring, ear_l, .Fuse), ear_r, .Fuse)
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(m) = d2cnc_mfg_model.model.build_mfg_part_model(part, mut fuel) else {
+        assert false; return
+    }
+    let rep = d2cnc_classifier.classify.classify_mfg_model(m)
+    let .Ok(mer) = d2cnc_lathe_cam.meridian.extract_turning_meridian(m, rep, mut fuel) else {
+        assert false; return
+    }
+    // OD envelope must preserve full 44 mm height from z=0 (ears never shaved down to dia 0!).
+    assert approx(mer.part_length_mm, 44.0, 0.2)
+    assert !mer.od_segments.is_empty()
+    assert mer.od_segments[0].z0_mm >= -0.5
+    assert mer.od_segments[0].r0_mm >= 19.5
+    // ID bore must be safely clamped inside the Ø26 mm ear gap (never Ø35 mm gouging ears!).
+    if mer.min_id_mm is .Some(id_d) {
+        assert id_d <= 25.5
+    }
+}

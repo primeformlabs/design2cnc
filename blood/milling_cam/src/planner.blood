@@ -181,9 +181,16 @@ priv fn pick_best_end_mill(
             return .Some(gen_sl)
         }
     }
-    // Relax corner radius / material / reach fallback to avoid dropping operations silently.
+    // Relax reach while enforcing rigid diameter preference (largest cutter <= max_dia,
+    // checking both ISO-matched and general carbide end mills so deep cuts never fall back
+    // to a fragile 3mm end mill when a rigid 10-16mm carbide end mill fits!).
+    let min_rigid_d = if min_reach > 12.0 {
+        std.f64.min((min_reach + 1.0) / 4.9, std.f64.max(max_dia * 0.95, 0.5))
+    } else {
+        0.0
+    }
     let q_relax = d2cnc_toolcat.cribs.EndMillQuery {
-        min_diameter_mm: 0.0,
+        min_diameter_mm: min_rigid_d,
         max_diameter_mm: std.f64.max(max_dia, 0.5),
         min_reach_mm: 0.0,
         max_corner_radius_mm: 10.0,
@@ -195,8 +202,24 @@ priv fn pick_best_end_mill(
     if d2cnc_toolcat.cribs.select_end_mill(crib, q_relax) is .Some(sl) {
         return .Some(sl)
     }
-    // Final fallback: smallest owned flat end mill in the crib.
-    let best: Option<d2cnc_toolcat.cribs.CribSlot> = .None
+    if iso != .P {
+        let q_relax_gen = d2cnc_toolcat.cribs.EndMillQuery {
+            min_diameter_mm: min_rigid_d,
+            max_diameter_mm: std.f64.max(max_dia, 0.5),
+            min_reach_mm: 0.0,
+            max_corner_radius_mm: 10.0,
+            min_flutes: 1u8,
+            material_group: .P,
+            require_center_cutting: false,
+            require_relieved_neck: false,
+        }
+        if d2cnc_toolcat.cribs.select_end_mill(crib, q_relax_gen) is .Some(sl) {
+            return .Some(sl)
+        }
+    }
+    // Final fallback: largest owned flat end mill fitting <= max_dia (or smallest overall if none fits).
+    let best_fit: Option<d2cnc_toolcat.cribs.CribSlot> = .None
+    let best_small: Option<d2cnc_toolcat.cribs.CribSlot> = .None
     for sl in crib.slots {
         if !sl.owned { continue }
         let fam_ok = match sl.spec.family {
@@ -204,7 +227,19 @@ priv fn pick_best_end_mill(
             _ => false
         }
         if !fam_ok { continue }
-        best = match best {
+        if sl.spec.diameter_mm <= std.f64.max(max_dia, 0.5) + 1e-6 {
+            best_fit = match best_fit {
+                .None => .Some(sl.clone())
+                .Some(cur) => {
+                    if sl.spec.diameter_mm > cur.spec.diameter_mm {
+                        .Some(sl.clone())
+                    } else {
+                        .Some(cur)
+                    }
+                }
+            }
+        }
+        best_small = match best_small {
             .None => .Some(sl.clone())
             .Some(cur) => {
                 if sl.spec.diameter_mm < cur.spec.diameter_mm {
@@ -215,7 +250,10 @@ priv fn pick_best_end_mill(
             }
         }
     }
-    best
+    if best_fit.is_some() {
+        return best_fit
+    }
+    best_small
 }
 
 priv fn pick_largest_end_mill(
@@ -1248,6 +1286,316 @@ priv fn build_face_mill_op(
     })
 }
 
+priv fn loop_has_open_and_wall_edges(
+    m: d2cnc_mfg_model.model.MfgPartModel,
+    face_id: u32,
+    loop_idx: u64,
+    shelf_z: f64,
+    frame: d2cnc_brep_core.geom.Frame3,
+) -> bool {
+    let snap = m.tier0.brep.snap
+    if loop_idx >= snap.loops.len() {
+        return false
+    }
+    let lp = snap.loops[loop_idx]
+    let u0 = lp.use_start.to_u64()
+    let uc = lp.use_count.to_u64()
+    let wall_cnt: u64 = 0
+    let open_cnt: u64 = 0
+    for k in 0..uc {
+        if u0 + k >= snap.edge_uses.len() { continue }
+        let eu = snap.edge_uses[u0 + k]
+        let efaces = d2cnc_brep_core.adjacency.edge_faces(m.tier0.adj, eu.edge_id)
+        let is_wall = false
+        for ef in efaces {
+            if ef == face_id || ef.to_u64() >= m.tier0.faces.len() { continue }
+            let wf = m.tier0.faces[ef.to_u64()]
+            let (_, w_hi) = d2cnc_mfg_model.tier0.project_bbox_rel(wf.bbox, frame.origin, frame.z_dir)
+            if w_hi > shelf_z + 0.1 {
+                is_wall = true
+                break
+            }
+        }
+        if is_wall {
+            wall_cnt += 1
+        } else {
+            open_cnt += 1
+        }
+    }
+    wall_cnt > 0 && open_cnt > 0
+}
+
+/// Extracts an open-shelf 2D boundary and expands ONLY non-wall (open-air) boundary vertices
+/// outward by `expand_mm`, keeping every vertex touching a raised wall (e.g. clevis ear or boss)
+/// pinned so ClearNC clears open rims completely without leaving paper-thin perimeter fins or
+/// gouging raised walls.
+priv fn extract_expanded_open_shelf_contour(
+    m: d2cnc_mfg_model.model.MfgPartModel,
+    face_id: u32,
+    loop_idx: u64,
+    shelf_z: f64,
+    frame: d2cnc_brep_core.geom.Frame3,
+    expand_mm: f64,
+) -> Option<d2cnc_milling_cam.types.Contour2D> {
+    let snap = m.tier0.brep.snap
+    if loop_idx >= snap.loops.len() {
+        return .None
+    }
+    let lp = snap.loops[loop_idx]
+    let u0 = lp.use_start.to_u64()
+    let uc = lp.use_count.to_u64()
+    if uc == 0 || u0 + uc > snap.edge_uses.len() {
+        return .None
+    }
+    let raw_pts: Vec<d2cnc_brep_core.geom.Pt2> = []
+    let raw_pin: Vec<bool> = []
+    for k in 0..uc {
+        let eu = snap.edge_uses[u0 + k]
+        let .Some(edge) = snap.get_edge(eu.edge_id.to_u64()) else { continue }
+        let ci = edge.curve3_id.to_u64()
+        if ci >= snap.curves3.len() { continue }
+        let curve = snap.curves3[ci]
+        let efaces = d2cnc_brep_core.adjacency.edge_faces(m.tier0.adj, eu.edge_id)
+        let is_wall = false
+        for ef in efaces {
+            if ef == face_id || ef.to_u64() >= m.tier0.faces.len() { continue }
+            let wf = m.tier0.faces[ef.to_u64()]
+            let (_, w_hi) = d2cnc_mfg_model.tier0.project_bbox_rel(wf.bbox, frame.origin, frame.z_dir)
+            if w_hi > shelf_z + 0.1 {
+                is_wall = true
+                break
+            }
+        }
+        let is_line = curve is .Line { .. }
+        let (t0, t1) = if eu.forward {
+            (edge.t_min, edge.t_max)
+        } else {
+            (edge.t_max, edge.t_min)
+        }
+        if is_line {
+            if d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, t0) is .Ok(p0) {
+                raw_pts.push(world_to_setup_pt2(p0, frame))
+                raw_pin.push(is_wall)
+            }
+            if d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, t1) is .Ok(p1) {
+                raw_pts.push(world_to_setup_pt2(p1, frame))
+                raw_pin.push(is_wall)
+            }
+        } else {
+            let (da, db) = if edge.t_min <= edge.t_max {
+                (edge.t_min, edge.t_max)
+            } else {
+                (edge.t_max, edge.t_min)
+            }
+            if d2cnc_brep_core.eval.discretize_curve_deflection(
+                curve, da, db, CURVE_DEFLECTION_MM, CURVE_MAX_ANGLE_RAD,
+            ) is .Ok(samples) {
+                let ns = samples.len()
+                if eu.forward {
+                    for si in 0..ns {
+                        raw_pts.push(world_to_setup_pt2(samples[si].point, frame))
+                        raw_pin.push(is_wall)
+                    }
+                } else {
+                    for si in 0..ns {
+                        raw_pts.push(world_to_setup_pt2(samples[ns - 1 - si].point, frame))
+                        raw_pin.push(is_wall)
+                    }
+                }
+            } else {
+                if d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, t0) is .Ok(p0) {
+                    raw_pts.push(world_to_setup_pt2(p0, frame))
+                    raw_pin.push(is_wall)
+                }
+                if d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, t1) is .Ok(p1) {
+                    raw_pts.push(world_to_setup_pt2(p1, frame))
+                    raw_pin.push(is_wall)
+                }
+            }
+        }
+    }
+
+    // Deduplicate adjacent vertices while preserving `pinned = true` if either incident edge is a wall.
+    let pts: Vec<d2cnc_brep_core.geom.Pt2> = []
+    let pin: Vec<bool> = []
+    for i in 0..raw_pts.len() {
+        let p = raw_pts[i]
+        if !p.is_finite() { continue }
+        if !pts.is_empty() && pts[pts.len() - 1].distance(p) <= CONTOUR_DEDUP_TOL_MM {
+            if raw_pin[i] {
+                pin[pin.len() - 1] = true
+            }
+        } else {
+            pts.push(p)
+            pin.push(raw_pin[i])
+        }
+    }
+    let valid = pts.len()
+    while valid > 1 && pts[valid - 1].distance(pts[0]) <= CONTOUR_DEDUP_TOL_MM {
+        if pin[valid - 1] {
+            pin[0] = true
+        }
+        valid -= 1
+    }
+    if valid < 3 {
+        return .None
+    }
+    let clean_pts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(valid)
+    let clean_pin: Vec<bool> = Vec.with_capacity(valid)
+    for i in 0..valid {
+        clean_pts.push(pts[i])
+        clean_pin.push(pin[i])
+    }
+    let orig = d2cnc_milling_cam.types.Contour2D {
+        points: clone_pt2_vec(clean_pts.view_of()),
+        closed: true,
+    }
+    if expand_mm <= 1e-3 {
+        return .Some(orig)
+    }
+
+    let signed_area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(clean_pts.view_of())
+    let ccw = signed_area >= 0.0
+    let n = clean_pts.len()
+    let exp_pts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+    for i in 0..n {
+        if clean_pin[i] {
+            exp_pts.push(clean_pts[i])
+            continue
+        }
+        let p_prev = clean_pts[(i + n - 1) % n]
+        let p_cur = clean_pts[i]
+        let p_next = clean_pts[(i + 1) % n]
+        let dx0 = p_cur.x - p_prev.x
+        let dy0 = p_cur.y - p_prev.y
+        let len0 = (dx0 * dx0 + dy0 * dy0).sqrt()
+        let dx1 = p_next.x - p_cur.x
+        let dy1 = p_next.y - p_cur.y
+        let len1 = (dx1 * dx1 + dy1 * dy1).sqrt()
+        let (nx0, ny0): (f64, f64) = if len0 > 1e-9 {
+            if ccw { (dy0 / len0, -dx0 / len0) } else { (-dy0 / len0, dx0 / len0) }
+        } else {
+            (0.0, 0.0)
+        }
+        let (nx1, ny1): (f64, f64) = if len1 > 1e-9 {
+            if ccw { (dy1 / len1, -dx1 / len1) } else { (-dy1 / len1, dx1 / len1) }
+        } else {
+            (0.0, 0.0)
+        }
+        let bx = nx0 + nx1
+        let by = ny0 + ny1
+        let blen = (bx * bx + by * by).sqrt()
+        let (ux, uy, sc): (f64, f64, f64) = if len0 <= 1e-9 && len1 <= 1e-9 {
+            (0.0, 0.0, 0.0)
+        } else if len0 <= 1e-9 {
+            (nx1, ny1, expand_mm)
+        } else if len1 <= 1e-9 || blen <= 1e-6 {
+            (nx0, ny0, expand_mm)
+        } else {
+            let ux_t = bx / blen
+            let uy_t = by / blen
+            let dot_n = ux_t * nx0 + uy_t * ny0
+            (ux_t, uy_t, std.f64.min(expand_mm / std.f64.max(dot_n, 0.65), expand_mm * 1.6))
+        }
+        exp_pts.push(d2cnc_brep_core.geom.Pt2.new(p_cur.x + ux * sc, p_cur.y + uy * sc))
+    }
+    let expanded = d2cnc_milling_cam.types.Contour2D {
+        points: exp_pts,
+        closed: true,
+    }
+    if contour_abs_area_mm2(expanded) > contour_abs_area_mm2(orig) {
+        .Some(expanded)
+    } else {
+        .Some(orig)
+    }
+}
+
+priv fn build_single_shelf_level_rough_op(
+    op_id: u32,
+    datum_code: str,
+    shelf_idx: u64,
+    m: d2cnc_mfg_model.model.MfgPartModel,
+    face_id: u32,
+    loop_idx: u64,
+    z_bottom: f64,
+    shelf_area: f64,
+    frame: d2cnc_brep_core.geom.Frame3,
+    crib: d2cnc_toolcat.cribs.ShopCrib,
+    machine: d2cnc_milling_math.cutting_data.MachineSpec,
+    group: d2cnc_milling_math.cutting_data.CncGroup,
+    iso: d2cnc_toolcat.families.IsoMaterialGroup,
+    seed: d2cnc_milling_math.cutting_data.CuttingSeed,
+    ins: d2cnc_milling_math.cutting_data.InsertSeed,
+    mut warnings: Vec<str>,
+) -> Option<d2cnc_milling_cam.types.MillingOp> {
+    let depth = z_bottom.abs()
+    if depth <= 1e-3 {
+        return .None
+    }
+    let .Some(raw_c) = extract_loop_contour_2d(m.tier0.brep.snap, loop_idx, frame) else {
+        return .None
+    }
+    let orig_w = contour_min_width_mm(raw_c)
+    let is_open = loop_has_open_and_wall_edges(m, face_id, loop_idx, z_bottom, frame)
+    let max_dia = if is_open {
+        std.f64.clamp(std.f64.max(orig_w * 1.4, 6.0), 6.0, 12.0)
+    } else {
+        std.f64.max(orig_w * 0.75, 2.0)
+    }
+    let .Some(slot) = pick_best_end_mill(crib, max_dia, depth, iso) else {
+        warnings.push("no end mill available for level_rough_${shelf_idx} on ${datum_code}")
+        return .None
+    }
+    let sc = if is_open {
+        let expand_mm = std.f64.min(slot.spec.diameter_mm * 0.75 + 1.5, 6.5)
+        match extract_expanded_open_shelf_contour(m, face_id, loop_idx, z_bottom, frame, expand_mm) {
+            .Some(ec) => ec
+            .None => raw_c
+        }
+    } else {
+        raw_c
+    }
+    let mw = contour_min_width_mm(sc)
+    let sa = contour_abs_area_mm2(sc)
+    let min_req_w = slot.spec.diameter_mm * 1.05
+    let min_req_area = slot.spec.diameter_mm * slot.spec.diameter_mm * 0.75
+    if mw <= 0.0 || mw < min_req_w || sa < min_req_area {
+        warnings.push("level_rough_${shelf_idx} on ${datum_code} skipped: shelf contour narrower than cutter ${slot.spec.id} (D${slot.spec.diameter_mm} mm)")
+        return .None
+    }
+    let m_tool = toolcat_to_math_tool(slot.spec)
+    let .Some(rp) = d2cnc_milling_math.roughing_time.plan_roughing_engagement(
+        m_tool, depth, 0.5, 0.8, false, seed, ins, machine, group, 0.0,
+    ) else {
+        return .None
+    }
+    if !rp.held {
+        warnings.push("level_rough_${shelf_idx} tool ${slot.spec.id} exceeded deflection limit; reduced cut depth")
+    }
+    let eff_area = std.f64.max(shelf_area, sa)
+    let vol = eff_area * depth
+    let cut_s = if rp.mrr_mm3_min > 1e-3 { vol / rp.mrr_mm3_min * 60.0 } else { 5.0 }
+    let rapid_s = (depth + 50.0) * 2.0 / machine.rapid_rate_mm_min * 60.0
+    .Some(d2cnc_milling_cam.types.MillingOp {
+        id: op_id,
+        kind: .LevelRough,
+        label: "level_rough_${datum_code}_${shelf_idx}",
+        tool_id: slot.spec.id.clone(),
+        tool_diameter_mm: slot.spec.diameter_mm,
+        rpm: rp.rpm,
+        feed_mm_min: rp.feed_mm_min,
+        plunge_mm_min: rp.feed_mm_min * 0.25,
+        stepdown_mm: rp.ap_mm,
+        stepover_mm: rp.ae_mm,
+        z_top_mm: 0.0,
+        z_bottom_mm: -depth,
+        contours: [sc],
+        hole_centers: [],
+        hole_diameter_mm: 0.0,
+        estimated_seconds: cut_s + rapid_s,
+    })
+}
+
 priv fn build_level_rough_op(
     op_id: u32,
     datum_code: str,
@@ -1546,6 +1894,13 @@ priv fn build_pocket_ops(
         } else {
             warnings.push("pocket ${pocket.id} has tight corner radius ${cr} mm")
         }
+    }
+    // Enforce physical cutter rigidity (flute_len <= 5xD) on deep pockets so tiny corner fillets
+    // never force a fragile needle end mill into a 40+ mm deep roughing cavity.
+    let min_rigid_dia = (depth + 1.5) / 4.8
+    let want_dia = std.f64.ceil(min_rigid_dia)
+    if max_dia < want_dia && narrow >= want_dia * 1.15 {
+        max_dia = std.f64.min(narrow * 0.78, std.f64.max(max_dia, want_dia + 0.5))
     }
     let .Some(slot) = pick_best_end_mill(crib, max_dia, depth, iso) else {
         warnings.push("no end mill found for pocket ${pocket.id}")
@@ -2223,7 +2578,27 @@ pub fn plan_milling_from_model_with_crib(
         warnings.push("sharp internal corner(s) or deep narrow cavity require sinker EDM secondary op")
     }
 
-    let stock = d2cnc_milling_cam.workholding.size_milling_stock(bbox, cfg)
+    let is_turn_mill = rep.family == .TurnMill
+    let raw_stock = d2cnc_milling_cam.workholding.size_milling_stock(bbox, cfg)
+    // For Turn-Mill Stage 2 (milling after lathe turning), the turned blank is already faced
+    // to exact finished length and OD-turned to the finished envelope — do not invent a raw
+    // rectangular block allowance or 5 mm bottom vise-grip hat.
+    let has_stock_override = cfg.override_stock_dx_mm > 0.0
+        || cfg.override_stock_dy_mm > 0.0
+        || cfg.override_stock_dz_mm > 0.0
+    let stock = if is_turn_mill && !has_stock_override {
+        let ext_tm = bbox.extents()
+        d2cnc_milling_cam.types.MillingStock {
+            dx_mm: std.f64.max(ext_tm.x, 1.0),
+            dy_mm: std.f64.max(ext_tm.y, 1.0),
+            dz_mm: std.f64.max(ext_tm.z, 1.0),
+            top_allowance_mm: 0.0,
+            side_allowance_mm: 0.0,
+            bottom_grip_mm: 0.0,
+        }
+    } else {
+        raw_stock
+    }
     let machine = default_vmc_machine()
     let group = d2cnc_milling_math.cutting_data.material_to_cnc_group(cfg.material)
     let iso = math_iso_to_toolcat_iso(d2cnc_milling_math.cutting_data.material_to_iso_group(cfg.material))
@@ -2272,6 +2647,11 @@ pub fn plan_milling_from_model_with_crib(
     }
 
     let dz_part = bbox.extents().z
+    let neg_z_frame = build_setup_frame_for_dir(bbox, stock, .NegZ)
+    let (neg_z_shelves, _, _) = collect_level_rough_faces(
+        m, neg_z_frame, dz_part, dz_part - SHELF_Z_MARGIN_MM, closed_pocket_floors.view_of(),
+    )
+    let has_neg_z_shelves = !neg_z_shelves.is_empty()
     let setups: Vec<d2cnc_milling_cam.types.MillingSetup> = []
     let next_op_id: u32 = 1u32
     let total_cycle = 0.0
@@ -2286,7 +2666,19 @@ pub fn plan_milling_from_model_with_crib(
         let datum_code = datum_code_for_index(emitted_idx)
         let frame = build_setup_frame_for_dir(bbox, stock, dir)
         let needs_through = has_through_cutout || !needs_neg_z
-        let wh = d2cnc_milling_cam.workholding.plan_workholding(stock, emitted_idx, needs_through, cfg)
+        let wh_stock = if is_turn_mill && stock.bottom_grip_mm <= 0.1 {
+            d2cnc_milling_cam.types.MillingStock {
+                dx_mm: stock.dx_mm,
+                dy_mm: stock.dy_mm,
+                dz_mm: stock.dz_mm,
+                top_allowance_mm: stock.top_allowance_mm,
+                side_allowance_mm: stock.side_allowance_mm,
+                bottom_grip_mm: std.f64.clamp(dz_part * 0.15, 3.5, 10.0),
+            }
+        } else {
+            stock
+        }
+        let wh = d2cnc_milling_cam.workholding.plan_workholding(wh_stock, emitted_idx, needs_through, cfg)
         if wh.kind == .StrapClamps && emitted_idx == 0u32 {
             warnings.push("stock exceeds vise opening; switched to strap clamps")
         }
@@ -2298,14 +2690,16 @@ pub fn plan_milling_from_model_with_crib(
         if !is_side {
             let outer = extract_outer_silhouette_2d(m, frame, bbox, mut fuel)
 
-            // 1. FaceMill (Op 2 decks the flipped bottom grip hat)
+            // 1. FaceMill (Op 2 decks the flipped bottom grip hat; skipped on Turn-Mill zero-allowance blank)
             if build_face_mill_op(next_op_id, datum_code, is_bottom, stock, outer, crib, machine, group, iso, seed, ins) is .Some(fm_op) {
                 ops.push(fm_op)
                 next_op_id += 1u32
             }
 
-            // 2. LevelRough or Raised-Boss OuterProfile (intermediate stepped shelves / raised pads on this side)
-            let max_shelf_depth = if needs_neg_z {
+            // 2. LevelRough or Raised-Boss OuterProfile (intermediate stepped shelves / raised pads on this side).
+            // Only cap shelf depth at 48% of part height when `-Z` actually has opposing stepped shelves
+            // (not when `-Z` is only decking a bottom vise-grip hat or absent on Turn-Mill).
+            let max_shelf_depth = if has_neg_z_shelves {
                 dz_part * 0.48
             } else {
                 dz_part - SHELF_Z_MARGIN_MM
@@ -2313,14 +2707,29 @@ pub fn plan_milling_from_model_with_crib(
             let (found_shelves, _, _) = collect_level_rough_faces(
                 m, frame, dz_part, max_shelf_depth, closed_pocket_floors.view_of(),
             )
+            // Order shelves shallowest-first so top steps/ear shelves clear before deeper flange steps.
+            let ns_s = found_shelves.len()
+            for si in 1..ns_s {
+                let key_id = found_shelves[si]
+                let key_d = world_to_setup_pt3(m.tier0.faces[key_id.to_u64()].centroid_mm, frame).z.abs()
+                let sj = si
+                while sj > 0 {
+                    let prev_d = world_to_setup_pt3(m.tier0.faces[found_shelves[sj - 1].to_u64()].centroid_mm, frame).z.abs()
+                    if prev_d > key_d + 1e-4 {
+                        found_shelves[sj] = found_shelves[sj - 1]
+                        sj -= 1
+                    } else {
+                        break
+                    }
+                }
+                found_shelves[sj] = key_id
+            }
             shelf_ids = found_shelves
             let deepest_shelf_depth = 0.0
             if !shelf_ids.is_empty() {
                 let snap = m.tier0.brep.snap
-                let level_rough_contours: Vec<d2cnc_milling_cam.types.Contour2D> = []
-                let level_rough_area = 0.0
-                let level_rough_min_z = 0.0
                 let boss_count: u64 = 0
+                let shelf_op_count: u64 = 0
                 for fid in shelf_ids {
                     let .Some(fr) = snap.get_face(fid.to_u64()) else { continue }
                     let shelf_f = m.tier0.faces[fid.to_u64()]
@@ -2350,46 +2759,43 @@ pub fn plan_milling_from_model_with_crib(
                             }
                         }
                     }
-                    if !has_boss {
-                        if extract_loop_contour_2d(snap, fr.outer_loop.to_u64(), frame) is .Some(sc) {
-                            level_rough_contours.push(sc)
+                    if !has_boss && shelf_local.z < -1e-3 {
+                        if build_single_shelf_level_rough_op(
+                            next_op_id, datum_code, shelf_op_count, m, fid, fr.outer_loop.to_u64(),
+                            shelf_local.z, shelf_f.area_mm2, frame, crib, machine, group, iso,
+                            seed, ins, mut warnings,
+                        ) is .Some(lr_op) {
+                            ops.push(lr_op)
+                            next_op_id += 1u32
+                            shelf_op_count += 1
                         }
-                        level_rough_area += shelf_f.area_mm2
-                        if shelf_local.z < level_rough_min_z {
-                            level_rough_min_z = shelf_local.z
-                        }
-                    }
-                }
-                if !level_rough_contours.is_empty() && level_rough_min_z < -1e-3 {
-                    if build_level_rough_op(
-                        next_op_id, datum_code, level_rough_min_z, level_rough_area,
-                        level_rough_contours.view_of(), outer, crib, machine, group, iso, seed, ins, mut warnings,
-                    ) is .Some(lr_op) {
-                        ops.push(lr_op)
-                        next_op_id += 1u32
                     }
                 }
             }
 
-            // 3. OuterProfile (Op 1 cuts ~80% deep so Op 2 stays shallow with solid vise grip)
-            let profile_depth = if needs_neg_z {
-                if !is_bottom {
-                    let d1 = std.f64.min(
-                        std.f64.max(dz_part - 2.0, dz_part * 0.5),
-                        std.f64.max(dz_part * 0.8, deepest_shelf_depth + 2.0),
-                    )
-                    op1_outer_depth = d1
-                    d1
+            // 3. OuterProfile (Op 1 cuts ~80% deep so Op 2 stays shallow with solid vise grip).
+            // Skip generic rectangular OuterProfile on Turn-Mill parts where Stage 1 Turning
+            // already turned the finished cylindrical OD envelope.
+            if !is_turn_mill {
+                let profile_depth = if needs_neg_z {
+                    if !is_bottom {
+                        let d1 = std.f64.min(
+                            std.f64.max(dz_part - 2.0, dz_part * 0.5),
+                            std.f64.max(dz_part * 0.8, deepest_shelf_depth + 2.0),
+                        )
+                        op1_outer_depth = d1
+                        d1
+                    } else {
+                        let raw_op2 = std.f64.max(dz_part - op1_outer_depth + 1.5, std.f64.min(4.0, dz_part * 0.5))
+                        std.f64.min(raw_op2, dz_part * 0.9)
+                    }
                 } else {
-                    let raw_op2 = std.f64.max(dz_part - op1_outer_depth + 1.5, std.f64.min(4.0, dz_part * 0.5))
-                    std.f64.min(raw_op2, dz_part * 0.9)
+                    dz_part
                 }
-            } else {
-                dz_part
-            }
-            if build_outer_profile_op(next_op_id, datum_code, profile_depth, outer, crib, machine, group, iso, seed, ins) is .Some(op_prof) {
-                ops.push(op_prof)
-                next_op_id += 1u32
+                if build_outer_profile_op(next_op_id, datum_code, profile_depth, outer, crib, machine, group, iso, seed, ins) is .Some(op_prof) {
+                    ops.push(op_prof)
+                    next_op_id += 1u32
+                }
             }
             outer_opt = .Some(outer)
         }

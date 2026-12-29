@@ -424,3 +424,31 @@ test "step_featured_parts_plan_cleanly" {
         assert_plan_sane(p168)
     }
 }
+
+priv fn bool_fuse(
+    a: d2cnc_brep_core.validate.ValidatedBrep,
+    b: d2cnc_brep_core.validate.ValidatedBrep,
+) -> d2cnc_brep_core.validate.ValidatedBrep {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(raw) = d2cnc_brep_core.boolean3d.boolean_3d(a, b, .Fuse, mut fuel) else {
+        assert false
+        return validate_closed(d2cnc_brep_core.topo.make_unit_box_unchecked(1.0, 1.0, 1.0))
+    }
+    validate_closed(move raw)
+}
+
+test "synthetic_turnmill_clevis_ears_clears_deep_shelves_without_raw_hat" {
+    let flange = make_cyl_z(0.0, 0.0, 0.0, 24.75, 3.0)
+    let base_od = make_cyl_z(0.0, 0.0, 0.0, 22.5, 16.0)
+    let base_id = make_cyl_z(0.0, 0.0, -1.0, 17.5, 18.0)
+    let ring = bool_cut(bool_fuse(flange, base_od), base_id)
+    let ear_l = make_box_at(-20.0, -10.5, 0.0, 7.0, 21.0, 44.0)
+    let ear_r = make_box_at(13.0, -10.5, 0.0, 7.0, 21.0, 44.0)
+    let part = bool_fuse(bool_fuse(ring, ear_l), ear_r)
+
+    let cfg = d2cnc_milling_cam.types.MillingPlanConfig.default_aluminum()
+    let plan = plan_from_brep("clevis_ears_turnmill", part, cfg)
+    assert plan.setups.len() >= 1
+    // Deep clevis-ear shelf at z = -28 mm (64% of 44 mm) must be cleared via LevelRough.
+    assert has_op_kind(plan.setups[0], .LevelRough)
+}

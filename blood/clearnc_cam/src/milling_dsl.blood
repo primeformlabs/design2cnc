@@ -114,8 +114,10 @@ priv fn infer_tool_decl(
     let safe_dia = std.f64.max(dia_mm, 0.5)
     let min_reach = std.f64.max(max_cut_depth + 4.0, safe_dia * 2.0)
     if spec_opt is .Some(sp) {
-        let fl = std.f64.max(sp.flute_length_mm, max_cut_depth + 1.0)
-        let rc = std.f64.max(d2cnc_toolcat.families.effective_reach_mm(sp), min_reach)
+        let raw_fl = std.f64.max(sp.flute_length_mm, max_cut_depth + 1.0)
+        let fl = std.f64.min(raw_fl, std.f64.max(sp.flute_length_mm, sp.diameter_mm * 4.95))
+        let raw_rc = std.f64.max(d2cnc_toolcat.families.effective_reach_mm(sp), min_reach)
+        let rc = std.f64.min(raw_rc, std.f64.max(d2cnc_toolcat.families.effective_reach_mm(sp), sp.diameter_mm * 7.9))
         let flutes: u32 = if sp.flutes > 0u8 { sp.flutes.to_u32() } else { 3u32 }
         match sp.family {
             .FaceMill => {
@@ -508,10 +510,12 @@ pub fn render_milling_clearnc_with_crib(
         let retract_z = std.f64.max(st.workholding.z_clearance_mm + 12.0, 25.0)
         let clearance_z = std.f64.max(std.f64.min(st.workholding.z_clearance_mm, 5.0), 2.0)
 
+        let is_turn_mill_blank = plan.stock.top_allowance_mm <= 0.01 && plan.stock.bottom_grip_mm <= 0.01
         out.push("\nsetup \"${setup_title}\" (axis: ${axis_tok}) {\n")
         out.push("  workholding {\n")
         if is_side {
-            out.push("    type:       vise\n")
+            let side_wh_type = if is_turn_mill_blank { "soft_jaws" } else { "vise" }
+            out.push("    type:       ${side_wh_type}\n")
             out.push("    from_setup: 1\n")
             out.push("    flip:       \"${flip_tok}\"\n")
             out.push("    grip_z:     ${fmt_num(eff_grip_z)}mm\n")
@@ -601,6 +605,12 @@ pub fn render_milling_clearnc_with_crib(
             }
 
             if op.kind == .OuterProfile && jaw_top_z + 2.1 >= z_top - 0.1 {
+                continue
+            }
+            // On side setups where holes enter below Z=0 (recessed behind a flange or curved OD),
+            // skip oversized spot drills (which would clip adjacent shoulders) and feed drills from Z=0
+            // so G00 R-plane rapids never plunge into uncut shoulders (CNC-SIM01).
+            if is_side && op.kind == .SpotDrill && z_top < -0.5 {
                 continue
             }
 
@@ -704,11 +714,13 @@ pub fn render_milling_clearnc_with_crib(
                     } else {
                         render_polygon_points(op.hole_centers.view_of())
                     }
+                    let eff_z_top = if is_side && z_top < -0.5 { 0.0 } else { z_top }
+                    let eff_depth = if is_side && z_top < -0.5 { depth + (-z_top) } else { depth }
                     out.push("    drill {\n")
                     out.push("      tool:    ${t_name}\n")
                     out.push("      at:      ${pts_s}\n")
-                    out.push("      z_top:   ${fmt_num(z_top)}mm\n")
-                    out.push("      depth:   ${fmt_num(depth)}mm\n")
+                    out.push("      z_top:   ${fmt_num(eff_z_top)}mm\n")
+                    out.push("      depth:   ${fmt_num(eff_depth)}mm\n")
                     out.push("      speed:   ${rpm_s} rpm\n")
                     out.push("      feed:    ${feed_s} mm/min\n")
                     out.push("      coolant: flood\n")
@@ -720,12 +732,14 @@ pub fn render_milling_clearnc_with_crib(
                     } else {
                         render_polygon_points(op.hole_centers.view_of())
                     }
+                    let eff_z_top = if is_side && z_top < -0.5 { 0.0 } else { z_top }
+                    let eff_depth = if is_side && z_top < -0.5 { depth + (-z_top) } else { depth }
                     let peck = std.f64.clamp(op.stepdown_mm, 1.0, std.f64.max(op.tool_diameter_mm * 1.5, 2.0))
                     out.push("    drill {\n")
                     out.push("      tool:    ${t_name}\n")
                     out.push("      at:      ${pts_s}\n")
-                    out.push("      z_top:   ${fmt_num(z_top)}mm\n")
-                    out.push("      depth:   ${fmt_num(depth)}mm\n")
+                    out.push("      z_top:   ${fmt_num(eff_z_top)}mm\n")
+                    out.push("      depth:   ${fmt_num(eff_depth)}mm\n")
                     out.push("      peck:    ${fmt_num(peck)}mm\n")
                     out.push("      speed:   ${rpm_s} rpm\n")
                     out.push("      feed:    ${feed_s} mm/min\n")

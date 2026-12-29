@@ -111,11 +111,11 @@ priv fn pick_turning_axis(
     (origin, dir)
 }
 
-priv fn build_meridian_plane(
+priv fn build_meridian_plane_at_angle(
     axis_origin: d2cnc_brep_core.geom.Pt3,
     axis_dir: d2cnc_brep_core.geom.Vec3,
+    angle_rad: f64,
 ) -> Result<d2cnc_brep_core.geom.Frame3, d2cnc_brep_core.error.CadError> {
-    // Choose a normal vector perpendicular to `axis_dir` so the slicing plane contains the axis.
     let ax = axis_dir.x.abs()
     let ay = axis_dir.y.abs()
     let az = axis_dir.z.abs()
@@ -126,8 +126,18 @@ priv fn build_meridian_plane(
     } else {
         d2cnc_brep_core.geom.Vec3.unit_z()
     }
-    let plane_n = axis_dir.cross(hint).normalize()?
+    let u_dir = axis_dir.cross(hint).normalize()?
+    let v_dir = axis_dir.cross(u_dir).normalize()?
+    let (sa, ca) = angle_rad.sin_cos()
+    let plane_n = u_dir.scale(ca).add(v_dir.scale(sa)).normalize()?
     d2cnc_brep_core.geom.Frame3.from_origin_z_x(axis_origin, plane_n, axis_dir)
+}
+
+priv fn build_meridian_plane(
+    axis_origin: d2cnc_brep_core.geom.Pt3,
+    axis_dir: d2cnc_brep_core.geom.Vec3,
+) -> Result<d2cnc_brep_core.geom.Frame3, d2cnc_brep_core.error.CadError> {
+    build_meridian_plane_at_angle(axis_origin, axis_dir, 0.0)
 }
 
 priv fn project_world_pt_sr(
@@ -417,6 +427,323 @@ priv fn push_unique_face_spans(
     (s_min, s_max, max_r_od)
 }
 
+/// Non-coaxial wall radial clearance obstacle along turning axis coordinate `s`.
+@derive(Copy, Default, Eq, Show)
+priv struct IdObstacle {
+    s_lo: f64 = 0.0
+    s_hi: f64 = 0.0
+    min_r: f64 = 0.0
+    is_end_cap: bool = false
+}
+
+priv fn segment_min_r_to_axis(
+    p0: d2cnc_brep_core.geom.Pt3,
+    p1: d2cnc_brep_core.geom.Pt3,
+    axis_origin: d2cnc_brep_core.geom.Pt3,
+    axis_dir: d2cnc_brep_core.geom.Vec3,
+) -> f64 {
+    let rel0 = p0.sub_pt(axis_origin)
+    let rel1 = p1.sub_pt(axis_origin)
+    let v0 = rel0.sub(axis_dir.scale(rel0.dot(axis_dir)))
+    let v1 = rel1.sub(axis_dir.scale(rel1.dot(axis_dir)))
+    let d = v1.sub(v0)
+    let len2 = d.dot(d)
+    if len2 <= 1e-12 {
+        return v0.norm()
+    }
+    let t = std.f64.clamp(-v0.dot(d) / len2, 0.0, 1.0)
+    v0.add(d.scale(t)).norm()
+}
+
+/// Projects all B-Rep edges into `(s, r)` outer-envelope segments so non-axisymmetric
+/// bosses, clevis ears, lugs, and flats are ALWAYS preserved inside the turned OD blank
+/// regardless of angular orientation around the turning axis.
+priv fn collect_brep_edge_envelope_sr(
+    m: d2cnc_mfg_model.model.MfgPartModel,
+    axis_origin: d2cnc_brep_core.geom.Pt3,
+    axis_dir: d2cnc_brep_core.geom.Vec3,
+    mut od_env_segs: Vec<SectionSegSR>,
+    mut breakpoints: Vec<f64>,
+) {
+    let snap = m.tier0.brep.snap
+    let n_edges = snap.edge_count()
+    for ei in 0..n_edges {
+        let .Some(edge) = snap.get_edge(ei) else { continue }
+        let ci = edge.curve3_id.to_u64()
+        if ci >= snap.curves3.len() { continue }
+        let curve = snap.curves3[ci]
+        let (da, db) = if edge.t_min <= edge.t_max {
+            (edge.t_min, edge.t_max)
+        } else {
+            (edge.t_max, edge.t_min)
+        }
+        let is_line = curve is .Line { .. }
+        if is_line {
+            if d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, da) is .Ok(p0) {
+                if d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, db) is .Ok(p1) {
+                    let (s0, r0) = project_world_pt_sr(p0, axis_origin, axis_dir)
+                    let (s1, r1) = project_world_pt_sr(p1, axis_origin, axis_dir)
+                    if (s1 - s0).abs() > 1e-4 {
+                        od_env_segs.push(SectionSegSR { s0, r0, s1, r1, source_face_idx: 0u32 })
+                    }
+                }
+            }
+        } else if d2cnc_brep_core.eval.discretize_curve_deflection(
+            curve, da, db, SECTION_DEFL_MM, 0.25,
+        ) is .Ok(samples) {
+            if samples.len() >= 2 {
+                for k in 0..(samples.len() - 1) {
+                    let (s0, r0) = project_world_pt_sr(samples[k].point, axis_origin, axis_dir)
+                    let (s1, r1) = project_world_pt_sr(samples[k + 1].point, axis_origin, axis_dir)
+                    if (s1 - s0).abs() > 1e-4 {
+                        od_env_segs.push(SectionSegSR { s0, r0, s1, r1, source_face_idx: 0u32 })
+                    }
+                }
+            }
+        }
+    }
+
+    // Add axial breakpoints for non-coaxial faces (plus smooth intermediate samples for curved
+    // non-axisymmetric protrusions such as rounded clevis-ear tops).
+    for fi in 0..m.tier0.faces.len() {
+        let f = m.tier0.faces[fi]
+        if is_face_coaxial(f, axis_origin, axis_dir) {
+            continue
+        }
+        if f.outward_normal.dot(axis_dir).abs() >= PARALLEL_DOT {
+            continue
+        }
+        let (f_lo, f_hi) = face_axial_range_from_bbox(f.bbox, axis_origin, axis_dir)
+        if !(f_lo.is_finite() && f_hi.is_finite()) || f_hi - f_lo <= SLAB_MIN_LEN_MM {
+            continue
+        }
+        breakpoints.push(f_lo)
+        breakpoints.push(f_hi)
+        if f.kind != .Plane && f_hi - f_lo > 2.0 {
+            let n_sub: u64 = 4
+            let ds = (f_hi - f_lo) / n_sub.to_f64()
+            for k in 1..n_sub {
+                breakpoints.push(f_lo + k.to_f64() * ds)
+            }
+        }
+    }
+}
+
+/// Computes radial clearance obstacles from non-coaxial walls and perpendicular end-caps
+/// so lathe ID boring never gouges inward-protruding non-axisymmetric material (e.g. clevis ears
+/// or D-flats inside a partial bore) and never attempts to bore through a closed front face.
+priv fn collect_non_coaxial_id_obstacles(
+    m: d2cnc_mfg_model.model.MfgPartModel,
+    axis_origin: d2cnc_brep_core.geom.Pt3,
+    axis_dir: d2cnc_brep_core.geom.Vec3,
+) -> Vec<IdObstacle> {
+    let snap = m.tier0.brep.snap
+    let out: Vec<IdObstacle> = []
+    for fi in 0..m.tier0.faces.len() {
+        let f = m.tier0.faces[fi]
+        if is_face_coaxial(f, axis_origin, axis_dir) {
+            continue
+        }
+        let .Some(face_row) = snap.get_face(fi) else { continue }
+        let (f_lo, f_hi) = face_axial_range_from_bbox(f.bbox, axis_origin, axis_dir)
+        if !(f_lo.is_finite() && f_hi.is_finite()) {
+            continue
+        }
+
+        if f.outward_normal.dot(axis_dir).abs() >= PARALLEL_DOT {
+            // Check whether a perpendicular planar face covers the turning axis center (r == 0),
+            // which indicates a solid closed end cap blocking axial entry.
+            let c_rel = f.centroid_mm.sub_pt(axis_origin)
+            let s_cap = c_rel.dot(axis_dir)
+            let bx_ok = (f.bbox.min.x <= axis_origin.x && f.bbox.max.x >= axis_origin.x) || axis_dir.x.abs() >= PARALLEL_DOT
+            let by_ok = (f.bbox.min.y <= axis_origin.y && f.bbox.max.y >= axis_origin.y) || axis_dir.y.abs() >= PARALLEL_DOT
+            let bz_ok = (f.bbox.min.z <= axis_origin.z && f.bbox.max.z >= axis_origin.z) || axis_dir.z.abs() >= PARALLEL_DOT
+            let bb_covers_axis = bx_ok && by_ok && bz_ok
+            if bb_covers_axis && face_row.loop_count == 1u32 {
+                // Single-loop perpendicular face straddling the turning axis has no center through-hole.
+                out.push(IdObstacle {
+                    s_lo: s_cap - 0.05,
+                    s_hi: s_cap + 0.05,
+                    min_r: 0.0,
+                    is_end_cap: true,
+                })
+            }
+            continue
+        }
+
+        if f_hi - f_lo <= 0.2 {
+            continue
+        }
+
+        let face_min_r = std.f64.INFINITY
+        let l0 = face_row.loop_start.to_u64()
+        let lc = face_row.loop_count.to_u64()
+        for li in l0..(l0 + lc) {
+            if li >= snap.loops.len() { continue }
+            let lp = snap.loops[li]
+            let u0 = lp.use_start.to_u64()
+            let uc = lp.use_count.to_u64()
+            for k in 0..uc {
+                if u0 + k >= snap.edge_uses.len() { continue }
+                let eid = snap.edge_uses[u0 + k].edge_id.to_u64()
+                let .Some(edge) = snap.get_edge(eid) else { continue }
+                let ci = edge.curve3_id.to_u64()
+                if ci >= snap.curves3.len() { continue }
+                let curve = snap.curves3[ci]
+                let (da, db) = if edge.t_min <= edge.t_max {
+                    (edge.t_min, edge.t_max)
+                } else {
+                    (edge.t_max, edge.t_min)
+                }
+                if curve is .Line { .. } {
+                    if d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, da) is .Ok(p0) {
+                        if d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, db) is .Ok(p1) {
+                            let mr = segment_min_r_to_axis(p0, p1, axis_origin, axis_dir)
+                            if mr < face_min_r { face_min_r = mr }
+                        }
+                    }
+                } else if d2cnc_brep_core.eval.discretize_curve_deflection(
+                    curve, da, db, SECTION_DEFL_MM, 0.25,
+                ) is .Ok(samples) {
+                    if samples.len() >= 2 {
+                        for si in 0..(samples.len() - 1) {
+                            let mr = segment_min_r_to_axis(samples[si].point, samples[si + 1].point, axis_origin, axis_dir)
+                            if mr < face_min_r { face_min_r = mr }
+                        }
+                    }
+                }
+            }
+        }
+        if face_min_r.is_finite() {
+            out.push(IdObstacle {
+                s_lo: f_lo,
+                s_hi: f_hi,
+                min_r: face_min_r,
+                is_end_cap: false,
+            })
+        }
+    }
+    out
+}
+
+/// Clamps candidate ID boring slabs against non-coaxial obstacles between the front mouth (`z = 0`)
+/// and each slab's back extent so turning never gouges inward-protruding clevis ears or flats,
+/// and extends an unobstructed recessed bore cleanly up to `z = 0` so the boring bar has clear entry.
+priv fn clamp_id_slabs_to_obstacles(
+    slabs: [MeridianSlab],
+    obstacles: [IdObstacle],
+    s_front: f64,
+    forward_front: bool,
+) -> (Vec<MeridianSlab>, bool) {
+    if slabs.is_empty() {
+        return ([], false)
+    }
+    let out: Vec<MeridianSlab> = []
+    let blocked_front = false
+    for s in slabs {
+        // Determine minimum radial clearance across all obstacles overlapping [s.z_back + 0.1, -0.1]
+        let min_clear_r = std.f64.INFINITY
+        let cap_blocked = false
+        for obs in obstacles {
+            let za = if forward_front { obs.s_lo - s_front } else { s_front - obs.s_lo }
+            let zb = if forward_front { obs.s_hi - s_front } else { s_front - obs.s_hi }
+            let z_lo = std.f64.min(za, zb)
+            let z_hi = std.f64.max(za, zb)
+            if obs.is_end_cap {
+                let z_cap = 0.5 * (z_lo + z_hi)
+                if z_cap > s.z_front + 0.2 && z_cap <= 0.15 {
+                    cap_blocked = true
+                }
+                continue
+            }
+            if z_hi < s.z_back + 0.15 || z_lo > -0.15 {
+                continue
+            }
+            if obs.min_r < min_clear_r {
+                min_clear_r = obs.min_r
+            }
+        }
+        if cap_blocked {
+            blocked_front = true
+            continue
+        }
+        let rf = s.r_front
+        let rb = s.r_back
+        if min_clear_r.is_finite() {
+            // Allow 0.45mm chord tolerance for radial cross-holes piercing circular bores;
+            // clamp only genuine inward intrusions (e.g. clevis ear flats inside a partial bore),
+            // leaving 0.5mm radial stock for Stage 2 milling to finish the flat walls cleanly.
+            let safe_r = std.f64.max(min_clear_r - 0.5, 0.0)
+            if min_clear_r + 0.45 < rf {
+                rf = safe_r
+            }
+            if min_clear_r + 0.45 < rb {
+                rb = safe_r
+            }
+        }
+        if rf >= 1.5 && rb >= 1.5 {
+            out.push(MeridianSlab {
+                z_front: s.z_front,
+                z_back: s.z_back,
+                r_front: rf,
+                r_back: rb,
+                is_groove: s.is_groove,
+                is_arc: s.is_arc && (rf - s.r_front).abs() < 0.01 && (rb - s.r_back).abs() < 0.01,
+                arc_radius_mm: s.arc_radius_mm,
+                has_data: true,
+            })
+        }
+    }
+
+    // If the frontmost ID slab starts recessed behind z = 0 (e.g. coaxial bore only modeled below
+    // clevis ears while the center between ears is open up to z = 0), extend the safe inscribed
+    // entry bore cleanly to z = 0 so the boring bar enters smoothly without crashing into front stock.
+    if !out.is_empty() && out[0].z_front < -0.5 {
+        let first = out[0]
+        let entry_r = first.r_front
+        let entry_ok = true
+        for obs in obstacles {
+            let za = if forward_front { obs.s_lo - s_front } else { s_front - obs.s_lo }
+            let zb = if forward_front { obs.s_hi - s_front } else { s_front - obs.s_hi }
+            let z_lo = std.f64.min(za, zb)
+            let z_hi = std.f64.max(za, zb)
+            if obs.is_end_cap {
+                let z_cap = 0.5 * (z_lo + z_hi)
+                if z_cap > first.z_front + 0.2 && z_cap <= 0.15 {
+                    entry_ok = false
+                    break
+                }
+                continue
+            }
+            if z_hi < first.z_front + 0.15 || z_lo > -0.15 {
+                continue
+            }
+            if obs.min_r + 0.45 < entry_r {
+                entry_r = std.f64.max(obs.min_r - 0.5, 0.0)
+            }
+        }
+        if entry_ok && entry_r >= 1.5 {
+            let prepended: Vec<MeridianSlab> = Vec.with_capacity(out.len() + 1)
+            prepended.push(MeridianSlab {
+                z_front: 0.0,
+                z_back: first.z_front,
+                r_front: entry_r,
+                r_back: entry_r,
+                is_groove: false,
+                is_arc: false,
+                arc_radius_mm: 0.0,
+                has_data: true,
+            })
+            for sl in out {
+                prepended.push(sl)
+            }
+            return (prepended, blocked_front)
+        }
+    }
+
+    (out, blocked_front)
+}
+
 priv fn build_raw_slabs(
     sorted_s: [f64],
     spans: [RadialSpan],
@@ -466,8 +793,9 @@ priv fn build_raw_slabs(
             }
         }
 
-        // Fall back to planar section segments when no coaxial analytic face spans this slab.
-        if !found && is_od {
+        // For OD envelopes, ALWAYS merge multi-angle section slices and B-Rep edge projections
+        // so non-axisymmetric protrusions (clevis ears, lugs, flats) are never turned away.
+        if is_od {
             for seg in sec_segs {
                 if sample_section_seg_r_at_s(seg, s_mid) is .Some(rm) {
                     if !found || rm > best_r + 1e-6 {
@@ -754,10 +1082,16 @@ pub fn extract_turning_meridian(
     }
 
     let (axis_origin, axis_dir) = pick_turning_axis(m, rep)
-    let slice_plane = build_meridian_plane(axis_origin, axis_dir)?
-    let sec_segs = match collect_section_segments_sr(m.tier0.brep, slice_plane, axis_origin, axis_dir, mut fuel) {
-        .Ok(ss) => ss
-        .Err(_) => []
+    let sec_segs: Vec<SectionSegSR> = []
+    let slice_angles: [f64; 4] = [0.0, 0.7853981633974483, 1.5707963267948966, 2.356194490192345]
+    for ang in slice_angles {
+        if build_meridian_plane_at_angle(axis_origin, axis_dir, ang) is .Ok(sp) {
+            if collect_section_segments_sr(m.tier0.brep, sp, axis_origin, axis_dir, mut fuel) is .Ok(ss) {
+                for seg in ss {
+                    sec_segs.push(seg)
+                }
+            }
+        }
     }
 
     let od_spans: Vec<RadialSpan> = []
@@ -772,6 +1106,11 @@ pub fn extract_turning_meridian(
         mut id_spans,
         mut breakpoints,
     )
+
+    // Merge all B-Rep edges into the OD radial envelope so non-axisymmetric protrusions
+    // (clevis ears, bosses, flats, hexes) at any angle are preserved intact for Stage 2 milling.
+    collect_brep_edge_envelope_sr(m, axis_origin, axis_dir, mut sec_segs, mut breakpoints)
+    let id_obstacles = collect_non_coaxial_id_obstacles(m, axis_origin, axis_dir)
 
     let part_length_mm = std.f64.max(s_max - s_min, 0.0)
     breakpoints.push(s_min)
@@ -789,17 +1128,23 @@ pub fn extract_turning_meridian(
     mark_od_grooves(mut slabs_rev, part_length_mm)
     let bs_rev = count_back_steps(slabs_rev.view_of())
 
-    let id_slabs_fwd = build_raw_slabs(unique_s.view_of(), id_spans.view_of(), [], false, s_max, true)
+    let raw_id_fwd = build_raw_slabs(unique_s.view_of(), id_spans.view_of(), [], false, s_max, true)
+    let (id_slabs_fwd, id_blk_fwd) = clamp_id_slabs_to_obstacles(raw_id_fwd.view_of(), id_obstacles.view_of(), s_max, true)
     mark_id_grooves(mut id_slabs_fwd, part_length_mm)
     let id_bs_fwd = count_id_back_steps(id_slabs_fwd.view_of())
 
-    let id_slabs_rev = build_raw_slabs(unique_s.view_of(), id_spans.view_of(), [], false, s_min, false)
+    let raw_id_rev = build_raw_slabs(unique_s.view_of(), id_spans.view_of(), [], false, s_min, false)
+    let (id_slabs_rev, id_blk_rev) = clamp_id_slabs_to_obstacles(raw_id_rev.view_of(), id_obstacles.view_of(), s_min, false)
     mark_id_grooves(mut id_slabs_rev, part_length_mm)
     let id_bs_rev = count_id_back_steps(id_slabs_rev.view_of())
 
     let use_fwd = if bs_fwd < bs_rev {
         true
     } else if bs_rev < bs_fwd {
+        false
+    } else if !id_blk_fwd && id_blk_rev {
+        true
+    } else if id_blk_fwd && !id_blk_rev {
         false
     } else if id_bs_fwd < id_bs_rev {
         true
