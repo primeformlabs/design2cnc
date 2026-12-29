@@ -2696,6 +2696,463 @@ priv fn synthesize_missed_cone_chamfers_dsl(
     (tools_dsl, contours_dsl, op1_dsl, op2_dsl, emitted, eff_op1_vz, eff_op2_vz)
 }
 
+priv struct VgPlaneCand {
+    face_idx: u32
+    n_out: d2cnc_brep_core.geom.Vec3
+    d_plane: f64
+    ctr: d2cnc_brep_core.geom.Pt3
+    s0: u64
+    c0: u64
+    area: f64
+}
+
+priv fn cb_vg_signed_area_2d(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64)) -> f64 {
+    0.5 * ((p1.0 - p0.0) * (p2.1 - p0.1) - (p2.0 - p0.0) * (p1.1 - p0.1))
+}
+
+priv fn cb_vg_pt_strictly_in_tri(
+    pu: f64,
+    pv: f64,
+    a: (f64, f64),
+    b: (f64, f64),
+    c: (f64, f64),
+    min_edge_dist: f64,
+) -> bool {
+    // Assumes (a, b, c) is CCW.
+    let e0x = b.0 - a.0; let e0y = b.1 - a.1; let l0 = std.f64.hypot(e0x, e0y)
+    let e1x = c.0 - b.0; let e1y = c.1 - b.1; let l1 = std.f64.hypot(e1x, e1y)
+    let e2x = a.0 - c.0; let e2y = a.1 - c.1; let l2 = std.f64.hypot(e2x, e2y)
+    if l0 < 1e-6 || l1 < 1e-6 || l2 < 1e-6 { return false }
+    let d0 = (e0x * (pv - a.1) - e0y * (pu - a.0)) / l0
+    let d1 = (e1x * (pv - b.1) - e1y * (pu - b.0)) / l1
+    let d2 = (e2x * (pv - c.1) - e2y * (pu - c.0)) / l2
+    d0 > min_edge_dist && d1 > min_edge_dist && d2 > min_edge_dist
+}
+
+priv fn cb_vg_seg_cross_strict(
+    a: (f64, f64),
+    b: (f64, f64),
+    c: (f64, f64),
+    d: (f64, f64),
+) -> bool {
+    let r_x = b.0 - a.0; let r_y = b.1 - a.1
+    let s_x = d.0 - c.0; let s_y = d.1 - c.1
+    let denom = r_x * s_y - r_y * s_x
+    if denom.abs() < 1e-9 { return false }
+    let qpx = c.0 - a.0; let qpy = c.1 - a.1
+    let t = (qpx * s_y - qpy * s_x) / denom
+    let u = (qpx * r_y - qpy * r_x) / denom
+    t > 0.02 && t < 0.98 && u > 0.02 && u < 0.98
+}
+
+priv fn cb_vg_tri_overlaps_2d(
+    p0: (f64, f64),
+    p1: (f64, f64),
+    p2: (f64, f64),
+    t0: (f64, f64),
+    t1: (f64, f64),
+    t2: (f64, f64),
+    min_e: f64,
+) -> bool {
+    if cb_vg_pt_strictly_in_tri(p0.0, p0.1, t0, t1, t2, min_e) { return true }
+    if cb_vg_pt_strictly_in_tri(p1.0, p1.1, t0, t1, t2, min_e) { return true }
+    if cb_vg_pt_strictly_in_tri(p2.0, p2.1, t0, t1, t2, min_e) { return true }
+    if cb_vg_pt_strictly_in_tri((p0.0 + p1.0 + p2.0) / 3.0, (p0.1 + p1.1 + p2.1) / 3.0, t0, t1, t2, min_e) { return true }
+    if cb_vg_pt_strictly_in_tri(0.5 * (p0.0 + p1.0), 0.5 * (p0.1 + p1.1), t0, t1, t2, min_e) { return true }
+    if cb_vg_pt_strictly_in_tri(0.5 * (p1.0 + p2.0), 0.5 * (p1.1 + p2.1), t0, t1, t2, min_e) { return true }
+    if cb_vg_pt_strictly_in_tri(0.5 * (p2.0 + p0.0), 0.5 * (p2.1 + p0.1), t0, t1, t2, min_e) { return true }
+    // Symmetric check: catch large/spanning triangles whose vertices sit outside or on the V-groove boundary.
+    let fa = cb_vg_signed_area_2d(p0, p1, p2)
+    if fa.abs() > 1e-4 {
+        let q0 = p0
+        let q1 = if fa >= 0.0 { p1 } else { p2 }
+        let q2 = if fa >= 0.0 { p2 } else { p1 }
+        let tc = ((t0.0 + t1.0 + t2.0) / 3.0, (t0.1 + t1.1 + t2.1) / 3.0)
+        if cb_vg_pt_strictly_in_tri(tc.0, tc.1, q0, q1, q2, min_e) { return true }
+        if cb_vg_pt_strictly_in_tri(0.5 * (t0.0 + tc.0), 0.5 * (t0.1 + tc.1), q0, q1, q2, min_e) { return true }
+        if cb_vg_pt_strictly_in_tri(0.5 * (t1.0 + tc.0), 0.5 * (t1.1 + tc.1), q0, q1, q2, min_e) { return true }
+        if cb_vg_pt_strictly_in_tri(0.5 * (t2.0 + tc.0), 0.5 * (t2.1 + tc.1), q0, q1, q2, min_e) { return true }
+    }
+    let ve: [((f64, f64), (f64, f64)); 3] = [(t0, t1), (t1, t2), (t2, t0)]
+    let fe: [((f64, f64), (f64, f64)); 3] = [(p0, p1), (p1, p2), (p2, p0)]
+    for a in ve {
+        for b in fe {
+            if cb_vg_seg_cross_strict(a.0, a.1, b.0, b.1) { return true }
+        }
+    }
+    false
+}
+
+priv fn cb_vg_dir_clear(
+    f1: u32,
+    f2: u32,
+    mesh: d2cnc_tess_core.mesh.MeshOutput,
+    cpos: [d2cnc_brep_core.geom.Pt3],
+    orig: d2cnc_brep_core.geom.Pt3,
+    u_ax: d2cnc_brep_core.geom.Vec3,
+    v_ax: d2cnc_brep_core.geom.Vec3,
+    w_ax: d2cnc_brep_core.geom.Vec3,
+    t0: (f64, f64),
+    t1: (f64, f64),
+    t2: (f64, f64),
+    u_min: f64,
+    u_max: f64,
+    v_min: f64,
+    v_max: f64,
+    s_lo: f64,
+    s_hi: f64,
+) -> bool {
+    let n_tri = mesh.triangles.len()
+    let n_pos = cpos.len()
+    let min_e = 0.020
+    for fr_o in mesh.face_triangle_ranges {
+        let fid_o = fr_o.face_id.idx
+        if fid_o == f1 || fid_o == f2 { continue }
+        let s0_o = fr_o.start.to_u64()
+        let c0_o = fr_o.count.to_u64()
+        for k in 0..c0_o {
+            let ti = s0_o + k
+            if ti >= n_tri { continue }
+            let t = mesh.triangles[ti]
+            let i0 = t.v0.to_u64(); let i1 = t.v1.to_u64(); let i2 = t.v2.to_u64()
+            if i0 >= n_pos || i1 >= n_pos || i2 >= n_pos { continue }
+            let r0 = cpos[i0].sub_pt(orig)
+            let r1 = cpos[i1].sub_pt(orig)
+            let r2 = cpos[i2].sub_pt(orig)
+            let w0 = r0.dot(w_ax); let w1 = r1.dot(w_ax); let w2 = r2.dot(w_ax)
+            if w0 <= s_lo && w1 <= s_lo && w2 <= s_lo { continue }
+            if w0 >= s_hi && w1 >= s_hi && w2 >= s_hi { continue }
+            let u0 = r0.dot(u_ax); let u1 = r1.dot(u_ax); let u2 = r2.dot(u_ax)
+            if u0 < u_min && u1 < u_min && u2 < u_min { continue }
+            if u0 > u_max && u1 > u_max && u2 > u_max { continue }
+            let v0 = r0.dot(v_ax); let v1 = r1.dot(v_ax); let v2 = r2.dot(v_ax)
+            if v0 < v_min && v1 < v_min && v2 < v_min { continue }
+            if v0 > v_max && v1 > v_max && v2 > v_max { continue }
+            if cb_vg_tri_overlaps_2d((u0, v0), (u1, v1), (u2, v2), t0, t1, t2, min_e) { return false }
+        }
+    }
+    true
+}
+
+priv fn synthesize_missed_vgrooves_dsl(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+    need_face: [bool],
+    mesh: d2cnc_tess_core.mesh.MeshOutput,
+    cpos: [d2cnc_brep_core.geom.Pt3],
+    my: f64,
+    mz: f64,
+    sdx: f64,
+    sdy: f64,
+    sdz: f64,
+    has_op2: bool,
+    is_round_bar: bool,
+) -> (str, str, str, str, u64) {
+    if is_round_bar { return ("", "", "", "", 0u64) }
+    let nf = snap.faces.len()
+    let n_pos = cpos.len()
+    let n_tri = mesh.triangles.len()
+    let cands: Vec<VgPlaneCand> = []
+
+    for fr in mesh.face_triangle_ranges {
+        let fi_u = fr.face_id.idx
+        let fi = fi_u.to_u64()
+        if fi >= nf || fi >= need_face.len() || !need_face[fi] { continue }
+        let .Some(frec) = snap.get_face(fi) else { continue }
+        let sid = frec.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        let pf = match snap.surfaces[sid] {
+            .Plane { frame: pff } => pff,
+            _ => { continue }
+        }
+        let n_raw = d2cnc_brep_core.geom.Vec3.new(
+            pf.z_dir.dot(frame.x_dir),
+            pf.z_dir.dot(frame.y_dir) * my,
+            pf.z_dir.dot(frame.z_dir) * mz,
+        )
+        let n_unit = match n_raw.normalize() {
+            .Ok(v) => v,
+            .Err(_) => { continue }
+        }
+        let s0 = fr.start.to_u64()
+        let c0 = fr.count.to_u64()
+        if c0 == 0u64 || c0 > 64u64 { continue }
+        let ndot_sum: f64 = 0.0
+        let area_sum: f64 = 0.0
+        let cx: f64 = 0.0; let cy: f64 = 0.0; let cz: f64 = 0.0
+        let w_cnt: f64 = 0.0
+        let p_ref = d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0)
+        let have_ref = false
+        for k in 0..c0 {
+            let ti = s0 + k
+            if ti >= n_tri { continue }
+            let t = mesh.triangles[ti]
+            let i0 = t.v0.to_u64(); let i1 = t.v1.to_u64(); let i2 = t.v2.to_u64()
+            if i0 >= n_pos || i1 >= n_pos || i2 >= n_pos { continue }
+            let p0 = cpos[i0]; let p1 = cpos[i1]; let p2 = cpos[i2]
+            if !have_ref { p_ref = p0; have_ref = true }
+            let nv = p1.sub_pt(p0).cross(p2.sub_pt(p0))
+            ndot_sum += nv.dot(n_unit)
+            area_sum += 0.5 * nv.norm()
+            cx += p0.x + p1.x + p2.x
+            cy += p0.y + p1.y + p2.y
+            cz += p0.z + p1.z + p2.z
+            w_cnt += 3.0
+        }
+        if !have_ref || w_cnt < 3.0 || area_sum < 0.12 { continue }
+        let n_out = if ndot_sum >= 0.0 { n_unit } else { n_unit.neg() }
+        let max_comp = std.f64.max(n_out.x.abs(), std.f64.max(n_out.y.abs(), n_out.z.abs()))
+        if max_comp >= 0.96 { continue }
+        let ctr = d2cnc_brep_core.geom.Pt3.new(cx / w_cnt, cy / w_cnt, cz / w_cnt)
+        let d_plane = n_out.x * ctr.x + n_out.y * ctr.y + n_out.z * ctr.z
+        let _ = p_ref
+        cands.push(VgPlaneCand {
+            face_idx: fi_u,
+            n_out: n_out,
+            d_plane: d_plane,
+            ctr: ctr,
+            s0: s0,
+            c0: c0,
+            area: area_sum,
+        })
+    }
+
+    let nc = cands.len()
+    if nc < 2u64 { return ("", "", "", "", 0u64) }
+    let used: Vec<bool> = []
+    for _ in 0..nc { used.push(false) }
+
+    let tools_dsl = ""
+    let contours_dsl = ""
+    let op1_dsl = ""
+    let op2_dsl = ""
+    let emitted: u64 = 0u64
+    let far_s = std.f64.max(sdx, std.f64.max(sdy, sdz)) + 50.0
+
+    for i in 0..nc {
+        if used[i] { continue }
+        let ca = cands[i]
+        // Choose closest valid concave V-groove mate for ca.
+        let best_j: u64 = nc
+        let best_dist: f64 = 1e9
+        for j in (i + 1u64)..nc {
+            if used[j] { continue }
+            let cb = cands[j]
+            let dot_n = ca.n_out.dot(cb.n_out)
+            if dot_n.abs() > 0.45 { continue }
+            // Concavity check: each face's centroid lies on the +n_out (open) side of its mate.
+            let ab_v = cb.ctr.sub_pt(ca.ctr)
+            let dist = ab_v.norm()
+            if dist < 0.1 || dist > 8.0 { continue }
+            if ab_v.dot(ca.n_out) <= 0.05 || ab_v.dot(cb.n_out) >= -0.05 { continue }
+            if dist < best_dist {
+                best_dist = dist
+                best_j = j
+            }
+        }
+        if best_j >= nc { continue }
+        let cb = cands[best_j]
+        let ax_raw = ca.n_out.cross(cb.n_out)
+        let ax = match ax_raw.normalize() {
+            .Ok(v) => v,
+            .Err(_) => { continue }
+        }
+        // Build orthonormal 2D cross-section frame (u_cs, v_cs) perpendicular to ax.
+        let u_seed = if ax.x.abs() < 0.85 {
+            d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0).sub(ax.scale(ax.x))
+        } else {
+            d2cnc_brep_core.geom.Vec3.new(0.0, 1.0, 0.0).sub(ax.scale(ax.y))
+        }
+        let u_cs = match u_seed.normalize() {
+            .Ok(v) => v,
+            .Err(_) => { continue }
+        }
+        let v_cs = ax.cross(u_cs)
+        // Line equations in (u_cs, v_cs): nu * u + nv * v = d_plane.
+        let n1u = ca.n_out.dot(u_cs); let n1v = ca.n_out.dot(v_cs)
+        let n2u = cb.n_out.dot(u_cs); let n2v = cb.n_out.dot(v_cs)
+        let det = n1u * n2v - n1v * n2u
+        if det.abs() < 0.25 { continue }
+        let ap_u = (ca.d_plane * n2v - cb.d_plane * n1v) / det
+        let ap_v = (n1u * cb.d_plane - n2u * ca.d_plane) / det
+        // Tangent vectors along each wall pointing away from apex toward face centroid.
+        let t1_raw = d2cnc_brep_core.geom.Vec3.new(n1v, -n1u, 0.0)
+        let t1_l = std.f64.hypot(t1_raw.x, t1_raw.y)
+        if t1_l < 1e-6 { continue }
+        let t1u = t1_raw.x / t1_l; let t1v = t1_raw.y / t1_l
+        let c1u = ca.ctr.x * u_cs.x + ca.ctr.y * u_cs.y + ca.ctr.z * u_cs.z
+        let c1v = ca.ctr.x * v_cs.x + ca.ctr.y * v_cs.y + ca.ctr.z * v_cs.z
+        if (c1u - ap_u) * t1u + (c1v - ap_v) * t1v < 0.0 {
+            t1u = -t1u; t1v = -t1v
+        }
+        let t2_raw = d2cnc_brep_core.geom.Vec3.new(n2v, -n2u, 0.0)
+        let t2_l = std.f64.hypot(t2_raw.x, t2_raw.y)
+        if t2_l < 1e-6 { continue }
+        let t2u = t2_raw.x / t2_l; let t2v = t2_raw.y / t2_l
+        let c2u = cb.ctr.x * u_cs.x + cb.ctr.y * u_cs.y + cb.ctr.z * u_cs.z
+        let c2v = cb.ctr.x * v_cs.x + cb.ctr.y * v_cs.y + cb.ctr.z * v_cs.z
+        if (c2u - ap_u) * t2u + (c2v - ap_v) * t2v < 0.0 {
+            t2u = -t2u; t2v = -t2v
+        }
+        // Measure axial spans and apex-to-edge extents from exact mesh vertices.
+        let s1_min = std.f64.INFINITY; let s1_max = std.f64.NEG_INFINITY
+        let l1_min = std.f64.INFINITY; let l1_max = std.f64.NEG_INFINITY
+        for k in 0..ca.c0 {
+            let ti = ca.s0 + k
+            if ti >= n_tri { continue }
+            let t = mesh.triangles[ti]
+            let ids: [u64; 3] = [t.v0.to_u64(), t.v1.to_u64(), t.v2.to_u64()]
+            for vid in ids {
+                if vid >= n_pos { continue }
+                let pv = cpos[vid]
+                let sv = pv.x * ax.x + pv.y * ax.y + pv.z * ax.z
+                if sv < s1_min { s1_min = sv }
+                if sv > s1_max { s1_max = sv }
+                let pu = pv.x * u_cs.x + pv.y * u_cs.y + pv.z * u_cs.z
+                let pv2 = pv.x * v_cs.x + pv.y * v_cs.y + pv.z * v_cs.z
+                let lv = (pu - ap_u) * t1u + (pv2 - ap_v) * t1v
+                if lv < l1_min { l1_min = lv }
+                if lv > l1_max { l1_max = lv }
+            }
+        }
+        let s2_min = std.f64.INFINITY; let s2_max = std.f64.NEG_INFINITY
+        let l2_min = std.f64.INFINITY; let l2_max = std.f64.NEG_INFINITY
+        for k in 0..cb.c0 {
+            let ti = cb.s0 + k
+            if ti >= n_tri { continue }
+            let t = mesh.triangles[ti]
+            let ids: [u64; 3] = [t.v0.to_u64(), t.v1.to_u64(), t.v2.to_u64()]
+            for vid in ids {
+                if vid >= n_pos { continue }
+                let pv = cpos[vid]
+                let sv = pv.x * ax.x + pv.y * ax.y + pv.z * ax.z
+                if sv < s2_min { s2_min = sv }
+                if sv > s2_max { s2_max = sv }
+                let pu = pv.x * u_cs.x + pv.y * u_cs.y + pv.z * u_cs.z
+                let pv2 = pv.x * v_cs.x + pv.y * v_cs.y + pv.z * v_cs.z
+                let lv = (pu - ap_u) * t2u + (pv2 - ap_v) * t2v
+                if lv < l2_min { l2_min = lv }
+                if lv > l2_max { l2_max = lv }
+            }
+        }
+        if !s1_min.is_finite() || !s2_min.is_finite() { continue }
+        let s_min = std.f64.max(s1_min, s2_min)
+        let s_max = std.f64.min(s1_max, s2_max)
+        let depth = s_max - s_min
+        if depth < 0.25 || depth > 36.0 { continue }
+        if (s1_min - s2_min).abs() > 2.5 || (s1_max - s2_max).abs() > 2.5 { continue }
+        if l1_min > 0.6 || l2_min > 0.6 { continue }
+        if l1_max < 0.25 || l2_max < 0.25 || l1_max > 8.0 || l2_max > 8.0 { continue }
+
+        // Exact 2D triangle wedge (apex, far edge of face 1, far edge of face 2).
+        let e1 = (ap_u + t1u * l1_max, ap_v + t1v * l1_max)
+        let e2 = (ap_u + t2u * l2_max, ap_v + t2v * l2_max)
+        let p_ap = (ap_u, ap_v)
+        let tri_area = cb_vg_signed_area_2d(p_ap, e1, e2)
+        if tri_area.abs() < 0.08 { continue }
+        let t0 = p_ap
+        let t1 = if tri_area >= 0.0 { e1 } else { e2 }
+        let t2 = if tri_area >= 0.0 { e2 } else { e1 }
+        let u_lo = std.f64.min(t0.0, std.f64.min(t1.0, t2.0)) - 0.05
+        let u_hi = std.f64.max(t0.0, std.f64.max(t1.0, t2.0)) + 0.05
+        let v_lo = std.f64.min(t0.1, std.f64.min(t1.1, t2.1)) - 0.05
+        let v_hi = std.f64.max(t0.1, std.f64.max(t1.1, t2.1)) + 0.05
+        let orig0 = d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0)
+        // Check interior + both open axial approaches along ax.
+        if !cb_vg_dir_clear(ca.face_idx, cb.face_idx, mesh, cpos, orig0, u_cs, v_cs, ax, t0, t1, t2, u_lo, u_hi, v_lo, v_hi, s_min + 0.035, s_max - 0.035) {
+            continue
+        }
+        let open_pos = cb_vg_dir_clear(ca.face_idx, cb.face_idx, mesh, cpos, orig0, u_cs, v_cs, ax, t0, t1, t2, u_lo, u_hi, v_lo, v_hi, s_max - 0.035, far_s)
+        let open_neg = cb_vg_dir_clear(ca.face_idx, cb.face_idx, mesh, cpos, orig0, u_cs, v_cs, ax, t0, t1, t2, u_lo, u_hi, v_lo, v_hi, -far_s, s_min + 0.035)
+        if !open_pos && !open_neg { continue }
+
+        // Size endmill radius from exact 90-deg-style apex leftover limit (< 0.044mm).
+        let inc_rad = std.f64.acos(std.f64.clamp(-ca.n_out.dot(cb.n_out), -1.0, 1.0))
+        let half_rad = 0.5 * inc_rad
+        let max_r = 0.044 / std.f64.max(1.0 - half_rad.sin(), 0.15)
+        let t_dia_raw = std.f64.clamp(2.0 * max_r, 0.20, 0.60)
+        let d_tag = (t_dia_raw * 100.0 + 0.5).floor().to_i64()
+        let t_dia = d_tag.to_f64() / 100.0
+
+        // Choose entry direction (split deep through-grooves from both ends for rigidity).
+        let app_dirs: Vec<(d2cnc_brep_core.geom.Vec3, f64, f64, bool)> = []
+        if open_pos && open_neg && depth > 14.0 {
+            let s_mid = 0.5 * (s_min + s_max)
+            app_dirs.push((ax, s_max, s_mid - 0.05, true))
+            app_dirs.push((ax.neg(), -s_min, -s_mid - 0.05, true))
+        } else if open_pos && (!open_neg || ax.z >= -0.05) {
+            app_dirs.push((ax, s_max, s_min, open_neg))
+        } else {
+            app_dirs.push((ax.neg(), -s_min, -s_max, open_pos))
+        }
+
+        // Convert the 3 triangle vertices in 3D at s = s_open (along each app_dir) into work_plane coords.
+        let p_ap_base = u_cs.scale(ap_u).add(v_cs.scale(ap_v))
+        let p_e1_base = u_cs.scale(e1.0).add(v_cs.scale(e1.1))
+        let p_e2_base = u_cs.scale(e2.0).add(v_cs.scale(e2.1))
+        used[i] = true
+        used[best_j] = true
+
+        for ad_e in app_dirs {
+            let app_d = ad_e.0
+            let s_open = ad_e.1
+            let s_end = ad_e.2
+            let is_thru = ad_e.3
+            let cut_len = s_open - s_end
+            if cut_len < 0.15 { continue }
+            let z_top = if is_thru { 0.45 } else { 0.45 }
+            let z_bot = if is_thru { -cut_len - 0.05 } else { -cut_len + 0.005 }
+            let req_fl = std.f64.max(cut_len + 4.0, 12.0)
+            let r_bucket = ((req_fl + 4.0) / 10.0).ceil().to_i64() * 10i64
+            let rc = r_bucket.to_f64()
+            let fl = std.f64.max(rc - 4.0, 8.0)
+            let t_name = "em_vg_${d_tag}_r${r_bucket}"
+            let gl = rc + 50.0
+            tools_dsl.push("  tool ${t_name} { type: flat_end_mill, dia: ${fmt_cb_fixed(t_dia, 2u32)}mm, flutes: 2, center_cutting: true, flute_len: ${fmt_cb_fixed(fl, 2u32)}mm, reach: ${fmt_cb_fixed(rc, 2u32)}mm, shank_dia: 3.00mm, holder_dia: 10.00mm, holder_len: 40mm, gauge_len: ${fmt_cb_fixed(gl, 2u32)}mm }\n")
+
+            let use_op2 = app_d.z < -0.41 && has_op2
+            let wp_w = if use_op2 { d2cnc_brep_core.geom.Vec3.new(app_d.x, -app_d.y, -app_d.z) } else { app_d }
+            let a_rad = std.f64.acos(std.f64.clamp(wp_w.z, -1.0, 1.0))
+            let a_deg = a_rad * (180.0 / std.f64.PI)
+            if a_deg > 114.5 { continue }
+            let c_rad = if std.f64.hypot(wp_w.x, wp_w.y) < 1e-8 {
+                0.0
+            } else {
+                std.f64.rem_euclid(std.f64.atan2(wp_w.x, -wp_w.y), 2.0 * std.f64.PI)
+            }
+            let c_deg = c_rad * (180.0 / std.f64.PI)
+            let ca_r = a_rad.cos(); let sa_r = a_rad.sin()
+            let cc_r = c_rad.cos(); let sc_r = c_rad.sin()
+            let u_wp = d2cnc_brep_core.geom.Vec3.new(cc_r, sc_r, 0.0)
+            let v_wp = d2cnc_brep_core.geom.Vec3.new(-ca_r * sc_r, ca_r * cc_r, sa_r)
+
+            let w0_op1 = p_ap_base.add(app_d.scale(s_open))
+            let w1_op1 = p_e1_base.add(app_d.scale(s_open))
+            let w2_op1 = p_e2_base.add(app_d.scale(s_open))
+            let w0_f = if use_op2 { d2cnc_brep_core.geom.Vec3.new(w0_op1.x, -w0_op1.y, -w0_op1.z - sdz) } else { w0_op1 }
+            let w1_f = if use_op2 { d2cnc_brep_core.geom.Vec3.new(w1_op1.x, -w1_op1.y, -w1_op1.z - sdz) } else { w1_op1 }
+            let w2_f = if use_op2 { d2cnc_brep_core.geom.Vec3.new(w2_op1.x, -w2_op1.y, -w2_op1.z - sdz) } else { w2_op1 }
+            // Keep polygon local around w0_f (apex) for numerical precision.
+            let q0: (f64, f64) = (0.0, 0.0)
+            let d1 = w1_f.sub(w0_f); let d2 = w2_f.sub(w0_f)
+            let q1: (f64, f64) = (d1.dot(u_wp), d1.dot(v_wp))
+            let q2: (f64, f64) = (d2.dot(u_wp), d2.dot(v_wp))
+            let qa = cb_vg_signed_area_2d(q0, q1, q2)
+            let p1_out = if qa >= 0.0 { q1 } else { q2 }
+            let p2_out = if qa >= 0.0 { q2 } else { q1 }
+
+            emitted += 1u64
+            let cnm = if use_op2 { "vg_c2_${emitted}" } else { "vg_c_${emitted}" }
+            contours_dsl.push("contour ${cnm} {\n  polygon points: [ (0.000mm, 0.000mm), (${fmt_cb_fixed(p1_out.0, 3u32)}mm, ${fmt_cb_fixed(p1_out.1, 3u32)}mm), (${fmt_cb_fixed(p2_out.0, 3u32)}mm, ${fmt_cb_fixed(p2_out.1, 3u32)}mm) ]\n}\n\n")
+            let wp_nm = if use_op2 { "VG_WP2_${emitted}" } else { "VG_WP_${emitted}" }
+            let sd_cut = z_top - z_bot
+            let step_dsl = "\n  step \"Compound V-Groove ${emitted} (F${ca.face_idx}+F${cb.face_idx})\" {\n    work_plane \"${wp_nm}\" (tilt_a: ${fmt_cb_fixed(a_deg, 3u32)}deg, rotate_c: ${fmt_cb_fixed(c_deg, 3u32)}deg, origin: (${fmt_cb_fixed(w0_f.x, 3u32)}mm, ${fmt_cb_fixed(w0_f.y, 3u32)}mm, ${fmt_cb_fixed(w0_f.z, 3u32)}mm)) {\n      pocket {\n        tool:      ${t_name}\n        boundary:  ${cnm}\n        z_top:     ${fmt_cb_fixed(z_top, 3u32)}mm\n        z_bottom:  ${fmt_cb_fixed(z_bot, 3u32)}mm\n        step_down: ${fmt_cb_fixed(sd_cut, 3u32)}mm\n        step_over: 50%\n        speed:     12000 rpm\n        feed:      400 mm/min\n        coolant:   flood\n      }\n    }\n  }\n"
+            if use_op2 { op2_dsl.push(step_dsl) } else { op1_dsl.push(step_dsl) }
+        }
+    }
+    (tools_dsl, contours_dsl, op1_dsl, op2_dsl, emitted)
+}
+
 @derive(Default, Eq, Show, std.Json)
 priv struct CliCompoundCamJson {
     ok: bool = true
@@ -3129,6 +3586,22 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
                     cnc_out.push(op2_blk)
                     has_op2 = true
                 }
+            }
+        }
+        let (vg_tools, vg_contours, vg_op1, vg_op2, vg_cnt) = synthesize_missed_vgrooves_dsl(
+            snap, frame, need_face.view_of(), mesh, cpos.view_of(),
+            my, mz, sdx, sdy, sdz, has_op2, is_round_bar,
+        )
+        if vg_cnt > 0u64 {
+            cnc_out = splice_unique_tools_dsl(cnc_out, vg_tools)
+            if !vg_contours.is_empty() {
+                cnc_out = splice_before_first_setup(cnc_out, vg_contours)
+            }
+            if !vg_op1.is_empty() {
+                cnc_out = splice_before_first_setup_close(cnc_out, vg_op1)
+            }
+            if !vg_op2.is_empty() && has_op2 {
+                cnc_out = splice_before_last_brace(cnc_out, vg_op2)
             }
         }
     }
