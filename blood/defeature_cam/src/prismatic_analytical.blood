@@ -1605,9 +1605,9 @@ priv fn pa_stage_outer_tiers(
             let eps_b = (h_b * 0.25).min(0.15).max(0.06)
             // Guardrail #1 (`#2706`): verify the FULL vertical tool-approach column against
             // exact tessellated `op1_tris` vertices (top-down `[zb + eps_b, +inf]` for Op 1 tiers;
-            // bottom-up `[-inf, zt - eps_b]` for the bottom-most Op 2 flipped tier) so overhanging
-            // arms/flanges or curved bulges are never gouged by a narrower tier.
-            let is_bot_op2 = cfg.emit_op2_flip && band_polys.len() >= 2 && bi + 1 == band_polys.len()
+            // bottom-up `[-inf, zt - eps_b]` ONLY for a bottom-most tier seated at `op1_z_bot`
+            // that Op 2 machines from `-Z`) so overhanging arms/flanges are never gouged.
+            let is_bot_op2 = cfg.emit_op2_flip && band_polys.len() >= 2 && (zb - op1_z_bot).abs() <= 0.15
             let tris_lps: Vec<d2cnc_defeature_cam.cam_common.Loop2Cam> = Vec.with_capacity(blist.len())
             for ply in blist { tris_lps.push(pa_poly_to_loop2d(ply.view_of())) }
             let tri_blocked = false
@@ -1762,7 +1762,10 @@ priv fn pa_stage_outer_tiers(
     //     the roof!). Expand each Op 1 tier downward by unioning with the cumulative `+Z` hull
     //     `M_{ti-1}`; true bottom-accessible tiers remain in Op 2 (`-Z`).
     let has_op2_est = cfg.emit_op2_flip && !bot_plane_faces.is_empty()
-    let op1_hull_last = if outer_tiers.len() >= 2 && has_op2_est && !outer_tiers[outer_tiers.len() - 1].poly_pts.is_empty() {
+    let op1_hull_last = if outer_tiers.len() >= 2 && has_op2_est
+        && !outer_tiers[outer_tiers.len() - 1].poly_pts.is_empty()
+        && (outer_tiers[outer_tiers.len() - 1].z_bot - op1_z_bot).abs() <= 0.15
+    {
         outer_tiers.len() - 1
     } else {
         outer_tiers.len()
@@ -3756,7 +3759,9 @@ priv fn pa_stage_emit_dsl(
     let bot_och_sz = 0.0
     let bot_och_ang = 90.0
     let bot_och_use_prev = false
-    let last_tier_in_op2_pre = has_op2 && outer_tiers.len() >= 2 && !outer_tiers[outer_tiers.len() - 1].poly_pts.is_empty()
+    let last_tier_in_op2_pre = has_op2 && outer_tiers.len() >= 2
+        && !outer_tiers[outer_tiers.len() - 1].poly_pts.is_empty()
+        && (outer_tiers[outer_tiers.len() - 1].z_bot - op1_z_bot).abs() <= 0.15
     if last_tier_in_op2_pre {
         let lt_i = outer_tiers.len() - 1
         let lpb = pa_poly_to_loop2d(outer_tiers[lt_i].poly_pts.view_of())
@@ -3834,9 +3839,11 @@ priv fn pa_stage_emit_dsl(
         contours_dsl.push("  rect center: (0mm, 0mm), size: (${d2cnc_defeature_cam.cam_common.fmt_3(pad_x)}mm, ${d2cnc_defeature_cam.cam_common.fmt_3(pad_y)}mm), corner_rad: 0mm\n")
         contours_dsl.push("}\n\n")
     }
-    // Route bottom-most multi-tier outer band to Op 2 (`flip_front_to_back`, `z_top` starts at
-    // flipped stock top so ClearNC's `z_pad` points harmlessly into open air!).
-    let last_tier_in_op2 = has_op2 && outer_tiers.len() >= 2 && !outer_tiers[outer_tiers.len() - 1].poly_pts.is_empty()
+    // Route bottom-most multi-tier outer band seated at `op1_z_bot` to Op 2 (`flip_front_to_back`,
+    // `z_top` starts at flipped stock top so ClearNC's `z_pad` points harmlessly into open air!).
+    let last_tier_in_op2 = has_op2 && outer_tiers.len() >= 2
+        && !outer_tiers[outer_tiers.len() - 1].poly_pts.is_empty()
+        && (outer_tiers[outer_tiers.len() - 1].z_bot - op1_z_bot).abs() <= 0.15
     let last_tier_idx = if outer_tiers.len() > 0 { outer_tiers.len() - 1 } else { 0 }
 
     // Collect exact vertical B-Rep `Cylinder` axes/radii in Op 1 (and Y-mirrored Op 2) coordinates
