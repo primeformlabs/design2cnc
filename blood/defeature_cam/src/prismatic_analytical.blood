@@ -4521,12 +4521,12 @@ priv fn pa_poly_to_analytical_segs(pts: [d2cnc_brep_core.geom.Pt2], brep_cyls: [
         if i + 4 <= n && !brep_cyls.is_empty() {
             for bc in brep_cyls {
                 if bc.r < 0.5 { continue }
-                let b_tol = (bc.r * 0.006).max(0.085).min(0.145)
+                let b_tol = (bc.r * 0.0015).max(0.010).min(0.015)
                 let d_s = (((rot[i].x - bc.cx) * (rot[i].x - bc.cx) + (rot[i].y - bc.cy) * (rot[i].y - bc.cy)).sqrt() - bc.r).abs()
                 if d_s > b_tol { continue }
                 let max_b = n
                 if max_b - i > 2000u64 { max_b = i + 2000u64 }
-                let cum_a = 0.0
+                let cum_a: f64 = 0.0
                 let j_b = i
                 while j_b < max_b {
                     let p0 = rot[j_b]; let p1 = rot[j_b + 1]
@@ -4534,10 +4534,11 @@ priv fn pa_poly_to_analytical_segs(pts: [d2cnc_brep_core.geom.Pt2], brep_cyls: [
                     if d1 > b_tol { break }
                     let pmx = 0.5 * (p0.x + p1.x); let pmy = 0.5 * (p0.y + p1.y)
                     let dm = (((pmx - bc.cx) * (pmx - bc.cx) + (pmy - bc.cy) * (pmy - bc.cy)).sqrt() - bc.r).abs()
-                    if dm > b_tol + 0.015 { break }
+                    if dm > b_tol + 0.005 { break }
                     let ax = p0.x - bc.cx; let ay = p0.y - bc.cy
                     let bx = p1.x - bc.cx; let by = p1.y - bc.cy
                     let da = (ax * by - ay * bx).atan2(ax * bx + ay * by)
+                    if (cum_a > 1e-4 && da < -1e-4) || (cum_a < -1e-4 && da > 1e-4) { break }
                     if (cum_a + da).abs() > 3.16 { break }
                     cum_a += da
                     j_b += 1
@@ -4600,7 +4601,7 @@ priv fn pa_poly_to_analytical_segs(pts: [d2cnc_brep_core.geom.Pt2], brep_cyls: [
                         continue
                     }
                     if pa_fit_arc_kasa(cur_pts.view_of()) is .Some((cx, cy, r, err)) {
-                        let err_lim = (r * 0.003).max(0.010).min(0.020)
+                        let err_lim = (r * 0.0015).max(0.005).min(0.008)
                         if err <= err_lim && r >= 0.3 && r <= 80.0 {
                             if pa_arc_sweep_info(cur_pts.view_of(), cx, cy) is .Some((sw, is_cw)) {
                                 if sw >= 0.25 && sw <= 3.16 {
@@ -4626,7 +4627,7 @@ priv fn pa_poly_to_analytical_segs(pts: [d2cnc_brep_core.geom.Pt2], brep_cyls: [
             // Extend `best_end` forward across any remaining vertices lying squarely on the
             // exact fitted circle `(best_cx, best_cy, best_r)` (absorbs tiny end-slivers right
             // up to the tangent corner without ever needing a giant radius!).
-            let snap_tol = (best_r * 0.002).max(0.008).min(0.015)
+            let snap_tol = (best_r * 0.0015).max(0.005).min(0.008)
             while best_end < n && best_sw < 3.16 {
                 let p_cur = rot[best_end]; let p_nxt = rot[best_end + 1]
                 let d_nxt = (((p_nxt.x - best_cx) * (p_nxt.x - best_cx) + (p_nxt.y - best_cy) * (p_nxt.y - best_cy)).sqrt() - best_r).abs()
@@ -4747,7 +4748,7 @@ priv fn pa_snap_circle_to_brep(cx: f64, cy: f64, r: f64, cyls: [BrepCyl2D]) -> (
     for c in cyls {
         let dc = ((cx - c.cx) * (cx - c.cx) + (cy - c.cy) * (cy - c.cy)).sqrt()
         let dr = (r - c.r).abs()
-        if dc <= 0.025 && dr <= 0.045 {
+        if dc <= 0.010 && dr <= 0.010 {
             let sc = dc + dr
             if sc < best_d {
                 best_d = sc
@@ -5024,7 +5025,7 @@ priv fn pa_dedup_micro_pts(pts: [d2cnc_brep_core.geom.Pt2], min_step_mm: f64) ->
 priv fn pa_emit_poly_contour(cname: str, pts_in: [d2cnc_brep_core.geom.Pt2], brep_cyls: [BrepCyl2D]) -> str {
     let clean_pts = pa_dedup_micro_pts(pts_in, 0.02)
     let pts = clean_pts.view_of()
-    if pa_fit_circle_to_poly(pts, 0.03) is .Some((cx, cy, r)) {
+    if pa_fit_circle_to_poly(pts, 0.010) is .Some((cx, cy, r)) {
         let (scx, scy, sr, _sn) = pa_snap_circle_to_brep(cx, cy, r, brep_cyls)
         let s = "contour ${cname} {\n"
         s.push("  circle center: (${d2cnc_defeature_cam.cam_common.fmt_4(scx)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(scy)}mm), dia: ${d2cnc_defeature_cam.cam_common.fmt_4(sr * 2.0)}mm\n")
@@ -5040,7 +5041,7 @@ priv fn pa_emit_poly_contour(cname: str, pts_in: [d2cnc_brep_core.geom.Pt2], bre
             if !asegs[si].is_arc { continue }
             let (scx, scy, sr, hit) = pa_snap_circle_to_brep(asegs[si].cx, asegs[si].cy, asegs[si].rad, brep_cyls)
             if !hit { continue }
-            let sr_tol = (sr * 0.006).max(0.085).min(0.145)
+            let sr_tol = (sr * 0.0015).max(0.010).min(0.015)
             let (_x0, _y0, ok0) = pa_snap_pt_to_circle(asegs[si].x0, asegs[si].y0, scx, scy, sr, sr_tol)
             let (_x1, _y1, ok1) = pa_snap_pt_to_circle(asegs[si].x1, asegs[si].y1, scx, scy, sr, sr_tol)
             if !ok0 || !ok1 { continue }
@@ -5058,11 +5059,11 @@ priv fn pa_emit_poly_contour(cname: str, pts_in: [d2cnc_brep_core.geom.Pt2], bre
             let same_circ = (sp.cx - sc.cx) * (sp.cx - sc.cx) + (sp.cy - sc.cy) * (sp.cy - sc.cy) <= 1e-4
                 && (sp.rad - sc.rad).abs() <= 1e-3
             let (nx, ny, ok) = if is_snapped[prev_i] && is_snapped[si] && !same_circ {
-                pa_intersect_two_circles_near(sp.cx, sp.cy, sp.rad, sc.cx, sc.cy, sc.rad, sc.x0, sc.y0, 0.15)
+                pa_intersect_two_circles_near(sp.cx, sp.cy, sp.rad, sc.cx, sc.cy, sc.rad, sc.x0, sc.y0, 0.020)
             } else if is_snapped[si] {
-                pa_snap_pt_to_circle(sc.x0, sc.y0, sc.cx, sc.cy, sc.rad, (sc.rad * 0.006).max(0.085).min(0.145))
+                pa_snap_pt_to_circle(sc.x0, sc.y0, sc.cx, sc.cy, sc.rad, (sc.rad * 0.0015).max(0.010).min(0.015))
             } else if is_snapped[prev_i] {
-                pa_snap_pt_to_circle(sp.x1, sp.y1, sp.cx, sp.cy, sp.rad, (sp.rad * 0.006).max(0.085).min(0.145))
+                pa_snap_pt_to_circle(sp.x1, sp.y1, sp.cx, sp.cy, sp.rad, (sp.rad * 0.0015).max(0.010).min(0.015))
             } else {
                 (sc.x0, sc.y0, false)
             }
