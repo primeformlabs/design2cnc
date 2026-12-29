@@ -918,6 +918,54 @@ priv fn greville_abscissa(knots: [f64], degree: u64, idx: u64, lo: f64, hi: f64)
     std.f64.clamp(acc / degree.to_f64(), lo, hi)
 }
 
+priv fn eval_nurbs_surf_pt_raw(
+    u_deg: u8,
+    v_deg: u8,
+    u_rational: bool,
+    v_rational: bool,
+    u_knots: [f64],
+    v_knots: [f64],
+    weights: [f64],
+    poles: [d2cnc_brep_core.geom.Pt3],
+    nu: u32,
+    nv: u32,
+    u: f64,
+    v: f64,
+) -> Result<d2cnc_brep_core.geom.Pt3, d2cnc_brep_core.error.CadError> {
+    let pu = u_deg.to_u64()
+    let pv = v_deg.to_u64()
+    let n_u = nu.to_u64()
+    let n_v = nv.to_u64()
+    let is_rat = u_rational || v_rational
+    let uc = std.f64.clamp(u, u_knots[pu], u_knots[n_u])
+    let vc = std.f64.clamp(v, v_knots[pv], v_knots[n_v])
+    let u_span = find_knot_span(n_u, pu, u_knots, uc)
+    let v_span = find_knot_span(n_v, pv, v_knots, vc)
+    let bu = cox_de_boor_basis(u_span, uc, pu, u_knots)
+    let bv = cox_de_boor_basis(v_span, vc, pv, v_knots)
+    let sx = 0.0; let sy = 0.0; let sz = 0.0; let sw = 0.0
+    for ku in 0..(pu + 1u64) {
+        let iu = u_span - pu + ku
+        let nu0 = bu[ku]
+        for kv in 0..(pv + 1u64) {
+            let iv = v_span - pv + kv
+            let idx = iu * n_v + iv
+            let pole = poles[idx]
+            let w = if is_rat { weights[idx] } else { 1.0 }
+            let bw = nu0 * bv[kv] * w
+            sx += pole.x * bw
+            sy += pole.y * bw
+            sz += pole.z * bw
+            sw += bw
+        }
+    }
+    if sw.abs() <= 1e-18 {
+        return .Err(.DegenerateGeometry("zero NurbsSurf weight sum"))
+    }
+    let inv = 1.0 / sw
+    .Ok(d2cnc_brep_core.geom.Pt3.new(sx * inv, sy * inv, sz * inv))
+}
+
 priv fn run_nurbs_gauss_newton(
     u_deg: u8,
     v_deg: u8,
@@ -929,7 +977,6 @@ priv fn run_nurbs_gauss_newton(
     poles: [d2cnc_brep_core.geom.Pt3],
     nu: u32,
     nv: u32,
-    surf_tmp: SurfaceGeom,
     u_min: f64,
     u_max: f64,
     v_min: f64,
@@ -941,7 +988,9 @@ priv fn run_nurbs_gauss_newton(
 ) -> Result<(f64, f64, f64), d2cnc_brep_core.error.CadError> {
     let u = std.f64.clamp(u_init, u_min, u_max)
     let v = std.f64.clamp(v_init, v_min, v_max)
-    let best_d2 = match eval_surface_point(surf_tmp, u, v, []) {
+    let best_d2 = match eval_nurbs_surf_pt_raw(
+        u_deg, v_deg, u_rational, v_rational, u_knots, v_knots, weights, poles, nu, nv, u, v,
+    ) {
         .Ok(pt) => pt.distance_sq(p)
         .Err(_) => std.f64.INFINITY
     }
@@ -974,7 +1023,9 @@ priv fn run_nurbs_gauss_newton(
         let dv = -(-huv * gu + a * gv) / det
         let u_new = std.f64.clamp(u + du, u_min, u_max)
         let v_new = std.f64.clamp(v + dv, v_min, v_max)
-        if eval_surface_point(surf_tmp, u_new, v_new, []) is .Ok(pt_new) {
+        if eval_nurbs_surf_pt_raw(
+            u_deg, v_deg, u_rational, v_rational, u_knots, v_knots, weights, poles, nu, nv, u_new, v_new,
+        ) is .Ok(pt_new) {
             let new_d2 = pt_new.distance_sq(p)
             if new_d2 < cur_d2 {
                 let moved = (u_new - u).abs() + (v_new - v).abs()
@@ -1026,30 +1077,6 @@ priv fn invert_nurbs_surf_uv_seeded(
     let u_max = u_knots[n_u]
     let v_min = v_knots[pv]
     let v_max = v_knots[n_v]
-    let surf_tmp: SurfaceGeom = .NurbsSurf {
-        u_deg, v_deg, u_rational, v_rational,
-        u_knots: {
-            let ks: Vec<f64> = Vec.with_capacity(u_knots.len())
-            for k in u_knots { ks.push(k) }
-            ks
-        },
-        v_knots: {
-            let ks: Vec<f64> = Vec.with_capacity(v_knots.len())
-            for k in v_knots { ks.push(k) }
-            ks
-        },
-        weights: {
-            let ws: Vec<f64> = Vec.with_capacity(weights.len())
-            for w in weights { ws.push(w) }
-            ws
-        },
-        poles: {
-            let ps: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(poles.len())
-            for pt in poles { ps.push(pt) }
-            ps
-        },
-        nu, nv,
-    }
 
     let u = 0.5 * (u_min + u_max)
     let v = 0.5 * (v_min + v_max)
@@ -1060,7 +1087,7 @@ priv fn invert_nurbs_surf_uv_seeded(
         let (su, sv, sd2) = run_nurbs_gauss_newton(
             u_deg, v_deg, u_rational, v_rational,
             u_knots, v_knots, weights, poles, nu, nv,
-            surf_tmp, u_min, u_max, v_min, v_max, p,
+            u_min, u_max, v_min, v_max, p,
             uv0.x, uv0.y, 10u64,
         )?
         if sd2 <= 1e-10 {
@@ -1100,7 +1127,7 @@ priv fn invert_nurbs_surf_uv_seeded(
     let (g1_u, g1_v, g1_d2) = run_nurbs_gauss_newton(
         u_deg, v_deg, u_rational, v_rational,
         u_knots, v_knots, weights, poles, nu, nv,
-        surf_tmp, u_min, u_max, v_min, v_max, p,
+        u_min, u_max, v_min, v_max, p,
         gu1, gv1, 14u64,
     )?
     if g1_d2 <= 1e-10 {
@@ -1117,7 +1144,7 @@ priv fn invert_nurbs_surf_uv_seeded(
     let (g2_u, g2_v, g2_d2) = run_nurbs_gauss_newton(
         u_deg, v_deg, u_rational, v_rational,
         u_knots, v_knots, weights, poles, nu, nv,
-        surf_tmp, u_min, u_max, v_min, v_max, p,
+        u_min, u_max, v_min, v_max, p,
         gu2, gv2, 14u64,
     )?
     if g2_d2 <= 1e-10 {
@@ -1139,7 +1166,9 @@ priv fn invert_nurbs_surf_uv_seeded(
         let cu = u_min + (u_max - u_min) * (iu.to_f64() / u_grid.to_f64())
         for iv in 0..=v_grid {
             let cv = v_min + (v_max - v_min) * (iv.to_f64() / v_grid.to_f64())
-            if eval_surface_point(surf_tmp, cu, cv, []) is .Ok(pt) {
+            if eval_nurbs_surf_pt_raw(
+                u_deg, v_deg, u_rational, v_rational, u_knots, v_knots, weights, poles, nu, nv, cu, cv,
+            ) is .Ok(pt) {
                 let d2 = pt.distance_sq(p)
                 if d2 < grid_d2 {
                     grid_d2 = d2
@@ -1152,7 +1181,7 @@ priv fn invert_nurbs_surf_uv_seeded(
     let (fu, fv, fd2) = run_nurbs_gauss_newton(
         u_deg, v_deg, u_rational, v_rational,
         u_knots, v_knots, weights, poles, nu, nv,
-        surf_tmp, u_min, u_max, v_min, v_max, p,
+        u_min, u_max, v_min, v_max, p,
         grid_u, grid_v, 24u64,
     )?
     if fd2 < best_d2 {
@@ -1161,6 +1190,24 @@ priv fn invert_nurbs_surf_uv_seeded(
     }
 
     .Ok(d2cnc_brep_core.geom.Pt2.new(u, v))
+}
+
+/// Evaluates a `NurbsSurf`'s exact 3D point and analytical first partial derivatives `(pt, du, dv)`
+/// without cloning or computing second derivatives.
+pub fn eval_nurbs_surf_d1_geom(
+    surf: SurfaceGeom,
+    u: f64,
+    v: f64,
+) -> Result<(d2cnc_brep_core.geom.Pt3, d2cnc_brep_core.geom.Vec3, d2cnc_brep_core.geom.Vec3), d2cnc_brep_core.error.CadError> {
+    let .NurbsSurf { u_deg, v_deg, u_rational, v_rational, u_knots, v_knots, weights, poles, nu, nv } = surf else {
+        return .Err(.DegenerateGeometry("eval_nurbs_surf_d1_geom requires NurbsSurf"))
+    }
+    eval_nurbs_surf_d1(
+        u_deg, v_deg, u_rational, v_rational,
+        u_knots.view_of(), v_knots.view_of(),
+        weights.view_of(), poles.view_of(),
+        nu, nv, u, v,
+    )
 }
 
 /// Inverse surface parameterization `(u, v) = S^{-1}(p)` with optional warm-start UV hint.

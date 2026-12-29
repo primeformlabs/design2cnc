@@ -1611,3 +1611,288 @@ test "boolean3d_wave9b_planar_multi_outer_and_periodic_arc_wrap" {
     assert s2.is_manifold_closed
     assert mp2.volume_mm3 > 0.0 && mp2.volume_mm3 < mp1.volume_mm3
 }
+
+test "boolean3d_wave10_keep_largest_closed_shell_drops_scrap_slug" {
+    // A through-trench severs a 20x10x10 block into a large 12x10x10 primary body (1200 mm3)
+    // and a detached 4x10x10 drop-out scrap slug (400 mm3). `keep_largest_closed_shell`
+    // retains strictly the single connected primary closed shell with exact 1200 mm3 volume.
+    let block = make_box_at(0.0, 0.0, -10.0, 20.0, 10.0, 10.0)
+    let trench = make_box_at(12.0, -2.0, -12.0, 4.0, 14.0, 14.0)
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(raw_both) = d2cnc_brep_core.boolean3d.boolean_3d(block, trench, .Cut, mut fuel) else {
+        assert false; return
+    }
+    let filtered = d2cnc_brep_core.build.keep_largest_closed_shell(move raw_both)
+    let val = validate_closed_full(move filtered)
+    assert val.is_manifold_closed
+    assert val.snap.face_count() == 6u64
+    let .Ok(mp) = d2cnc_brep_core.measure.compute_mass_properties(val, 1e-5) else {
+        assert false; return
+    }
+    assert approx(mp.volume_mm3, 1200.0, 0.05)
+}
+
+test "boolean3d_wave10_heightfield_tier1_planar_bevel_cut" {
+    // Tier 1 planar heightfield (`z(x, y) = -1.0 - 0.1 * x`, 5x5 grid) builds a pure 6-Plane
+    // analytic wedge cutter (`0` NurbsSurf faces) and subtracts cleanly from a 20x20x10 block
+    // with exact analytical volume.
+    let block = make_box_at(-10.0, -10.0, -10.0, 20.0, 20.0, 10.0)
+    let nr = 5u64
+    let nc = 5u64
+    let pts: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(nr * nc)
+    for i in 0..nr {
+        let x = -12.0 + 24.0 * (i.to_f64() / (nr - 1u64).to_f64())
+        for j in 0..nc {
+            let y = -12.0 + 24.0 * (j.to_f64() / (nc - 1u64).to_f64())
+            pts.push(d2cnc_brep_core.geom.Pt3.new(x, y, -2.0 - 0.1 * x))
+        }
+    }
+    let .Ok(raw_cut) = d2cnc_brep_core.build.make_heightfield_patch_cutter(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.unit_x(),
+        d2cnc_brep_core.geom.Vec3.unit_y(),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        nr, nc, pts.view_of(), 2.0, 0.005,
+    ) else { assert false; return }
+    let cutter = validate_closed_full(move raw_cut)
+    // Verify Tier 1 emitted strictly analytic planes (zero NurbsSurf).
+    let n_ns = 0u64
+    for s in cutter.snap.surfaces {
+        if s is .NurbsSurf { .. } { n_ns += 1u64 }
+    }
+    assert n_ns == 0u64
+    let (res, mp) = run_bool_and_validate(block, cutter, .Cut)
+    assert res.is_manifold_closed
+    // Remaining height averages 8.0mm over 20x20 => exact 3200.0 mm3!
+    assert approx(mp.volume_mm3, 3200.0, 0.1)
+}
+
+test "boolean3d_wave10_heightfield_tier2_nurbs_dome_and_cylinder_cut" {
+    // Tier 2 smooth cubic `NurbsSurf` dome heightfield cuts the top of a 20x20x10 block,
+    // followed by a vertical through-bore (`R=3.5`) intersecting the curved `NurbsSurf`:
+    // verifies `ssi_analytic_nurbs` (`Plane` + `Cylinder`), sub-cell `NurbsSurf` ray-cast,
+    // exact `Nurbs2`-Line triple-point roots, and reparameterization-invariant open `Nurbs3` sewing.
+    let block = make_box_at(-10.0, -10.0, -10.0, 20.0, 20.0, 10.0)
+    let nr = 5u64
+    let nc = 5u64
+    let pts: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(nr * nc)
+    for i in 0..nr {
+        let x = -12.0 + 24.0 * (i.to_f64() / (nr - 1u64).to_f64())
+        for j in 0..nc {
+            let y = -12.0 + 24.0 * (j.to_f64() / (nc - 1u64).to_f64())
+            let z = -1.5 - 0.012 * (x * x + y * y)
+            pts.push(d2cnc_brep_core.geom.Pt3.new(x, y, z))
+        }
+    }
+    let .Ok(raw_cut) = d2cnc_brep_core.build.make_heightfield_patch_cutter(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.unit_x(),
+        d2cnc_brep_core.geom.Vec3.unit_y(),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        nr, nc, pts.view_of(), 2.0, 0.005,
+    ) else { assert false; return }
+    let cutter = validate_closed_full(move raw_cut)
+    let (s1, mp1) = run_bool_and_validate(block, cutter, .Cut)
+    assert s1.is_manifold_closed
+    // Continuous integral of (10 - 1.5 - 0.012*(x^2+y^2)) over [-10,10]^2 = 3080 mm3
+    // (5x5 discrete Greville grid exact B-Rep volume = 3034.92 mm3 vs uncut 4000 mm3).
+    assert mp1.volume_mm3 > 3000.0 && mp1.volume_mm3 < 3090.0
+    // Now drill a vertical bore right through the curved `NurbsSurf` dome!
+    let bore = make_cyl_z(0.0, 0.0, -12.0, 3.5, 14.0)
+    let (s2, mp2) = run_bool_and_validate(s1, bore, .Cut)
+    assert s2.is_manifold_closed
+    let n_ns = 0u64
+    for s in s2.snap.surfaces {
+        if s is .NurbsSurf { .. } { n_ns += 1u64 }
+    }
+    assert n_ns >= 1u64
+    // Removed bore volume ~ PI * 3.5^2 * (8.5 - 0.012 * 3.5^2 / 2) ~ 324.2 mm3.
+    assert approx(mp1.volume_mm3 - mp2.volume_mm3, 324.2, 15.0)
+}
+
+test "boolean3d_wave10_nurbs_nurbs_overlapping_patch_cuts" {
+    // Two transverse curved cubic `NurbsSurf` heightfields intersect each other cleanly inside
+    // a 20x20x10 block: verifies `ssi_nurbs_nurbs` shared-edge triangle chaining + 4-var
+    // Gauss-Newton polish + adaptive midpoint refinement produce a strictly closed 2-manifold.
+    let block = make_box_at(-10.0, -10.0, -10.0, 20.0, 20.0, 10.0)
+    let nr = 4u64
+    let nc = 4u64
+    let pts_a: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(nr * nc)
+    let pts_b: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(nr * nc)
+    for i in 0..nr {
+        let x = -12.0 + 24.0 * (i.to_f64() / (nr - 1u64).to_f64())
+        for j in 0..nc {
+            let y = -12.0 + 24.0 * (j.to_f64() / (nc - 1u64).to_f64())
+            pts_a.push(d2cnc_brep_core.geom.Pt3.new(x, y, -2.0 - 0.015 * x * x - 0.08 * y))
+            pts_b.push(d2cnc_brep_core.geom.Pt3.new(x, y, -2.0 - 0.015 * y * y + 0.08 * x))
+        }
+    }
+    let .Ok(raw_a) = d2cnc_brep_core.build.make_heightfield_patch_cutter(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.unit_x(),
+        d2cnc_brep_core.geom.Vec3.unit_y(),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        nr, nc, pts_a.view_of(), 2.0, 0.005,
+    ) else { assert false; return }
+    let .Ok(raw_b) = d2cnc_brep_core.build.make_heightfield_patch_cutter(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.unit_x(),
+        d2cnc_brep_core.geom.Vec3.unit_y(),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        nr, nc, pts_b.view_of(), 2.0, 0.005,
+    ) else { assert false; return }
+    let cut_a = validate_closed_full(move raw_a)
+    let cut_b = validate_closed_full(move raw_b)
+    let (s1, mp1) = run_bool_and_validate(block, cut_a, .Cut)
+    assert s1.is_manifold_closed
+    let (s2, mp2) = run_bool_and_validate(s1, cut_b, .Cut)
+    assert s2.is_manifold_closed
+    let n_ns = 0u64
+    for s in s2.snap.surfaces {
+        if s is .NurbsSurf { .. } { n_ns += 1u64 }
+    }
+    assert n_ns >= 2u64
+    assert mp2.volume_mm3 > 2000.0 && mp2.volume_mm3 < mp1.volume_mm3 - 50.0
+}
+
+test "boolean3d_wave10b_near_tangent_cone_cylinder_and_coplanar_sliver" {
+    // Shallow turned cone (R=24.895 at z=-0.93 to R=24.900 at z=-9.89) meeting a cylinder
+    // R=24.900 (z=-9.89..-10.0) and coplanar flange R=26.0 (z=-10.0..-12.0), cut by a vertical
+    // cylinder (r=1.0000048, d+r=24.900002 — only 2e-6mm past R=24.9!) ending coplanar at z=-10.0.
+    // Verifies exact un-padded cone rim interpolation in `try_ssi_parallel_cylinder_cone` AND
+    // symmetric `strict_out` coplanar sliver classification on cutter B's bottom cap.
+    let rz_pts: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(24.895, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(24.895, -0.93),
+        d2cnc_brep_core.geom.Pt2.new(24.900, -9.89),
+        d2cnc_brep_core.geom.Pt2.new(24.900, -10.0),
+        d2cnc_brep_core.geom.Pt2.new(26.0, -10.0),
+        d2cnc_brep_core.geom.Pt2.new(26.0, -12.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, -12.0),
+    ]
+    let .Ok(wire) = d2cnc_brep_core.build.ProfileWire2.from_polygon(rz_pts.view_of()) else { assert false; return }
+    let .Ok(raw_stock) = d2cnc_brep_core.build.make_revol(
+        d2cnc_brep_core.geom.Pt3.origin(), d2cnc_brep_core.geom.Vec3.unit_z(), wire, std.f64.TAU,
+    ) else { assert false; return }
+    let stock = validate_closed_full(move raw_stock)
+    let cyl = make_cyl_z(23.593294122254, 3.816587324261, -10.0, 1.0000048004226971, 11.0)
+    let (res, mp) = run_bool_and_validate(stock, cyl, .Cut)
+    assert res.is_manifold_closed
+    assert mp.volume_mm3 > 20000.0 && mp.volume_mm3 < 24000.0
+}
+
+test "boolean3d_wave10b_heightfield_grazing_side_wall" {
+    // Reproduces heightfield patch cutters whose sculpted bottom NurbsSurf grazes an existing
+    // planar/cylindrical stock face within <= SEW_TOL_MM along a side wall (exact 0.0 & 30nm).
+    let block = make_box_at(-20.0, -20.0, -20.0, 40.0, 20.0, 20.0)
+    // Variant A: y_NS dips to -1.5 on x < 0, and stays at exact y = 0.0 along z = -10.0 for x >= 0
+    // while dipping to -0.15 above z = -10.0 (matching a side-wall boundary lying on stock face!).
+    let nr = 5u64
+    let nc = 5u64
+    let pts: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(nr * nc)
+    for i in 0..nr {
+        let x = -10.0 + 20.0 * (i.to_f64() / (nr - 1u64).to_f64())
+        for j in 0..nc {
+            let z = 2.0 - 12.0 * (j.to_f64() / (nc - 1u64).to_f64())
+            let dip = if x < 0.0 { -1.5 * (-x / 10.0) } else { 0.0 }
+            let y = dip - 0.15 * ((z + 10.0) / 12.0) * ((z + 10.0) / 12.0)
+            pts.push(d2cnc_brep_core.geom.Pt3.new(x, -z, y))
+        }
+    }
+    let .Ok(raw_cut) = d2cnc_brep_core.build.make_heightfield_patch_cutter(
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0),
+        d2cnc_brep_core.geom.Vec3.unit_x(),
+        d2cnc_brep_core.geom.Vec3.unit_z().neg(),
+        d2cnc_brep_core.geom.Vec3.unit_y(),
+        nr, nc, pts.view_of(), 5.0, 0.005,
+    ) else { assert false; return }
+    let cutter = validate_closed_full(move raw_cut)
+    let (res, mp) = run_bool_and_validate(block, cutter, .Cut)
+    assert res.is_manifold_closed
+    assert mp.volume_mm3 > 15000.0 && mp.volume_mm3 < 16000.0
+}
+
+test "boolean3d_wave10b_heightfield_grazing_cylinder_side_wall" {
+    // Variant B: cylinder R=32 cut radially by a heightfield patch whose z=-4.0 bottom edge
+    // grazes the R=32 cylindrical stock face while dipping inside R<32 above z=-4.0.
+    let nr = 5u64
+    let nc = 5u64
+    let cyl_stock = make_cyl_z(0.0, 0.0, -10.0, 32.0, 10.0)
+    let pts_c: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(nr * nc)
+    for i in 0..nr {
+        let cy = -6.0 + 12.0 * (i.to_f64() / (nr - 1u64).to_f64())
+        for j in 0..nc {
+            let cz = 1.0 - 5.0 * (j.to_f64() / (nc - 1u64).to_f64()) // z in [-4.0, 1.0]
+            let r_cyl = (32.0 * 32.0 - cy * cy).sqrt()
+            let t_z = (cz + 4.0) / 5.0
+            // At z = -4.0 (t_z = 0), x_out = r_cyl (EXACTLY on the R=32 cylinder!); above, dips in!
+            let x_out = r_cyl - 2.0 * t_z * t_z
+            pts_c.push(d2cnc_brep_core.geom.Pt3.new(cy, -cz, x_out))
+        }
+    }
+    let .Ok(raw_cut_c) = d2cnc_brep_core.build.make_heightfield_patch_cutter(
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0),
+        d2cnc_brep_core.geom.Vec3.unit_y(),
+        d2cnc_brep_core.geom.Vec3.unit_z().neg(),
+        d2cnc_brep_core.geom.Vec3.unit_x().neg(),
+        nr, nc, pts_c.view_of(), 36.0, 0.005,
+    ) else { assert false; return }
+    let cutter_c = validate_closed_full(move raw_cut_c)
+    let (res_c, mp_c) = run_bool_and_validate(cyl_stock, cutter_c, .Cut)
+    assert res_c.is_manifold_closed
+    assert mp_c.volume_mm3 > 31000.0 && mp_c.volume_mm3 < 32200.0
+}
+
+test "boolean3d_wave10b_grazed_hole_rejects_phantom_interior_face" {
+    // A planar outer square containing a 32-gon circular hole whose rightmost vertex lies
+    // exactly on a vertical cutter line x = 28.0: verifies length-weighted collar voting in
+    // `split_uv_face_by_polylines` never emits the hole's empty interior as a solid sub-face.
+    let outer: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, -25.0),
+        d2cnc_brep_core.geom.Pt2.new(40.0, -25.0),
+        d2cnc_brep_core.geom.Pt2.new(40.0, 25.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 25.0),
+    ]
+    let hole: Vec<d2cnc_brep_core.geom.Pt2> = []
+    let n_h = 32u64
+    for k in 0..n_h {
+        let th = -std.f64.TAU * (k.to_f64() / n_h.to_f64())
+        hole.push(d2cnc_brep_core.geom.Pt2.new(25.0 + 3.0 * th.cos(), -10.0 + 3.0 * th.sin()))
+    }
+    let cut: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(28.0, -25.0),
+        d2cnc_brep_core.geom.Pt2.new(28.0, 25.0),
+    ]
+    let .Ok(regs) = d2cnc_brep_core.section_bool2d.split_uv_face_by_polylines(outer, [hole], [cut]) else {
+        assert false; return
+    }
+    // Must split into exactly 2 solid sub-faces (left x in [0,28] minus hole, right x in [28,40])
+    // and NEVER a 3rd phantom face covering the hole interior!
+    assert regs.len() == 2u64
+}
+
+test "boolean3d_wave10b_thin_concentric_annular_ring_bore" {
+    // Turned flange with outer rim R=31.03mm bored coaxially to R=31.00mm (0.03mm radial ring
+    // width — strictly narrower than the 64-gon chord sagitta 0.037mm!): verifies exact
+    // analytical circle containment in `try_split_plane_with_analytic_circles` AND exact
+    // circular-annulus witness probing in `find_subface_witness_uv`.
+    let rz_pts: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(31.03, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(31.03, -2.0),
+        d2cnc_brep_core.geom.Pt2.new(40.0, -2.0),
+        d2cnc_brep_core.geom.Pt2.new(40.0, -10.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, -10.0),
+    ]
+    let .Ok(wire) = d2cnc_brep_core.build.ProfileWire2.from_polygon(rz_pts.view_of()) else { assert false; return }
+    let .Ok(raw_stock) = d2cnc_brep_core.build.make_revol(
+        d2cnc_brep_core.geom.Pt3.origin(), d2cnc_brep_core.geom.Vec3.unit_z(), wire, std.f64.TAU,
+    ) else { assert false; return }
+    let stock = validate_closed_full(move raw_stock)
+    let bore = make_cyl_z(0.0, 0.0, -6.0, 31.0, 7.0)
+    let (res, mp) = run_bool_and_validate(stock, bore, .Cut)
+    assert res.is_manifold_closed
+    let want_v = std.f64.PI * (31.03 * 31.03 * 2.0 + 40.0 * 40.0 * 8.0 - 31.0 * 31.0 * 6.0)
+    assert approx(mp.volume_mm3, want_v, 1.0)
+}

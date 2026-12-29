@@ -235,7 +235,7 @@ priv fn edge_sample_count_uv(
         if pci < snap.curves2.len() {
             match snap.curves2[pci] {
                 .Line2 { .. } => {
-                    if surf is .Plane { .. } {
+                    if surf is .Plane { .. } || surf is .NurbsSurf { .. } {
                         return 1
                     }
                     return 4
@@ -245,8 +245,13 @@ priv fn edge_sample_count_uv(
                     let n = (span / (std.f64.TAU / 32.0)).ceil().to_u64()
                     return if n < 16 { 16 } else if n > 64 { 64 } else { n }
                 }
-                .Nurbs2 { .. } => {
-                    return 24
+                .Nurbs2 { degree, poles, .. } => {
+                    if degree >= 2u8 {
+                        let n = poles.len() * 8u64
+                        return if n < 128u64 { 128u64 } else if n > 256u64 { 256u64 } else { n }
+                    }
+                    let n = if poles.len() > 1u64 { poles.len() - 1u64 } else { 1u64 }
+                    return if n > 256u64 { 256u64 } else { n }
                 }
             }
         }
@@ -263,7 +268,15 @@ priv fn edge_sample_count_uv(
             if n < 16 { 16 } else if n > 64 { 64 } else { n }
         }
         .Ellipse { .. } => 32
-        .Nurbs3 { .. } => 24
+        .Nurbs3 { degree, poles, .. } => {
+            if degree >= 2u8 {
+                let n = poles.len() * 8u64
+                if n < 128u64 { 128u64 } else if n > 256u64 { 256u64 } else { n }
+            } else {
+                let n = if poles.len() > 1u64 { poles.len() - 1u64 } else { 1u64 }
+                if n > 256u64 { 256u64 } else { n }
+            }
+        }
     }
 }
 
@@ -1250,6 +1263,86 @@ priv fn refine_torus_root(
     0.5 * (a + b)
 }
 
+priv fn ray_tri_hit_bary(
+    ro: d2cnc_brep_core.geom.Pt3,
+    rd: d2cnc_brep_core.geom.Vec3,
+    v0: d2cnc_brep_core.geom.Pt3,
+    v1: d2cnc_brep_core.geom.Pt3,
+    v2: d2cnc_brep_core.geom.Pt3,
+    slack: f64,
+) -> Option<(f64, f64, f64)> {
+    let e1 = v1.sub_pt(v0)
+    let e2 = v2.sub_pt(v0)
+    let h = rd.cross(e2)
+    let a = e1.dot(h)
+    if a.abs() < 1e-14 { return .None }
+    let f = 1.0 / a
+    let s = ro.sub_pt(v0)
+    let u = f * s.dot(h)
+    if u < -slack || u > 1.0 + slack { return .None }
+    let q = s.cross(e1)
+    let v = f * rd.dot(q)
+    if v < -slack || (u + v) > 1.0 + slack { return .None }
+    let t = f * e2.dot(q)
+    if t < -0.05 { return .None }
+    .Some((t, u, v))
+}
+
+priv fn refine_ray_surface_newton_seed(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    curves3: [d2cnc_brep_core.curves_surfs.Curve3Geom],
+    ro: d2cnc_brep_core.geom.Pt3,
+    rd: d2cnc_brep_core.geom.Vec3,
+    u_min: f64,
+    u_max: f64,
+    v_min: f64,
+    v_max: f64,
+    u_per: bool,
+    v_per: bool,
+    u0: f64,
+    v0: f64,
+    t0: f64,
+    max_iters: u64,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<Option<(f64, d2cnc_brep_core.geom.Pt2)>, d2cnc_brep_core.error.CadError> {
+    let neg_rd = rd.neg()
+    let u = u0
+    let v = v0
+    let t = t0
+    for _ in 0..max_iters {
+        fuel.consume(1, "ray_surface_newton")?
+        let props = d2cnc_brep_core.eval.eval_surface_d2(surf, u, v, curves3)?
+        let ray_pt = ro.add_vec(rd.scale(t))
+        let res = props.point.sub_pt(ray_pt)
+        if res.norm() <= 1e-10 {
+            if t >= HIT_T_EPS {
+                return .Ok(.Some((t, d2cnc_brep_core.geom.Pt2.new(u, v))))
+            }
+            return .Ok(.None)
+        }
+        let jac = d2cnc_brep_core.geom.Mat3.from_cols(props.du, props.dv, neg_rd)
+        let .Ok(inv_j) = jac.invert() else {
+            return .Ok(.None)
+        }
+        let delta = inv_j.mul_vec(res)
+        if !delta.is_finite() {
+            return .Ok(.None)
+        }
+        u = if u_per {
+            wrap_or_clamp_periodic(u - delta.x, u_min, u_max)
+        } else {
+            clamp_safe(u - delta.x, u_min, u_max)
+        }
+        v = if v_per {
+            wrap_or_clamp_periodic(v - delta.y, v_min, v_max)
+        } else {
+            clamp_safe(v - delta.y, v_min, v_max)
+        }
+        t -= delta.z
+    }
+    .Ok(.None)
+}
+
 priv fn ray_surface_newton(
     surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
     curves3: [d2cnc_brep_core.curves_surfs.Curve3Geom],
@@ -1263,50 +1356,66 @@ priv fn ray_surface_newton(
 ) -> Result<Vec<(f64, d2cnc_brep_core.geom.Pt2)>, d2cnc_brep_core.error.CadError> {
     let (u_per, v_per) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
     let out: Vec<(f64, d2cnc_brep_core.geom.Pt2)> = []
+
+    // Exact sub-cell triangle ray-cast + 3D Newton polish for `NurbsSurf`: guarantees zero
+    // missed roots on undulating/multi-tooth surfaces while running Newton ONLY on hit cells.
+    if surf is .NurbsSurf { nu, nv, .. } {
+        let gu: u64 = std.f64.clamp(nu.to_f64(), 8.0, 28.0).to_u64()
+        let gv: u64 = std.f64.clamp(nv.to_f64(), 8.0, 28.0).to_u64()
+        let stride = gv + 1u64
+        let gpts: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity((gu + 1u64) * stride)
+        for iu in 0..=gu {
+            let u = u_min + (iu.to_f64() / gu.to_f64()) * (u_max - u_min)
+            for iv in 0..=gv {
+                let v = v_min + (iv.to_f64() / gv.to_f64()) * (v_max - v_min)
+                gpts.push(d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u, v, curves3)?)
+            }
+        }
+        let du_c = (u_max - u_min) / gu.to_f64()
+        let dv_c = (v_max - v_min) / gv.to_f64()
+        for iu in 0..gu {
+            let ua = u_min + iu.to_f64() * du_c
+            for iv in 0..gv {
+                let va = v_min + iv.to_f64() * dv_c
+                let p00 = gpts[iu * stride + iv]
+                let p10 = gpts[(iu + 1u64) * stride + iv]
+                let p01 = gpts[iu * stride + (iv + 1u64)]
+                let p11 = gpts[(iu + 1u64) * stride + (iv + 1u64)]
+                // Triangle 1: (p00, p10, p11) => uv = (ua + (a+b)*du_c, va + b*dv_c)
+                if ray_tri_hit_bary(ro, rd, p00, p10, p11, 0.08) is .Some((t_h, a, b)) {
+                    let u_s = clamp_safe(ua + (a + b) * du_c, u_min, u_max)
+                    let v_s = clamp_safe(va + b * dv_c, v_min, v_max)
+                    if refine_ray_surface_newton_seed(surf, curves3, ro, rd, u_min, u_max, v_min, v_max, u_per, v_per, u_s, v_s, t_h, 16u64, mut fuel)? is .Some((t, uv)) {
+                        let dup = for ex in out {
+                            if (ex.0 - t).abs() <= HIT_DEDUP_EPS { break true }
+                        } else { false }
+                        if !dup { out.push((t, uv)) }
+                    }
+                }
+                // Triangle 2: (p00, p11, p01) => uv = (ua + a*du_c, va + (a+b)*dv_c)
+                if ray_tri_hit_bary(ro, rd, p00, p11, p01, 0.08) is .Some((t_h, a, b)) {
+                    let u_s = clamp_safe(ua + a * du_c, u_min, u_max)
+                    let v_s = clamp_safe(va + (a + b) * dv_c, v_min, v_max)
+                    if refine_ray_surface_newton_seed(surf, curves3, ro, rd, u_min, u_max, v_min, v_max, u_per, v_per, u_s, v_s, t_h, 16u64, mut fuel)? is .Some((t, uv)) {
+                        let dup = for ex in out {
+                            if (ex.0 - t).abs() <= HIT_DEDUP_EPS { break true }
+                        } else { false }
+                        if !dup { out.push((t, uv)) }
+                    }
+                }
+            }
+        }
+        return .Ok(out)
+    }
+
     let n_grid: u64 = 4
-    let neg_rd = rd.neg()
     for iu in 0..n_grid {
         let u0 = u_min + ((iu.to_f64() + 0.5) / n_grid.to_f64()) * (u_max - u_min)
         for iv in 0..n_grid {
             let v0 = v_min + ((iv.to_f64() + 0.5) / n_grid.to_f64()) * (v_max - v_min)
-            let u = u0
-            let v = v0
-            let sp0 = d2cnc_brep_core.eval.eval_surface_d2(surf, u, v, curves3)?
-            let t = sp0.point.sub_pt(ro).dot(rd)
-            let converged = false
-            for _ in 0..24u64 {
-                fuel.consume(1, "ray_surface_newton")?
-                let props = d2cnc_brep_core.eval.eval_surface_d2(surf, u, v, curves3)?
-                let ray_pt = ro.add_vec(rd.scale(t))
-                let res = props.point.sub_pt(ray_pt)
-                if res.norm() <= 1e-10 {
-                    converged = true
-                    break
-                }
-                let jac = d2cnc_brep_core.geom.Mat3.from_cols(props.du, props.dv, neg_rd)
-                let .Ok(inv_j) = jac.invert() else {
-                    break
-                }
-                let delta = inv_j.mul_vec(res)
-                if !delta.is_finite() {
-                    break
-                }
-                let u_next = if u_per {
-                    wrap_or_clamp_periodic(u - delta.x, u_min, u_max)
-                } else {
-                    clamp_safe(u - delta.x, u_min, u_max)
-                }
-                let v_next = if v_per {
-                    wrap_or_clamp_periodic(v - delta.y, v_min, v_max)
-                } else {
-                    clamp_safe(v - delta.y, v_min, v_max)
-                }
-                let t_next = t - delta.z
-                u = u_next
-                v = v_next
-                t = t_next
-            }
-            if converged && t >= HIT_T_EPS {
+            let sp0 = d2cnc_brep_core.eval.eval_surface_d2(surf, u0, v0, curves3)?
+            let t0 = sp0.point.sub_pt(ro).dot(rd)
+            if refine_ray_surface_newton_seed(surf, curves3, ro, rd, u_min, u_max, v_min, v_max, u_per, v_per, u0, v0, t0, 24u64, mut fuel)? is .Some((t, uv)) {
                 let dup = for ex in out {
                     if (ex.0 - t).abs() <= HIT_DEDUP_EPS {
                         break true
@@ -1315,7 +1424,7 @@ priv fn ray_surface_newton(
                     false
                 }
                 if !dup {
-                    out.push((t, d2cnc_brep_core.geom.Pt2.new(u, v)))
+                    out.push((t, uv))
                 }
             }
         }
