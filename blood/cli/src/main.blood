@@ -1885,8 +1885,10 @@ priv fn synthesize_missed_cyl_bores_dsl(
         let t_type = if is_pocket { "flat_end_mill" } else { "twist_drill" }
         let extra = if is_pocket { ", flutes: 3, center_cutting: true" } else { "" }
 
-        // Vertical Z bores (+Z or -Z): emit in Op 1 (+Z) and/or Op 2 flipped (-Z / deep through).
-        if app_dir.z.abs() > 0.95 {
+        // Vertical Z bores (+Z or -Z): only snap to pure vertical when true axial tilt drift
+        // across the full bore depth is <= 0.02mm; otherwise route to exact 3+2 work_plane.
+        let sin_tilt_b = std.f64.sqrt(std.f64.max(0.0, 1.0 - app_dir.z * app_dir.z))
+        if app_dir.z.abs() > 0.999 && dep * sin_tilt_b <= 0.02 {
             let z_hi = std.f64.max(mouth_pt.z, bot_pt.z)
             let z_lo = std.f64.min(mouth_pt.z, bot_pt.z)
             let wall_clr_xy = std.f64.min(hx - mouth_pt.x.abs() - br.radius, hy - mouth_pt.y.abs() - br.radius)
@@ -2055,6 +2057,9 @@ priv struct MissedConeCluster {
     ndr_sum: f64
     nda_sum: f64
     half_angle_rad: f64
+    c0_intercept: f64
+    slope_sign: f64
+    face_ids: Vec<u32>
     ang_bins: [bool; 36]
     ang_cov: u64
 }
@@ -2136,11 +2141,16 @@ priv fn synthesize_missed_cone_chamfers_dsl(
         }
         let v_ax = ax_cnc.cross(u_ax)
 
-        // Precompute face axial span along ax_cnc to match split-half cone faces (e.g. 180+180 deg).
+        // Precompute face axial & radial span along ax_cnc to match only true same-surface
+        // split cone halves (same cone intercept & slope sign, not offset nested cones).
         let s0 = fr.start.to_u64()
         let c0 = fr.count.to_u64()
         let f_s_min = std.f64.INFINITY
         let f_s_max = std.f64.NEG_INFINITY
+        let f_r_min = std.f64.INFINITY
+        let f_r_max = std.f64.NEG_INFINITY
+        let f_s_at_rmin = 0.0
+        let f_s_at_rmax = 0.0
         for k_s in 0..c0 {
             let ti_s = s0 + k_s
             if ti_s >= n_tri { continue }
@@ -2148,14 +2158,22 @@ priv fn synthesize_missed_cone_chamfers_dsl(
             let ids_s: [u64; 3] = [ts.v0.to_u64(), ts.v1.to_u64(), ts.v2.to_u64()]
             for vid_s in ids_s {
                 if vid_s >= n_pos { continue }
-                let sv_s = cpos[vid_s].sub_pt(o_cnc).dot(ax_cnc)
+                let rel_s = cpos[vid_s].sub_pt(o_cnc)
+                let sv_s = rel_s.dot(ax_cnc)
+                let perp_s = rel_s.sub(ax_cnc.scale(sv_s))
+                let rv_s = perp_s.norm()
                 if sv_s < f_s_min { f_s_min = sv_s }
                 if sv_s > f_s_max { f_s_max = sv_s }
+                if rv_s < f_r_min { f_r_min = rv_s; f_s_at_rmin = sv_s }
+                if rv_s > f_r_max { f_r_max = rv_s; f_s_at_rmax = sv_s }
             }
         }
-        if !f_s_min.is_finite() { continue }
+        if !f_s_min.is_finite() || !f_r_min.is_finite() { continue }
+        let tan_ha_f = half_ang.tan()
+        let f_slope_sign = if f_s_at_rmax >= f_s_at_rmin { 1.0 } else { -1.0 }
+        let f_c0 = 0.5 * (f_s_at_rmin + f_s_at_rmax) - f_slope_sign * (0.5 * (f_r_min + f_r_max)) / tan_ha_f
 
-        // Find or create coaxial & axially overlapping cone cluster.
+        // Find or create coaxial, same-surface & axially overlapping cone cluster.
         let cidx: u64 = clusters.len()
         for ci in 0..clusters.len() {
             if clusters[ci].axis_cnc.dot(ax_cnc).abs() < 0.98 { continue }
@@ -2165,6 +2183,10 @@ priv fn synthesize_missed_cone_chamfers_dsl(
             if d_perp > 0.05 { continue }
             let sign_ax = if clusters[ci].axis_cnc.dot(ax_cnc) >= 0.0 { 1.0 } else { -1.0 }
             let o_shift = rel.dot(clusters[ci].axis_cnc)
+            let f_slope_in_cl = sign_ax * f_slope_sign
+            if f_slope_in_cl * clusters[ci].slope_sign < 0.0 { continue }
+            let f_c0_in_cl = o_shift + sign_ax * f_c0
+            if (f_c0_in_cl - clusters[ci].c0_intercept).abs() > 0.06 { continue }
             let bf_lo = std.f64.min(o_shift + sign_ax * f_s_min, o_shift + sign_ax * f_s_max)
             let bf_hi = std.f64.max(o_shift + sign_ax * f_s_min, o_shift + sign_ax * f_s_max)
             if bf_lo <= clusters[ci].s_max + 0.15 && bf_hi >= clusters[ci].s_min - 0.15 {
@@ -2185,10 +2207,14 @@ priv fn synthesize_missed_cone_chamfers_dsl(
                 ndr_sum: 0.0,
                 nda_sum: 0.0,
                 half_angle_rad: half_ang,
+                c0_intercept: f_c0,
+                slope_sign: f_slope_sign,
+                face_ids: [],
                 ang_bins: [false; 36],
                 ang_cov: 0u64,
             })
         }
+        clusters[cidx].face_ids.push(fr.face_id.idx)
         let cl_orig = clusters[cidx].origin_cnc
         let cl_ax = clusters[cidx].axis_cnc
         let cl_u_raw = if cl_ax.x.abs() < 0.9 {
@@ -2302,9 +2328,102 @@ priv fn synthesize_missed_cone_chamfers_dsl(
             }
             if band_blocked { continue }
         }
-        // Small 0.015mm conservative backoff prevents 0.001..0.015mm tessellation-rounding gouges
-        // on edge_break chamfers (leftover <= 0.015mm << 0.050mm exact tol).
-        let size = if size >= 0.08 { size - 0.015 } else { size }
+        // Check non-cluster solid faces against the exact swept edge_break frustum (matching
+        // ClearNC CSG overshoot eps = 0.05mm axially and 0.05*tan(ha) radially).
+        // - If another solid face strictly intrudes into the bevel interior, skip this 360-deg chamfer.
+        // - If a blind floor or rim shoulder sits right inside the 0.05mm CSG overshoot margin,
+        //   back off size by 0.055mm (<= 0.039mm normal leftover < 0.050mm exact tol) for 0.000mm gouge.
+        let tan_ha_cl = if is_45 { 1.0 } else { half_ang.tan() }
+        let dz_raw = if is_45 { size } else { size / tan_ha_cl }
+        let near_boundary_hit = false
+        let frustum_blocked = false
+        if is_inside {
+            let own_vids: Map<u64, bool> = Map.new()
+            for fr_chk in mesh.face_triangle_ranges {
+                let fi_chk = fr_chk.face_id.idx
+                let is_cl_own = false
+                for sf_cl in cl.face_ids {
+                    if sf_cl == fi_chk { is_cl_own = true; break }
+                }
+                if !is_cl_own { continue }
+                let s0_o = fr_chk.start.to_u64()
+                let c0_o = fr_chk.count.to_u64()
+                for ko in 0..c0_o {
+                    let tio = s0_o + ko
+                    if tio >= n_tri { continue }
+                    let to = mesh.triangles[tio]
+                    own_vids.insert(to.v0.to_u64(), true)
+                    own_vids.insert(to.v1.to_u64(), true)
+                    own_vids.insert(to.v2.to_u64(), true)
+                }
+            }
+            let neg_app = app_dir.neg()
+            for vi_c in 0..n_pos {
+                if own_vids.lookup(vi_c) ?? false { continue }
+                let rel_f = cpos[vi_c].sub_pt(mouth_raw)
+                let d_dep = rel_f.dot(neg_app)
+                if d_dep < -0.03 || d_dep > dz_raw + 0.075 { continue }
+                let perp_f = rel_f.sub(neg_app.scale(d_dep))
+                let r_f = perp_f.norm()
+                if r_f > r_max + 0.075 { continue }
+                let r_cone_at_d = r_min + (dz_raw - d_dep) * tan_ha_cl
+                // Solid face overhanging/blocking the bevel interior OR the flat mouth annulus!
+                if (d_dep > 0.025 && d_dep < dz_raw - 0.02 && r_f < r_cone_at_d - 0.025)
+                    || (d_dep.abs() <= 0.025 && r_f > r_min + 0.025 && r_f < r_max - 0.035) {
+                    frustum_blocked = true
+                    break
+                }
+                if (d_dep >= dz_raw - 0.025 && d_dep <= dz_raw + 0.075 && r_f <= r_min + 0.075)
+                    || (d_dep >= -0.025 && d_dep <= 0.075 && r_f >= r_max - 0.025 && r_f <= r_max + 0.075) {
+                    near_boundary_hit = true
+                }
+            }
+            if frustum_blocked { continue }
+            // Also check non-cluster face centroids (catches shared-vertex blind floors & rim lips
+            // whose vertices all sit in own_vids!).
+            if !near_boundary_hit {
+                for fr_nb in mesh.face_triangle_ranges {
+                    let fi_nb = fr_nb.face_id.idx
+                    let is_own_nb = false
+                    for sf_nb in cl.face_ids {
+                        if sf_nb == fi_nb { is_own_nb = true; break }
+                    }
+                    if is_own_nb { continue }
+                    let s0_nb = fr_nb.start.to_u64()
+                    let c0_nb = fr_nb.count.to_u64()
+                    for knb in 0..c0_nb {
+                        let tinb = s0_nb + knb
+                        if tinb >= n_tri { continue }
+                        let tnb = mesh.triangles[tinb]
+                        let a_nb = tnb.v0.to_u64(); let b_nb = tnb.v1.to_u64(); let c_nb = tnb.v2.to_u64()
+                        if a_nb >= n_pos || b_nb >= n_pos || c_nb >= n_pos { continue }
+                        let p_a = cpos[a_nb]; let p_b = cpos[b_nb]; let p_c = cpos[c_nb]
+                        let pc_nb = d2cnc_brep_core.geom.Pt3.new((p_a.x + p_b.x + p_c.x) / 3.0, (p_a.y + p_b.y + p_c.y) / 3.0, (p_a.z + p_b.z + p_c.z) / 3.0)
+                        let rel_nb = pc_nb.sub_pt(mouth_raw)
+                        let d_nb = rel_nb.dot(neg_app)
+                        if d_nb < -0.025 || d_nb > dz_raw + 0.075 { continue }
+                        let r_nb = rel_nb.sub(neg_app.scale(d_nb)).norm()
+                        if r_nb > r_max + 0.075 { continue }
+                        let r_cone_nb = r_min + (dz_raw - d_nb) * tan_ha_cl
+                        if (d_nb > 0.025 && d_nb < dz_raw - 0.02 && r_nb < r_cone_nb - 0.025)
+                            || (d_nb.abs() <= 0.025 && r_nb > r_min + 0.025 && r_nb < r_max - 0.035) {
+                            frustum_blocked = true
+                            break
+                        }
+                        if (d_nb >= dz_raw - 0.025 && d_nb <= dz_raw + 0.075 && r_nb <= r_min + 0.075)
+                            || (d_nb >= -0.025 && d_nb <= 0.075 && r_nb >= r_max - 0.025 && r_nb <= r_max + 0.075) {
+                            near_boundary_hit = true
+                        }
+                    }
+                    if frustum_blocked { break }
+                }
+            }
+            if frustum_blocked { continue }
+        }
+        // Small 0.015mm conservative backoff prevents tessellation-rounding gouges; increase to
+        // 0.055mm when a blind floor or rim lip sits inside ClearNC's 0.05mm edge_break CSG eps.
+        let backoff = if near_boundary_hit && size >= 0.14 { 0.055 } else { 0.015 }
+        let size = if size >= 0.08 { size - backoff } else { size }
         let dz_clr = if is_45 { size } else { size / half_ang.tan() }
         let inc_deg = if is_45 { 90.0 } else { 2.0 * half_deg }
         let mouth_pt = mouth_raw
@@ -2321,7 +2440,9 @@ priv fn synthesize_missed_cone_chamfers_dsl(
         let ang_s = if is_45 { "90" } else { fmt_cb_fixed(inc_deg, 1u32) }
         let tool_line = "  tool ${t_name} { type: chamfer_mill, dia: ${fmt_cb_fixed(t_dia, 2u32)}mm, angle: ${ang_s}deg, tip_rad: 0mm, reach: ${fmt_cb_fixed(rc, 2u32)}mm, shank_dia: ${fmt_cb_fixed(shank, 2u32)}mm, holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm, holder_len: 40mm, gauge_len: ${fmt_cb_fixed(gl, 2u32)}mm }\n"
 
-        if app_dir.z > 0.95 {
+        let sin_tilt_ch = std.f64.sqrt(std.f64.max(0.0, 1.0 - app_dir.z * app_dir.z))
+        let ch_is_vert = app_dir.z.abs() > 0.999 && r_max * sin_tilt_ch <= 0.02
+        if ch_is_vert && app_dir.z > 0.0 {
             let wall_clr_xy = std.f64.min(hx - mouth_pt.x.abs() - r_max, hy - mouth_pt.y.abs() - r_max)
             let inset_cone_ok = is_five_axis_vise && is_inside && wall_clr_xy >= 2.0 && mouth_pt.z - dz_clr >= -sdz + 0.5
             if mouth_pt.z - dz_clr < op1_vz + 0.15 {
@@ -2335,7 +2456,7 @@ priv fn synthesize_missed_cone_chamfers_dsl(
             let cnm = "ch_c_${emitted}"
             contours_dsl.push("contour ${cnm} {\n  circle center: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
             op1_dsl.push("\n  step \"Compound ${inc_tag}deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    edge_break {\n      tool:    ${t_name}\n      contour: ${cnm}\n      side:    ${side_s}\n      z_face:  ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm\n      size:    ${fmt_cb_fixed(size, 3u32)}mm\n      speed:   8000 rpm\n      feed:    1200 mm/min\n      coolant: flood\n    }\n  }\n")
-        } else if app_dir.z < -0.95 {
+        } else if ch_is_vert && app_dir.z < 0.0 {
             if has_op2 || can_create_op2 {
                 let z2 = -mouth_pt.z - sdz
                 let wall_clr_xy2 = std.f64.min(hx - mouth_pt.x.abs() - r_max, hy - mouth_pt.y.abs() - r_max)
