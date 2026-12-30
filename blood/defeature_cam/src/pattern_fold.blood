@@ -3860,7 +3860,8 @@ pub fn fold_clearnc_patterns_with_stats(src: str) -> (str, PatternFoldStats) {
     let (pass2s, sf_merged) = fold_adjacent_surface_finish_steps(pass2rot.view_of())
     let (pass2pkt, bare_pkt_merged) = fold_adjacent_pocket_steps(pass2s.view_of())
     let (pass2sw, wp_stage_merged) = fold_adjacent_same_stage_wp_steps(pass2pkt.view_of())
-    let (pass2z, zslab_merged) = fold_contiguous_z_slab_pockets(pass2sw.view_of())
+    let (pass2wp, wp_pose_merged) = fold_adjacent_same_pose_work_planes(pass2sw.view_of())
+    let (pass2z, zslab_merged) = fold_contiguous_z_slab_pockets(pass2wp.view_of())
     let pass3 = fold_sibling_wp_ops(pass2z.view_of(), mut stats)
     let (pass3d, dup_cnt) = fold_duplicate_contours(pass3.view_of())
     let (pass3p, pr_cnt) = fold_polar_repeat_contours(pass3d.view_of())
@@ -3881,7 +3882,8 @@ pub fn fold_clearnc_patterns_with_stats(src: str) -> (str, PatternFoldStats) {
         (pass4w, 0u32)
     }
     let (pass4a, apply_merged) = fold_adjacent_identical_apply_blocks(pass4z.view_of())
-    let pre_off = join_lines(pass4a.view_of())
+    let (pass5t, tools_pruned) = fold_unused_tools(pass4a.view_of())
+    let pre_off = join_lines(pass5t.view_of())
     let (off_folded, off_cnt) = fold_derived_offsets(pre_off)
     let folded_raw = off_folded
     stats.offsets_folded = off_cnt
@@ -3901,9 +3903,11 @@ pub fn fold_clearnc_patterns_with_stats(src: str) -> (str, PatternFoldStats) {
         || sf_merged > 0u32
         || bare_pkt_merged > 0u32
         || wp_stage_merged > 0u32
+        || wp_pose_merged > 0u32
         || zslab_merged > 0u32
         || zslab_post > 0u32
         || apply_merged > 0u32
+        || tools_pruned > 0u32
         || dup_cnt > 0u32
         || pr_cnt > 0u32
         || cc_cnt > 0u32
@@ -8862,6 +8866,60 @@ priv fn cc_check_line_fit(segs: [PrSeg], lo: u64, hi: u64, gouge_sign: f64, tol_
     true
 }
 
+priv fn cc_eval_arc_radius(
+    pts: [(f64, f64)],
+    x0: f64, y0: f64, x1: f64, y1: f64,
+    chord: f64, r_try: f64, is_cw: bool,
+) -> Option<(f64, f64, f64, f64)> {
+    if !r_try.is_finite() || r_try < 0.2 || r_try > 500.0 { return .None }
+    let r_rnd = pr_round4(r_try)
+    if r_rnd < 0.2 || r_rnd > 500.0 || chord >= 2.0 * r_rnd - 0.005 { return .None }
+    let .Some((ccx, ccy)) = cc_arc_center(x0, y0, x1, y1, r_rnd, is_cw) else { return .None }
+    let a0 = std.f64.atan2(y0 - ccy, x0 - ccx)
+    let a1 = std.f64.atan2(y1 - ccy, x1 - ccx)
+    let da_tot = a1 - a0
+    if !is_cw {
+        while da_tot <= 0.0 { da_tot += std.f64.TAU }
+    } else {
+        while da_tot >= 0.0 { da_tot -= std.f64.TAU }
+    }
+    let abs_da = da_tot.abs()
+    // Sweep must stay in [1 deg, 170 deg] so short-arc ClearNC semantics never flip.
+    if abs_da > 2.9670597 || abs_da < 0.0174533 { return .None }
+    let sagitta = r_rnd * (1.0 - (0.5 * abs_da).cos())
+    if sagitta < 0.005 { return .None }
+
+    let sgn = if is_cw { -1.0 } else { 1.0 }
+    let prev_u: f64 = 0.0
+    let min_sl: f64 = 1e9
+    let max_sl: f64 = -1e9
+    for pi in 1..pts.len() {
+        let q = pts[pi]
+        let aq = std.f64.atan2(q.1 - ccy, q.0 - ccx)
+        let u = (aq - a0) * sgn
+        while u < -0.5 { u += std.f64.TAU }
+        while u > std.f64.TAU - 0.5 { u -= std.f64.TAU }
+        if u < prev_u - 0.03 || u < -0.02 || u > abs_da + 0.02 { return .None }
+        if u > prev_u { prev_u = u }
+        let dq = std.f64.hypot(q.0 - ccx, q.1 - ccy)
+        let s_left = if !is_cw { r_rnd - dq } else { dq - r_rnd }
+        if s_left < min_sl { min_sl = s_left }
+        if s_left > max_sl { max_sl = s_left }
+    }
+    .Some((r_rnd, min_sl, max_sl, sagitta))
+}
+
+priv fn cc_arc_bounds_ok(min_sl: f64, max_sl: f64, gouge_sign: f64, tol_g: f64, tol_s: f64) -> bool {
+    if gouge_sign == 0.0 {
+        return min_sl.abs() <= tol_g && max_sl.abs() <= tol_g
+    }
+    let g1 = min_sl * gouge_sign
+    let g2 = max_sl * gouge_sign
+    let gmax = if g1 >= g2 { g1 } else { g2 }
+    let gmin = if g1 <= g2 { g1 } else { g2 }
+    gmax <= tol_g && (-gmin) <= tol_s
+}
+
 priv fn cc_check_arc_fit(segs: [PrSeg], lo: u64, hi: u64, gouge_sign: f64, tol_g: f64, tol_s: f64) -> Option<(f64, bool)> {
     let x0 = segs[lo].x0
     let y0 = segs[lo].y0
@@ -8876,50 +8934,56 @@ priv fn cc_check_arc_fit(segs: [PrSeg], lo: u64, hi: u64, gouge_sign: f64, tol_g
     }
     let mid = pts[pts.len() / 2u64]
     let .Some((cx, cy, r)) = cc_fit_circle_3(x0, y0, mid.0, mid.1, x1, y1) else { return .None }
-    let r_rnd = pr_round4(r)
-    if chord >= 2.0 * r_rnd - 0.005 { return .None }
     // cross(mid - p0, p1 - p0) > 0 => mid lies RIGHT of chord => CCW arc!
     let cross = (mid.0 - x0) * (y1 - y0) - (mid.1 - y0) * (x1 - x0)
     if cross.abs() < 1e-6 { return .None }
     let is_cw = cross < 0.0
-    let a0 = std.f64.atan2(y0 - cy, x0 - cx)
-    let a1 = std.f64.atan2(y1 - cy, x1 - cx)
-    let da_tot = a1 - a0
-    if !is_cw {
-        while da_tot <= 0.0 { da_tot += std.f64.TAU }
-    } else {
-        while da_tot >= 0.0 { da_tot -= std.f64.TAU }
-    }
-    let abs_da = da_tot.abs()
-    // Sweep must stay in [1 deg, 170 deg] so short-arc ClearNC semantics never flip.
-    if abs_da > 2.9670597 || abs_da < 0.0174533 { return .None }
-    let sagitta = r * (1.0 - (0.5 * abs_da).cos())
-    if sagitta < 0.005 { return .None }
 
     // Verify rounded radius & ClearNC center reconstruction agree with fitted circle.
-    let .Some((ccx, ccy)) = cc_arc_center(x0, y0, x1, y1, r_rnd, is_cw) else { return .None }
-    if std.f64.hypot(ccx - cx, ccy - cy) > 0.01 { return .None }
+    let .Some((ccx0, ccy0)) = cc_arc_center(x0, y0, x1, y1, pr_round4(r), is_cw) else { return .None }
+    if std.f64.hypot(ccx0 - cx, ccy0 - cy) > 0.01 { return .None }
 
-    let sgn = if is_cw { -1.0 } else { 1.0 }
-    let prev_u: f64 = 0.0
-    for pi in 1..pts.len() {
-        let q = pts[pi]
-        let aq = std.f64.atan2(q.1 - ccy, q.0 - ccx)
-        let u = (aq - a0) * sgn
-        while u < -0.5 { u += std.f64.TAU }
-        while u > std.f64.TAU - 0.5 { u -= std.f64.TAU }
-        if u < prev_u - 0.03 || u < -0.02 || u > abs_da + 0.02 { return .None }
-        if u > prev_u { prev_u = u }
-        let dq = std.f64.hypot(q.0 - ccx, q.1 - ccy)
-        let s_left = if !is_cw { r_rnd - dq } else { dq - r_rnd }
-        if gouge_sign == 0.0 {
-            if s_left.abs() > tol_g { return .None }
+    let pv = pts.view_of()
+    let .Some((r_rnd, min_sl, max_sl, sag)) = cc_eval_arc_radius(pv, x0, y0, x1, y1, chord, r, is_cw) else { return .None }
+    if cc_arc_bounds_ok(min_sl, max_sl, gouge_sign, tol_g, tol_s) {
+        return .Some((r_rnd, is_cw))
+    }
+
+    // 1D sagitta-optimal one-sided shift: if total band width fits inside the allowed window,
+    // shift the arc bulge onto the midpoint of `[safe, gouge]` so noisy 3-pt midpoints never
+    // reject valid circular arcs while strictly enforcing `<= tol_g` gouge / `<= tol_s` safe!
+    let bw = max_sl - min_sl
+    let lim_bw = if gouge_sign != 0.0 { tol_g + tol_s } else { 2.0 * tol_g }
+    if bw <= lim_bw + 0.002 {
+        let target_mid = if gouge_sign > 0.0 {
+            0.5 * (tol_g - tol_s)
+        } else if gouge_sign < 0.0 {
+            0.5 * (tol_s - tol_g)
         } else {
-            let g_err = s_left * gouge_sign
-            if g_err > tol_g || (-g_err) > tol_s { return .None }
+            0.0
+        }
+        let cur_mid = 0.5 * (min_sl + max_sl)
+        let ds = (cur_mid - target_mid).abs()
+        let s_plus = sag + ds
+        if s_plus > 0.005 {
+            let r_plus = (0.25 * chord * chord + s_plus * s_plus) / (2.0 * s_plus)
+            if cc_eval_arc_radius(pv, x0, y0, x1, y1, chord, r_plus, is_cw) is .Some((rp, mnp, mxp, _)) {
+                if cc_arc_bounds_ok(mnp, mxp, gouge_sign, tol_g, tol_s) {
+                    return .Some((rp, is_cw))
+                }
+            }
+        }
+        let s_minus = sag - ds
+        if s_minus > 0.005 {
+            let r_minus = (0.25 * chord * chord + s_minus * s_minus) / (2.0 * s_minus)
+            if cc_eval_arc_radius(pv, x0, y0, x1, y1, chord, r_minus, is_cw) is .Some((rm, mnm, mxm, _)) {
+                if cc_arc_bounds_ok(mnm, mxm, gouge_sign, tol_g, tol_s) {
+                    return .Some((rm, is_cw))
+                }
+            }
         }
     }
-    .Some((r_rnd, is_cw))
+    .None
 }
 
 priv fn cc_would_hairpin(prev: PrSeg, cand: PrSeg) -> bool {
@@ -9815,4 +9879,185 @@ priv fn fold_adjacent_identical_apply_blocks(lines: [str]) -> (Vec<str>, u32) {
         if !line_skip[li] { out.push(lines[li].clone()) }
     }
     (out, merged_cnt)
+}
+
+// ---------------------------------------------------------------------------
+// Pass 3W-Merge: Adjacent Identical-Pose `work_plane` Consolidation Inside Same Step
+// ---------------------------------------------------------------------------
+
+priv fn wp_pose_key_of_header(hdr: str) -> Option<str> {
+    if !hdr.starts_with("work_plane") || !hdr.ends_with("{") { return .None }
+    let lp = find_sub_from(hdr, "(", 0u64)
+    let rp = find_sub_from(hdr, ")", 0u64)
+    if lp < 0i64 { return .None }
+    // Find the last `)` before `{` (because `origin: (x, y, z)` has nested parens).
+    let last_rp: i64 = -1i64
+    let k = lp.to_u64() + 1u64
+    while k < hdr.len() {
+        if hdr.byte(k) == 41u8 { last_rp = k.to_i64() }
+        k += 1u64
+    }
+    if last_rp <= lp || rp < 0i64 { return .None }
+    let inner = hdr[lp.to_u64() + 1u64..last_rp.to_u64()]
+    // Extract canonical numeric values for `tilt_a`, `rotate_c`, and `origin: (ox, oy, oz)`.
+    let ta_p = find_sub_from(inner, "tilt_a:", 0u64)
+    let rc_p = find_sub_from(inner, "rotate_c:", 0u64)
+    let or_p = find_sub_from(inner, "origin:", 0u64)
+    if ta_p < 0i64 || rc_p < 0i64 || or_p < 0i64 { return .None }
+    let .Some((ta, _)) = parse_num_prefix(inner[ta_p.to_u64() + 7u64..inner.len()]) else { return .None }
+    let .Some((rc, _)) = parse_num_prefix(inner[rc_p.to_u64() + 9u64..inner.len()]) else { return .None }
+    let olp = find_sub_from(inner, "(", or_p.to_u64())
+    let orp = find_sub_from(inner, ")", or_p.to_u64())
+    if olp < 0i64 || orp <= olp { return .None }
+    let otup = inner[olp.to_u64() + 1u64..orp.to_u64()]
+    let c1 = find_sub_from(otup, ",", 0u64)
+    if c1 < 0i64 { return .None }
+    let c2 = find_sub_from(otup, ",", c1.to_u64() + 1u64)
+    if c2 < 0i64 { return .None }
+    let .Some(ox) = parse_mm_val(otup[0u64..c1.to_u64()]) else { return .None }
+    let .Some(oy) = parse_mm_val(otup[c1.to_u64() + 1u64..c2.to_u64()]) else { return .None }
+    let .Some(oz) = parse_mm_val(otup[c2.to_u64() + 1u64..otup.len()]) else { return .None }
+    .Some("${fmt_pf4((ta * 1000.0).round() / 1000.0)}|${fmt_pf4((rc * 1000.0).round() / 1000.0)}|${fmt_pf4((ox * 1000.0).round() / 1000.0)}|${fmt_pf4((oy * 1000.0).round() / 1000.0)}|${fmt_pf4((oz * 1000.0).round() / 1000.0)}")
+}
+
+/// Consolidates immediately consecutive `work_plane (...) { ... }` blocks at identical
+/// indentation inside the same `step` when their `(tilt_a, rotate_c, origin)` pose matches
+/// identically (within `0.001` deg/mm), ignoring cosmetic work-plane labels.
+priv fn fold_adjacent_same_pose_work_planes(lines: [str]) -> (Vec<str>, u32) {
+    let n = lines.len()
+    if n < 10u64 { return (copy_lines(lines), 0u32) }
+    let line_skip: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { line_skip.push(false) }
+    let merged_cnt: u32 = 0u32
+
+    let prev_pose = ""
+    let prev_ind = ""
+    let prev_close_line: u64 = 0u64
+    let has_prev = false
+
+    let i: u64 = 0u64
+    while i < n {
+        let t = trim_s(lines[i])
+        if t.is_empty() || t.starts_with("//") {
+            i += 1u64
+            continue
+        }
+        if t.starts_with("work_plane") && t.ends_with("{") {
+            let j = i + 1u64
+            let bd: i64 = brace_delta(lines[i])
+            while j < n && bd > 0i64 {
+                bd += brace_delta(lines[j])
+                j += 1u64
+            }
+            if bd == 0i64 && j >= i + 2u64 {
+                let ind = leading_spaces(lines[i])
+                if wp_pose_key_of_header(t) is .Some(pk) {
+                    if has_prev && pk == prev_pose && ind == prev_ind {
+                        line_skip[prev_close_line] = true
+                        for li in (prev_close_line + 1u64)..=i { line_skip[li] = true }
+                        prev_close_line = j - 1u64
+                        merged_cnt += 1u32
+                    } else {
+                        prev_pose = pk
+                        prev_ind = ind.clone()
+                        prev_close_line = j - 1u64
+                        has_prev = true
+                    }
+                    i = j
+                    continue
+                }
+            }
+            has_prev = false
+            i = j
+            continue
+        }
+        has_prev = false
+        i += 1u64
+    }
+    if merged_cnt == 0u32 { return (copy_lines(lines), 0u32) }
+    let out: Vec<str> = Vec.with_capacity(n)
+    for li in 0..n {
+        if !line_skip[li] { out.push(lines[li].clone()) }
+    }
+    (out, merged_cnt)
+}
+
+// ---------------------------------------------------------------------------
+// Pass 5T: Unused Tool Declaration Pruning
+// ---------------------------------------------------------------------------
+
+/// Drops any `tool <name> { ... }` declaration inside `tools { ... }` that has zero
+/// references anywhere outside the `tools { ... }` block.
+priv fn fold_unused_tools(lines: [str]) -> (Vec<str>, u32) {
+    let n = lines.len()
+    if n < 6u64 { return (copy_lines(lines), 0u32) }
+    let tools_start: i64 = -1i64
+    let tools_end: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let t = trim_s(lines[i])
+        if t.starts_with("tools") && t.ends_with("{") {
+            let j = i + 1u64
+            let bd: i64 = brace_delta(lines[i])
+            while j < n && bd > 0i64 {
+                bd += brace_delta(lines[j])
+                j += 1u64
+            }
+            if bd == 0i64 {
+                tools_start = i.to_i64()
+                tools_end = j
+            }
+            break
+        }
+        i += 1u64
+    }
+    if tools_start < 0i64 { return (copy_lines(lines), 0u32) }
+    let ts = tools_start.to_u64()
+
+    // Collect all identifier tokens referenced outside `tools { ... }`.
+    let outside: Vec<str> = Vec.with_capacity(n)
+    for li in 0..n {
+        if li >= ts && li < tools_end { continue }
+        outside.push(lines[li].clone())
+    }
+    let ref_counts = build_ident_ref_counts(outside.view_of())
+
+    let line_skip: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { line_skip.push(false) }
+    let pruned: u32 = 0u32
+
+    let li = ts + 1u64
+    while li + 1u64 < tools_end {
+        let t = trim_s(lines[li])
+        if t.starts_with("tool ") {
+            let j = li + 1u64
+            let bd: i64 = brace_delta(lines[li])
+            while j < tools_end && bd > 0i64 {
+                bd += brace_delta(lines[j])
+                j += 1u64
+            }
+            if bd == 0i64 {
+                let after = trim_s(t[5u64..t.len()])
+                let sp = find_sub_from(after, " ", 0u64)
+                let lb = find_sub_from(after, "{", 0u64)
+                let end_n = if sp >= 0i64 && (lb < 0i64 || sp < lb) { sp } else { lb }
+                if end_n > 0i64 {
+                    let tname = trim_s(after[0u64..end_n.to_u64()])
+                    if !tname.is_empty() && lookup_ref_count(ref_counts, tname) == 0u32 {
+                        for k in li..j { line_skip[k] = true }
+                        pruned += 1u32
+                    }
+                }
+            }
+            li = j
+            continue
+        }
+        li += 1u64
+    }
+    if pruned == 0u32 { return (copy_lines(lines), 0u32) }
+    let out: Vec<str> = Vec.with_capacity(n)
+    for k in 0..n {
+        if !line_skip[k] { out.push(lines[k].clone()) }
+    }
+    (out, pruned)
 }

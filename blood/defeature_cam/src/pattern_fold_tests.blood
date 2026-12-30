@@ -1005,3 +1005,56 @@ test "pattern_fold Pass 3M consolidates consecutive identical apply transform bl
     let (out2, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
     assert out2 == out
 }
+
+test "pattern_fold Pass 4C 1D sagitta-optimal arc fit handles noisy midpoints within strict one-sided tol" {
+    // Island contour with a 60deg CCW circular arc (R=20) split into 4 sub-arcs whose middle
+    // vertex dips inward by -0.005mm (safe stock-leaving side on CCW island, within 0.008mm tol):
+    // a raw 3-pt circle through the dipped midpoint fails the 0.002mm gouge bound on neighbors,
+    // while 1D sagitta shift recovers a single clean arc!
+    let src = "clearnc v1\n"
+    src.push("contour c_outer { rect center: (0mm, 0mm), size: (80mm, 80mm) }\n")
+    src.push("contour c_isl_arc {\n")
+    src.push("  start (20.0000mm, 0.0000mm);\n")
+    src.push("  arc to (19.3185mm, 5.1764mm) rad 20.0000mm ccw;\n")
+    src.push("  arc to (17.3162mm, 9.9975mm) rad 20.0000mm ccw;\n")
+    src.push("  arc to (14.1421mm, 14.1421mm) rad 20.0000mm ccw;\n")
+    src.push("  arc to (10.0000mm, 17.3205mm) rad 20.0000mm ccw;\n")
+    src.push("  line to (0.0000mm, 17.3205mm);\n")
+    src.push("  line to (0.0000mm, 0.0000mm);\n")
+    src.push("  line to (20.0000mm, 0.0000mm);\n")
+    src.push("}\n")
+    src.push("setup \"Op1\" {\n  step \"S1\" {\n    pocket {\n      tool: em4\n      boundary: c_outer\n      islands: [c_isl_arc]\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n  }\n}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert out.contains("arc to (10mm, 17.3205mm) rad ")
+    assert !out.contains("17.3162mm")
+    assert out.len() < src.len()
+}
+
+test "pattern_fold Pass 3W-Merge consolidates adjacent same-pose work_planes and Pass 5T prunes unused tools" {
+    let src = "clearnc v1\n"
+    src.push("tools {\n")
+    src.push("  tool em4 { type: flat_end_mill, dia: 4mm, flute_len: 16mm, reach: 24mm, holder_dia: 10mm }\n")
+    src.push("  tool em_unused { type: flat_end_mill, dia: 8mm, flute_len: 20mm, reach: 30mm, holder_dia: 12mm }\n")
+    src.push("}\n")
+    src.push("contour c1 { rect center: (0mm, 0mm), size: (10mm, 10mm) }\n")
+    src.push("contour c2 { rect center: (20mm, 0mm), size: (10mm, 10mm) }\n")
+    src.push("setup \"Op1\" {\n")
+    src.push("  step \"3+2 Indexed Face 1\" {\n")
+    src.push("    work_plane \"RS_PX_1\" (tilt_a: 90.000deg, rotate_c: 90.000deg, origin: (0.000mm, 0.000mm, -10.000mm)) {\n")
+    src.push("      pocket {\n        tool: em4\n        boundary: c1\n        z_top: 5mm\n        z_bottom: 0mm\n      }\n")
+    src.push("    }\n")
+    src.push("    work_plane \"RS_PX_2\" (tilt_a: 90.000deg, rotate_c: 90.000deg, origin: (0mm, 0mm, -10mm)) {\n")
+    src.push("      pocket {\n        tool: em4\n        boundary: c2\n        z_top: 5mm\n        z_bottom: 0mm\n      }\n")
+    src.push("    }\n")
+    src.push("  }\n")
+    src.push("}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert !out.contains("em_unused")
+    assert !out.contains("RS_PX_2")
+    assert out.contains("RS_PX_1")
+    assert out.len() < src.len()
+    let (out2, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+}
