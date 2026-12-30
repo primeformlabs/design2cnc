@@ -7949,6 +7949,68 @@ priv fn pa_stage_universal_edge_breaks(
             }
 
             // 3. Hard 3D `op1_tris` zero-gouge collision guard along `clp` (closed loop OR open chain)!
+            // For a single straight open chamfer whose chamfer face extends past `e_bot`'s endpoints
+            // (e.g. vertical corner chamfers clipping the adjacent wall), try extending along the line
+            // tangent to cover the face's full projected span first, falling back cleanly to `clp`
+            // if the extended endpoints touch any solid geometry!
+            let cand_clps: Vec<d2cnc_defeature_cam.cam_common.Loop2Cam> = []
+            if is_open_c && is_ch_c && clp.segs.len() == 1u64 && !clp.segs[0u64].is_arc {
+                let s0 = clp.segs[0u64]
+                let dxs = s0.x1 - s0.x0; let dys = s0.y1 - s0.y0
+                let sls = (dxs * dxs + dys * dys).sqrt()
+                if sls > 0.5 {
+                    let txs = dxs / sls; let tys = dys / sls
+                    let s_lo = 0.0; let s_hi = sls
+                    for idx_e in chain {
+                        let fi_e = n_fid[idx_e]
+                        for fp_e in cloud.face_pts_op1[fi_e] {
+                            let pu_e = fp_e.x * ca.u.x + fp_e.y * ca.u.y + fp_e.z * ca.u.z
+                            let pv_e = fp_e.x * ca.v.x + fp_e.y * ca.v.y + fp_e.z * ca.v.z
+                            let sv = (pu_e - s0.x0) * txs + (pv_e - s0.y0) * tys
+                            if sv < s_lo { s_lo = sv }
+                            if sv > s_hi { s_hi = sv }
+                        }
+                        if snap.get_face(fi_e) is .Some(fr_e) {
+                            let ls_e = fr_e.loop_start.to_u64(); let lc_e = fr_e.loop_count.to_u64()
+                            for li_e in 0..lc_e {
+                                if ls_e + li_e >= snap.loops.len() { break }
+                                let lp_e = snap.loops[ls_e + li_e]
+                                let us_e = lp_e.use_start.to_u64(); let uc_e = lp_e.use_count.to_u64()
+                                for ki_e in 0..uc_e {
+                                    if us_e + ki_e >= snap.edge_uses.len() { break }
+                                    let eu_e = snap.edge_uses[us_e + ki_e]
+                                    let .Some(er_e) = snap.get_edge(eu_e.edge_id.to_u64()) else { continue }
+                                    for vi_e in [er_e.v_start.to_u64(), er_e.v_end.to_u64()] {
+                                        if snap.vertex_pt3(vi_e) is .Some(vp_e) {
+                                            let po_e = pa_world_to_frame_pt(stock_to_op1, vp_e)
+                                            let pu_e = po_e.x * ca.u.x + po_e.y * ca.u.y + po_e.z * ca.u.z
+                                            let pv_e = po_e.x * ca.v.x + po_e.y * ca.v.y + po_e.z * ca.v.z
+                                            let sv = (pu_e - s0.x0) * txs + (pv_e - s0.y0) * tys
+                                            if sv < s_lo { s_lo = sv }
+                                            if sv > s_hi { s_hi = sv }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let ext_cap = (r_c * 2.0).max(1.0)
+                    let d_head = (-s_lo).max(0.0).min(ext_cap)
+                    let d_tail = (s_hi - sls).max(0.0).min(ext_cap)
+                    if d_head > 0.20 || d_tail > 0.20 {
+                        let s_ext = d2cnc_defeature_cam.cam_common.Seg2Cam {
+                            x0: s0.x0 - txs * d_head,
+                            y0: s0.y0 - tys * d_head,
+                            x1: s0.x1 + txs * d_tail,
+                            y1: s0.y1 + tys * d_tail,
+                            is_arc: false,
+                        }
+                        cand_clps.push(d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam { segs: [s_ext] }))
+                    }
+                }
+            }
+            cand_clps.push(clp.clone())
+
             let ha_c = (ang_c * 0.5 * std.f64.PI / 180.0).max(0.25).min(1.31)
             let dz_tot = if is_ch_c { r_c / ha_c.tan() } else { r_c }
             let depth_top_est = (z_ext - (z_face - dz_tot)).abs().max(dz_tot + 1.0)
@@ -7965,96 +8027,108 @@ priv fn pa_stage_universal_edge_breaks(
             let sky_pad = if ax_i >= 2u8 { r_c + 1.50 } else { r_c + 0.50 }
             let open_end_pad = if is_open_c { (r_c + pilot_r_eb + 0.50).max(sky_pad) } else { sky_pad }
             let pad_bb = open_end_pad + 0.05
-            let bb_u0 = clp.min_x - pad_bb; let bb_u1 = clp.max_x + pad_bb
-            let bb_v0 = clp.min_y - pad_bb; let bb_v1 = clp.max_y + pad_bb
             let w_cut_lo = z_face - dz_tot + 0.15
-            let gouge_eb = false
-            for tr in op1_tris {
-                let wa = tr.a.x * ca.w.x + tr.a.y * ca.w.y + tr.a.z * ca.w.z
-                let wb = tr.b.x * ca.w.x + tr.b.y * ca.w.y + tr.b.z * ca.w.z
-                let wc = tr.c.x * ca.w.x + tr.c.y * ca.w.y + tr.c.z * ca.w.z
-                if wa.max(wb).max(wc) < w_cut_lo { continue }
-                let ua = tr.a.x * ca.u.x + tr.a.y * ca.u.y + tr.a.z * ca.u.z
-                let ub = tr.b.x * ca.u.x + tr.b.y * ca.u.y + tr.b.z * ca.u.z
-                let uc = tr.c.x * ca.u.x + tr.c.y * ca.u.y + tr.c.z * ca.u.z
-                if ua.max(ub).max(uc) < bb_u0 || ua.min(ub).min(uc) > bb_u1 { continue }
-                let va = tr.a.x * ca.v.x + tr.a.y * ca.v.y + tr.a.z * ca.v.z
-                let vb = tr.b.x * ca.v.x + tr.b.y * ca.v.y + tr.b.z * ca.v.z
-                let vc = tr.c.x * ca.v.x + tr.c.y * ca.v.y + tr.c.z * ca.v.z
-                if va.max(vb).max(vc) < bb_v0 || va.min(vb).min(vc) > bb_v1 { continue }
-                let t_pts = [(ua, va, wa), (ub, vb, wb), (uc, vc, wc)]
-                for tp in t_pts {
-                    let tw = tp.2
-                    if tw < w_cut_lo { continue }
-                    let (db, signed_in) = if is_open_c {
-                        let .Some(ds) = pa_open_chain_signed_dist(clp.segs.view_of(), tp.0, tp.1, open_end_pad, pilot_r_eb) else { continue }
-                        ds
-                    } else {
-                        let d_b = d2cnc_defeature_cam.cam_common.loop2_boundary_dist(clp, tp.0, tp.1)
-                        if d_b > sky_pad { continue }
-                        let ins = d2cnc_defeature_cam.cam_common.loop2_contains_pt(clp, tp.0, tp.1)
-                        let s_in = if is_in_c { if ins { -d_b } else { d_b } } else { if ins { d_b } else { -d_b } }
-                        (d_b, s_in)
-                    }
-                    if db > sky_pad { continue }
-                    if tw > z_face + 0.06 {
-                        if signed_in > -sky_pad && signed_in < r_c - 0.15 {
-                            gouge_eb = true; break
-                        }
-                    } else if is_open_c {
-                        let dz = (z_face - tw).max(0.0)
-                        let req_in = if is_ch_c {
-                            (r_c - dz * ha_c.tan()).max(0.0)
+            let chosen_clp_opt: Option<d2cnc_defeature_cam.cam_common.Loop2Cam> = .None
+            for ci_cand in 0..cand_clps.len() {
+                let cand_c = cand_clps[ci_cand]
+                let is_ext_cand = cand_clps.len() >= 2u64 && ci_cand == 0u64
+                let open_tol = if is_ext_cand { 0.02 } else { 0.18 }
+                let mid_tol = if is_ext_cand { 0.02 } else { 0.22 }
+                let bb_u0 = cand_c.min_x - pad_bb; let bb_u1 = cand_c.max_x + pad_bb
+                let bb_v0 = cand_c.min_y - pad_bb; let bb_v1 = cand_c.max_y + pad_bb
+                let gouge_eb = false
+                for tr in op1_tris {
+                    let wa = tr.a.x * ca.w.x + tr.a.y * ca.w.y + tr.a.z * ca.w.z
+                    let wb = tr.b.x * ca.w.x + tr.b.y * ca.w.y + tr.b.z * ca.w.z
+                    let wc = tr.c.x * ca.w.x + tr.c.y * ca.w.y + tr.c.z * ca.w.z
+                    if wa.max(wb).max(wc) < w_cut_lo { continue }
+                    let ua = tr.a.x * ca.u.x + tr.a.y * ca.u.y + tr.a.z * ca.u.z
+                    let ub = tr.b.x * ca.u.x + tr.b.y * ca.u.y + tr.b.z * ca.u.z
+                    let uc = tr.c.x * ca.u.x + tr.c.y * ca.u.y + tr.c.z * ca.u.z
+                    if ua.max(ub).max(uc) < bb_u0 || ua.min(ub).min(uc) > bb_u1 { continue }
+                    let va = tr.a.x * ca.v.x + tr.a.y * ca.v.y + tr.a.z * ca.v.z
+                    let vb = tr.b.x * ca.v.x + tr.b.y * ca.v.y + tr.b.z * ca.v.z
+                    let vc = tr.c.x * ca.v.x + tr.c.y * ca.v.y + tr.c.z * ca.v.z
+                    if va.max(vb).max(vc) < bb_v0 || va.min(vb).min(vc) > bb_v1 { continue }
+                    let t_pts = [(ua, va, wa), (ub, vb, wb), (uc, vc, wc)]
+                    for tp in t_pts {
+                        let tw = tp.2
+                        if tw < w_cut_lo { continue }
+                        let (db, signed_in) = if is_open_c {
+                            let .Some(ds) = pa_open_chain_signed_dist(cand_c.segs.view_of(), tp.0, tp.1, open_end_pad, pilot_r_eb) else { continue }
+                            ds
                         } else {
-                            let rad_arg = (2.0 * r_c * dz - dz * dz).max(0.0)
-                            r_c - rad_arg.sqrt()
+                            let d_b = d2cnc_defeature_cam.cam_common.loop2_boundary_dist(cand_c, tp.0, tp.1)
+                            if d_b > sky_pad { continue }
+                            let ins = d2cnc_defeature_cam.cam_common.loop2_contains_pt(cand_c, tp.0, tp.1)
+                            let s_in = if is_in_c { if ins { -d_b } else { d_b } } else { if ins { d_b } else { -d_b } }
+                            (d_b, s_in)
                         }
-                        if db <= r_c + 0.12 && signed_in > -(r_c + 0.12) && signed_in < req_in - 0.18 {
-                            gouge_eb = true; break
-                        }
-                    } else if tw < z_face - 0.08 {
-                        let dz = z_face - tw
-                        let req_in = if is_ch_c {
-                            (r_c - dz * ha_c.tan()).max(0.0)
-                        } else {
-                            let rad_arg = (2.0 * r_c * dz - dz * dz).max(0.0)
-                            r_c - rad_arg.sqrt()
-                        }
-                        if signed_in > -(r_c + 0.25) && signed_in < req_in - 0.22 {
-                            gouge_eb = true; break
+                        if db > sky_pad { continue }
+                        if tw > z_face + 0.06 {
+                            if signed_in > -sky_pad && signed_in < r_c - 0.15 {
+                                gouge_eb = true; break
+                            }
+                        } else if is_open_c {
+                            let dz = (z_face - tw).max(0.0)
+                            let req_in = if is_ch_c {
+                                (r_c - dz * ha_c.tan()).max(0.0)
+                            } else {
+                                let rad_arg = (2.0 * r_c * dz - dz * dz).max(0.0)
+                                r_c - rad_arg.sqrt()
+                            }
+                            if db <= r_c + 0.12 && signed_in > -(r_c + 0.12) && signed_in < req_in - open_tol {
+                                gouge_eb = true; break
+                            }
+                        } else if tw < z_face - 0.08 {
+                            let dz = z_face - tw
+                            let req_in = if is_ch_c {
+                                (r_c - dz * ha_c.tan()).max(0.0)
+                            } else {
+                                let rad_arg = (2.0 * r_c * dz - dz * dz).max(0.0)
+                                r_c - rad_arg.sqrt()
+                            }
+                            if signed_in > -(r_c + 0.25) && signed_in < req_in - 0.22 {
+                                gouge_eb = true; break
+                            }
                         }
                     }
-                }
-                if gouge_eb { break }
-                if wa.min(wb).min(wc) <= z_mid && wa.max(wb).max(wc) >= z_mid {
-                    let edges_er = [(ua, va, wa, ub, vb, wb), (ub, vb, wb, uc, vc, wc), (uc, vc, wc, ua, va, wa)]
-                    for ec in edges_er {
-                        if (ec.2 <= z_mid && ec.5 >= z_mid) || (ec.5 <= z_mid && ec.2 >= z_mid) {
-                            let dw = ec.5 - ec.2
-                            if dw.abs() > 1e-9 {
-                                let f = (z_mid - ec.2) / dw
-                                let hu = ec.0 + (ec.3 - ec.0) * f
-                                let hv = ec.1 + (ec.4 - ec.1) * f
-                                let (db, signed_in) = if is_open_c {
-                                    let .Some(ds) = pa_open_chain_signed_dist(clp.segs.view_of(), hu, hv, open_end_pad, pilot_r_eb) else { continue }
-                                    ds
-                                } else {
-                                    let d_b = d2cnc_defeature_cam.cam_common.loop2_boundary_dist(clp, hu, hv)
-                                    if d_b > r_c + 0.25 { continue }
-                                    let ins = d2cnc_defeature_cam.cam_common.loop2_contains_pt(clp, hu, hv)
-                                    let s_in = if is_in_c { if ins { -d_b } else { d_b } } else { if ins { d_b } else { -d_b } }
-                                    (d_b, s_in)
-                                }
-                                if db <= r_c + 0.25 && signed_in < req_mid - 0.22 {
-                                    gouge_eb = true; break
+                    if gouge_eb { break }
+                    if wa.min(wb).min(wc) <= z_mid && wa.max(wb).max(wc) >= z_mid {
+                        let edges_er = [(ua, va, wa, ub, vb, wb), (ub, vb, wb, uc, vc, wc), (uc, vc, wc, ua, va, wa)]
+                        for ec in edges_er {
+                            if (ec.2 <= z_mid && ec.5 >= z_mid) || (ec.5 <= z_mid && ec.2 >= z_mid) {
+                                let dw = ec.5 - ec.2
+                                if dw.abs() > 1e-9 {
+                                    let f = (z_mid - ec.2) / dw
+                                    let hu = ec.0 + (ec.3 - ec.0) * f
+                                    let hv = ec.1 + (ec.4 - ec.1) * f
+                                    let (db, signed_in) = if is_open_c {
+                                        let .Some(ds) = pa_open_chain_signed_dist(cand_c.segs.view_of(), hu, hv, open_end_pad, pilot_r_eb) else { continue }
+                                        ds
+                                    } else {
+                                        let d_b = d2cnc_defeature_cam.cam_common.loop2_boundary_dist(cand_c, hu, hv)
+                                        if d_b > r_c + 0.25 { continue }
+                                        let ins = d2cnc_defeature_cam.cam_common.loop2_contains_pt(cand_c, hu, hv)
+                                        let s_in = if is_in_c { if ins { -d_b } else { d_b } } else { if ins { d_b } else { -d_b } }
+                                        (d_b, s_in)
+                                    }
+                                    if db <= r_c + 0.25 && signed_in < req_mid - mid_tol {
+                                        gouge_eb = true; break
+                                    }
                                 }
                             }
                         }
                     }
+                    if gouge_eb { break }
                 }
-                if gouge_eb { break }
+                if !gouge_eb {
+                    chosen_clp_opt = .Some(cand_c.clone())
+                    break
+                }
             }
-            if gouge_eb { continue }
+            let .Some(final_clp) = chosen_clp_opt else { continue }
+            clp = final_clp
 
             let depth_top = (z_ext - (z_face - dz_tot)).abs().max(dz_tot + 1.0)
             if depth_top > 230.0 { continue }
