@@ -5887,13 +5887,44 @@ priv fn fit_signed_sphere(face: UncutFacePacket) -> FittedSignedSphere {
     let cy = pmy - signed_r * nmy
     let cz = pmz - signed_r * nmz
 
-    // Verify all raw vertices lie on sphere `||p - c|| == rad` within 0.025mm.
+    // 6-iteration damped Gauss-Newton refinement on all raw vertices `(cx, cy, cz, rad)`.
+    for _it in 0..6u64 {
+        let m: [[f64; 5]; 4] = [
+            [1e-6, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 1e-6, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1e-6, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1e-6, 0.0],
+        ]
+        for k in 0..np {
+            let p = face.pts_cnc[k]
+            let dx = p[0] - cx; let dy = p[1] - cy; let dz = p[2] - cz
+            let d = (dx * dx + dy * dy + dz * dz).sqrt()
+            if d < 1e-6 { continue }
+            let res = d - rad
+            let j: [f64; 4] = [-dx / d, -dy / d, -dz / d, -1.0]
+            for r_i in 0..4u64 {
+                m[r_i][4] -= j[r_i] * res
+                for c_i in 0..4u64 { m[r_i][c_i] += j[r_i] * j[c_i] }
+            }
+        }
+        if solve_4x4_f64(mut m) is .Some(dp) {
+            let step_sq = dp[0] * dp[0] + dp[1] * dp[1] + dp[2] * dp[2] + dp[3] * dp[3]
+            if step_sq > 100.0 || rad + dp[3] < 0.4 || rad + dp[3] > 260.0 { break }
+            cx += dp[0]; cy += dp[1]; cz += dp[2]; rad += dp[3]
+            if step_sq < 1e-12 { break }
+        } else {
+            break
+        }
+    }
+
+    // Verify all raw vertices lie on refined sphere `||p - c|| == rad` within 0.003mm
+    // (matching `fit_signed_torus` and `fit_signed_cone_or_cyl` exact-primitive tolerance).
     let max_err = 0.0
     for k in 0..np {
         let p = face.pts_cnc[k]
         let dx = p[0] - cx; let dy = p[1] - cy; let dz = p[2] - cz
         let err = ((dx * dx + dy * dy + dz * dz).sqrt() - rad).abs()
-        if err > 0.025 { return off }
+        if err > 0.003 { return off }
         if err > max_err { max_err = err }
     }
     // Verify centroid normals align radially with sphere normal (rejects cylinders/cones/tori).
@@ -5904,7 +5935,7 @@ priv fn fit_signed_sphere(face: UncutFacePacket) -> FittedSignedSphere {
         let dl = (dx * dx + dy * dy + dz * dz).sqrt()
         if dl < 1e-6 { return off }
         let ux = dx / dl; let uy = dy / dl; let uz = dz / dl
-        if sgn * (ux * n[0] + uy * n[1] + uz * n[2]) < 0.96 { return off }
+        if sgn * (ux * n[0] + uy * n[1] + uz * n[2]) < 0.992 { return off }
         mx += ux; my += uy; mz += uz
     }
     let ml = (mx * mx + my * my + mz * mz).sqrt()
@@ -6141,7 +6172,7 @@ priv fn build_sphere_flowline_patches_in_setup(
     } else {
         0.0
     }
-    let off_bot = cfg.safe_pad_mm + sag_ob
+    let off_bot = cfg.safe_pad_mm + sag_ob + sph.max_err
 
     let pad = sph.rad + clr_max + off_bot + 0.5
     let cand_tis = bvh_collect_aabb(bvh_work, sph.cx - pad, sph.cx + pad, sph.cy - pad, sph.cy + pad, sph.cz - pad, sph.cz + pad)
