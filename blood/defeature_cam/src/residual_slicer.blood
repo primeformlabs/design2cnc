@@ -8732,6 +8732,34 @@ priv fn rs_emit_hole_corner_finish(
     tri_grid: RsTriGrid2D,
     cfg: ResidualSlicerConfig,
 ) {
+    rs_emit_hole_corner_finish_prefixed(
+        "", mut steps_out, mut contours, mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches,
+        label, hnm, h_isl_names, outer, hole_islands, rough_dia, z_top, z_bot, req_rc, wp_header, tris, tri_grid, cfg,
+    )
+}
+
+priv fn rs_emit_hole_corner_finish_prefixed(
+    tool_prefix: str,
+    mut steps_out: str,
+    mut contours: str,
+    mut tool_names: Vec<str>,
+    mut tool_dias: Vec<f64>,
+    mut tool_flutes: Vec<f64>,
+    mut tool_reaches: Vec<f64>,
+    label: str,
+    hnm: str,
+    h_isl_names: [str],
+    outer: [d2cnc_brep_core.geom.Pt2],
+    hole_islands: [Vec<d2cnc_brep_core.geom.Pt2>],
+    rough_dia: f64,
+    z_top: f64,
+    z_bot: f64,
+    req_rc: f64,
+    wp_header: str,
+    tris: [Tri3],
+    tri_grid: RsTriGrid2D,
+    cfg: ResidualSlicerConfig,
+) {
     if !cfg.enable_micro_rest_machining || rough_dia <= 0.35 { return }
     let depth = z_top - z_bot
     if depth < 0.08 { return }
@@ -8776,7 +8804,7 @@ priv fn rs_emit_hole_corner_finish(
                 let rc_p = rs_law3_rc_pad(cd)
                 let max_by_rc = d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * cd - top_clr - rc_p
                 let sub_d = std.f64.min(depth, max_by_rc)
-                if sub_d < 0.8 || sub_d >= depth - 0.20 { continue }
+                if sub_d < 0.8 { continue }
                 let sub_rc = top_clr + sub_d + rc_p
                 t_dias.push(cd)
                 t_bots.push(z_top - sub_d)
@@ -8792,7 +8820,11 @@ priv fn rs_emit_hole_corner_finish(
             let td = z_top - tbot
             let fl_p = rs_clamp(0.25 * tdia, 0.10, 1.0)
             let req_fl = std.f64.min(td + fl_p, d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_FLUTE_LD * tdia)
-            let ft = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, tdia, req_fl, trc)
+            let ft = if tool_prefix.is_empty() {
+                ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, tdia, req_fl, trc)
+            } else {
+                ensure_prefixed_tool(tool_prefix.clone(), mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, tdia, req_fl, trc)
+            }
             steps_out.push("\n  step \"${label} Corner Finish (D${rs_fmt_2(tdia)}mm)\" {\n")
             if !wp_header.is_empty() {
                 steps_out.push("    ${wp_header} {\n")
@@ -8869,7 +8901,11 @@ priv fn rs_emit_hole_corner_finish(
             if loc_dia <= 0.0 { continue }
             let fl_p_w = rs_clamp(0.25 * loc_dia, 0.10, 1.0)
             let req_fl_w = std.f64.min(depth + fl_p_w, d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_FLUTE_LD * loc_dia)
-            let rt = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, loc_dia, req_fl_w, loc_rc)
+            let rt = if tool_prefix.is_empty() {
+                ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, loc_dia, req_fl_w, loc_rc)
+            } else {
+                ensure_prefixed_tool(tool_prefix.clone(), mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, loc_dia, req_fl_w, loc_rc)
+            }
             let bnm = if clipped_loops.len() == 1u64 {
                 "${hnm}_cr${wi + 1}"
             } else {
@@ -10414,6 +10450,12 @@ priv fn extract_compound_fragment_from_tris_impl(
                 op1_steps.push("  }\n")
             }
             mut_summary.total_hole_pockets += 1u64
+            rs_emit_hole_corner_finish_prefixed(
+                prefix.clone(), mut op1_steps, mut contours, mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches,
+                "Compound Op1 Hole ${si + 1}.${hi + 1}", hnm.clone(), h_isl_names.view_of(),
+                hp, sl.free_holes[hi].holes.view_of(), hd, sl.w_top, eff_h_bot, (-eff_h_bot) + 1.0, "",
+                op1_tris, op1_grid, cfg,
+            )
         }
     }
 
@@ -10548,6 +10590,13 @@ priv fn extract_compound_fragment_from_tris_impl(
                     op1_steps.push("  }\n")
                 }
                 mut_summary.total_hole_pockets += 1u64
+                let rsh_hdr = "work_plane \"${prefix}HC_${ax.name}_${si + 1}_${hi + 1}\" (tilt_a: ${rs_fmt_3(ax.tilt_a_deg)}deg, rotate_c: ${rs_fmt_3(ax.rotate_c_deg)}deg, origin: (${rs_fmt_3(wp_origin.x)}mm, ${rs_fmt_3(wp_origin.y)}mm, ${rs_fmt_3(wp_origin.z)}mm))"
+                rs_emit_hole_corner_finish_prefixed(
+                    prefix.clone(), mut op1_steps, mut contours, mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches,
+                    "Compound 3+2 ${ax.name} Hole ${si + 1}.${hi + 1}", hnm.clone(), h_isl_names.view_of(),
+                    hp, sl.free_holes[hi].holes.view_of(), hd, sl.w_top, eff_h_bot, (bb.5 - eff_h_bot) + 1.0, rsh_hdr,
+                    ax_tris.view_of(), ax_grid, cfg,
+                )
             }
         }
     }
@@ -10684,6 +10733,12 @@ priv fn extract_compound_fragment_from_tris_impl(
                     op2_steps.push("  }\n")
                 }
                 mut_summary.total_hole_pockets += 1u64
+                rs_emit_hole_corner_finish_prefixed(
+                    prefix.clone(), mut op2_steps, mut contours, mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches,
+                    "Compound Op2 Hole ${si + 1}.${hi + 1}", hnm.clone(), h_isl_names.view_of(),
+                    hp, sl.free_holes[hi].holes.view_of(), hd, zt_eff, eff_h_bot, (-eff_h_bot) + 1.0, "",
+                    op2_tris.view_of(), op2_grid, cfg,
+                )
             }
         }
     }
