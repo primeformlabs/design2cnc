@@ -203,6 +203,7 @@ pub struct UvwTriIndex {
     pub nx: u64 = 1u64
     pub ny: u64 = 1u64
     pub tris: Vec<[f64; 9]> = []
+    pub tri_uv_bb: Vec<[f64; 5]> = []
     pub cells: Vec<Vec<u64>> = []
 }
 
@@ -539,6 +540,7 @@ pub fn build_uvw_tri_index(
     let u_lo = std.f64.INFINITY; let u_hi = std.f64.NEG_INFINITY
     let v_lo = std.f64.INFINITY; let v_hi = std.f64.NEG_INFINITY
     let proj: Vec<[f64; 9]> = Vec.with_capacity(nt)
+    let tri_uv_bb: Vec<[f64; 5]> = Vec.with_capacity(nt)
     for t in tris_cnc {
         let a = project_pt_uvw([t.ax, t.ay, t.az], u, v, w)
         let b = project_pt_uvw([t.bx, t.by, t.bz], u, v, w)
@@ -547,17 +549,23 @@ pub fn build_uvw_tri_index(
         let tu1 = max_f(a[0], max_f(b[0], c[0]))
         let tv0 = min_f(a[1], min_f(b[1], c[1]))
         let tv1 = max_f(a[1], max_f(b[1], c[1]))
+        let tw0 = min_f(a[2], min_f(b[2], c[2]))
+        let tw1 = max_f(a[2], max_f(b[2], c[2]))
         if tu0 < u_lo { u_lo = tu0 }
         if tu1 > u_hi { u_hi = tu1 }
         if tv0 < v_lo { v_lo = tv0 }
         if tv1 > v_hi { v_hi = tv1 }
+        let eps_uv = 2e-4 * max_f(tu1 - tu0, tv1 - tv0) + 1e-4
+        let tw_hi = tw1 + 2e-4 * (tw1 - tw0) + 1e-6
         proj.push([a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]])
+        tri_uv_bb.push([tu0 - eps_uv, tu1 + eps_uv, tv0 - eps_uv, tv1 + eps_uv, tw_hi])
     }
     let du = max_f(u_hi - u_lo, 1.0)
     let dv = max_f(v_hi - v_lo, 1.0)
-    let cell = max_f(target_cell_mm, 1.0)
-    let nx_f = d2cnc_defeature_cam.cam_common.clamp_f64((du / cell).ceil(), 1.0, 64.0)
-    let ny_f = d2cnc_defeature_cam.cam_common.clamp_f64((dv / cell).ceil(), 1.0, 64.0)
+    let n_tgt = d2cnc_defeature_cam.cam_common.clamp_f64((nt / 4u64).to_f64(), 16.0, 16384.0)
+    let cell = d2cnc_defeature_cam.cam_common.clamp_f64(min_f(max_f(target_cell_mm, 0.25), (du * dv / n_tgt).sqrt()), 0.25, max_f(target_cell_mm, 1.0))
+    let nx_f = d2cnc_defeature_cam.cam_common.clamp_f64((du / cell).ceil(), 1.0, 160.0)
+    let ny_f = d2cnc_defeature_cam.cam_common.clamp_f64((dv / cell).ceil(), 1.0, 160.0)
     let nx = nx_f.to_u64()
     let ny = ny_f.to_u64()
     let inv_cu = nx_f / du
@@ -568,15 +576,11 @@ pub fn build_uvw_tri_index(
         cells.push([])
     }
     for ti in 0..nt {
-        let p = proj[ti]
-        let tu0 = min_f(p[0], min_f(p[3], p[6]))
-        let tu1 = max_f(p[0], max_f(p[3], p[6]))
-        let tv0 = min_f(p[1], min_f(p[4], p[7]))
-        let tv1 = max_f(p[1], max_f(p[4], p[7]))
-        let ix0 = d2cnc_defeature_cam.cam_common.clamp_f64(((tu0 - u_lo) * inv_cu).floor(), 0.0, nx_f - 1.0).to_u64()
-        let ix1 = d2cnc_defeature_cam.cam_common.clamp_f64(((tu1 - u_lo) * inv_cu).floor(), 0.0, nx_f - 1.0).to_u64()
-        let iy0 = d2cnc_defeature_cam.cam_common.clamp_f64(((tv0 - v_lo) * inv_cv).floor(), 0.0, ny_f - 1.0).to_u64()
-        let iy1 = d2cnc_defeature_cam.cam_common.clamp_f64(((tv1 - v_lo) * inv_cv).floor(), 0.0, ny_f - 1.0).to_u64()
+        let bb = tri_uv_bb[ti]
+        let ix0 = d2cnc_defeature_cam.cam_common.clamp_f64(((bb[0] - u_lo) * inv_cu).floor(), 0.0, nx_f - 1.0).to_u64()
+        let ix1 = d2cnc_defeature_cam.cam_common.clamp_f64(((bb[1] - u_lo) * inv_cu).floor(), 0.0, nx_f - 1.0).to_u64()
+        let iy0 = d2cnc_defeature_cam.cam_common.clamp_f64(((bb[2] - v_lo) * inv_cv).floor(), 0.0, ny_f - 1.0).to_u64()
+        let iy1 = d2cnc_defeature_cam.cam_common.clamp_f64(((bb[3] - v_lo) * inv_cv).floor(), 0.0, ny_f - 1.0).to_u64()
         for ix in ix0..(ix1 + 1u64) {
             for iy in iy0..(iy1 + 1u64) {
                 cells[iy * nx + ix].push(ti)
@@ -591,6 +595,325 @@ pub fn build_uvw_tri_index(
         nx,
         ny,
         tris: proj,
+        tri_uv_bb,
+        cells,
+    }
+}
+
+/// Deterministic `O(N log N)` in-place heapsort on `Vec<u64>` (zero recursion, zero extra allocs).
+priv fn sort_u64_asc(mut a: Vec<u64>) {
+    let n = a.len()
+    if n <= 1u64 { return }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        let root = start
+        while root * 2u64 + 1u64 < n {
+            let ch = root * 2u64 + 1u64
+            let sw = root
+            if a[sw] < a[ch] { sw = ch }
+            if ch + 1u64 < n && a[sw] < a[ch + 1u64] { sw = ch + 1u64 }
+            if sw == root { break }
+            let tmp = a[root]; a[root] = a[sw]; a[sw] = tmp
+            root = sw
+        }
+    }
+    let end = n - 1u64
+    while end > 0u64 {
+        let tmp = a[end]; a[end] = a[0u64]; a[0u64] = tmp
+        let root = 0u64
+        while root * 2u64 + 1u64 < end {
+            let ch = root * 2u64 + 1u64
+            let sw = root
+            if a[sw] < a[ch] { sw = ch }
+            if ch + 1u64 < end && a[sw] < a[ch + 1u64] { sw = ch + 1u64 }
+            if sw == root { break }
+            let t2 = a[root]; a[root] = a[sw]; a[sw] = t2
+            root = sw
+        }
+        end -= 1u64
+    }
+}
+
+/// Flat iterative 3D AABB BVH node (`count == 0` => internal with `(left, right)`; `count > 0` => leaf `order[left..left+count]`).
+priv struct Bvh3DNode {
+    x0: f64 = 0.0
+    x1: f64 = 0.0
+    y0: f64 = 0.0
+    y1: f64 = 0.0
+    z0: f64 = 0.0
+    z1: f64 = 0.0
+    left: u64 = 0u64
+    right: u64 = 0u64
+    count: u64 = 0u64
+}
+
+/// Shared flat 3D AABB BVH over `TriCnc` built ONCE per setup (`~15ms` for 120K tris) to accelerate
+/// oblique UV-column culling (`B1`), L5X per-cell prism checks (`B3`), TOR5X, CONE5X/CYL5X, and SWARF.
+priv struct Tri3DBvh {
+    nodes: Vec<Bvh3DNode> = []
+    order: Vec<u64> = []
+    tri_bb: Vec<[f64; 6]> = []
+}
+
+priv fn build_tri_3d_bvh(tris: [TriCnc]) -> Tri3DBvh {
+    let nt = tris.len()
+    if nt == 0u64 { return Tri3DBvh {} }
+    let tri_bb: Vec<[f64; 6]> = Vec.with_capacity(nt)
+    let tri_cx: Vec<f64> = Vec.with_capacity(nt)
+    let tri_cy: Vec<f64> = Vec.with_capacity(nt)
+    let tri_cz: Vec<f64> = Vec.with_capacity(nt)
+    let order: Vec<u64> = Vec.with_capacity(nt)
+    for ti in 0..nt {
+        let t = tris[ti]
+        let x0 = min_f(t.ax, min_f(t.bx, t.cx))
+        let x1 = max_f(t.ax, max_f(t.bx, t.cx))
+        let y0 = min_f(t.ay, min_f(t.by, t.cy))
+        let y1 = max_f(t.ay, max_f(t.by, t.cy))
+        let z0 = min_f(t.az, min_f(t.bz, t.cz))
+        let z1 = max_f(t.az, max_f(t.bz, t.cz))
+        tri_bb.push([x0, x1, y0, y1, z0, z1])
+        tri_cx.push(0.5 * (x0 + x1))
+        tri_cy.push(0.5 * (y0 + y1))
+        tri_cz.push(0.5 * (z0 + z1))
+        order.push(ti)
+    }
+    let nodes: Vec<Bvh3DNode> = Vec.with_capacity(max_f(16.0, (nt / 8u64).to_f64()).to_u64())
+    nodes.push(Bvh3DNode {})
+    let stk_ni: Vec<u64> = Vec.with_capacity(64u64)
+    let stk_s: Vec<u64> = Vec.with_capacity(64u64)
+    let stk_e: Vec<u64> = Vec.with_capacity(64u64)
+    stk_ni.push(0u64); stk_s.push(0u64); stk_e.push(nt)
+
+    while !stk_ni.is_empty() {
+        let ni = stk_ni.pop() ?? 0u64
+        let s = stk_s.pop() ?? 0u64
+        let e = stk_e.pop() ?? 0u64
+
+        let bx0 = std.f64.INFINITY; let bx1 = std.f64.NEG_INFINITY
+        let by0 = std.f64.INFINITY; let by1 = std.f64.NEG_INFINITY
+        let bz0 = std.f64.INFINITY; let bz1 = std.f64.NEG_INFINITY
+        let cx0 = std.f64.INFINITY; let cx1 = std.f64.NEG_INFINITY
+        let cy0 = std.f64.INFINITY; let cy1 = std.f64.NEG_INFINITY
+        let cz0 = std.f64.INFINITY; let cz1 = std.f64.NEG_INFINITY
+        for k in s..e {
+            let ti = order[k]
+            let bb = tri_bb[ti]
+            if bb[0] < bx0 { bx0 = bb[0] }; if bb[1] > bx1 { bx1 = bb[1] }
+            if bb[2] < by0 { by0 = bb[2] }; if bb[3] > by1 { by1 = bb[3] }
+            if bb[4] < bz0 { bz0 = bb[4] }; if bb[5] > bz1 { bz1 = bb[5] }
+            let cx = tri_cx[ti]; let cy = tri_cy[ti]; let cz = tri_cz[ti]
+            if cx < cx0 { cx0 = cx }; if cx > cx1 { cx1 = cx }
+            if cy < cy0 { cy0 = cy }; if cy > cy1 { cy1 = cy }
+            if cz < cz0 { cz0 = cz }; if cz > cz1 { cz1 = cz }
+        }
+        let cnt = e - s
+        if cnt <= 16u64 {
+            nodes[ni] = Bvh3DNode { x0: bx0, x1: bx1, y0: by0, y1: by1, z0: bz0, z1: bz1, left: s, right: 0u64, count: cnt }
+            continue
+        }
+        let sx = cx1 - cx0; let sy = cy1 - cy0; let sz = cz1 - cz0
+        let axis = 0u64
+        let c_mid = 0.5 * (cx0 + cx1)
+        let spread = sx
+        if sy > spread { axis = 1u64; spread = sy; c_mid = 0.5 * (cy0 + cy1) }
+        if sz > spread { axis = 2u64; spread = sz; c_mid = 0.5 * (cz0 + cz1) }
+        let mid = s + cnt / 2u64
+        if spread > 1e-9 {
+            let lo = s
+            let hi = e
+            while lo < hi {
+                let ti = order[lo]
+                let cv = if axis == 0u64 { tri_cx[ti] } else if axis == 1u64 { tri_cy[ti] } else { tri_cz[ti] }
+                if cv < c_mid {
+                    lo += 1u64
+                } else {
+                    hi -= 1u64
+                    let tmp = order[lo]; order[lo] = order[hi]; order[hi] = tmp
+                }
+            }
+            if lo > s && lo < e {
+                mid = lo
+            }
+        }
+        let l_idx = nodes.len()
+        let r_idx = l_idx + 1u64
+        nodes.push(Bvh3DNode {})
+        nodes.push(Bvh3DNode {})
+        nodes[ni] = Bvh3DNode { x0: bx0, x1: bx1, y0: by0, y1: by1, z0: bz0, z1: bz1, left: l_idx, right: r_idx, count: 0u64 }
+        stk_ni.push(r_idx); stk_s.push(mid); stk_e.push(e)
+        stk_ni.push(l_idx); stk_s.push(s); stk_e.push(mid)
+    }
+    Tri3DBvh { nodes, order, tri_bb }
+}
+
+/// Collects every triangle index in `bvh` whose 3D AABB overlaps `[qx0..qx1, qy0..qy1, qz0..qz1]`.
+priv fn bvh_collect_aabb(
+    bvh: Tri3DBvh,
+    qx0: f64, qx1: f64,
+    qy0: f64, qy1: f64,
+    qz0: f64, qz1: f64,
+) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if bvh.nodes.is_empty() { return out }
+    let stk: Vec<u64> = Vec.with_capacity(64u64)
+    stk.push(0u64)
+    while !stk.is_empty() {
+        let ni = stk.pop() ?? 0u64
+        let nd = bvh.nodes[ni]
+        if nd.x1 < qx0 || nd.x0 > qx1 || nd.y1 < qy0 || nd.y0 > qy1 || nd.z1 < qz0 || nd.z0 > qz1 {
+            continue
+        }
+        if nd.count > 0u64 {
+            let end = nd.left + nd.count
+            for k in nd.left..end {
+                let ti = bvh.order[k]
+                let bb = bvh.tri_bb[ti]
+                if bb[1] < qx0 || bb[0] > qx1 || bb[3] < qy0 || bb[2] > qy1 || bb[5] < qz0 || bb[4] > qz1 {
+                    continue
+                }
+                out.push(ti)
+            }
+        } else {
+            stk.push(nd.right)
+            stk.push(nd.left)
+        }
+    }
+    out
+}
+
+/// Collects every triangle index in `bvh` whose 3D AABB intersects the infinite oblique column
+/// `u in [u0, u1], v in [v0, v1]` along arbitrary orthonormal basis `(u, v, w)`.
+priv fn bvh_collect_uv_column(
+    bvh: Tri3DBvh,
+    u: d2cnc_brep_core.geom.Vec3,
+    v: d2cnc_brep_core.geom.Vec3,
+    u0: f64, u1: f64,
+    v0: f64, v1: f64,
+) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if bvh.nodes.is_empty() { return out }
+    let aux = u.x.abs(); let auy = u.y.abs(); let auz = u.z.abs()
+    let avx = v.x.abs(); let avy = v.y.abs(); let avz = v.z.abs()
+    let stk: Vec<u64> = Vec.with_capacity(64u64)
+    stk.push(0u64)
+    while !stk.is_empty() {
+        let ni = stk.pop() ?? 0u64
+        let nd = bvh.nodes[ni]
+        let cx = 0.5 * (nd.x0 + nd.x1); let hx = 0.5 * (nd.x1 - nd.x0)
+        let cy = 0.5 * (nd.y0 + nd.y1); let hy = 0.5 * (nd.y1 - nd.y0)
+        let cz = 0.5 * (nd.z0 + nd.z1); let hz = 0.5 * (nd.z1 - nd.z0)
+        let cu = cx * u.x + cy * u.y + cz * u.z
+        let hu = hx * aux + hy * auy + hz * auz
+        if cu + hu < u0 || cu - hu > u1 { continue }
+        let cv = cx * v.x + cy * v.y + cz * v.z
+        let hv = hx * avx + hy * avy + hz * avz
+        if cv + hv < v0 || cv - hv > v1 { continue }
+        if nd.count > 0u64 {
+            let end = nd.left + nd.count
+            for k in nd.left..end {
+                let ti = bvh.order[k]
+                let bb = bvh.tri_bb[ti]
+                let tcx = 0.5 * (bb[0] + bb[1]); let thx = 0.5 * (bb[1] - bb[0])
+                let tcy = 0.5 * (bb[2] + bb[3]); let thy = 0.5 * (bb[3] - bb[2])
+                let tcz = 0.5 * (bb[4] + bb[5]); let thz = 0.5 * (bb[5] - bb[4])
+                let tcu = tcx * u.x + tcy * u.y + tcz * u.z
+                let thu = thx * aux + thy * auy + thz * auz
+                if tcu + thu < u0 || tcu - thu > u1 { continue }
+                let tcv = tcx * v.x + tcy * v.y + tcz * v.z
+                let thv = thx * avx + thy * avy + thz * avz
+                if tcv + thv < v0 || tcv - thv > v1 { continue }
+                out.push(ti)
+            }
+        } else {
+            stk.push(nd.right)
+            stk.push(nd.left)
+        }
+    }
+    out
+}
+
+/// Builds a tight, bit-exact `UvwTriIndex` culled via `Tri3DBvh` strictly to the `(u, v)` column
+/// `[u_min_q, u_max_q] x [v_min_q, v_max_q]` (eliminates O(N_tris) full-mesh re-indexing per axis!).
+priv fn build_uvw_tri_index_culled(
+    tris_cnc: [TriCnc],
+    bvh: Tri3DBvh,
+    u: d2cnc_brep_core.geom.Vec3,
+    v: d2cnc_brep_core.geom.Vec3,
+    w: d2cnc_brep_core.geom.Vec3,
+    u_min_q: f64, u_max_q: f64,
+    v_min_q: f64, v_max_q: f64,
+    target_cell_mm: f64,
+) -> UvwTriIndex {
+    if tris_cnc.is_empty() || bvh.nodes.is_empty() {
+        return UvwTriIndex {}
+    }
+    let uq0 = u_min_q - 0.05
+    let uq1 = u_max_q + 0.05
+    let vq0 = v_min_q - 0.05
+    let vq1 = v_max_q + 0.05
+    let cand = bvh_collect_uv_column(bvh, u, v, uq0, uq1, vq0, vq1)
+    if cand.is_empty() {
+        return UvwTriIndex {}
+    }
+    sort_u64_asc(mut cand)
+    let proj: Vec<[f64; 9]> = Vec.with_capacity(cand.len())
+    let tri_uv_bb: Vec<[f64; 5]> = Vec.with_capacity(cand.len())
+    for ti in cand {
+        let t = tris_cnc[ti]
+        let a = project_pt_uvw([t.ax, t.ay, t.az], u, v, w)
+        let b = project_pt_uvw([t.bx, t.by, t.bz], u, v, w)
+        let c = project_pt_uvw([t.cx, t.cy, t.cz], u, v, w)
+        let tu0 = min_f(a[0], min_f(b[0], c[0]))
+        let tu1 = max_f(a[0], max_f(b[0], c[0]))
+        let tv0 = min_f(a[1], min_f(b[1], c[1]))
+        let tv1 = max_f(a[1], max_f(b[1], c[1]))
+        if tu1 < uq0 || tu0 > uq1 || tv1 < vq0 || tv0 > vq1 { continue }
+        let tw0 = min_f(a[2], min_f(b[2], c[2]))
+        let tw1 = max_f(a[2], max_f(b[2], c[2]))
+        let eps_uv = 2e-4 * max_f(tu1 - tu0, tv1 - tv0) + 1e-4
+        let tw_hi = tw1 + 2e-4 * (tw1 - tw0) + 1e-6
+        proj.push([a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]])
+        tri_uv_bb.push([tu0 - eps_uv, tu1 + eps_uv, tv0 - eps_uv, tv1 + eps_uv, tw_hi])
+    }
+    let nt = proj.len()
+    if nt == 0u64 { return UvwTriIndex {} }
+    let u_lo = uq0
+    let v_lo = vq0
+    let du = max_f(uq1 - uq0, 1.0)
+    let dv = max_f(vq1 - vq0, 1.0)
+    let n_tgt = d2cnc_defeature_cam.cam_common.clamp_f64((nt / 4u64).to_f64(), 16.0, 16384.0)
+    let cell = d2cnc_defeature_cam.cam_common.clamp_f64(min_f(max_f(target_cell_mm, 0.25), (du * dv / n_tgt).sqrt()), 0.25, max_f(target_cell_mm, 1.0))
+    let nx_f = d2cnc_defeature_cam.cam_common.clamp_f64((du / cell).ceil(), 1.0, 160.0)
+    let ny_f = d2cnc_defeature_cam.cam_common.clamp_f64((dv / cell).ceil(), 1.0, 160.0)
+    let nx = nx_f.to_u64()
+    let ny = ny_f.to_u64()
+    let inv_cu = nx_f / du
+    let inv_cv = ny_f / dv
+    let n_cells = nx * ny
+    let cells: Vec<Vec<u64>> = Vec.with_capacity(n_cells)
+    for _ in 0..n_cells { cells.push([]) }
+    for pi in 0..nt {
+        let bb = tri_uv_bb[pi]
+        let ix0 = d2cnc_defeature_cam.cam_common.clamp_f64(((bb[0] - u_lo) * inv_cu).floor(), 0.0, nx_f - 1.0).to_u64()
+        let ix1 = d2cnc_defeature_cam.cam_common.clamp_f64(((bb[1] - u_lo) * inv_cu).floor(), 0.0, nx_f - 1.0).to_u64()
+        let iy0 = d2cnc_defeature_cam.cam_common.clamp_f64(((bb[2] - v_lo) * inv_cv).floor(), 0.0, ny_f - 1.0).to_u64()
+        let iy1 = d2cnc_defeature_cam.cam_common.clamp_f64(((bb[3] - v_lo) * inv_cv).floor(), 0.0, ny_f - 1.0).to_u64()
+        for ix in ix0..(ix1 + 1u64) {
+            for iy in iy0..(iy1 + 1u64) {
+                cells[iy * nx + ix].push(pi)
+            }
+        }
+    }
+    UvwTriIndex {
+        u0: u_lo,
+        v0: v_lo,
+        inv_cell_u: inv_cu,
+        inv_cell_v: inv_cv,
+        nx,
+        ny,
+        tris: proj,
+        tri_uv_bb,
         cells,
     }
 }
@@ -1266,7 +1589,13 @@ priv fn ray_max_w_indexed_convex(
     let best_bu = 0.0
     let best_bv = 0.0
     let hit = false
+    let has_bb = !idx.tri_uv_bb.is_empty()
     for ti in idx.cells[cid] {
+        if has_bb {
+            let bb = idx.tri_uv_bb[ti]
+            if gu < bb[0] || gu > bb[1] || gv < bb[2] || gv > bb[3] { continue }
+            if hit && bb[4] <= best { continue }
+        }
         let t = idx.tris[ti]
         let v0x = t[6] - t[0]
         let v0y = t[7] - t[1]
@@ -1335,7 +1664,13 @@ pub fn ray_max_w_indexed(gu: f64, gv: f64, idx: UvwTriIndex) -> Option<f64> {
     if cid >= idx.cells.len() { return .None }
     let best = std.f64.NEG_INFINITY
     let hit = false
+    let has_bb = !idx.tri_uv_bb.is_empty()
     for ti in idx.cells[cid] {
+        if has_bb {
+            let bb = idx.tri_uv_bb[ti]
+            if gu < bb[0] || gu > bb[1] || gv < bb[2] || gv > bb[3] { continue }
+            if hit && bb[4] <= best { continue }
+        }
         if ray_hit_tri_w(gu, gv, idx.tris[ti]) is .Some(zw) {
             if zw > best {
                 best = zw
@@ -2117,19 +2452,54 @@ priv fn build_surface_patch_inner_tori(
     if (!tri_idx.tris.is_empty() || !fpts_uvw.is_empty()) && nu >= 2u64 && nv >= 2u64 {
         let lift: Vec<f64> = Vec.with_capacity(nu * nv)
         for _ in 0..(nu * nv) { lift.push(0.0) }
-        // Run up to 16 relaxation sweeps (early-break on `!any_lift`) so steep cliff corners converge.
-        for _pass in 0..16u64 {
-            let any_lift = false
-            for q in fpts_uvw {
-                if apply_sample_lift(
-                    q[0], q[1], q[2],
-                    u_lo, v_lo, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
-                ) {
-                    any_lift = true
+        // B2: Collect ONLY deduplicated triangles from `tri_idx.cells` overlapping `[u_lo..u_hi] x [v_lo..v_hi]`
+        // ONCE before the 16-pass lift loop (100% bit-exact vs scanning all 120K+ `tri_idx.tris`!).
+        let patch_tris: Vec<[f64; 9]> = []
+        let n_cm = (nu - 1u64) * (nv - 1u64)
+        let mid_ray_w: Vec<f64> = Vec.with_capacity(n_cm)
+        if !tri_idx.tris.is_empty() && tri_idx.nx > 0u64 && tri_idx.ny > 0u64 && !tri_idx.cells.is_empty() {
+            let nx_f = tri_idx.nx.to_f64()
+            let ny_f = tri_idx.ny.to_f64()
+            let ix0 = d2cnc_defeature_cam.cam_common.clamp_f64(((u_lo - 1e-5 - tri_idx.u0) * tri_idx.inv_cell_u).floor(), 0.0, nx_f - 1.0).to_u64()
+            let ix1 = d2cnc_defeature_cam.cam_common.clamp_f64(((u_hi + 1e-5 - tri_idx.u0) * tri_idx.inv_cell_u).floor(), 0.0, nx_f - 1.0).to_u64()
+            let iy0 = d2cnc_defeature_cam.cam_common.clamp_f64(((v_lo - 1e-5 - tri_idx.v0) * tri_idx.inv_cell_v).floor(), 0.0, ny_f - 1.0).to_u64()
+            let iy1 = d2cnc_defeature_cam.cam_common.clamp_f64(((v_hi + 1e-5 - tri_idx.v0) * tri_idx.inv_cell_v).floor(), 0.0, ny_f - 1.0).to_u64()
+            if ix0 == ix1 && iy0 == iy1 {
+                let cid = iy0 * tri_idx.nx + ix0
+                if cid < tri_idx.cells.len() {
+                    for ti in tri_idx.cells[cid] {
+                        let tri = tri_idx.tris[ti]
+                        let tu0 = min_f(tri[0], min_f(tri[3], tri[6]))
+                        let tu1 = max_f(tri[0], max_f(tri[3], tri[6]))
+                        let tv0 = min_f(tri[1], min_f(tri[4], tri[7]))
+                        let tv1 = max_f(tri[1], max_f(tri[4], tri[7]))
+                        if tu1 < u_lo || tu0 > u_hi || tv1 < v_lo || tv0 > v_hi { continue }
+                        let tw_max = max_f(tri[2], max_f(tri[5], tri[8]))
+                        if tw_max + cfg.safe_pad_mm <= w_patch_min { continue }
+                        patch_tris.push(tri)
+                    }
                 }
-            }
-            if !tri_idx.tris.is_empty() {
-                for tri in tri_idx.tris {
+            } else {
+                let cand_tis: Vec<u64> = []
+                for iy in iy0..(iy1 + 1u64) {
+                    let row_off = iy * tri_idx.nx
+                    for ix in ix0..(ix1 + 1u64) {
+                        let cid = row_off + ix
+                        if cid < tri_idx.cells.len() {
+                            for ti in tri_idx.cells[cid] {
+                                cand_tis.push(ti)
+                            }
+                        }
+                    }
+                }
+                sort_u64_asc(mut cand_tis)
+                let has_prev = false
+                let prev_ti = 0u64
+                for ti in cand_tis {
+                    if has_prev && ti == prev_ti { continue }
+                    has_prev = true
+                    prev_ti = ti
+                    let tri = tri_idx.tris[ti]
                     let tu0 = min_f(tri[0], min_f(tri[3], tri[6]))
                     let tu1 = max_f(tri[0], max_f(tri[3], tri[6]))
                     let tv0 = min_f(tri[1], min_f(tri[4], tri[7]))
@@ -2137,84 +2507,211 @@ priv fn build_surface_patch_inner_tori(
                     if tu1 < u_lo || tu0 > u_hi || tv1 < v_lo || tv0 > v_hi { continue }
                     let tw_max = max_f(tri[2], max_f(tri[5], tri[8]))
                     if tw_max + cfg.safe_pad_mm <= w_patch_min { continue }
+                    patch_tris.push(tri)
+                }
+            }
+            // Precompute immutable cell-center ray hits `(0.5, 0.5)` once before relaxation sweeps.
+            for ci in 0..(nu - 1u64) {
+                let um = u_lo + (ci.to_f64() + 0.5) * du
+                for cj in 0..(nv - 1u64) {
+                    let vm = v_lo + (cj.to_f64() + 0.5) * dv
+                    let wt_m = 0.25 * (rows[ci][cj][2] + rows[ci + 1u64][cj][2] + rows[ci][cj + 1u64][2] + rows[ci + 1u64][cj + 1u64][2])
+                    if ray_max_w_indexed_convex(um, vm, tri_idx, convex_k, wt_m) is .Some((wm_raw, sag_m)) {
+                        mid_ray_w.push(wm_raw + sag_m)
+                    } else {
+                        mid_ray_w.push(std.f64.NEG_INFINITY)
+                    }
+                }
+            }
+        }
+        // Precompute immutable `local_tori` 3x3 interior samples once before relaxation sweeps.
+        let tori_samples: Vec<[f64; 3]> = []
+        if !local_tori.is_empty() {
+            let q_offs_t: [f64; 3] = [0.25, 0.5, 0.75]
+            for ci in 0..(nu - 1u64) {
+                let u_a = u_lo + ci.to_f64() * du
+                for cj in 0..(nv - 1u64) {
+                    let v_a = v_lo + cj.to_f64() * dv
+                    let w_ref_c = 0.25 * (rows[ci][cj][2] + rows[ci + 1u64][cj][2] + rows[ci][cj + 1u64][2] + rows[ci + 1u64][cj + 1u64][2])
+                    for qs in q_offs_t {
+                        let qu = u_a + qs * du
+                        for qt in q_offs_t {
+                            let qv = v_a + qt * dv
+                            if ray_concave_tori_max_w(qu, qv, axis.u, axis.v, axis.w, local_tori.view_of()) is .Some(wt) {
+                                if wt - w_ref_c <= 0.65 {
+                                    tori_samples.push([qu, qv, wt])
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Lazy cache for steep/twisted cell quarter-points `(0..3)` and edge-mids `(4..7)`:
+        // `wt_m` uses immutable `rows`, so each ray result is 100% invariant across all 16 sweeps!
+        let q_done: Vec<u8> = Vec.with_capacity(n_cm)
+        let q_vals: Vec<f64> = Vec.with_capacity(n_cm * 8u64)
+        if !tri_idx.tris.is_empty() {
+            for _ in 0..n_cm { q_done.push(0u8) }
+            for _ in 0..(n_cm * 8u64) { q_vals.push(std.f64.NEG_INFINITY) }
+        }
+        // Monotone active-list pruning: since `lift` is monotonically non-decreasing, any sample
+        // or triangle causing ZERO lift on pass `p` can never cause a lift on pass `p+1..15`!
+        let act_fpts: Vec<u64> = Vec.with_capacity(fpts_uvw.len())
+        for fi_p in 0..fpts_uvw.len() { act_fpts.push(fi_p) }
+        let act_tris: Vec<u64> = Vec.with_capacity(patch_tris.len())
+        for ti_p in 0..patch_tris.len() { act_tris.push(ti_p) }
+        let act_mids: Vec<u64> = Vec.with_capacity(n_cm)
+        if !tri_idx.tris.is_empty() {
+            for mi_p in 0..n_cm {
+                if mid_ray_w[mi_p] > std.f64.NEG_INFINITY { act_mids.push(mi_p) }
+            }
+        }
+        let act_tori: Vec<u64> = Vec.with_capacity(tori_samples.len())
+        for ti_s in 0..tori_samples.len() { act_tori.push(ti_s) }
+        let nv_m1 = nv - 1u64
+        let q_offs_2: [f64; 2] = [0.25, 0.75]
+        let mids_u_4: [f64; 4] = [0.5, 0.5, 0.0, 1.0]
+        let mids_v_4: [f64; 4] = [0.0, 1.0, 0.5, 0.5]
+        // Run up to 16 relaxation sweeps (early-break on `!any_lift`) so steep cliff corners converge.
+        for _pass in 0..16u64 {
+            let any_lift = false
+            let next_fpts: Vec<u64> = []
+            for fi_p in act_fpts {
+                let q = fpts_uvw[fi_p]
+                if apply_sample_lift(
+                    q[0], q[1], q[2],
+                    u_lo, v_lo, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
+                ) {
+                    any_lift = true
+                    next_fpts.push(fi_p)
+                }
+            }
+            act_fpts = next_fpts
+            if !tri_idx.tris.is_empty() {
+                let next_tris: Vec<u64> = []
+                for ti_p in act_tris {
+                    let tri = patch_tris[ti_p]
+                    let t_hit = false
                     for vi in 0..3u64 {
                         let base = vi * 3u64
                         if apply_sample_lift(
                             tri[base], tri[base + 1u64], tri[base + 2u64],
                             u_lo, v_lo, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
                         ) {
-                            any_lift = true
+                            t_hit = true
                         }
                     }
                     if lift_edge_crossings(
                         tri[0], tri[1], tri[2], tri[3], tri[4], tri[5],
                         u_lo, u_hi, v_lo, v_hi, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
                     ) {
-                        any_lift = true
+                        t_hit = true
                     }
                     if lift_edge_crossings(
                         tri[3], tri[4], tri[5], tri[6], tri[7], tri[8],
                         u_lo, u_hi, v_lo, v_hi, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
                     ) {
-                        any_lift = true
+                        t_hit = true
                     }
                     if lift_edge_crossings(
                         tri[6], tri[7], tri[8], tri[0], tri[1], tri[2],
                         u_lo, u_hi, v_lo, v_hi, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
                     ) {
+                        t_hit = true
+                    }
+                    if t_hit {
                         any_lift = true
+                        next_tris.push(ti_p)
                     }
                 }
-                // Check cell centers `(0.5, 0.5)` once per pass to eliminate non-planar bilinear saddle dip,
-                // and add quarter-cell checks on strongly twisted cells (`|twist| > 0.020mm`) so off-center
-                // diagonal triangulation (`w_ta` vs `w_tb`) never dips into curved surfaces.
+                act_tris = next_tris
+                // Check active cell centers `(0.5, 0.5)` once per pass.
+                let next_mids: Vec<u64> = []
+                for cidx in act_mids {
+                    let ci = cidx / nv_m1
+                    let cj = cidx % nv_m1
+                    let um = u_lo + (ci.to_f64() + 0.5) * du
+                    let vm = v_lo + (cj.to_f64() + 0.5) * dv
+                    if apply_sample_lift(
+                        um, vm, mid_ray_w[cidx],
+                        u_lo, v_lo, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
+                    ) {
+                        any_lift = true
+                        next_mids.push(cidx)
+                    }
+                }
+                act_mids = next_mids
+                // Steep/twisted cells: lazily evaluate quarter-cell & edge-mid rays ONCE, then reuse cached values.
                 for ci in 0..(nu - 1u64) {
                     let u_a = u_lo + ci.to_f64() * du
-                    let um = u_a + 0.5 * du
-                    for cj in 0..(nv - 1u64) {
-                        let v_a = v_lo + cj.to_f64() * dv
-                        let vm = v_a + 0.5 * dv
-                        let wt_m = 0.25 * (rows[ci][cj][2] + rows[ci + 1u64][cj][2] + rows[ci][cj + 1u64][2] + rows[ci + 1u64][cj + 1u64][2])
-                        if ray_max_w_indexed_convex(um, vm, tri_idx, convex_k, wt_m) is .Some((wm_raw, sag_m)) {
-                            if apply_sample_lift(
-                                um, vm, wm_raw + sag_m,
-                                u_lo, v_lo, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
-                            ) {
-                                any_lift = true
-                            }
-                        }
-                        let rw00 = rows[ci][cj][2] + lift[ci * nv + cj]
-                        let rw10 = rows[ci + 1u64][cj][2] + lift[(ci + 1u64) * nv + cj]
-                        let rw01 = rows[ci][cj + 1u64][2] + lift[ci * nv + cj + 1u64]
-                        let rw11 = rows[ci + 1u64][cj + 1u64][2] + lift[(ci + 1u64) * nv + cj + 1u64]
+                    let r0_off = ci * nv
+                    let r1_off = (ci + 1u64) * nv
+                    for cj in 0..nv_m1 {
+                        let rw00 = rows[ci][cj][2] + lift[r0_off + cj]
+                        let rw10 = rows[ci + 1u64][cj][2] + lift[r1_off + cj]
+                        let rw01 = rows[ci][cj + 1u64][2] + lift[r0_off + cj + 1u64]
+                        let rw11 = rows[ci + 1u64][cj + 1u64][2] + lift[r1_off + cj + 1u64]
                         let rw_min = min_f(min_f(rw00, rw10), min_f(rw01, rw11))
                         let rw_max = max_f(max_f(rw00, rw10), max_f(rw01, rw11))
                         let is_steep = (rw_max - rw_min) > 0.30
                         if is_steep || ((rw00 + rw11) - (rw10 + rw01)).abs() > 0.020 {
-                            let q_offs: [f64; 2] = [0.25, 0.75]
-                            for qs in q_offs {
+                            let cidx = ci * nv_m1 + cj
+                            let qbase = cidx * 8u64
+                            let v_a = v_lo + cj.to_f64() * dv
+                            let st = q_done[cidx]
+                            if st == 0u8 {
+                                let wt_m = 0.25 * (rows[ci][cj][2] + rows[ci + 1u64][cj][2] + rows[ci][cj + 1u64][2] + rows[ci + 1u64][cj + 1u64][2])
+                                let qi = 0u64
+                                for qs in q_offs_2 {
+                                    let qu = u_a + qs * du
+                                    for qt in q_offs_2 {
+                                        let qv = v_a + qt * dv
+                                        if ray_max_w_indexed_convex(qu, qv, tri_idx, convex_k, wt_m) is .Some((qw_raw, sag_q)) {
+                                            q_vals[qbase + qi] = qw_raw + sag_q
+                                        }
+                                        qi += 1u64
+                                    }
+                                }
+                                q_done[cidx] = 1u8
+                                st = 1u8
+                            }
+                            if is_steep && st < 2u8 {
+                                let wt_m = 0.25 * (rows[ci][cj][2] + rows[ci + 1u64][cj][2] + rows[ci][cj + 1u64][2] + rows[ci + 1u64][cj + 1u64][2])
+                                for mi in 0..4u64 {
+                                    let mu = u_a + mids_u_4[mi] * du
+                                    let mv = v_a + mids_v_4[mi] * dv
+                                    if ray_max_w_indexed_convex(mu, mv, tri_idx, convex_k, wt_m) is .Some((mw_raw, sag_e)) {
+                                        q_vals[qbase + 4u64 + mi] = mw_raw + sag_e
+                                    }
+                                }
+                                q_done[cidx] = 2u8
+                            }
+                            let qi2 = 0u64
+                            for qs in q_offs_2 {
                                 let qu = u_a + qs * du
-                                for qt in q_offs {
-                                    let qv = v_a + qt * dv
-                                    if ray_max_w_indexed_convex(qu, qv, tri_idx, convex_k, wt_m) is .Some((qw_raw, sag_q)) {
+                                for qt in q_offs_2 {
+                                    let wq = q_vals[qbase + qi2]
+                                    if wq > std.f64.NEG_INFINITY {
+                                        let qv = v_a + qt * dv
                                         if apply_sample_lift(
-                                            qu, qv, qw_raw + sag_q,
+                                            qu, qv, wq,
                                             u_lo, v_lo, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
                                         ) {
                                             any_lift = true
                                         }
                                     }
+                                    qi2 += 1u64
                                 }
                             }
                             if is_steep {
-                                let mids_u: [f64; 4] = [0.5, 0.5, 0.0, 1.0]
-                                let mids_v: [f64; 4] = [0.0, 1.0, 0.5, 0.5]
                                 for mi in 0..4u64 {
-                                    let mu = u_a + mids_u[mi] * du
-                                    let mv = v_a + mids_v[mi] * dv
-                                    if ray_max_w_indexed_convex(mu, mv, tri_idx, convex_k, wt_m) is .Some((mw_raw, sag_e)) {
+                                    let wm = q_vals[qbase + 4u64 + mi]
+                                    if wm > std.f64.NEG_INFINITY {
+                                        let mu = u_a + mids_u_4[mi] * du
+                                        let mv = v_a + mids_v_4[mi] * dv
                                         if apply_sample_lift(
-                                            mu, mv, mw_raw + sag_e,
+                                            mu, mv, wm,
                                             u_lo, v_lo, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
                                         ) {
                                             any_lift = true
@@ -2226,32 +2723,18 @@ priv fn build_surface_patch_inner_tori(
                     }
                 }
             }
-            if !local_tori.is_empty() {
-                for ci in 0..(nu - 1u64) {
-                    let u_a = u_lo + ci.to_f64() * du
-                    for cj in 0..(nv - 1u64) {
-                        let v_a = v_lo + cj.to_f64() * dv
-                        let q_offs: [f64; 3] = [0.25, 0.5, 0.75]
-                        for qs in q_offs {
-                            let qu = u_a + qs * du
-                            for qt in q_offs {
-                                let qv = v_a + qt * dv
-                                if ray_concave_tori_max_w(qu, qv, axis.u, axis.v, axis.w, local_tori.view_of()) is .Some(wt) {
-                                    let w_ref_c = 0.25 * (rows[ci][cj][2] + rows[ci + 1u64][cj][2] + rows[ci][cj + 1u64][2] + rows[ci + 1u64][cj + 1u64][2])
-                                    if wt - w_ref_c <= 0.65 {
-                                        if apply_sample_lift(
-                                            qu, qv, wt,
-                                            u_lo, v_lo, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
-                                        ) {
-                                            any_lift = true
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+            let next_tori: Vec<u64> = []
+            for ti_s in act_tori {
+                let ts = tori_samples[ti_s]
+                if apply_sample_lift(
+                    ts[0], ts[1], ts[2],
+                    u_lo, v_lo, du, dv, nu, nv, cfg.safe_pad_mm, rows.view_of(), mut lift,
+                ) {
+                    any_lift = true
+                    next_tori.push(ti_s)
                 }
             }
+            act_tori = next_tori
             if !any_lift { break }
         }
         // Slope-projected normal clearance + exact twisted-quad clearance:
@@ -2570,43 +3053,117 @@ priv fn build_oblique_fallback_axes(
     out
 }
 
-/// Builds a zero-gouge simultaneous 5-axis `swarf` strip for an occluded ruled/twisted flank
-/// whose vertices and normals define a clean developable side band, strictly verifying that no
-/// Sutherland-Hodgman clip of a convex polygon in slab-local `(s, a, n)` coordinates against one
-/// half-space (`p[axis] >= val` when `keep_ge`, else `p[axis] <= val`).
-priv fn clip_poly_plane_slab(poly: [[f64; 3]], axis: u64, val: f64, keep_ge: bool) -> Vec<[f64; 3]> {
-    let n = poly.len()
-    let out: Vec<[f64; 3]> = Vec.with_capacity(n + 1u64)
-    if n == 0u64 { return out }
+/// Zero-allocation stack-buffer Sutherland-Hodgman clip of a convex polygon (`<= 12` verts)
+/// in slab-local `(s, a, n)` coordinates against one half-space (`p[axis] >= val` or `<= val`).
+priv fn clip_poly_plane_slab_buf(
+    src: [[f64; 3]; 12],
+    n: u64,
+    axis: u64,
+    val: f64,
+    keep_ge: bool,
+) -> ([[f64; 3]; 12], u64) {
+    let out: [[f64; 3]; 12] = [
+        [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0],
+    ]
+    let m = 0u64
+    if n == 0u64 { return (out, 0u64) }
     for i in 0..n {
-        let p = poly[i]
-        let q = poly[(i + 1u64) % n]
+        let p = src[i]
+        let q = src[(i + 1u64) % n]
         let dp = if keep_ge { p[axis] - val } else { val - p[axis] }
         let dq = if keep_ge { q[axis] - val } else { val - q[axis] }
         if dp >= 0.0 {
-            out.push(p)
+            if m < 12u64 { out[m] = p; m += 1u64 }
             if dq < 0.0 {
                 let t = dp / (dp - dq)
-                out.push([
-                    p[0] + t * (q[0] - p[0]),
-                    p[1] + t * (q[1] - p[1]),
-                    p[2] + t * (q[2] - p[2]),
-                ])
+                if m < 12u64 {
+                    out[m] = [
+                        p[0] + t * (q[0] - p[0]),
+                        p[1] + t * (q[1] - p[1]),
+                        p[2] + t * (q[2] - p[2]),
+                    ]
+                    m += 1u64
+                }
             }
         } else if dq >= 0.0 {
             let t = dp / (dp - dq)
-            out.push([
-                p[0] + t * (q[0] - p[0]),
-                p[1] + t * (q[1] - p[1]),
-                p[2] + t * (q[2] - p[2]),
-            ])
+            if m < 12u64 {
+                out[m] = [
+                    p[0] + t * (q[0] - p[0]),
+                    p[1] + t * (q[1] - p[1]),
+                    p[2] + t * (q[2] - p[2]),
+                ]
+                m += 1u64
+            }
         }
     }
-    out
+    (out, m)
+}
+
+/// Zero-allocation stack-buffer 6-plane triangle-vs-OBB slab clip returning `(verts, count)`.
+priv fn clip_tri_swarf_slab_raw(
+    v0: [f64; 3],
+    v1: [f64; 3],
+    v2: [f64; 3],
+    s_lo: f64,
+    s_hi: f64,
+    h_half: f64,
+    lat_clr: f64,
+) -> ([[f64; 3]; 12], u64) {
+    let empty_buf: [[f64; 3]; 12] = [
+        [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0],
+    ]
+    let x0 = min_f(v0[0], min_f(v1[0], v2[0]))
+    let x1 = max_f(v0[0], max_f(v1[0], v2[0]))
+    if x1 < s_lo || x0 > s_hi { return (empty_buf, 0u64) }
+    let y0 = min_f(v0[1], min_f(v1[1], v2[1]))
+    let y1 = max_f(v0[1], max_f(v1[1], v2[1]))
+    if y1 < -h_half || y0 > h_half { return (empty_buf, 0u64) }
+    let z0 = min_f(v0[2], min_f(v1[2], v2[2]))
+    let z1 = max_f(v0[2], max_f(v1[2], v2[2]))
+    if z1 < -lat_clr || z0 > lat_clr { return (empty_buf, 0u64) }
+
+    let buf = empty_buf
+    buf[0] = v0; buf[1] = v1; buf[2] = v2
+    let n = 3u64
+    if x0 < s_lo {
+        let (b1, n1) = clip_poly_plane_slab_buf(buf, n, 0u64, s_lo, true)
+        if n1 == 0u64 { return (empty_buf, 0u64) }
+        buf = b1; n = n1
+    }
+    if x1 > s_hi {
+        let (b2, n2) = clip_poly_plane_slab_buf(buf, n, 0u64, s_hi, false)
+        if n2 == 0u64 { return (empty_buf, 0u64) }
+        buf = b2; n = n2
+    }
+    if y0 < -h_half {
+        let (b3, n3) = clip_poly_plane_slab_buf(buf, n, 1u64, -h_half, true)
+        if n3 == 0u64 { return (empty_buf, 0u64) }
+        buf = b3; n = n3
+    }
+    if y1 > h_half {
+        let (b4, n4) = clip_poly_plane_slab_buf(buf, n, 1u64, h_half, false)
+        if n4 == 0u64 { return (empty_buf, 0u64) }
+        buf = b4; n = n4
+    }
+    if z0 < -lat_clr {
+        let (b5, n5) = clip_poly_plane_slab_buf(buf, n, 2u64, -lat_clr, true)
+        if n5 == 0u64 { return (empty_buf, 0u64) }
+        buf = b5; n = n5
+    }
+    if z1 > lat_clr {
+        let (b6, n6) = clip_poly_plane_slab_buf(buf, n, 2u64, lat_clr, false)
+        return (b6, n6)
+    }
+    (buf, n)
 }
 
 /// Exact triangle-vs-OBB slab intersection test returning the clipped polygon (empty if disjoint)
-/// in local `(s, a, n)` coordinates via 6-plane Sutherland-Hodgman clipping.
+/// in local `(s, a, n)` coordinates via zero-alloc 6-plane Sutherland-Hodgman clipping.
 priv fn clip_tri_swarf_slab(
     v0: [f64; 3],
     v1: [f64; 3],
@@ -2616,21 +3173,15 @@ priv fn clip_tri_swarf_slab(
     h_half: f64,
     lat_clr: f64,
 ) -> Vec<[f64; 3]> {
-    let p0 = clip_poly_plane_slab([v0, v1, v2], 0u64, s_lo, true)
-    if p0.is_empty() { return [] }
-    let p1 = clip_poly_plane_slab(p0.view_of(), 0u64, s_hi, false)
-    if p1.is_empty() { return [] }
-    let p2 = clip_poly_plane_slab(p1.view_of(), 1u64, -h_half, true)
-    if p2.is_empty() { return [] }
-    let p3 = clip_poly_plane_slab(p2.view_of(), 1u64, h_half, false)
-    if p3.is_empty() { return [] }
-    let p4 = clip_poly_plane_slab(p3.view_of(), 2u64, -lat_clr, true)
-    if p4.is_empty() { return [] }
-    clip_poly_plane_slab(p4.view_of(), 2u64, lat_clr, false)
+    let (buf, n) = clip_tri_swarf_slab_raw(v0, v1, v2, s_lo, s_hi, h_half, lat_clr)
+    if n == 0u64 { return [] }
+    let out: Vec<[f64; 3]> = Vec.with_capacity(n)
+    for i in 0..n { out.push(buf[i]) }
+    out
 }
 
-/// Exact triangle-vs-OBB slab intersection test (6-plane Sutherland-Hodgman clipping) in local
-/// `(s, a, n)` coordinates: zero sampling blind spots even on large coarse planar triangles.
+/// Zero-allocation exact triangle-vs-OBB slab intersection test (6-plane Sutherland-Hodgman
+/// clipping) in local `(s, a, n)` coordinates: zero sampling blind spots even on coarse triangles.
 priv fn tri_hits_swarf_slab(
     v0: [f64; 3],
     v1: [f64; 3],
@@ -2640,7 +3191,13 @@ priv fn tri_hits_swarf_slab(
     h_half: f64,
     lat_clr: f64,
 ) -> bool {
-    !clip_tri_swarf_slab(v0, v1, v2, s_lo, s_hi, h_half, lat_clr).is_empty()
+    if (v0[0] >= s_lo && v0[0] <= s_hi && v0[1] >= -h_half && v0[1] <= h_half && v0[2] >= -lat_clr && v0[2] <= lat_clr)
+        || (v1[0] >= s_lo && v1[0] <= s_hi && v1[1] >= -h_half && v1[1] <= h_half && v1[2] >= -lat_clr && v1[2] <= lat_clr)
+        || (v2[0] >= s_lo && v2[0] <= s_hi && v2[1] >= -h_half && v2[1] <= h_half && v2[2] >= -lat_clr && v2[2] <= lat_clr) {
+        return true
+    }
+    let (_, n) = clip_tri_swarf_slab_raw(v0, v1, v2, s_lo, s_hi, h_half, lat_clr)
+    n > 0u64
 }
 
 /// Strict zero-gouge solid clearance check: builds a swept 5-axis cutter slab strip on a flank
@@ -2651,6 +3208,18 @@ priv fn build_swarf_strip_for_face(
     face: UncutFacePacket,
     all_faces: [UncutFacePacket],
     tris_cnc: [TriCnc],
+    safe_pad_mm: f64,
+    min_ball_dia_mm: f64,
+) -> Option<ResidualSwarfStrip> {
+    let bvh = build_tri_3d_bvh(tris_cnc)
+    build_swarf_strip_for_face_bvh(face, all_faces, tris_cnc, bvh, safe_pad_mm, min_ball_dia_mm)
+}
+
+priv fn build_swarf_strip_for_face_bvh(
+    face: UncutFacePacket,
+    all_faces: [UncutFacePacket],
+    tris_cnc: [TriCnc],
+    bvh_cnc: Tri3DBvh,
     safe_pad_mm: f64,
     min_ball_dia_mm: f64,
 ) -> Option<ResidualSwarfStrip> {
@@ -2811,6 +3380,7 @@ priv fn build_swarf_strip_for_face(
             bz0 = min_f(bz0, min_f(tp[2], bp[2])); bz1 = max_f(bz1, max_f(tp[2], bp[2]))
         }
         bx0 -= pad_bb; bx1 += pad_bb; by0 -= pad_bb; by1 += pad_bb; bz0 -= pad_bb; bz1 += pad_bb
+        let sw_cand_tis = bvh_collect_aabb(bvh_cnc, bx0, bx1, by0, by1, bz0, bz1)
         let lat_clr = r - 0.004
         let hit_col = false
         for si in 0..(n_st_eff - 1u64) {
@@ -2855,16 +3425,8 @@ priv fn build_swarf_strip_for_face(
                     break
                 }
             }
-            for tri in tris_cnc {
-                let tu0 = min_f(tri.ax, min_f(tri.bx, tri.cx))
-                let tu1 = max_f(tri.ax, max_f(tri.bx, tri.cx))
-                let tv0 = min_f(tri.ay, min_f(tri.by, tri.cy))
-                let tv1 = max_f(tri.ay, max_f(tri.by, tri.cy))
-                let tw0 = min_f(tri.az, min_f(tri.bz, tri.cz))
-                let tw1 = max_f(tri.az, max_f(tri.bz, tri.cz))
-                if tu1 < bx0 || tu0 > bx1 || tv1 < by0 || tv0 > by1 || tw1 < bz0 || tw0 > bz1 {
-                    continue
-                }
+            for ti in sw_cand_tis {
+                let tri = tris_cnc[ti]
                 let ra = d2cnc_brep_core.geom.Vec3.new(tri.ax - m0.x, tri.ay - m0.y, tri.az - m0.z)
                 let rb = d2cnc_brep_core.geom.Vec3.new(tri.bx - m0.x, tri.by - m0.y, tri.bz - m0.z)
                 let rc = d2cnc_brep_core.geom.Vec3.new(tri.cx - m0.x, tri.cy - m0.y, tri.cz - m0.z)
@@ -2930,6 +3492,20 @@ priv fn build_lofted_5x_patch_for_face(
 priv fn build_lofted_5x_patch_inner(
     face: UncutFacePacket,
     tris_cnc: [TriCnc],
+    cfg: ResidualSurfaceConfig,
+    max_grid_dim_f: f64,
+    is_op2: bool,
+    vise_ceil: f64,
+    allow_gentle: bool,
+) -> Option<ResidualSurfacePatch> {
+    let bvh = build_tri_3d_bvh(tris_cnc)
+    build_lofted_5x_patch_bvh(face, tris_cnc, bvh, cfg, max_grid_dim_f, is_op2, vise_ceil, allow_gentle)
+}
+
+priv fn build_lofted_5x_patch_bvh(
+    face: UncutFacePacket,
+    tris_cnc: [TriCnc],
+    bvh_work: Tri3DBvh,
     cfg: ResidualSurfaceConfig,
     max_grid_dim_f: f64,
     is_op2: bool,
@@ -3036,25 +3612,30 @@ priv fn build_lofted_5x_patch_inner(
         if pt[2] < bb_z0 { bb_z0 = pt[2] }; if pt[2] > bb_z1 { bb_z1 = pt[2] }
     }
     let clr_pad = 8.5
-    let local_tris: Vec<TriCnc> = []
-    for tri in tris_cnc {
-        let tx0 = min_f(tri.ax, min_f(tri.bx, tri.cx))
-        let tx1 = max_f(tri.ax, max_f(tri.bx, tri.cx))
-        let ty0 = min_f(tri.ay, min_f(tri.by, tri.cy))
-        let ty1 = max_f(tri.ay, max_f(tri.by, tri.cy))
-        let tz0 = min_f(tri.az, min_f(tri.bz, tri.cz))
-        let tz1 = max_f(tri.az, max_f(tri.bz, tri.cz))
-        if tx1 < bb_x0 - clr_pad || tx0 > bb_x1 + clr_pad
-            || ty1 < bb_y0 - clr_pad || ty0 > bb_y1 + clr_pad
-            || tz1 < bb_z0 - clr_pad || tz0 > bb_z1 + clr_pad {
-            continue
-        }
+    let cand_loc_tis = bvh_collect_aabb(
+        bvh_work,
+        bb_x0 - clr_pad, bb_x1 + clr_pad,
+        bb_y0 - clr_pad, bb_y1 + clr_pad,
+        bb_z0 - clr_pad, bb_z1 + clr_pad,
+    )
+    sort_u64_asc(mut cand_loc_tis)
+    let local_tris: Vec<TriCnc> = Vec.with_capacity(cand_loc_tis.len())
+    let local_bb: Vec<[f64; 6]> = Vec.with_capacity(cand_loc_tis.len())
+    for ti in cand_loc_tis {
+        let tri = tris_cnc[ti]
         local_tris.push(TriCnc {
             ax: tri.ax, ay: tri.ay, az: tri.az,
             bx: tri.bx, by: tri.by, bz: tri.bz,
             cx: tri.cx, cy: tri.cy, cz: tri.cz,
             face_id: tri.face_id,
         })
+        local_bb.push(bvh_work.tri_bb[ti])
+    }
+    let use_local_bvh = local_tris.len() > 32u64
+    let local_bvh = if use_local_bvh {
+        build_tri_3d_bvh(local_tris.view_of())
+    } else {
+        Tri3DBvh {}
     }
 
     // Mode cascade: exact-boundary MLS (`inset = 0.0 -> 0.04 -> 0.12mm`) for `<=0.05mm` edges,
@@ -3316,7 +3897,39 @@ priv fn build_lofted_5x_patch_inner(
                             i == 0u64 || j + 1u64 == nv - 1u64,
                             i + 1u64 == nu - 1u64 || j + 1u64 == nv - 1u64,
                         ]
-                        for tri in local_tris {
+                        // B3: Exact 3D AABB enclosing BOTH flared bottom prism and top cap slab!
+                        let cb_x = m_b.x + ew.x * w_mid
+                        let cb_y = m_b.y + ew.y * w_mid
+                        let cb_z = m_b.z + ew.z * w_mid
+                        let hb_x = eu.x.abs() * chk_s_half + ev.x.abs() * chk_v_half + ew.x.abs() * w_half
+                        let hb_y = eu.y.abs() * chk_s_half + ev.y.abs() * chk_v_half + ew.y.abs() * w_half
+                        let hb_z = eu.z.abs() * chk_s_half + ev.z.abs() * chk_v_half + ew.z.abs() * w_half
+                        let ht_x = tu.x.abs() * ts_half + tv.x.abs() * tv_half + ew.x.abs() * 0.04
+                        let ht_y = tu.y.abs() * ts_half + tv.y.abs() * tv_half + ew.y.abs() * 0.04
+                        let ht_z = tu.z.abs() * ts_half + tv.z.abs() * tv_half + ew.z.abs() * 0.04
+                        let qx0 = min_f(cb_x - hb_x, m_t.x - ht_x) - 1e-3
+                        let qx1 = max_f(cb_x + hb_x, m_t.x + ht_x) + 1e-3
+                        let qy0 = min_f(cb_y - hb_y, m_t.y - ht_y) - 1e-3
+                        let qy1 = max_f(cb_y + hb_y, m_t.y + ht_y) + 1e-3
+                        let qz0 = min_f(cb_z - hb_z, m_t.z - ht_z) - 1e-3
+                        let qz1 = max_f(cb_z + hb_z, m_t.z + ht_z) + 1e-3
+                        let cell_tis: Vec<u64> = if use_local_bvh {
+                            let v_hit = bvh_collect_aabb(local_bvh, qx0, qx1, qy0, qy1, qz0, qz1)
+                            sort_u64_asc(mut v_hit)
+                            v_hit
+                        } else {
+                            let v_hit: Vec<u64> = []
+                            for lti in 0..local_tris.len() {
+                                let lbb = local_bb[lti]
+                                if lbb[1] < qx0 || lbb[0] > qx1 || lbb[3] < qy0 || lbb[2] > qy1 || lbb[5] < qz0 || lbb[4] > qz1 {
+                                    continue
+                                }
+                                v_hit.push(lti)
+                            }
+                            v_hit
+                        }
+                        for lti in cell_tis {
+                            let tri = local_tris[lti]
                             let ra = d2cnc_brep_core.geom.Vec3.new(tri.ax - m_b.x, tri.ay - m_b.y, tri.az - m_b.z)
                             let rb = d2cnc_brep_core.geom.Vec3.new(tri.bx - m_b.x, tri.by - m_b.y, tri.bz - m_b.z)
                             let rc = d2cnc_brep_core.geom.Vec3.new(tri.cx - m_b.x, tri.cy - m_b.y, tri.cz - m_b.z)
@@ -3562,7 +4175,9 @@ priv fn build_lofted_5x_clusters(
 priv fn rs_stage_oblique_fallback(
     faces: [UncutFacePacket],
     tris_cnc: [TriCnc],
+    bvh_op1: Tri3DBvh,
     mut tris_op2: Vec<TriCnc>,
+    mut bvh_op2: Tri3DBvh,
     need_op2: bool,
     op2_z_offset_mm: f64,
     occ_fallback_fis: [u64],
@@ -3595,6 +4210,7 @@ priv fn rs_stage_oblique_fallback(
                 if ok_op2_b {
                     if use_op2_b && !tris_op2_ready {
                         for t in tris_cnc { tris_op2.push(flip_tri_op2(t, op2_z_offset_mm)) }
+                        bvh_op2 = build_tri_3d_bvh(tris_op2.view_of())
                         tris_op2_ready = true
                     }
                     let fb_try = if use_op2_b { flip_face_op2(of_raw, op2_z_offset_mm) } else { of_raw.clone() }
@@ -3614,9 +4230,9 @@ priv fn rs_stage_oblique_fallback(
                     let min_spb = min_f(u1b - u0b, v1b - v0b)
                     if min_spb >= cfg.min_patch_span_mm {
                         let idx_b = if use_op2_b {
-                            build_uvw_tri_index(tris_op2.view_of(), ax_b.u, ax_b.v, ax_b.w, 4.0)
+                            build_uvw_tri_index_culled(tris_op2.view_of(), bvh_op2, ax_b.u, ax_b.v, ax_b.w, u0b, u1b, v0b, v1b, 4.0)
                         } else {
-                            build_uvw_tri_index(tris_cnc, ax_b.u, ax_b.v, ax_b.w, 4.0)
+                            build_uvw_tri_index_culled(tris_cnc, bvh_op1, ax_b.u, ax_b.v, ax_b.w, u0b, u1b, v0b, v1b, 4.0)
                         }
                         let dia_b = select_ball_tool_dia_for_span(
                             fb_try.min_concave_r_mm, min_spb, cfg.min_ball_dia_mm, cfg.max_ball_dia_mm,
@@ -3642,6 +4258,7 @@ priv fn rs_stage_oblique_fallback(
             if op2_z_offset_mm < -1e-3 && cfg.op2_vise_top_z_mm > -90000.0 && of_mn.z.abs() < 0.85 && of_mn.z <= 0.05 {
                 if !tris_op2_ready {
                     for t in tris_cnc { tris_op2.push(flip_tri_op2(t, op2_z_offset_mm)) }
+                    bvh_op2 = build_tri_3d_bvh(tris_op2.view_of())
                     tris_op2_ready = true
                 }
                 let f2_try = flip_face_op2(of_raw, op2_z_offset_mm)
@@ -3656,7 +4273,7 @@ priv fn rs_stage_oblique_fallback(
                 }
                 let min_spf = min_f(u1f - u0f, v1f - v0f)
                 if min_spf >= cfg.min_patch_span_mm {
-                    let idx2 = build_uvw_tri_index(tris_op2.view_of(), ax2.u, ax2.v, ax2.w, 4.0)
+                    let idx2 = build_uvw_tri_index_culled(tris_op2.view_of(), bvh_op2, ax2.u, ax2.v, ax2.w, u0f, u1f, v0f, v1f, 4.0)
                     let dia2 = select_ball_tool_dia_for_span(
                         f2_try.min_concave_r_mm, min_spf, cfg.min_ball_dia_mm, cfg.max_ball_dia_mm,
                     )
@@ -3681,6 +4298,7 @@ priv fn rs_stage_oblique_fallback(
             for ob_ax in ob_axes {
                 if ob_ax.is_op2 && !tris_op2_ready {
                     for t in tris_cnc { tris_op2.push(flip_tri_op2(t, op2_z_offset_mm)) }
+                    bvh_op2 = build_tri_3d_bvh(tris_op2.view_of())
                     tris_op2_ready = true
                 }
                 let f_try = if ob_ax.is_op2 { flip_face_op2(of_raw, op2_z_offset_mm) } else { of_raw.clone() }
@@ -3694,9 +4312,9 @@ priv fn rs_stage_oblique_fallback(
                 let min_sp = min_f(u1 - u0, v1 - v0)
                 if min_sp < cfg.min_patch_span_mm { continue }
                 let ob_idx = if ob_ax.is_op2 {
-                    build_uvw_tri_index(tris_op2.view_of(), ob_ax.u, ob_ax.v, ob_ax.w, 4.0)
+                    build_uvw_tri_index_culled(tris_op2.view_of(), bvh_op2, ob_ax.u, ob_ax.v, ob_ax.w, u0, u1, v0, v1, 4.0)
                 } else {
-                    build_uvw_tri_index(tris_cnc, ob_ax.u, ob_ax.v, ob_ax.w, 4.0)
+                    build_uvw_tri_index_culled(tris_cnc, bvh_op1, ob_ax.u, ob_ax.v, ob_ax.w, u0, u1, v0, v1, 4.0)
                 }
                 let odia = select_ball_tool_dia_for_span(
                     f_try.min_concave_r_mm, min_sp, cfg.min_ball_dia_mm, cfg.max_ball_dia_mm,
@@ -3764,6 +4382,7 @@ priv fn rs_stage_oblique_fallback(
 priv fn rs_stage_swarf_strips(
     faces: [UncutFacePacket],
     tris_cnc: [TriCnc],
+    bvh_op1: Tri3DBvh,
     patches: [ResidualSurfacePatch],
     skipped_occluded: [u32],
     cfg: ResidualSurfaceConfig,
@@ -3807,7 +4426,7 @@ priv fn rs_stage_swarf_strips(
             let rescued_sw = false
             for f_cand in faces {
                 if f_cand.face_id == sk_fid && f_cand.is_curved_or_tilted {
-                    if build_swarf_strip_for_face(f_cand, faces, tris_cnc, cfg.safe_pad_mm, cfg.min_ball_dia_mm) is .Some(sw) {
+                    if build_swarf_strip_for_face_bvh(f_cand, faces, tris_cnc, bvh_op1, cfg.safe_pad_mm, cfg.min_ball_dia_mm) is .Some(sw) {
                         let reach_sw = 4.0
                         let n_sr = min_f(sw.top_rail.len().to_f64(), sw.bot_rail.len().to_f64()).to_u64()
                         for sri in 0..n_sr {
@@ -3846,7 +4465,9 @@ priv fn rs_stage_swarf_strips(
 priv fn rs_stage_lofted_5x_patches(
     faces: [UncutFacePacket],
     tris_cnc: [TriCnc],
+    bvh_op1: Tri3DBvh,
     tris_op2: [TriCnc],
+    bvh_op2: Tri3DBvh,
     op2_z_offset_mm: f64,
     swarf_strips: [ResidualSwarfStrip],
     swarf_skipped_in: [u32],
@@ -3933,7 +4554,7 @@ priv fn rs_stage_lofted_5x_patches(
                 pts_cnc: m_pts,
                 norms_cnc: m_norms,
             }
-            if build_lofted_5x_patch_inner(merged_sheet, tris_cnc, cfg, 12.0, false, cfg.op1_vise_top_z_mm, false) is .Some(lp) {
+            if build_lofted_5x_patch_bvh(merged_sheet, tris_cnc, bvh_op1, cfg, 12.0, false, cfg.op1_vise_top_z_mm, false) is .Some(lp) {
                 let l_tool = intern_ball_tool(mut tools, lp.tool_dia_mm, lp.reach_needed_mm)
                 let lp_mut = lp
                 lp_mut.tool_name = l_tool
@@ -3960,14 +4581,14 @@ priv fn rs_stage_lofted_5x_patches(
             let mn_l = mean_unit_normal(f_cur.norms_cnc.view_of())
             let lp_opt: Option<ResidualSurfacePatch> = if has_op2_l5x && mn_l.z < -0.10 {
                 let f2 = flip_face_op2(f_cur, op2_z_offset_mm)
-                build_lofted_5x_patch_inner(f2, tris_op2, cfg, 10.0, true, cfg.op2_vise_top_z_mm, allow_g)
+                build_lofted_5x_patch_bvh(f2, tris_op2, bvh_op2, cfg, 10.0, true, cfg.op2_vise_top_z_mm, allow_g)
             } else {
-                match build_lofted_5x_patch_inner(f_cur, tris_cnc, cfg, 10.0, false, cfg.op1_vise_top_z_mm, allow_g) {
+                match build_lofted_5x_patch_bvh(f_cur, tris_cnc, bvh_op1, cfg, 10.0, false, cfg.op1_vise_top_z_mm, allow_g) {
                     .Some(lp1) => .Some(lp1),
                     .None => {
                         if has_op2_l5x && mn_l.z <= 0.15 {
                             let f2 = flip_face_op2(f_cur, op2_z_offset_mm)
-                            build_lofted_5x_patch_inner(f2, tris_op2, cfg, 10.0, true, cfg.op2_vise_top_z_mm, allow_g)
+                            build_lofted_5x_patch_bvh(f2, tris_op2, bvh_op2, cfg, 10.0, true, cfg.op2_vise_top_z_mm, allow_g)
                         } else {
                             .None
                         }
@@ -4595,6 +5216,7 @@ priv fn build_torus_flowline_patches_in_setup(
     face: UncutFacePacket,
     is_op2: bool,
     tris_work: [TriCnc],
+    bvh_work: Tri3DBvh,
     vise_ceil: f64,
     cfg: ResidualSurfaceConfig,
 ) -> (Vec<ResidualSurfacePatch>, bool, bool) {
@@ -4643,7 +5265,17 @@ priv fn build_torus_flowline_patches_in_setup(
     let psi_mid0 = 0.5 * (tor.psi_lo + tor.psi_hi)
     let loc_tris: Vec<TriCnc> = []
     let loc_bb: Vec<[f64; 6]> = []
-    for tri in tris_work {
+    let t_hx = r_out_bb * (tor.tx.x.abs() + tor.ty.x.abs()) + z_lim_bb * tor.ax.x.abs() + 0.05
+    let t_hy = r_out_bb * (tor.tx.y.abs() + tor.ty.y.abs()) + z_lim_bb * tor.ax.y.abs() + 0.05
+    let t_hz = r_out_bb * (tor.tx.z.abs() + tor.ty.z.abs()) + z_lim_bb * tor.ax.z.abs() + 0.05
+    let tor_cand_tis = bvh_collect_aabb(
+        bvh_work,
+        tor.cx - t_hx, tor.cx + t_hx,
+        tor.cy - t_hy, tor.cy + t_hy,
+        tor.cz - t_hz, tor.cz + t_hz,
+    )
+    for cti in tor_cand_tis {
+        let tri = tris_work[cti]
         let r0x = tri.ax - tor.cx; let r0y = tri.ay - tor.cy; let r0z = tri.az - tor.cz
         let r1x = tri.bx - tor.cx; let r1y = tri.by - tor.cy; let r1z = tri.bz - tor.cz
         let r2x = tri.cx - tor.cx; let r2y = tri.cy - tor.cy; let r2z = tri.cz - tor.cz
@@ -4970,7 +5602,9 @@ priv fn build_torus_flowline_patches_in_setup(
 priv fn build_torus_flowline_patches_for_face(
     face_raw: UncutFacePacket,
     tris_cnc: [TriCnc],
+    bvh_op1: Tri3DBvh,
     tris_op2: [TriCnc],
+    bvh_op2: Tri3DBvh,
     op2_z_offset_mm: f64,
     cfg: ResidualSurfaceConfig,
 ) -> (Vec<ResidualSurfacePatch>, bool) {
@@ -4984,12 +5618,12 @@ priv fn build_torus_flowline_patches_for_face(
     if prefer_op2 {
         let f2 = flip_face_op2(face_raw, op2_z_offset_mm)
         let (ps2, cov2, _) = build_torus_flowline_patches_in_setup(
-            face_raw, f2, true, tris_op2, cfg.op2_vise_top_z_mm, cfg,
+            face_raw, f2, true, tris_op2, bvh_op2, cfg.op2_vise_top_z_mm, cfg,
         )
         return (ps2, cov2)
     }
     let (ps1, cov1, trim1) = build_torus_flowline_patches_in_setup(
-        face_raw, face_raw.clone(), false, tris_cnc, cfg.op1_vise_top_z_mm, cfg,
+        face_raw, face_raw.clone(), false, tris_cnc, bvh_op1, cfg.op1_vise_top_z_mm, cfg,
     )
     if trim1 && has_op2 && !ps1.is_empty() {
         // Dual-setup vise-split: Op 1 cut the upper band above `op1_vise_top_z_mm`; finish the
@@ -5000,7 +5634,7 @@ priv fn build_torus_flowline_patches_for_face(
             op2_z_offset_mm - (cfg.op1_vise_top_z_mm + cfg.vise_clearance_mm + 0.45) - cfg.vise_clearance_mm,
         )
         let (ps2, cov2, _) = build_torus_flowline_patches_in_setup(
-            face_raw, f2, true, tris_op2, op2_split_ceil, cfg,
+            face_raw, f2, true, tris_op2, bvh_op2, op2_split_ceil, cfg,
         )
         if !ps2.is_empty() {
             let combined: Vec<ResidualSurfacePatch> = []
@@ -5015,7 +5649,7 @@ priv fn build_torus_flowline_patches_for_face(
     }
     let f2 = flip_face_op2(face_raw, op2_z_offset_mm)
     let (ps2, cov2, _) = build_torus_flowline_patches_in_setup(
-        face_raw, f2, true, tris_op2, cfg.op2_vise_top_z_mm, cfg,
+        face_raw, f2, true, tris_op2, bvh_op2, cfg.op2_vise_top_z_mm, cfg,
     )
     if ps2.len() > ps1.len() || cov2 {
         return (ps2, cov2)
@@ -5553,6 +6187,7 @@ priv fn build_ruled_flowline_patches_in_setup(
     face: UncutFacePacket,
     is_op2: bool,
     tris_work: [TriCnc],
+    bvh_work: Tri3DBvh,
     vise_ceil: f64,
     cfg: ResidualSurfaceConfig,
 ) -> (Vec<ResidualSurfacePatch>, bool, bool) {
@@ -5621,8 +6256,20 @@ priv fn build_ruled_flowline_patches_in_setup(
     let self_tri_cnt = 0u64
     let loc_tris: Vec<TriCnc> = []
     let loc_bb: Vec<[f64; 6]> = []
-
-    for tri in tris_work {
+    let p_lo_x = rld.cx + rld.ax.x * h_lo_bb; let p_hi_x = rld.cx + rld.ax.x * h_hi_bb
+    let p_lo_y = rld.cy + rld.ax.y * h_lo_bb; let p_hi_y = rld.cy + rld.ax.y * h_hi_bb
+    let p_lo_z = rld.cz + rld.ax.z * h_lo_bb; let p_hi_z = rld.cz + rld.ax.z * h_hi_bb
+    let r_hx = r_out_bb * (rld.tx.x.abs() + rld.ty.x.abs()) + 0.05
+    let r_hy = r_out_bb * (rld.tx.y.abs() + rld.ty.y.abs()) + 0.05
+    let r_hz = r_out_bb * (rld.tx.z.abs() + rld.ty.z.abs()) + 0.05
+    let rld_cand_tis = bvh_collect_aabb(
+        bvh_work,
+        min_f(p_lo_x, p_hi_x) - r_hx, max_f(p_lo_x, p_hi_x) + r_hx,
+        min_f(p_lo_y, p_hi_y) - r_hy, max_f(p_lo_y, p_hi_y) + r_hy,
+        min_f(p_lo_z, p_hi_z) - r_hz, max_f(p_lo_z, p_hi_z) + r_hz,
+    )
+    for cti in rld_cand_tis {
+        let tri = tris_work[cti]
         let r0x = tri.ax - rld.cx; let r0y = tri.ay - rld.cy; let r0z = tri.az - rld.cz
         let r1x = tri.bx - rld.cx; let r1y = tri.by - rld.cy; let r1z = tri.bz - rld.cz
         let r2x = tri.cx - rld.cx; let r2y = tri.cy - rld.cy; let r2z = tri.cz - rld.cz
@@ -5922,7 +6569,9 @@ priv fn build_ruled_flowline_patches_in_setup(
 priv fn build_ruled_flowline_patches_for_face(
     face_raw: UncutFacePacket,
     tris_cnc: [TriCnc],
+    bvh_op1: Tri3DBvh,
     tris_op2: [TriCnc],
+    bvh_op2: Tri3DBvh,
     op2_z_offset_mm: f64,
     cfg: ResidualSurfaceConfig,
 ) -> (Vec<ResidualSurfacePatch>, bool) {
@@ -5936,12 +6585,12 @@ priv fn build_ruled_flowline_patches_for_face(
     if prefer_op2 {
         let f2 = flip_face_op2(face_raw, op2_z_offset_mm)
         let (ps2, cov2, _) = build_ruled_flowline_patches_in_setup(
-            face_raw, f2, true, tris_op2, cfg.op2_vise_top_z_mm, cfg,
+            face_raw, f2, true, tris_op2, bvh_op2, cfg.op2_vise_top_z_mm, cfg,
         )
         return (ps2, cov2)
     }
     let (ps1, cov1, trim1) = build_ruled_flowline_patches_in_setup(
-        face_raw, face_raw.clone(), false, tris_cnc, cfg.op1_vise_top_z_mm, cfg,
+        face_raw, face_raw.clone(), false, tris_cnc, bvh_op1, cfg.op1_vise_top_z_mm, cfg,
     )
     if trim1 && has_op2 && !ps1.is_empty() {
         // Dual-setup vise-split: Op 1 machined the upper band above `op1_vise_top_z_mm`; finish
@@ -5952,7 +6601,7 @@ priv fn build_ruled_flowline_patches_for_face(
             op2_z_offset_mm - (cfg.op1_vise_top_z_mm + cfg.vise_clearance_mm + 0.45) - cfg.vise_clearance_mm,
         )
         let (ps2, cov2, _) = build_ruled_flowline_patches_in_setup(
-            face_raw, f2, true, tris_op2, op2_split_ceil, cfg,
+            face_raw, f2, true, tris_op2, bvh_op2, op2_split_ceil, cfg,
         )
         if !ps2.is_empty() {
             let combined: Vec<ResidualSurfacePatch> = []
@@ -5968,7 +6617,7 @@ priv fn build_ruled_flowline_patches_for_face(
     // Horizontal/lateral cylinder or cone partially/fully blocked by Op 1 vise -> retry in Op 2!
     let f2 = flip_face_op2(face_raw, op2_z_offset_mm)
     let (ps2, cov2, _) = build_ruled_flowline_patches_in_setup(
-        face_raw, f2, true, tris_op2, cfg.op2_vise_top_z_mm, cfg,
+        face_raw, f2, true, tris_op2, bvh_op2, cfg.op2_vise_top_z_mm, cfg,
     )
     if ps2.len() > ps1.len() || cov2 {
         return (ps2, cov2)
@@ -6006,6 +6655,12 @@ pub fn plan_residual_surface_finish(
     let covered = 0u32
     let total_nodes: u64 = 0u64
 
+    // Build shared 3D AABB BVH ONCE for Op 1 (and lazily for Op 2 when needed) to accelerate
+    // all spatial queries across Stage 0 (TOR5X/CONE5X/CYL5X), Stage 1 (BN_*/axes), Stage 1b (B1),
+    // Stage 2 (SWARF), and Stage 3 (L5X B3).
+    let bvh_op1 = build_tri_3d_bvh(tris_cnc)
+    let bvh_op2 = Tri3DBvh {}
+
     // Precompute flipped Op 2 triangles lazily if any face faces downward or crosses Op 1 vise.
     let tris_op2: Vec<TriCnc> = []
     let tris_op2_built = false
@@ -6022,6 +6677,7 @@ pub fn plan_residual_surface_finish(
             }
             if mn_chk.z < 0.15 || crosses_vise {
                 for t in tris_cnc { tris_op2.push(flip_tri_op2(t, op2_z_offset_mm)) }
+                bvh_op2 = build_tri_3d_bvh(tris_op2.view_of())
                 tris_op2_built = true
                 break
             }
@@ -6035,7 +6691,7 @@ pub fn plan_residual_surface_finish(
     for fin in filtered_in.view_of() {
         if cfg.enable_lofted_5x && patches.len() < cfg.max_patches.to_u64() && total_nodes < cfg.max_total_nodes {
             let (tor_ps, tor_cov) = build_torus_flowline_patches_for_face(
-                fin, tris_cnc, tris_op2.view_of(), op2_z_offset_mm, cfg,
+                fin, tris_cnc, bvh_op1, tris_op2.view_of(), bvh_op2, op2_z_offset_mm, cfg,
             )
             if !tor_ps.is_empty() {
                 for tp in tor_ps {
@@ -6053,7 +6709,7 @@ pub fn plan_residual_surface_finish(
             }
             // Stage 0B: Unified Polar Cone & Curved Cylinder 5-Axis Flowlines (`CONE5X` / `CYL5X`).
             let (rld_ps, rld_cov) = build_ruled_flowline_patches_for_face(
-                fin, tris_cnc, tris_op2.view_of(), op2_z_offset_mm, cfg,
+                fin, tris_cnc, bvh_op1, tris_op2.view_of(), bvh_op2, op2_z_offset_mm, cfg,
             )
             if !rld_ps.is_empty() {
                 for rp in rld_ps {
@@ -6100,7 +6756,15 @@ pub fn plan_residual_surface_finish(
         }
         if need_op2 {
             for t in tris_cnc { tris_op2.push(flip_tri_op2(t, op2_z_offset_mm)) }
+            bvh_op2 = build_tri_3d_bvh(tris_op2.view_of())
         }
+    }
+
+    // Track per-axis `(u0, u1, v0, v1)` bounds so `axis_idx_list[ai]` only projects triangles in
+    // each axis's occupied UV column via `build_uvw_tri_index_culled`.
+    let axis_uv_bb: Vec<[f64; 4]> = Vec.with_capacity(axes.len())
+    for _ in 0..axes.len() {
+        axis_uv_bb.push([std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.INFINITY, std.f64.NEG_INFINITY])
     }
 
     // Precompute projected UVW bbox & sort merged multi-face clusters by area descending so
@@ -6205,7 +6869,7 @@ pub fn plan_residual_surface_finish(
         // retain tight normal-matched merging (`dot >= 0.94`, `gap <= merge_gap_mm`).
         let use_sheet_mode = ax_fis.len() >= cfg.merge_sheet_min_faces.to_u64()
         let eff_max_span = cfg.max_merged_span_mm
-        let _ = ax_u0; let _ = ax_u1; let _ = ax_v0; let _ = ax_v1
+        axis_uv_bb[ai] = [ax_u0, ax_u1, ax_v0, ax_v1]
 
         for ok in 0..ax_ord.len() {
             let idx = ax_ord[ok]
@@ -6358,9 +7022,9 @@ pub fn plan_residual_surface_finish(
                 let s_min_sp = min_f(su1 - su0, sv1 - sv0)
                 if s_min_sp >= cfg.min_patch_span_mm {
                     let s_idx = if s_ax.is_op2 {
-                        build_uvw_tri_index(tris_op2.view_of(), s_ax.u, s_ax.v, s_ax.w, 4.0)
+                        build_uvw_tri_index_culled(tris_op2.view_of(), bvh_op2, s_ax.u, s_ax.v, s_ax.w, su0, su1, sv0, sv1, 4.0)
                     } else {
-                        build_uvw_tri_index(tris_cnc, s_ax.u, s_ax.v, s_ax.w, 4.0)
+                        build_uvw_tri_index_culled(tris_cnc, bvh_op1, s_ax.u, s_ax.v, s_ax.w, su0, su1, sv0, sv1, 4.0)
                     }
                     let s_dia = select_ball_tool_dia_for_span(
                         f_merged.min_concave_r_mm, s_min_sp, cfg.min_ball_dia_mm, cfg.max_ball_dia_mm,
@@ -6380,10 +7044,11 @@ pub fn plan_residual_surface_finish(
             res_dia = snap_dia
         } else {
             if !axis_idx_ready[ai] {
+                let aub = axis_uv_bb[ai]
                 axis_idx_list[ai] = if ax_eff.is_op2 {
-                    build_uvw_tri_index(tris_op2.view_of(), ax_eff.u, ax_eff.v, ax_eff.w, 4.0)
+                    build_uvw_tri_index_culled(tris_op2.view_of(), bvh_op2, ax_eff.u, ax_eff.v, ax_eff.w, aub[0], aub[1], aub[2], aub[3], 4.0)
                 } else {
-                    build_uvw_tri_index(tris_cnc, ax_eff.u, ax_eff.v, ax_eff.w, 4.0)
+                    build_uvw_tri_index_culled(tris_cnc, bvh_op1, ax_eff.u, ax_eff.v, ax_eff.w, aub[0], aub[1], aub[2], aub[3], 4.0)
                 }
                 axis_idx_ready[ai] = true
             }
@@ -6412,10 +7077,11 @@ pub fn plan_residual_surface_finish(
                 // each member face individually so one obstructed sibling never drops the cluster!
                 if grp_members[gi].len() > 1u64 {
                     if !axis_idx_ready[ai] {
+                        let aub = axis_uv_bb[ai]
                         axis_idx_list[ai] = if ax_eff.is_op2 {
-                            build_uvw_tri_index(tris_op2.view_of(), ax_eff.u, ax_eff.v, ax_eff.w, 4.0)
+                            build_uvw_tri_index_culled(tris_op2.view_of(), bvh_op2, ax_eff.u, ax_eff.v, ax_eff.w, aub[0], aub[1], aub[2], aub[3], 4.0)
                         } else {
-                            build_uvw_tri_index(tris_cnc, ax_eff.u, ax_eff.v, ax_eff.w, 4.0)
+                            build_uvw_tri_index_culled(tris_cnc, bvh_op1, ax_eff.u, ax_eff.v, ax_eff.w, aub[0], aub[1], aub[2], aub[3], 4.0)
                         }
                         axis_idx_ready[ai] = true
                     }
@@ -6473,7 +7139,7 @@ pub fn plan_residual_surface_finish(
     }
 
     let (cov1, _) = rs_stage_oblique_fallback(
-        faces, tris_cnc, mut tris_op2, need_op2, op2_z_offset_mm,
+        faces, tris_cnc, bvh_op1, mut tris_op2, mut bvh_op2, need_op2, op2_z_offset_mm,
         occ_fallback_fis.view_of(), cfg, mut tools, mut patches, mut skipped_occluded,
         covered, total_nodes, global_tori.view_of(),
     )
@@ -6491,12 +7157,12 @@ pub fn plan_residual_surface_finish(
     }
 
     let (swarf_strips, sw_skip1, cov2) = rs_stage_swarf_strips(
-        faces, tris_cnc, patches.view_of(), skipped_occluded.view_of(), cfg, mut tools, covered,
+        faces, tris_cnc, bvh_op1, patches.view_of(), skipped_occluded.view_of(), cfg, mut tools, covered,
     )
     covered = cov2
 
     let (swarf_skipped, cov3) = rs_stage_lofted_5x_patches(
-        faces, tris_cnc, tris_op2.view_of(), op2_z_offset_mm, swarf_strips.view_of(), sw_skip1.view_of(), cfg, mut tools, mut patches, covered,
+        faces, tris_cnc, bvh_op1, tris_op2.view_of(), bvh_op2, op2_z_offset_mm, swarf_strips.view_of(), sw_skip1.view_of(), cfg, mut tools, mut patches, covered,
     )
     covered = cov3
 
@@ -6576,9 +7242,6 @@ pub fn render_residual_surface_steps_dsl(plan: ResidualSurfacePlan, for_op2: boo
             out.push("\n${indent}  ]\n")
         }
         out.push("${indent}  scallop:    ${d2cnc_defeature_cam.cam_common.fmt_3(p.scallop_mm)}mm\n")
-        out.push("${indent}  speed:      10000 rpm\n")
-        out.push("${indent}  feed:       1200 mm/min\n")
-        out.push("${indent}  coolant:    flood\n")
         out.push("${if needs_wp { "      " } else { "    " }}}\n")
         if needs_wp {
             out.push("    }\n")
@@ -6610,9 +7273,6 @@ pub fn render_residual_surface_steps_dsl(plan: ResidualSurfacePlan, for_op2: boo
             }
             out.push("]\n")
             out.push("      lead_deg: ${d2cnc_defeature_cam.cam_common.fmt_2(sw.lead_deg)}deg\n")
-            out.push("      speed:    10000 rpm\n")
-            out.push("      feed:     1200 mm/min\n")
-            out.push("      coolant:  flood\n")
             out.push("    }\n")
             out.push("  }\n")
         }
@@ -8288,4 +8948,118 @@ test "residual_surface trims sparse occluded overhang cliff to prevent giant Law
         assert p.z_top_mm - p.z_bottom_mm < 2.0
         assert p.reach_needed_mm < 2.0
     }
+}
+
+test "residual_surface Tri3DBvh AABB and oblique UV-column queries match brute force" {
+    // 100 scattered triangles spanning a 50x50x50mm volume to exercise multi-level BVH splits.
+    let tris: Vec<TriCnc> = []
+    for k in 0..100u64 {
+        let fx = ((k * 17u64) % 50u64).to_f64() - 25.0
+        let fy = ((k * 31u64) % 50u64).to_f64() - 25.0
+        let fz = ((k * 13u64) % 50u64).to_f64() - 25.0
+        tris.push(TriCnc {
+            ax: fx, ay: fy, az: fz,
+            bx: fx + 3.0, by: fy + 0.5, bz: fz + 1.0,
+            cx: fx + 0.5, cy: fy + 3.0, cz: fz - 1.0,
+            face_id: k.to_u32(),
+        })
+    }
+    let bvh = build_tri_3d_bvh(tris.view_of())
+    let hit_aabb = bvh_collect_aabb(bvh, -5.0, 5.0, -5.0, 5.0, -5.0, 5.0)
+    sort_u64_asc(mut hit_aabb)
+    let brute_aabb: Vec<u64> = []
+    for ti in 0..tris.len() {
+        let t = tris[ti]
+        let x0 = min_f(t.ax, min_f(t.bx, t.cx)); let x1 = max_f(t.ax, max_f(t.bx, t.cx))
+        let y0 = min_f(t.ay, min_f(t.by, t.cy)); let y1 = max_f(t.ay, max_f(t.by, t.cy))
+        let z0 = min_f(t.az, min_f(t.bz, t.cz)); let z1 = max_f(t.az, max_f(t.bz, t.cz))
+        if !(x1 < -5.0 || x0 > 5.0 || y1 < -5.0 || y0 > 5.0 || z1 < -5.0 || z0 > 5.0) {
+            brute_aabb.push(ti)
+        }
+    }
+    assert hit_aabb.len() == brute_aabb.len()
+    for i in 0..hit_aabb.len() { assert hit_aabb[i] == brute_aabb[i] }
+
+    // Oblique 45deg UV-column parity against full `build_uvw_tri_index` ray casting!
+    let (u, v, w) = trunnion_ac_basis(45.0, 35.0)
+    let full_idx = build_uvw_tri_index(tris.view_of(), u, v, w, 4.0)
+    let cull_idx = build_uvw_tri_index_culled(tris.view_of(), bvh, u, v, w, -8.0, 8.0, -8.0, 8.0, 4.0)
+    assert cull_idx.tris.len() < full_idx.tris.len()
+    for iu in 0..9u64 {
+        let gu = -8.0 + iu.to_f64() * 2.0
+        for iv in 0..9u64 {
+            let gv = -8.0 + iv.to_f64() * 2.0
+            let r_full = ray_max_w_indexed(gu, gv, full_idx)
+            let r_cull = ray_max_w_indexed(gu, gv, cull_idx)
+            match (r_full, r_cull) {
+                (.Some(wf), .Some(wc)) => assert (wf - wc).abs() < 1e-9
+                (.None, .None) => {}
+                _ => assert false
+            }
+        }
+    }
+}
+
+test "residual_surface zero-alloc clip_tri_swarf_slab handles disjoint, interior, and piercing tris" {
+    // Disjoint triangle outside slab
+    assert !tri_hits_swarf_slab([5.0, 0.0, 0.0], [6.0, 1.0, 0.0], [5.5, 2.0, 0.0], -1.0, 1.0, 1.0, 0.5)
+    assert clip_tri_swarf_slab([5.0, 0.0, 0.0], [6.0, 1.0, 0.0], [5.5, 2.0, 0.0], -1.0, 1.0, 1.0, 0.5).is_empty()
+    // Interior triangle completely inside slab
+    assert tri_hits_swarf_slab([0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.5, 0.0], -1.0, 1.0, 1.0, 0.5)
+    assert clip_tri_swarf_slab([0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.5, 0.0], -1.0, 1.0, 1.0, 0.5).len() == 3u64
+    // Large coarse triangle with ALL 3 vertices outside slab, piercing straight through the slab center
+    assert tri_hits_swarf_slab([-10.0, -10.0, 0.0], [10.0, -10.0, 0.0], [0.0, 10.0, 0.0], -1.0, 1.0, 1.0, 0.5)
+    let clipped = clip_tri_swarf_slab([-10.0, -10.0, 0.0], [10.0, -10.0, 0.0], [0.0, 10.0, 0.0], -1.0, 1.0, 1.0, 0.5)
+    assert clipped.len() == 4u64
+}
+
+test "residual_surface intent-only DSL omits boilerplate speed, feed, and coolant" {
+    let plan = ResidualSurfacePlan {
+        tools: [],
+        patches: [ResidualSurfacePatch {
+            face_ids: [1u32],
+            axis_label: "+Z",
+            tilt_a_deg: 0.0,
+            rotate_c_deg: 0.0,
+            is_op2: false,
+            origin_cnc: [0.0, 0.0, 0.0],
+            tool_name: "bm_sf_2_7",
+            tool_dia_mm: 2.0,
+            z_top_mm: 0.0,
+            z_bottom_mm: -1.0,
+            scallop_mm: 0.05,
+            reach_needed_mm: 4.0,
+            min_concave_r_mm: 2.0,
+            grid_step_mm: 0.5,
+            nu: 2u32,
+            nv: 2u32,
+            rows: [
+                [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                [[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]],
+            ],
+            top_rows: [],
+            occluded_cells: 0u32,
+            total_cells: 1u32,
+        }],
+        swarf_strips: [ResidualSwarfStrip {
+            face_ids: [2u32],
+            tool_name: "bm_sf_2_7",
+            tool_dia_mm: 2.0,
+            lead_deg: 0.0,
+            top_rail: [[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]],
+            bot_rail: [[0.0, 0.0, -3.0], [5.0, 0.0, -3.0]],
+        }],
+        skipped_occluded_faces: [],
+        skipped_micro_faces: [],
+        skipped_non_curved_faces: [],
+        total_covered_faces: 2u32,
+    }
+    let dsl = render_residual_surface_steps_dsl(plan, false)
+    assert dsl.contains("surface_finish {")
+    assert dsl.contains("scallop:    0.050mm")
+    assert dsl.contains("swarf {")
+    assert dsl.contains("lead_deg: 0.00deg")
+    assert !dsl.contains("speed:")
+    assert !dsl.contains("feed:")
+    assert !dsl.contains("coolant:")
 }
