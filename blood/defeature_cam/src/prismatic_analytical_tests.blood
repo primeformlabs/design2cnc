@@ -506,3 +506,123 @@ test "prismatic_analytical preserves uniform pilots over heterogeneous rear coun
     assert folded.contains("z_bottom: -9.0000mm")
     assert !folded.contains("z_bottom: -13.0000mm")
 }
+
+test "prismatic_analytical emits twist_drill for vertical and 3+2 oblique 118deg drilled holes" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let f0 = d2cnc_brep_core.geom.Frame3.world()
+    // Block 80x80x25mm centered at XY=(0,0), Z=[0,25]
+    let .Ok(fb) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(-40.0, -40.0, 0.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    let .Ok(blk_raw) = d2cnc_brep_core.build.make_box(fb, 80.0, 80.0, 25.0) else { assert false; return }
+    let .Some(cur) = pa_test_validate_l0(move blk_raw) else { assert false; return }
+
+    // 1. Vertical D8.0mm (R=4.0) 118deg drilled hole at (18, 0), cyl z=[10, 25], tip z=[10-tip_h, 10]
+    let r_d = 4.0
+    let tip_h = r_d / (59.0 * std.f64.PI / 180.0).tan()
+    let drill_pts: [d2cnc_brep_core.geom.Pt2; 4] = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(r_d, tip_h),
+        d2cnc_brep_core.geom.Pt2.new(r_d, tip_h + 17.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, tip_h + 17.0),
+    ]
+    let .Ok(dprof) = d2cnc_brep_core.build.ProfileWire2.from_polygon(drill_pts) else { assert false; return }
+    let .Ok(vdrill_r) = d2cnc_brep_core.build.make_revol(
+        d2cnc_brep_core.geom.Pt3.new(18.0, 0.0, 10.0 - tip_h),
+        d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0),
+        dprof.clone(),
+        std.f64.TAU,
+    ) else { assert false; return }
+    let .Some(vdrill) = pa_test_validate_l0(move vdrill_r) else { assert false; return }
+    let .Ok(c1_r) = d2cnc_brep_core.boolean3d.boolean_3d(cur, vdrill, .Cut, mut fuel) else { assert false; return }
+    let .Some(c1) = pa_test_validate_l0(move c1_r) else { assert false; return }
+    cur = move c1
+
+    // 2. Cut a 22deg tilted mounting pad on x < -2 and drill a perpendicular oblique 22deg D8.0mm
+    //    118deg twist_drill hole into it (verifies both 3+2 oblique pad + oblique twist_drill!).
+    let ang_ob = 22.0 * std.f64.PI / 180.0
+    let u_ob = d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0)
+    let w_ob = d2cnc_brep_core.geom.Vec3.new(0.0, -ang_ob.sin(), ang_ob.cos())
+    let v_ob = d2cnc_brep_core.geom.Vec3.new(0.0, ang_ob.cos(), ang_ob.sin())
+    let f_pad = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(-42.0, -45.0 * v_ob.y, 18.0 - 45.0 * v_ob.z),
+        x_dir: u_ob,
+        y_dir: v_ob,
+        z_dir: w_ob,
+    }
+    let .Ok(pad_r) = d2cnc_brep_core.build.make_box(f_pad, 40.0, 90.0, 40.0) else { assert false; return }
+    let .Some(pad) = pa_test_validate_l0(move pad_r) else { assert false; return }
+    let .Ok(cp_r) = d2cnc_brep_core.boolean3d.boolean_3d(cur, pad, .Cut, mut fuel) else { assert false; return }
+    let .Some(cp) = pa_test_validate_l0(move cp_r) else { assert false; return }
+    cur = move cp
+
+    let p_ob_bot = d2cnc_brep_core.geom.Pt3.new(-20.0 - w_ob.x * 10.0, 0.0 - w_ob.y * 10.0, 18.0 - w_ob.z * 10.0)
+    let p_ob_tip = d2cnc_brep_core.geom.Pt3.new(p_ob_bot.x - w_ob.x * tip_h, p_ob_bot.y - w_ob.y * tip_h, p_ob_bot.z - w_ob.z * tip_h)
+    let .Ok(odrill_r) = d2cnc_brep_core.build.make_revol(p_ob_tip, w_ob, dprof, std.f64.TAU) else { assert false; return }
+    let .Some(odrill) = pa_test_validate_l0(move odrill_r) else { assert false; return }
+    let .Ok(c2_r) = d2cnc_brep_core.boolean3d.boolean_3d(cur, odrill, .Cut, mut fuel) else { assert false; return }
+    let .Some(c2) = pa_test_validate_l0(move c2_r) else { assert false; return }
+    cur = move c2
+
+    let cfg = d2cnc_defeature_cam.prismatic_analytical.AnalyticalPrismaticConfig {
+        program_name: "TwistDrillOblique",
+    }
+    let res = d2cnc_defeature_cam.prismatic_analytical.synthesize_analytical_prismatic(cur.snap, f0, cfg)
+    assert res.total_faces > 0u64
+    assert res.hole_op_count >= 2u64
+    assert res.dsl.contains("work_plane \"PA_OBL_1\"")
+    assert res.dsl.contains("type: twist_drill")
+    assert res.dsl.contains("point_angle: 118.00deg")
+    assert res.dsl.contains("depth_ref: full_dia")
+    assert res.covered_faces * 10u64 >= res.total_faces * 8u64
+}
+
+test "prismatic_analytical per-edge analytic loop offset preserves sharp walls and expands rims" {
+    // 1. Mixed filleted + sharp island loop (3 sides -5mm fillet, 1 bottom sharp edge held at 0.0mm):
+    let u_isl = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam {
+        segs: [
+            d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 130.0, y0: 165.0, x1: 130.0, y1: 285.0, is_arc: false },
+            d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 130.0, y0: 285.0, x1: 95.0, y1: 320.0, is_arc: true, cx: 95.0, cy: 285.0, rad: 35.0, cw: false },
+            d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 95.0, y0: 320.0, x1: 60.0, y1: 285.0, is_arc: true, cx: 95.0, cy: 285.0, rad: 35.0, cw: false },
+            d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 60.0, y0: 285.0, x1: 60.0, y1: 165.0, is_arc: false },
+            d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 60.0, y0: 165.0, x1: 130.0, y1: 165.0, is_arc: false },
+        ],
+    })
+    let ds_u: [f64; 5] = [-5.0, -5.0, -5.0, -5.0, 0.0]
+    let .Some(u_off) = d2cnc_defeature_cam.prismatic_analytical.pa_offset_loop2_analytic_per_edge(u_isl, ds_u) else {
+        assert false
+        return
+    }
+    assert (u_off.min_x - 65.0).abs() <= 0.01
+    assert (u_off.max_x - 125.0).abs() <= 0.01
+    assert (u_off.min_y - 165.0).abs() <= 0.01
+    assert (u_off.max_y - 315.0).abs() <= 0.01
+
+    // 2. Uniform +5mm outward offset of a 40x20 sharp rectangle inserts 4 exact R=5mm bridge arcs:
+    let r_lp = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam {
+        segs: [
+            d2cnc_defeature_cam.cam_common.Seg2Cam { x0: -20.0, y0: -10.0, x1: 20.0, y1: -10.0, is_arc: false },
+            d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 20.0, y0: -10.0, x1: 20.0, y1: 10.0, is_arc: false },
+            d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 20.0, y0: 10.0, x1: -20.0, y1: 10.0, is_arc: false },
+            d2cnc_defeature_cam.cam_common.Seg2Cam { x0: -20.0, y0: 10.0, x1: -20.0, y1: -10.0, is_arc: false },
+        ],
+    })
+    let ds_r: [f64; 4] = [5.0, 5.0, 5.0, 5.0]
+    let .Some(r_off) = d2cnc_defeature_cam.prismatic_analytical.pa_offset_loop2_analytic_per_edge(r_lp, ds_r) else {
+        assert false
+        return
+    }
+    assert r_off.segs.len() == 8u64
+    assert ((r_off.max_x - r_off.min_x) - 50.0).abs() <= 0.01
+    assert ((r_off.max_y - r_off.min_y) - 30.0).abs() <= 0.01
+
+    // 3. Full circle inward shrink (-3mm on R=10mm -> R=7mm):
+    let c_lp = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam {
+        is_full_circle: true, circ_cx: 5.0, circ_cy: -2.0, circ_rad: 10.0,
+    })
+    let ds_c: [f64; 1] = [-3.0]
+    let .Some(c_off) = d2cnc_defeature_cam.prismatic_analytical.pa_offset_loop2_analytic_per_edge(c_lp, ds_c) else {
+        assert false
+        return
+    }
+    assert c_off.is_full_circle
+    assert (c_off.circ_rad - 7.0).abs() <= 1e-4
+}
