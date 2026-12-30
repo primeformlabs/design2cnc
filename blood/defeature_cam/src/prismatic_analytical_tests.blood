@@ -16,7 +16,14 @@ test "prismatic_analytical unit box is pure prismatic" {
     assert res.stock_frame_to_cnc.len() == 16u64
     assert res.dsl.contains("profile_outside")
     assert res.dsl.contains("face_mill")
-    assert res.dsl.contains("line to")
+    assert res.dsl.contains("rect center:")
+    assert !res.dsl.contains("corner_rad: 0mm")
+    assert !res.dsl.contains("step_down:")
+    assert !res.dsl.contains("step_over:")
+    assert !res.dsl.contains("exact_z_top:")
+    assert !res.dsl.contains("units:    metric")
+    assert !res.dsl.contains("author:")
+    assert !res.dsl.contains("work_offset:")
 }
 
 test "prismatic_analytical frame selection flattens tall plate" {
@@ -268,4 +275,45 @@ test "prismatic_analytical detects exact N-fold polar_repeat contours and reject
     }
     let dsl_hex = d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl("hex6", hex_pts.view_of(), empty_c.view_of())
     assert dsl_hex.contains("contour hex6 (polar_repeat: 6, center: (5.0000mm, -3.0000mm))")
+
+    // 6. Sharp 4-seg axis-aligned rectangle folds to 1-line `rect` without `corner_rad: 0mm`.
+    let rect_pts: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(-10.0, -5.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, -5.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 5.0),
+        d2cnc_brep_core.geom.Pt2.new(-10.0, 5.0),
+    ]
+    let dsl_rect = d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl("r_box", rect_pts.view_of(), empty_c.view_of())
+    assert dsl_rect.contains("rect center: (0mm, 0mm), size: (20.0000mm, 10.0000mm)")
+    assert !dsl_rect.contains("corner_rad")
+
+    // 7. Rounded rectangle with R=2.0mm > 0.25mm folds to `rect ... corner_rad: 2.0000mm`;
+    //    tiny R=0.2mm <= 0.25mm stays explicit `start/line/arc` (`geom2d.blood:871` guard!).
+    let r2_segs: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = [
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: -8.0, y0: -5.0, x1: 8.0, y1: -5.0, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 8.0, y0: -5.0, x1: 10.0, y1: -3.0, is_arc: true, rad: 2.0, cw: false, cx: 8.0, cy: -3.0 },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 10.0, y0: -3.0, x1: 10.0, y1: 3.0, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 10.0, y0: 3.0, x1: 8.0, y1: 5.0, is_arc: true, rad: 2.0, cw: false, cx: 8.0, cy: 3.0 },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 8.0, y0: 5.0, x1: -8.0, y1: 5.0, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: -8.0, y0: 5.0, x1: -10.0, y1: 3.0, is_arc: true, rad: 2.0, cw: false, cx: -8.0, cy: 3.0 },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: -10.0, y0: 3.0, x1: -10.0, y1: -3.0, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: -10.0, y0: -3.0, x1: -8.0, y1: -5.0, is_arc: true, rad: 2.0, cw: false, cx: -8.0, cy: -3.0 },
+    ]
+    let .Some((rcx, rcy, rw, rh, rcr)) = d2cnc_defeature_cam.prismatic_analytical.detect_axis_aligned_rect(r2_segs.view_of()) else {
+        assert false
+        return
+    }
+    assert rcx.abs() < 1e-4 && rcy.abs() < 1e-4 && (rw - 20.0).abs() < 1e-4 && (rh - 10.0).abs() < 1e-4 && (rcr - 2.0).abs() < 1e-4
+
+    let r02_segs: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = [
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: -9.8, y0: -5.0, x1: 9.8, y1: -5.0, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 9.8, y0: -5.0, x1: 10.0, y1: -4.8, is_arc: true, rad: 0.2, cw: false, cx: 9.8, cy: -4.8 },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 10.0, y0: -4.8, x1: 10.0, y1: 4.8, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 10.0, y0: 4.8, x1: 9.8, y1: 5.0, is_arc: true, rad: 0.2, cw: false, cx: 9.8, cy: 4.8 },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 9.8, y0: 5.0, x1: -9.8, y1: 5.0, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: -9.8, y0: 5.0, x1: -10.0, y1: 4.8, is_arc: true, rad: 0.2, cw: false, cx: -9.8, cy: 4.8 },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: -10.0, y0: 4.8, x1: -10.0, y1: -4.8, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: -10.0, y0: -4.8, x1: -9.8, y1: -5.0, is_arc: true, rad: 0.2, cw: false, cx: -9.8, cy: -4.8 },
+    ]
+    assert d2cnc_defeature_cam.prismatic_analytical.detect_axis_aligned_rect(r02_segs.view_of()) is .None
 }
