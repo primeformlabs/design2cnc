@@ -554,6 +554,8 @@ priv fn pa_register_twist_drill(
         135.0
     } else if (point_angle_deg - 120.0).abs() <= 0.6 {
         120.0
+    } else if (point_angle_deg - 90.0).abs() <= 0.6 {
+        90.0
     } else {
         (point_angle_deg * 10.0).round() / 10.0
     }
@@ -3472,8 +3474,9 @@ priv fn pa_stage_cyl_holes(
         }
     }
 
-    // Pre-collect uncovered concave conical drill-point faces (`50°..70°` half-angle,
-    // tapering to `r_min <= 0.35mm`) ONCE for exact `twist_drill` pairing (`#276` P1B).
+    // Pre-collect uncovered concave conical drill-point faces (`43°..70°` half-angle,
+    // covering `90°..140°` standard drill/spot-drill tips tapering to `r_min <= 0.35mm`)
+    // ONCE for exact `twist_drill` pairing (`#276` P1B).
     let drill_cones: Vec<PaDrillCone> = []
     for fi in 0..nf {
         if covered[fi] { continue }
@@ -3482,7 +3485,7 @@ priv fn pa_stage_cyl_holes(
         if sid >= snap.surfaces.len() { continue }
         let .Cone { frame: cf, semi_angle_rad, ref_radius } = snap.surfaces[sid] else { continue }
         let half_deg = semi_angle_rad.abs() * 180.0 / std.f64.PI
-        if half_deg < 50.0 || half_deg > 70.0 { continue }
+        if half_deg < 43.0 || half_deg > 70.0 { continue }
         let ax_op1 = pa_unit(pa_world_to_frame_vec(stock_to_op1, cf.z_dir))
         let canon_ax = pa_canonical_axis(ax_op1)
         let orig_op1 = pa_world_to_frame_pt(stock_to_op1, cf.origin)
@@ -3605,6 +3608,7 @@ priv fn pa_stage_cyl_holes(
     // Check planar flat-bottom caps for every cylinder cluster, then assign optimal cardinal axis!
     let stock_half_x = part_dx * 0.5
     let stock_half_y = part_dy * 0.5
+    let extra_drill_holes: Vec<CylHoleFeat> = []
     for hi in 0..holes.len() {
         let h = holes[hi]
         let cx_s = h.axis_origin
@@ -3718,15 +3722,22 @@ priv fn pa_stage_cyl_holes(
         holes[hi].bottom_faces = cap_min_fs
         holes[hi].top_faces = cap_max_fs
 
-        // Pair coaxial conical drill-point faces (`50°..70°` half-angle) at `s0` or `s1` (`#276` P1B).
+        // Pair coaxial conical drill-point faces (`43°..70°` half-angle) at `s0` or `s1` (`#276` P1B).
+        // Track exact cone mouth radius `r_max` and 3D mouth point `p_m` so stepped/tapped holes
+        // (e.g. slightly smaller pilot drill cone beneath an annular shoulder) emit an exact-diameter
+        // drill op instead of over-sizing the drill and gouging the cone!
         let cone_min_fs: Vec<u32> = []
         let cone_max_fs: Vec<u32> = []
         let cone_min_deg = 0.0
         let cone_max_deg = 0.0
+        let cone_min_rmax = 0.0
+        let cone_max_rmax = 0.0
+        let cone_min_pm = d2cnc_brep_core.geom.Pt3 {}
+        let cone_max_pm = d2cnc_brep_core.geom.Pt3 {}
         for dc in drill_cones {
             if covered[dc.face_id.to_u64()] { continue }
             if ((dc.canon_ax).dot(ax_d)).abs() < cfg.axis_cos_tol { continue }
-            if (dc.r_max - rad).abs() > 0.08 { continue }
+            if dc.r_max > rad + 0.008 || dc.r_max < rad * 0.70 { continue }
             if pa_pt_line_dist(dc.axis_origin, cx_s, ax_d) > 0.05 { continue }
             let p_m = d2cnc_brep_core.geom.Pt3.new(
                 dc.axis_origin.x + dc.canon_ax.x * dc.s_mouth,
@@ -3738,9 +3749,17 @@ priv fn pa_stage_cyl_holes(
             if (s_m - s0).abs() <= 0.15 && m_dot > 0.5 {
                 cone_min_fs.push(dc.face_id)
                 cone_min_deg = dc.half_deg * 2.0
+                if dc.r_max > cone_min_rmax {
+                    cone_min_rmax = dc.r_max
+                    cone_min_pm = p_m
+                }
             } else if (s_m - s1).abs() <= 0.15 && m_dot < -0.5 {
                 cone_max_fs.push(dc.face_id)
                 cone_max_deg = dc.half_deg * 2.0
+                if dc.r_max > cone_max_rmax {
+                    cone_max_rmax = dc.r_max
+                    cone_max_pm = p_m
+                }
             }
         }
         let has_cone_min = !cone_min_fs.is_empty()
@@ -3887,6 +3906,8 @@ priv fn pa_stage_cyl_holes(
         let chosen_has_cone = if chosen_is_pos { has_cone_min } else { has_cone_max }
         let chosen_cone_deg = if chosen_is_pos { cone_min_deg } else { cone_max_deg }
         let chosen_cone_fs = if chosen_is_pos { cone_min_fs } else { cone_max_fs }
+        let chosen_cone_rmax = if chosen_is_pos { cone_min_rmax } else { cone_max_rmax }
+        let chosen_cone_pm = if chosen_is_pos { cone_min_pm } else { cone_max_pm }
         let has_cap_at_bottom = (if chosen_is_pos { holes[hi].has_bottom_cap } else { holes[hi].has_top_cap }) || chosen_has_cone
 
         // Exact 3D watertight non-gouge check: skip any concave cylinder whose interior
@@ -3971,17 +3992,24 @@ priv fn pa_stage_cyl_holes(
         // Here we store in `ca`'s native Op 1 coords; `emit_dsl` applies Op 2 flip cleanly!
         let depth = (z_top_c - z_bot_c).abs().max(0.5)
         // Conical-bottom twist drill (`#276` P1B): when the bottom is capped by a coaxial
-        // `50°..70°` drill-point cone, emit an exact `drill { tool: td_..., depth_ref: full_dia }`
-        // after verifying Law 3 legality (`tot_d <= 7.9*D`) and cone-tip non-gouge!
-        if chosen_has_cone && !is_thru {
-            let drill_dia = rad * 2.0
-            let drill_deg = chosen_cone_deg.max(100.0).min(145.0)
-            let tip_h = rad / (drill_deg * 0.5 * std.f64.PI / 180.0).tan()
-            let cyl_d = (z_top_c - z_bot_c).abs().max(0.1)
+        // `43°..70°` (`86°..140°` point angle) drill-point cone, emit an exact `drill { tool: td_...,
+        // depth_ref: full_dia }` after verifying Law 3 legality (`tot_d <= 7.9*D`) and cone-tip non-gouge!
+        // When the cone mouth `chosen_cone_rmax` is slightly smaller than `rad` (e.g. tapped/reamed hole
+        // with an annular shoulder above the pilot drill cone), emit BOTH the exact `2*chosen_cone_rmax`
+        // twist drill AND fall through to the flat bore `2*rad` so neither the cone nor shoulder gouges!
+        if chosen_has_cone && !is_thru && chosen_cone_rmax > 0.2 {
+            let z_cone_m = chosen_cone_pm.x * ca.w.x + chosen_cone_pm.y * ca.w.y + chosen_cone_pm.z * ca.w.z
+            let exact_flush = (rad - chosen_cone_rmax).abs() <= 0.008 && (z_cone_m - z_bot_c).abs() <= 0.008
+            let drill_r = if exact_flush { rad } else { chosen_cone_rmax }
+            let drill_z_bot = if exact_flush { z_bot_c } else { z_cone_m }
+            let drill_dia = drill_r * 2.0
+            let drill_deg = chosen_cone_deg.max(86.0).min(145.0)
+            let tip_h = drill_r / (drill_deg * 0.5 * std.f64.PI / 180.0).tan()
+            let cyl_d = (z_top_c - drill_z_bot).abs().max(0.1)
             let tot_d = cyl_d + tip_h
-            let cone_ok = drill_dia >= 0.4 && tot_d <= drill_dia * 7.9
+            let cone_ok = drill_dia >= 0.4 && tot_d <= drill_dia * 7.9 && drill_z_bot <= z_bot_c + 0.02
             if cone_ok && !op1_tris.is_empty() {
-                let z_tip = z_bot_c - tip_h
+                let z_tip = drill_z_bot - tip_h
                 for tr_d in op1_tris {
                     let skip_f = false
                     for f_ex in holes[hi].faces { if tr_d.face_idx == f_ex { skip_f = true; break } }
@@ -3991,10 +4019,10 @@ priv fn pa_stage_cyl_holes(
                     if skip_f { continue }
                     for tp in [tr_d.a, tr_d.b, tr_d.c] {
                         let tw = tp.x * ca.w.x + tp.y * ca.w.y + tp.z * ca.w.z
-                        if tw < z_tip + 0.06 || tw > z_bot_c - 0.03 { continue }
+                        if tw < z_tip + 0.06 || tw > drill_z_bot - 0.03 { continue }
                         let tu = tp.x * ca.u.x + tp.y * ca.u.y + tp.z * ca.u.z
                         let tv = tp.x * ca.v.x + tp.y * ca.v.y + tp.z * ca.v.z
-                        let r_at_w = rad * ((tw - z_tip) / tip_h).max(0.0).min(1.0)
+                        let r_at_w = drill_r * ((tw - z_tip) / tip_h).max(0.0).min(1.0)
                         if ((tu - u_c) * (tu - u_c) + (tv - v_c) * (tv - v_c)).sqrt() < r_at_w - 0.06 {
                             cone_ok = false
                             break
@@ -4005,25 +4033,50 @@ priv fn pa_stage_cyl_holes(
             }
             if cone_ok {
                 let tn_d = pa_register_twist_drill(mut extra_tools, drill_dia, drill_deg, tot_d)
-                holes[hi].chosen_axis = chosen_i
-                holes[hi].cut_u = u_c
-                holes[hi].cut_v = v_c
-                holes[hi].cut_z_top = z_top_c
-                holes[hi].cut_z_bot = z_bot_c
-                holes[hi].is_through = false
-                holes[hi].split_op2 = false
-                holes[hi].drill_point_deg = drill_deg
-                holes[hi].drill_tip_h = tip_h
-                holes[hi].cone_faces = chosen_cone_fs
-                holes[hi].tool_dia = drill_dia
-                holes[hi].tool_name = tn_d
-                holes[hi].cname = "pa_hole_${hi + 1}"
-                holes[hi].emitted = true
-                for fid in holes[hi].faces { covered[fid.to_u64()] = true }
-                for fid in holes[hi].cone_faces { covered[fid.to_u64()] = true }
-                for fid in holes[hi].bottom_faces { covered[fid.to_u64()] = true }
-                for fid in holes[hi].top_faces { covered[fid.to_u64()] = true }
-                continue
+                if exact_flush {
+                    holes[hi].chosen_axis = chosen_i
+                    holes[hi].cut_u = u_c
+                    holes[hi].cut_v = v_c
+                    holes[hi].cut_z_top = z_top_c
+                    holes[hi].cut_z_bot = drill_z_bot
+                    holes[hi].is_through = false
+                    holes[hi].split_op2 = false
+                    holes[hi].drill_point_deg = drill_deg
+                    holes[hi].drill_tip_h = tip_h
+                    holes[hi].cone_faces = chosen_cone_fs
+                    holes[hi].tool_dia = drill_dia
+                    holes[hi].tool_name = tn_d
+                    holes[hi].cname = "pa_hole_${hi + 1}"
+                    holes[hi].emitted = true
+                    for fid in holes[hi].faces { covered[fid.to_u64()] = true }
+                    for fid in holes[hi].cone_faces { covered[fid.to_u64()] = true }
+                    for fid in holes[hi].bottom_faces { covered[fid.to_u64()] = true }
+                    for fid in holes[hi].top_faces { covered[fid.to_u64()] = true }
+                    continue
+                } else {
+                    for fid in chosen_cone_fs { covered[fid.to_u64()] = true }
+                    extra_drill_holes.push(CylHoleFeat {
+                        axis_dir: ax_d,
+                        axis_origin: cx_s,
+                        radius: drill_r,
+                        s_min: s0,
+                        s_max: s1,
+                        chosen_axis: chosen_i,
+                        cut_u: u_c,
+                        cut_v: v_c,
+                        cut_z_top: z_top_c,
+                        cut_z_bot: drill_z_bot,
+                        is_through: false,
+                        split_op2: false,
+                        drill_point_deg: drill_deg,
+                        drill_tip_h: tip_h,
+                        cone_faces: chosen_cone_fs,
+                        tool_dia: drill_dia,
+                        tool_name: tn_d,
+                        cname: "pa_drill_${extra_drill_holes.len() + 1}",
+                        emitted: true,
+                    })
+                }
             }
         }
         let td = pa_pick_rigid_for_depth(rad * 2.0, rad * 1.96, depth)
@@ -4073,6 +4126,9 @@ priv fn pa_stage_cyl_holes(
         for fid in holes[hi].faces { covered[fid.to_u64()] = true }
         for fid in holes[hi].bottom_faces { covered[fid.to_u64()] = true }
         for fid in holes[hi].top_faces { covered[fid.to_u64()] = true }
+    }
+    for edh in extra_drill_holes {
+        holes.push(edh.clone())
     }
 
     // Coaxial pilot-through-counterbore depth normalization (`#232` Item 1):
