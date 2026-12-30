@@ -145,6 +145,7 @@ priv struct CavityCluster {
     is_axial_prismatic_od: bool
     is_enclosure_cavity: bool = false
     is_internal_axial_gear: bool = false
+    is_polar_ring_contour: bool = false
     internal_gear_tooth_count: u32 = 0u32
     internal_gear_root_dia_mm: f64 = 0.0
     internal_gear_tip_dia_mm: f64 = 0.0
@@ -2124,6 +2125,114 @@ pub fn try_render_rounded_rect_segs(
     let fcx = if cx.abs() < 0.0005 { 0.0 } else { cx }
     let fcy = if cy.abs() < 0.0005 { 0.0 } else { cy }
     .Some("contour ${name} {\n  rect center: (${fmt_4(fcx)}mm, ${fmt_4(fcy)}mm), size: (${fmt_4(w)}mm, ${fmt_4(h)}mm), corner_rad: ${fmt_4(r_ref)}mm\n}\n")
+}
+
+priv fn ig_pt_seg_dist(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let dx = b.0 - a.0
+    let dy = b.1 - a.1
+    let l2 = dx * dx + dy * dy
+    if l2 <= 1e-18 {
+        return std.f64.hypot(p.0 - a.0, p.1 - a.1)
+    }
+    let t = clamp_f(((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l2, 0.0, 1.0)
+    std.f64.hypot(p.0 - (a.0 + t * dx), p.1 - (a.1 + t * dy))
+}
+
+priv fn ig_rdp_mark(pts: [(f64, f64)], lo: u64, hi: u64, tol: f64, mut keep: [bool], depth: u32) {
+    if hi <= lo + 1u64 || depth >= 32u32 { return }
+    let pa = pts[lo]
+    let pb = pts[hi]
+    let d_max = -1.0
+    let i_max = lo
+    for i in (lo + 1u64)..hi {
+        let d = ig_pt_seg_dist(pts[i], pa, pb)
+        if d > d_max {
+            d_max = d
+            i_max = i
+        }
+    }
+    if d_max > tol && i_max > lo && i_max < hi {
+        keep[i_max] = true
+        ig_rdp_mark(pts, lo, i_max, tol, mut keep, depth + 1u32)
+        ig_rdp_mark(pts, i_max, hi, tol, mut keep, depth + 1u32)
+    }
+}
+
+priv fn ig_rdp_simplify(pts: [(f64, f64)], tol: f64) -> Vec<(f64, f64)> {
+    let n = pts.len()
+    if n <= 2u64 {
+        let out: Vec<(f64, f64)> = []
+        for p in pts { out.push(p) }
+        return out
+    }
+    let keep: Vec<bool> = []
+    for _ in 0..n { keep.push(false) }
+    keep[0u64] = true
+    keep[n - 1u64] = true
+    ig_rdp_mark(pts, 0u64, n - 1u64, tol, mut keep, 0u32)
+    let out: Vec<(f64, f64)> = []
+    for i in 0..n {
+        if keep[i] { out.push(pts[i]) }
+    }
+    out
+}
+
+/// Converts a single CCW internal axial gear/spline tooth-gullet polygon (`pts[0..2]` inner
+/// bore chord, `pts[2..]` involute tooth profile on bore radius `r_s`) into a single connected
+/// `polar_repeat: cnt` closed ring contour joined by a concentric bore-circle `arc to` bridge.
+/// Returns `.None` whenever any geometric safety invariant fails (falls back to `repeat N as i`).
+pub fn try_build_internal_gear_polar_ring(
+    name: str,
+    pts: [(f64, f64)],
+    cnt: u32,
+    r_tip_mm: f64,
+) -> Option<str> {
+    if cnt < 8u32 || pts.len() < 6u64 { return .None }
+    if poly_signed_area_2d(pts) <= 0.0 { return .None }
+    let n = pts.len()
+    let p_s = pts[2u64]
+    let p_e = pts[n - 1u64]
+    let r_s = std.f64.hypot(p_s.0, p_s.1)
+    let r_e = std.f64.hypot(p_e.0, p_e.1)
+    if r_s < 2.0 || (r_s - r_e).abs() > 0.05 { return .None }
+    if r_tip_mm > 4.0 && r_s > r_tip_mm + 0.05 { return .None }
+    let r0 = std.f64.hypot(pts[0u64].0, pts[0u64].1)
+    let r1 = std.f64.hypot(pts[1u64].0, pts[1u64].1)
+    if r0 >= r_s - 0.05 || r1 >= r_s - 0.05 { return .None }
+    let pitch_rad = 2.0 * std.f64.PI / cnt.to_u64().to_f64()
+    let a_s = std.f64.atan2(p_s.1, p_s.0)
+    let a_e = std.f64.atan2(p_e.1, p_e.0)
+    let tooth_span = a_e - a_s
+    while tooth_span <= -std.f64.PI { tooth_span += 2.0 * std.f64.PI }
+    while tooth_span > std.f64.PI { tooth_span -= 2.0 * std.f64.PI }
+    let gap = pitch_rad - tooth_span
+    // Require a positive CCW bridge gap so adjacent teeth never overlap or invert the arc.
+    if tooth_span <= 0.001 || gap <= 0.0005 { return .None }
+    let tooth_raw: Vec<(f64, f64)> = []
+    for i in 2u64..n {
+        let p = pts[i]
+        let rp = std.f64.hypot(p.0, p.1)
+        if rp < r_s - 0.05 { return .None }
+        let da = std.f64.atan2(p.1, p.0) - a_s
+        while da <= -std.f64.PI { da += 2.0 * std.f64.PI }
+        while da > std.f64.PI { da -= 2.0 * std.f64.PI }
+        if da < -0.001 || da > pitch_rad - 0.0003 { return .None }
+        tooth_raw.push(p)
+    }
+    let simp = ig_rdp_simplify(tooth_raw.view_of(), 0.002)
+    if simp.len() < 3u64 { return .None }
+    let c_p = std.f64.cos(pitch_rad)
+    let s_p = std.f64.sin(pitch_rad)
+    let nxt_x = p_s.0 * c_p - p_s.1 * s_p
+    let nxt_y = p_s.0 * s_p + p_s.1 * c_p
+    let out = "contour ${name} (polar_repeat: ${cnt}, center: (0mm, 0mm)) {\n"
+    out.push("  start (${fmt_5(simp[0u64].0)}mm, ${fmt_5(simp[0u64].1)}mm);\n")
+    for i in 1u64..simp.len() {
+        out.push("  line to (${fmt_5(simp[i].0)}mm, ${fmt_5(simp[i].1)}mm);\n")
+    }
+    out.push("  arc to (${fmt_5(nxt_x)}mm, ${fmt_5(nxt_y)}mm) rad ${fmt_5(r_s)}mm ccw;\n")
+    out.push("}\n")
+    .Some(out)
 }
 
 pub fn try_render_polar_repeat_poly(name: str, pts: [(f64, f64)]) -> Option<str> {
@@ -5219,35 +5328,28 @@ priv fn rc_emit_mill_turn(
                 let sd_ax = clamp_f(std.f64.min(t_dia * 0.65, 2.5), 0.25, std.f64.min(t_fl_ax, dz_op1_ax))
                 let gear_kind_lbl = if c.is_internal_axial_gear { "Internal Straight Spur Gear" } else { "Axial Spur Gear" }
                 src.push("\n  step \"${gear_kind_lbl} Zone ${ci + 1} (${cnt_ax}x, B0, D${fmt_num(t_dia)}mm)\" {\n")
-                src.push("    repeat ${cnt_ax} as i {\n")
-                src.push("      work_plane (\n")
-                src.push("        tilt_b:   0deg,\n")
-                src.push("        rotate_c: ${ang_expr_ax},\n")
-                src.push("        origin:   (0mm, 0mm, ${fmt_2(c.z_max_mach)}mm)\n")
-                src.push("      ) {\n")
-                src.push("        pocket {\n")
-                src.push("          tool:      ${c.tool_name}\n")
-                src.push("          boundary:  ${c.contour_name}\n")
-                src.push("          z_top:     ${fmt_2(z_top_ax)}mm\n")
-                src.push("          z_bottom:  ${fmt_2(-dz_op1_ax)}mm\n")
-                src.push("          entry:     ramp\n")
-                src.push("        }\n")
-                src.push("      }\n")
-                src.push("    }\n")
-                src.push("  }\n")
-                if split_op1_op2 {
-                    let s_ang_ax_o2 = std.f64.rem_euclid(180.0 + s_ang_ax, pitch_ax)
-                    let ang_expr_ax_o2 = if s_ang_ax_o2.abs() < 0.05 || (pitch_ax - s_ang_ax_o2).abs() < 0.05 {
-                        "i * (360deg / ${cnt_ax})"
-                    } else {
-                        "${fmt_5(s_ang_ax_o2)}deg + i * (360deg / ${cnt_ax})"
-                    }
-                    src.push("\n  step \"${gear_kind_lbl} Zone ${ci + 1} Op2 Back Half (${cnt_ax}x, B180, D${fmt_num(t_dia)}mm)\" {\n")
+                if c.is_polar_ring_contour {
+                    let c_rot_op1 = if s_ang_ax.abs() < 0.05 || (pitch_ax - s_ang_ax).abs() < 0.05 { "0deg" } else { "${fmt_5(s_ang_ax)}deg" }
+                    src.push("    work_plane (\n")
+                    src.push("      tilt_b:   0deg,\n")
+                    src.push("      rotate_c: ${c_rot_op1},\n")
+                    src.push("      origin:   (0mm, 0mm, ${fmt_2(c.z_max_mach)}mm)\n")
+                    src.push("    ) {\n")
+                    src.push("      pocket {\n")
+                    src.push("        tool:      ${c.tool_name}\n")
+                    src.push("        boundary:  ${c.contour_name}\n")
+                    src.push("        z_top:     ${fmt_2(z_top_ax)}mm\n")
+                    src.push("        z_bottom:  ${fmt_2(-dz_op1_ax)}mm\n")
+                    src.push("        entry:     ramp\n")
+                    src.push("      }\n")
+                    src.push("    }\n")
+                    src.push("  }\n")
+                } else {
                     src.push("    repeat ${cnt_ax} as i {\n")
                     src.push("      work_plane (\n")
-                    src.push("        tilt_b:   180deg,\n")
-                    src.push("        rotate_c: ${ang_expr_ax_o2},\n")
-                    src.push("        origin:   (0mm, 0mm, ${fmt_2(c.z_min_mach)}mm)\n")
+                    src.push("        tilt_b:   0deg,\n")
+                    src.push("        rotate_c: ${ang_expr_ax},\n")
+                    src.push("        origin:   (0mm, 0mm, ${fmt_2(c.z_max_mach)}mm)\n")
                     src.push("      ) {\n")
                     src.push("        pocket {\n")
                     src.push("          tool:      ${c.tool_name}\n")
@@ -5259,6 +5361,49 @@ priv fn rc_emit_mill_turn(
                     src.push("      }\n")
                     src.push("    }\n")
                     src.push("  }\n")
+                }
+                if split_op1_op2 {
+                    let s_ang_ax_o2 = std.f64.rem_euclid(180.0 + s_ang_ax, pitch_ax)
+                    let ang_expr_ax_o2 = if s_ang_ax_o2.abs() < 0.05 || (pitch_ax - s_ang_ax_o2).abs() < 0.05 {
+                        "i * (360deg / ${cnt_ax})"
+                    } else {
+                        "${fmt_5(s_ang_ax_o2)}deg + i * (360deg / ${cnt_ax})"
+                    }
+                    src.push("\n  step \"${gear_kind_lbl} Zone ${ci + 1} Op2 Back Half (${cnt_ax}x, B180, D${fmt_num(t_dia)}mm)\" {\n")
+                    if c.is_polar_ring_contour {
+                        let c_rot_op2 = if s_ang_ax_o2.abs() < 0.05 || (pitch_ax - s_ang_ax_o2).abs() < 0.05 { "0deg" } else { "${fmt_5(s_ang_ax_o2)}deg" }
+                        src.push("    work_plane (\n")
+                        src.push("      tilt_b:   180deg,\n")
+                        src.push("      rotate_c: ${c_rot_op2},\n")
+                        src.push("      origin:   (0mm, 0mm, ${fmt_2(c.z_min_mach)}mm)\n")
+                        src.push("    ) {\n")
+                        src.push("      pocket {\n")
+                        src.push("        tool:      ${c.tool_name}\n")
+                        src.push("        boundary:  ${c.contour_name}\n")
+                        src.push("        z_top:     ${fmt_2(z_top_ax)}mm\n")
+                        src.push("        z_bottom:  ${fmt_2(-dz_op1_ax)}mm\n")
+                        src.push("        entry:     ramp\n")
+                        src.push("      }\n")
+                        src.push("    }\n")
+                        src.push("  }\n")
+                    } else {
+                        src.push("    repeat ${cnt_ax} as i {\n")
+                        src.push("      work_plane (\n")
+                        src.push("        tilt_b:   180deg,\n")
+                        src.push("        rotate_c: ${ang_expr_ax_o2},\n")
+                        src.push("        origin:   (0mm, 0mm, ${fmt_2(c.z_min_mach)}mm)\n")
+                        src.push("      ) {\n")
+                        src.push("        pocket {\n")
+                        src.push("          tool:      ${c.tool_name}\n")
+                        src.push("          boundary:  ${c.contour_name}\n")
+                        src.push("          z_top:     ${fmt_2(z_top_ax)}mm\n")
+                        src.push("          z_bottom:  ${fmt_2(-dz_op1_ax)}mm\n")
+                        src.push("          entry:     ramp\n")
+                        src.push("        }\n")
+                        src.push("      }\n")
+                        src.push("    }\n")
+                        src.push("  }\n")
+                    }
                 }
                 cum_vol = push_cam_step(
                     mut cam_steps, cum_vol, total_vol_removed,
@@ -6906,6 +7051,29 @@ priv fn rc_emit_mill_turn(
                     if covered_by_fg { continue }
                 }
                 src.push("\n  step \"Op 2 Internal Rear Spline/Tooth Ring (${cnt_rc}x, D${fmt_num(2.0 * c.r_min_mm)}..D${fmt_num(2.0 * c.r_max_mm)}mm)\" {\n")
+                if c.is_polar_ring_contour {
+                    let c_rot_rc = if eff_s_ang_rc.abs() < 0.05 || (pitch_rc - eff_s_ang_rc).abs() < 0.05 { "0deg" } else { "${fmt_5(eff_s_ang_rc)}deg" }
+                    src.push("    work_plane (\n")
+                    src.push("      tilt_b:   180deg,\n")
+                    src.push("      rotate_c: ${c_rot_rc},\n")
+                    src.push("      origin:   ${ig_org_expr}\n")
+                    src.push("    ) {\n")
+                    src.push("      pocket {\n")
+                    src.push("        tool:      ${c.tool_name}\n")
+                    src.push("        boundary:  ${c.contour_name}\n")
+                    src.push("        z_top:     1mm\n")
+                    src.push("        z_bottom:  ${fmt_2(-z_bot_rc)}mm\n")
+                    src.push("        entry:     helix\n")
+                    src.push("      }\n")
+                    src.push("    }\n")
+                    src.push("  }\n")
+                    cum_vol = push_cam_step(
+                        mut cam_steps, cum_vol, total_vol_removed,
+                        c.source_step, "op2_internal_spline_ring", c.tool_name.clone(), cnt_rc, c.volume_mm3,
+                        "Op 2 rear polar_repeat ${cnt_rc}x", c.label.clone(),
+                    )
+                    continue
+                }
                 src.push("    repeat ${cnt_rc} as i {\n")
                 src.push("      work_plane (\n")
                 src.push("        tilt_b:   180deg,\n")
@@ -13707,7 +13875,8 @@ pub fn synthesize_reverse_cam(
                 })
             }
             let c_name_ax = "cav_${ci + 1}_ax"
-            let c_decl = "contour ${c_name_ax} {\n  polygon points: [\n"
+            let c_is_polar_ring = false
+            let c_decl = ""
             if c.is_internal_axial_gear && c.axial_xy_contour.len() >= 8u64 {
                 // Prune single-vertex outward flank spikes (< 0.045mm above long chord >= 0.8mm)
                 // so straight involute flanks never over-cut tooth metal while concave flanks & root
@@ -13746,18 +13915,26 @@ pub fn synthesize_reverse_cam(
                     }
                     ig_clean.push(pb)
                 }
-                let n_ig = ig_clean.len()
-                let stride_ig = if n_ig > 160u64 { (n_ig + 159u64) / 160u64 } else { 1u64 }
-                let em_ig = 0u64
-                let ii_g = 0u64
-                while ii_g < n_ig {
-                    let p_ig = ig_clean[ii_g]
-                    if em_ig > 0u64 { c_decl.push(",\n") }
-                    c_decl.push("    (${fmt_5(p_ig.0)}mm, ${fmt_5(p_ig.1)}mm)")
-                    em_ig += 1u64
-                    ii_g += stride_ig
+                if ax_int_n >= 8u32 && try_build_internal_gear_polar_ring(c_name_ax.clone(), ig_clean.view_of(), ax_int_n, r_tip_chk) is .Some(pr_ring) {
+                    c_decl = pr_ring
+                    c_is_polar_ring = true
+                } else {
+                    c_decl = "contour ${c_name_ax} {\n  polygon points: [\n"
+                    let n_ig = ig_clean.len()
+                    let stride_ig = if n_ig > 160u64 { (n_ig + 159u64) / 160u64 } else { 1u64 }
+                    let em_ig = 0u64
+                    let ii_g = 0u64
+                    while ii_g < n_ig {
+                        let p_ig = ig_clean[ii_g]
+                        if em_ig > 0u64 { c_decl.push(",\n") }
+                        c_decl.push("    (${fmt_5(p_ig.0)}mm, ${fmt_5(p_ig.1)}mm)")
+                        em_ig += 1u64
+                        ii_g += stride_ig
+                    }
+                    c_decl.push("\n  ]\n}\n")
                 }
             } else if c.is_internal_axial_gear && c.internal_gear_tip_dia_mm > 4.0 && c.internal_gear_root_dia_mm > c.internal_gear_tip_dia_mm && ax_int_n >= 8u32 {
+                c_decl = "contour ${c_name_ax} {\n  polygon points: [\n"
                 let r_tip_ig = 0.5 * c.internal_gear_tip_dia_mm
                 let r_root_ig = 0.5 * c.internal_gear_root_dia_mm
                 let sw_ig = if c.internal_gear_slot_width_mm > 0.1 { c.internal_gear_slot_width_mm } else { 1.0 }
@@ -13768,17 +13945,20 @@ pub fn synthesize_reverse_cam(
                 c_decl.push("    (${fmt_num(x0_ig)}mm, ${fmt_num(-hw_in_ig)}mm),\n")
                 c_decl.push("    (${fmt_num(r_root_ig)}mm, ${fmt_num(-hw_out_ig)}mm),\n")
                 c_decl.push("    (${fmt_num(r_root_ig)}mm, ${fmt_num(hw_out_ig)}mm)")
+                c_decl.push("\n  ]\n}\n")
             } else {
+                c_decl = "contour ${c_name_ax} {\n  polygon points: [\n"
                 for pi in 0..c.axial_xy_contour.len() {
                     if pi > 0 { c_decl.push(",\n") }
                     let p = c.axial_xy_contour[pi]
                     c_decl.push("    (${fmt_num(p.0)}mm, ${fmt_num(p.1)}mm)")
                 }
+                c_decl.push("\n  ]\n}\n")
             }
-            c_decl.push("\n  ]\n}\n")
             contour_decls.push(c_decl)
             let c_ax_from_rear = c.axial_access_from_rear
             cavities[ci].contour_name = c_name_ax
+            cavities[ci].is_polar_ring_contour = c_is_polar_ring
             cavities[ci].tool_name = t_name_ax
             cavities[ci].depth_mm = dz_ax
             if ax_int_n >= 8u32 {
