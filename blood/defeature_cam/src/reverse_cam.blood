@@ -1132,6 +1132,32 @@ pub fn rc_rslot_flat_z_span(
     (out_lo, out_hi)
 }
 
+/// Checks angular phase compatibility before merging two cylindrical cavity fragments.
+/// Never merges two single (`repeat_count == 1`) non-helical radial pockets separated by > 15 deg.
+pub fn rc_cavities_phase_compatible(
+    is_hel: bool,
+    is_cyl: bool,
+    st_rep: u32,
+    c_rep: u32,
+    rep_diff: u32,
+    is_ax_gear_pair: bool,
+    s_ang_cand: f64,
+    c_start_ang: f64,
+) -> bool {
+    if is_hel && st_rep >= 3u32 && c_rep >= 3u32 && rep_diff == 0u32 {
+        let p_ph = 360.0 / c_rep.to_u64().to_f64()
+        let d_ph = std.f64.rem_euclid(s_ang_cand - c_start_ang + 0.5 * p_ph, p_ph) - 0.5 * p_ph
+        d_ph.abs() <= 6.0
+    } else if !is_hel && st_rep == 1u32 && c_rep == 1u32 && is_ax_gear_pair {
+        false
+    } else if !is_hel && is_cyl && st_rep == 1u32 && c_rep == 1u32 {
+        let d_ph1 = std.f64.rem_euclid(s_ang_cand - c_start_ang + 180.0, 360.0) - 180.0
+        d_ph1.abs() <= 15.0
+    } else {
+        true
+    }
+}
+
 pub fn rc_prune_unused_contours(src: str) -> str {
     let lines: Vec<str> = []
     let start: u64 = 0u64
@@ -12627,15 +12653,16 @@ pub fn synthesize_reverse_cam(
                 } else {
                     std.f64.rem_euclid(g.start_angle_deg, 360.0)
                 }
-                let phase_ok = if is_hel && st.repeat_count >= 3u32 && c.repeat_count >= 3u32 && rep_diff == 0u32 {
-                    let p_ph = 360.0 / c.repeat_count.to_u64().to_f64()
-                    let d_ph = std.f64.rem_euclid(s_ang_cand - c.start_angle_deg + 0.5 * p_ph, p_ph) - 0.5 * p_ph
-                    d_ph.abs() <= 6.0
-                } else if !is_hel && st.repeat_count == 1u32 && c.repeat_count == 1u32 && (g.is_internal_axial_gear || c.is_internal_axial_gear) {
-                    false
-                } else {
-                    true
-                }
+                let phase_ok = rc_cavities_phase_compatible(
+                    is_hel,
+                    is_cyl,
+                    st.repeat_count,
+                    c.repeat_count,
+                    rep_diff,
+                    g.is_internal_axial_gear || c.is_internal_axial_gear,
+                    s_ang_cand,
+                    c.start_angle_deg,
+                )
                 let is_full_ring_wrap = width > 100.0 || c.width_mm > 100.0
                 if same_kind && pat_ok && phase_ok && !r_stacked && w_ok_m && !is_full_ring_wrap && r_close && rep_ok && (same_z_band || (z_overlap && (c.depth_mm - depth).abs() <= 3.0 && is_hel) || (is_hel && st.repeat_count <= 2u32 && r_exact && z_ov_half)) {
                     cavities[ci].volume_mm3 += st.delta_volume_mm3
