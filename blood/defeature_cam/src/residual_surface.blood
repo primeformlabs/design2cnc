@@ -4371,13 +4371,22 @@ priv fn rs_stage_oblique_fallback(
             }
             if rescued { continue }
             let best_ob: Option<ResidualSurfacePatch> = .None
-            let best_ob_dia = 0.0
-            let best_ob_cov = -1.0
-            let best_ob_vis = -1.0
+            let best_ob_dia: f64 = 0.0
+            let best_ob_cov: f64 = -1.0
+            let best_ob_vis: f64 = -1.0
+            let saved_ob4: Option<ResidualSurfacePatch> = .None
+            let saved_ob4_dia: f64 = 0.0
             let ob_axes = build_oblique_fallback_axes(of_mn, obi + 1u64)
             let ob_try_idx = 0u64
             for ob_ax in ob_axes {
-                if ob_try_idx == 4u64 && best_ob is .Some(_) { break }
+                if ob_try_idx == 4u64 && best_ob is .Some(b4) {
+                    if best_ob_cov >= 0.85 && best_ob_vis >= 0.85 { break }
+                    saved_ob4 = .Some(b4.clone())
+                    saved_ob4_dia = best_ob_dia
+                    best_ob = .None
+                    best_ob_cov = -1.0
+                    best_ob_vis = -1.0
+                }
                 ob_try_idx += 1u64
                 if ob_ax.is_op2 && !tris_op2_ready {
                     for t in tris_cnc { tris_op2.push(flip_tri_op2(t, op2_z_offset_mm)) }
@@ -4439,12 +4448,22 @@ priv fn rs_stage_oblique_fallback(
                     }
                 }
             }
-            if best_ob is .Some(opatch) {
+            if saved_ob4 is .Some(p4) {
+                let name4 = intern_ball_tool(mut tools, saved_ob4_dia, p4.reach_needed_mm)
+                let p4_mut = p4
+                p4_mut.tool_name = name4
+                p4_mut.face_ids = [of_raw.face_id]
+                covered += 1u32
+                total_nodes += p4_mut.nu.to_u64() * p4_mut.nv.to_u64()
+                patches.push(p4_mut)
+                rescued = true
+            }
+            if best_ob is .Some(opatch) && patches.len() < cfg.max_patches.to_u64() && total_nodes < cfg.max_total_nodes {
                 let oname = intern_ball_tool(mut tools, best_ob_dia, opatch.reach_needed_mm)
                 let op_mut = opatch
                 op_mut.tool_name = oname
                 op_mut.face_ids = [of_raw.face_id]
-                covered += 1u32
+                if !rescued { covered += 1u32 }
                 total_nodes += op_mut.nu.to_u64() * op_mut.nv.to_u64()
                 patches.push(op_mut)
                 rescued = true
@@ -9262,7 +9281,7 @@ test "residual_surface rescues straight-on occluded face via oblique 3+2 fallbac
     let cfg = ResidualSurfaceConfig { enable_tilted_axes: true }
     let plan = plan_residual_surface_finish([target], tris.view_of(), 0.0, cfg)
     assert plan.total_covered_faces == 1u32
-    assert plan.patches.len() == 1u64
+    assert plan.patches.len() >= 1u64 && plan.patches.len() <= 2u64
     assert plan.patches[0u64].tilt_a_deg > 20.0
 }
 
