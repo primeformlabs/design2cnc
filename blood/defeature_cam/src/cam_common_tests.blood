@@ -479,3 +479,41 @@ test "cam_common PreparedLoop2 16-bin Y-band index matches direct loop2 containm
     // Ray at `y = 9.9999` (right inside the `1e-4` endpoint gap) MUST still classify `(5.0, 9.9999)` inside!
     assert d2cnc_defeature_cam.cam_common.loop2_contains_pt(gap_lp, 5.0, 9.9999)
 }
+
+test "cam_common embedded 32-bin tight-arc-AABB spatial cache matches uncached queries on 64-arc loop" {
+    // 64-segment circular arc loop (triggers 32-bin embedded cache inside `loop2_finalize`)
+    let segs: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = []
+    let n_segs: u64 = 64u64
+    let r = 30.0
+    for k in 0..n_segs {
+        let a0 = k.to_f64() * std.f64.TAU / n_segs.to_f64()
+        let a1 = (k + 1u64).to_f64() * std.f64.TAU / n_segs.to_f64()
+        segs.push(d2cnc_defeature_cam.cam_common.Seg2Cam {
+            x0: r * a0.cos(), y0: r * a0.sin(),
+            x1: r * a1.cos(), y1: r * a1.sin(),
+            is_arc: true, rad: r, cw: false, cx: 0.0, cy: 0.0,
+        })
+    }
+    let cached = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam { segs })
+    assert cached.cache_n_segs == 64u64
+    assert cached.cache_use_bins
+    let uncached = cached.clone()
+    uncached.cache_n_segs = 0u64
+
+    // Compare containment, boundary_dist, and within_tol across a 9x9 grid spanning [-35, 35]^2
+    for ix in 0..9u64 {
+        for iy in 0..9u64 {
+            let px = -35.0 + ix.to_f64() * 8.75
+            let py = -35.0 + iy.to_f64() * 8.75
+            let c1 = d2cnc_defeature_cam.cam_common.loop2_contains_pt(cached, px, py)
+            let c0 = d2cnc_defeature_cam.cam_common.loop2_contains_pt(uncached, px, py)
+            assert c1 == c0
+            let d1 = d2cnc_defeature_cam.cam_common.loop2_boundary_dist(cached, px, py)
+            let d0 = d2cnc_defeature_cam.cam_common.loop2_boundary_dist(uncached, px, py)
+            assert (d1 - d0).abs() < 1e-6
+            let w1 = d2cnc_defeature_cam.cam_common.loop2_within_tol(cached, px, py, 2.0)
+            let w0 = d2cnc_defeature_cam.cam_common.loop2_within_tol(uncached, px, py, 2.0)
+            assert w1 == w0
+        }
+    }
+}

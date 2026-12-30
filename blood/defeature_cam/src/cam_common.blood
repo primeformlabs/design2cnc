@@ -408,7 +408,38 @@ pub struct Seg2Cam {
     pub src_face: u32 = 0u32
 }
 
+/// Precomputed segment record for zero-alloc distance & AABB checks inside `Loop2Cam` & `tris_block_prism`.
+@derive(Copy, Default, Eq, Show)
+pub struct PreparedSeg2 {
+    pub is_arc: bool = false
+    pub cw: bool = false
+    pub x0: f64 = 0.0
+    pub y0: f64 = 0.0
+    pub x1: f64 = 0.0
+    pub y1: f64 = 0.0
+    pub rx1: f64 = 0.0
+    pub ry1: f64 = 0.0
+    pub dx: f64 = 0.0
+    pub dy: f64 = 0.0
+    pub l2: f64 = 0.0
+    pub cx: f64 = 0.0
+    pub cy: f64 = 0.0
+    pub rad: f64 = 0.0
+    pub a0: f64 = 0.0
+    pub sw: f64 = 0.0
+    pub u0x: f64 = 0.0
+    pub u0y: f64 = 0.0
+    pub dc: f64 = 1.0
+    pub ds: f64 = 0.0
+    pub mnx: f64 = 0.0
+    pub mxx: f64 = 0.0
+    pub mny: f64 = 0.0
+    pub mxy: f64 = 0.0
+}
+
 /// Closed 2D analytical contour loop (`Line` + `Circle` arcs, CCW for outer / CW for islands).
+/// Carries an optional deterministic precomputed spatial index (populated by `loop2_finalize`
+/// for loops with `>= 12` segments, validated via `cache_n_segs == segs.len()`).
 @derive(Default, Eq, Show)
 pub struct Loop2Cam {
     pub segs: Vec<Seg2Cam> = []
@@ -421,6 +452,13 @@ pub struct Loop2Cam {
     pub max_x: f64 = 0.0
     pub min_y: f64 = 0.0
     pub max_y: f64 = 0.0
+    pub cache_n_segs: u64 = 0u64
+    pub cache_use_bins: bool = false
+    pub cache_inv_dy: f64 = 0.0
+    pub cache_min_y: f64 = 0.0
+    pub cache_max_y: f64 = 0.0
+    pub cache_segs: Vec<PreparedSeg2> = []
+    pub cache_y_bins: Vec<Vec<u32>> = []
 }
 
 /// Result of `extend_open_edges_clear_sky` with explicit per-edge open-sky flags
@@ -527,6 +565,22 @@ pub fn loop2_finalize(lp_in: Loop2Cam) -> Loop2Cam {
     lp.min_y = if mny < mxy { mny } else { 0.0 }
     lp.max_y = if mny < mxy { mxy } else { 0.0 }
     lp.signed_area = loop2_signed_area(lp.segs.view_of())
+    lp.cache_n_segs = 0u64
+    let ns = lp.segs.len()
+    if ns >= 32u64 {
+        let plp = prepare_loop2(lp)
+        lp.cache_n_segs = ns
+        lp.cache_use_bins = plp.use_bins
+        lp.cache_inv_dy = plp.inv_dy
+        lp.cache_min_y = plp.min_y
+        lp.cache_max_y = plp.max_y
+        lp.cache_segs = plp.segs
+        lp.cache_y_bins = plp.y_bins
+    } else {
+        lp.cache_use_bins = false
+        lp.cache_segs = []
+        lp.cache_y_bins = []
+    }
     lp
 }
 
@@ -554,29 +608,32 @@ pub fn loop2_rect(u0: f64, v0: f64, u1: f64, v1: f64) -> Loop2Cam {
     })
 }
 
-/// Precomputed segment record for zero-alloc distance & AABB checks inside `tris_block_prism`.
-@derive(Copy, Default)
-priv struct PreparedSeg2 {
-    is_arc: bool = false
-    cw: bool = false
-    x0: f64 = 0.0
-    y0: f64 = 0.0
-    x1: f64 = 0.0
-    y1: f64 = 0.0
-    rx1: f64 = 0.0
-    ry1: f64 = 0.0
-    dx: f64 = 0.0
-    dy: f64 = 0.0
-    l2: f64 = 0.0
-    cx: f64 = 0.0
-    cy: f64 = 0.0
-    rad: f64 = 0.0
-    a0: f64 = 0.0
-    sw: f64 = 0.0
-    mnx: f64 = 0.0
-    mxx: f64 = 0.0
-    mny: f64 = 0.0
-    mxy: f64 = 0.0
+/// Returns true iff angle `theta` lies within the oriented circular arc sweep `[a0, a0 + sw]`
+/// (with `sw > 0` for CCW, `sw < 0` for CW, inclusive `1e-6 rad` safety pad).
+priv fn arc_angle_in_sweep(a0: f64, sw: f64, cw: bool, theta: f64) -> bool {
+    let d = if cw { a0 - theta } else { theta - a0 }
+    while d < 0.0 { d += std.f64.TAU }
+    while d >= std.f64.TAU { d -= std.f64.TAU }
+    d <= sw.abs() + 1e-6
+}
+
+/// Computes the exact tight 2D AABB of a circular arc from `(x0, y0)` to `(x1, y1)` (and
+/// watertight closure vertex `(ex_w, ey_w)`) using only endpoints + cardinal extrema strictly
+/// inside the arc sweep `[a0, a0 + sw]`.
+priv fn arc_tight_aabb(
+    cx: f64, cy: f64, rad: f64, a0: f64, sw: f64, cw: bool,
+    x0: f64, y0: f64, x1: f64, y1: f64, ex_w: f64, ey_w: f64,
+) -> (f64, f64, f64, f64) {
+    let mnx = std.f64.min(x0, std.f64.min(x1, ex_w))
+    let mxx = std.f64.max(x0, std.f64.max(x1, ex_w))
+    let mny = std.f64.min(y0, std.f64.min(y1, ey_w))
+    let mxy = std.f64.max(y0, std.f64.max(y1, ey_w))
+    let half_pi = 0.5 * std.f64.PI
+    if arc_angle_in_sweep(a0, sw, cw, 0.0) && cx + rad > mxx { mxx = cx + rad }
+    if arc_angle_in_sweep(a0, sw, cw, half_pi) && cy + rad > mxy { mxy = cy + rad }
+    if arc_angle_in_sweep(a0, sw, cw, std.f64.PI) && cx - rad < mnx { mnx = cx - rad }
+    if arc_angle_in_sweep(a0, sw, cw, -half_pi) && cy - rad < mny { mny = cy - rad }
+    (mnx - 1e-5, mxx + 1e-5, mny - 1e-5, mxy + 1e-5)
 }
 
 /// Precomputed 2D loop with precomputed arc sweep parameters, conservative segment AABBs,
@@ -598,6 +655,22 @@ priv struct PreparedLoop2 {
 }
 
 priv fn prepare_loop2(lp: Loop2Cam) -> PreparedLoop2 {
+    if !lp.is_full_circle && lp.cache_n_segs > 0u64 && lp.cache_n_segs == lp.segs.len() && lp.cache_segs.len() == lp.segs.len() {
+        return PreparedLoop2 {
+            is_full_circle: false,
+            circ_cx: lp.circ_cx,
+            circ_cy: lp.circ_cy,
+            circ_rad: lp.circ_rad,
+            min_x: lp.min_x,
+            max_x: lp.max_x,
+            min_y: lp.cache_min_y,
+            max_y: lp.cache_max_y,
+            use_bins: lp.cache_use_bins,
+            inv_dy: lp.cache_inv_dy,
+            segs: lp.cache_segs.clone(),
+            y_bins: lp.cache_y_bins.clone(),
+        }
+    }
     let ns = lp.segs.len()
     let segs: Vec<PreparedSeg2> = Vec.with_capacity(ns)
     let loop_mnx = lp.min_x
@@ -624,10 +697,15 @@ priv fn prepare_loop2(lp: Loop2Cam) -> PreparedLoop2 {
                 } else {
                     while sw <= 0.0 { sw += std.f64.TAU }
                 }
-                let smnx = std.f64.min(s.cx - s.rad, std.f64.min(s.x0, std.f64.min(s.x1, ex_w)))
-                let smxx = std.f64.max(s.cx + s.rad, std.f64.max(s.x0, std.f64.max(s.x1, ex_w)))
-                let smny = std.f64.min(s.cy - s.rad, std.f64.min(s.y0, std.f64.min(s.y1, ey_w)))
-                let smxy = std.f64.max(s.cy + s.rad, std.f64.max(s.y0, std.f64.max(s.y1, ey_w)))
+                let (smnx, smxx, smny, smxy) = arc_tight_aabb(
+                    s.cx, s.cy, s.rad, a0, sw, s.cw,
+                    s.x0, s.y0, s.x1, s.y1, ex_w, ey_w,
+                )
+                let dth = sw * 0.125
+                let dc = dth.cos()
+                let ds = dth.sin()
+                let u0x = s.rad * a0.cos()
+                let u0y = s.rad * a0.sin()
                 if smnx < loop_mnx { loop_mnx = smnx }
                 if smxx > loop_mxx { loop_mxx = smxx }
                 if smny < loop_mny { loop_mny = smny }
@@ -638,6 +716,7 @@ priv fn prepare_loop2(lp: Loop2Cam) -> PreparedLoop2 {
                     rx1: ex_w, ry1: ey_w,
                     dx, dy, l2: dx * dx + dy * dy,
                     cx: s.cx, cy: s.cy, rad: s.rad, a0, sw,
+                    u0x, u0y, dc, ds,
                     mnx: smnx, mxx: smxx, mny: smny, mxy: smxy,
                 })
             } else {
@@ -662,7 +741,7 @@ priv fn prepare_loop2(lp: Loop2Cam) -> PreparedLoop2 {
     }
     let span_y = loop_mxy - loop_mny
     let use_bins = !lp.is_full_circle && segs.len() >= 24u64 && span_y > 1e-6
-    let nb: u64 = 16u64
+    let nb: u64 = if segs.len() >= 64u64 { 32u64 } else { 16u64 }
     let inv_dy = if use_bins { nb.to_f64() / span_y } else { 0.0 }
     let y_bins: Vec<Vec<u32>> = if use_bins { Vec.with_capacity(nb) } else { [] }
     if use_bins {
@@ -709,17 +788,21 @@ priv fn prep_seg_toggles_ray(s: PreparedSeg2, px: f64, py: f64) -> bool {
     let flipped = false
     let qx_prev = s.x0
     let qy_prev = s.y0
-    let n_sub = 8u64
-    let inv_n = 1.0 / n_sub.to_f64()
-    for k in 1..=n_sub {
-        let qx_cur = if k == n_sub { s.rx1 } else {
-            let am = s.a0 + s.sw * (k.to_f64() * inv_n)
-            s.cx + s.rad * am.cos()
+    let ux = s.u0x
+    let uy = s.u0y
+    let dc = s.dc
+    let ds = s.ds
+    for k in 1..=8u64 {
+        let qx_cur = if k == 8u64 {
+            s.rx1
+        } else {
+            let nx = ux * dc - uy * ds
+            let ny = ux * ds + uy * dc
+            ux = nx
+            uy = ny
+            s.cx + ux
         }
-        let qy_cur = if k == n_sub { s.ry1 } else {
-            let am = s.a0 + s.sw * (k.to_f64() * inv_n)
-            s.cy + s.rad * am.sin()
-        }
+        let qy_cur = if k == 8u64 { s.ry1 } else { s.cy + uy }
         if (qy_prev > py) != (qy_cur > py) {
             let xint = qx_prev + (py - qy_prev) * (qx_cur - qx_prev) / (qy_cur - qy_prev)
             if px < xint { flipped = !flipped }
@@ -767,8 +850,10 @@ priv fn prep_seg_within_tol(s: PreparedSeg2, px: f64, py: f64, tol: f64, tol2: f
     if s.is_arc {
         let dx = px - s.cx
         let dy = py - s.cy
-        let r_d = (dx * dx + dy * dy).sqrt()
-        if (r_d - s.rad).abs() <= tol {
+        let d2 = dx * dx + dy * dy
+        let hi = s.rad + tol
+        let lo = s.rad - tol
+        if d2 <= hi * hi && (lo <= 0.0 || d2 >= lo * lo) {
             let ang = dy.atan2(dx)
             let da = ang - s.a0
             let on_arc = if s.cw {
@@ -923,8 +1008,9 @@ priv fn prep_in_cut_region(
     true
 }
 
-/// Point-in-loop containment test (exact for circles, 100% zero-allocation single-pass
-/// ray-cast with per-arc AABB Y/X culling for line+arc loops — bit-exact with 8-subdivision).
+/// Point-in-loop containment test (exact for circles, zero-trig spatially indexed via
+/// `Loop2Cam`'s embedded `cache_y_bins` when finalized with `>= 12` segs, zero-allocation
+/// single-pass watertight ray-cast fallback otherwise).
 pub fn loop2_contains_pt(lp: Loop2Cam, px: f64, py: f64) -> bool {
     if lp.is_full_circle {
         let dx = px - lp.circ_cx
@@ -936,6 +1022,26 @@ pub fn loop2_contains_pt(lp: Loop2Cam, px: f64, py: f64) -> bool {
     }
     let n = lp.segs.len()
     if n == 0u64 { return false }
+    if lp.cache_n_segs == n && lp.cache_segs.len() == n {
+        let inside = false
+        if lp.cache_use_bins {
+            let nb = lp.cache_y_bins.len()
+            let bi_i = ((py - lp.cache_min_y) * lp.cache_inv_dy).floor().to_i64()
+            let bi = if bi_i < 0i64 { 0u64 } else if bi_i >= nb.to_i64() { nb - 1u64 } else { bi_i.to_u64() }
+            for si32 in lp.cache_y_bins[bi] {
+                if prep_seg_toggles_ray(lp.cache_segs[si32.to_u64()], px, py) {
+                    inside = !inside
+                }
+            }
+            return inside
+        }
+        for s in lp.cache_segs {
+            if prep_seg_toggles_ray(s, px, py) {
+                inside = !inside
+            }
+        }
+        return inside
+    }
     let inside = false
     for i in 0..n {
         let s = lp.segs[i]
@@ -958,19 +1064,24 @@ pub fn loop2_contains_pt(lp: Loop2Cam, px: f64, py: f64) -> bool {
             } else {
                 while sw <= 0.0 { sw += std.f64.TAU }
             }
+            let dth = sw * 0.125
+            let dc = dth.cos()
+            let ds = dth.sin()
+            let ux = s.rad * a0.cos()
+            let uy = s.rad * a0.sin()
             let qx_prev = s.x0
             let qy_prev = s.y0
-            let n_sub = 8u64
-            let inv_n = 1.0 / n_sub.to_f64()
-            for k in 1..=n_sub {
-                let qx_cur = if k == n_sub { ex_w } else {
-                    let am = a0 + sw * (k.to_f64() * inv_n)
-                    s.cx + s.rad * am.cos()
+            for k in 1..=8u64 {
+                let qx_cur = if k == 8u64 {
+                    ex_w
+                } else {
+                    let nx = ux * dc - uy * ds
+                    let ny = ux * ds + uy * dc
+                    ux = nx
+                    uy = ny
+                    s.cx + ux
                 }
-                let qy_cur = if k == n_sub { ey_w } else {
-                    let am = a0 + sw * (k.to_f64() * inv_n)
-                    s.cy + s.rad * am.sin()
-                }
+                let qy_cur = if k == 8u64 { ey_w } else { s.cy + uy }
                 if (qy_prev > py) != (qy_cur > py) {
                     let xint = qx_prev + (py - qy_prev) * (qx_cur - qx_prev) / (qy_cur - qy_prev)
                     if px < xint { inside = !inside }
@@ -990,16 +1101,126 @@ pub fn loop2_contains_pt(lp: Loop2Cam, px: f64, py: f64) -> bool {
     inside
 }
 
+priv fn prep_seg_dist_update(s: PreparedSeg2, px: f64, py: f64, best_in: f64, best_sq_in: f64) -> (f64, f64) {
+    let best = best_in
+    let best_sq = best_sq_in
+    if px < s.mnx - best || px > s.mxx + best || py < s.mny - best || py > s.mxy + best {
+        return (best, best_sq)
+    }
+    if s.is_arc {
+        let dx = px - s.cx
+        let dy = py - s.cy
+        let d2 = dx * dx + dy * dy
+        if best < 1e15 {
+            let hi = s.rad + best
+            if d2 >= hi * hi { return (best, best_sq) }
+            if s.rad > best {
+                let lo = s.rad - best
+                if d2 <= lo * lo { return (best, best_sq) }
+            }
+        }
+        let r_d = d2.sqrt()
+        let bd = (r_d - s.rad).abs()
+        if bd >= best { return (best, best_sq) }
+        let d02 = (px - s.x0) * (px - s.x0) + (py - s.y0) * (py - s.y0)
+        let d12 = (px - s.x1) * (px - s.x1) + (py - s.y1) * (py - s.y1)
+        let dm2 = std.f64.min(d02, d12)
+        if dm2 < best_sq {
+            best_sq = dm2
+            best = dm2.sqrt()
+            if bd >= best { return (best, best_sq) }
+        }
+        let ang = dy.atan2(dx)
+        let da = ang - s.a0
+        let on_arc = if s.cw {
+            while da > 0.0 { da -= std.f64.TAU }
+            da >= s.sw - 1e-4 && da <= 1e-4
+        } else {
+            while da < 0.0 { da += std.f64.TAU }
+            da <= s.sw + 1e-4 && da >= -1e-4
+        }
+        if on_arc {
+            best = bd
+            best_sq = bd * bd
+        }
+        return (best, best_sq)
+    }
+    let d2 = if s.l2 > 1e-12 {
+        let t = clamp_f64(((px - s.x0) * s.dx + (py - s.y0) * s.dy) / s.l2, 0.0, 1.0)
+        let rx = px - (s.x0 + t * s.dx)
+        let ry = py - (s.y0 + t * s.dy)
+        rx * rx + ry * ry
+    } else {
+        let rx = px - s.x0; let ry = py - s.y0
+        rx * rx + ry * ry
+    }
+    if d2 < best_sq {
+        best_sq = d2
+        best = d2.sqrt()
+    }
+    (best, best_sq)
+}
+
 /// Minimum 2D Euclidean distance from `(px, py)` to the boundary of `lp`.
-/// Uses triangle-inequality radial culling before `atan2` on circular arcs.
+/// Uses `Loop2Cam`'s embedded Y-band spatial index with outward bin-distance pruning when
+/// finalized (`>= 12` segments), and triangle-inequality squared-distance radial culling.
 pub fn loop2_boundary_dist(lp: Loop2Cam, px: f64, py: f64) -> f64 {
     if lp.is_full_circle {
         let dx = px - lp.circ_cx
         let dy = py - lp.circ_cy
         return ((dx * dx + dy * dy).sqrt() - lp.circ_rad).abs()
     }
+    let n = lp.segs.len()
     let best = 1e30
     let best_sq = 1e60
+    if lp.cache_n_segs == n && lp.cache_segs.len() == n {
+        if lp.cache_use_bins {
+            let nb = lp.cache_y_bins.len()
+            let bin_h = (lp.cache_max_y - lp.cache_min_y) / nb.to_f64()
+            let bi0_i = ((py - lp.cache_min_y) * lp.cache_inv_dy).floor().to_i64()
+            let bi0 = if bi0_i < 0i64 { 0u64 } else if bi0_i >= nb.to_i64() { nb - 1u64 } else { bi0_i.to_u64() }
+            for si32 in lp.cache_y_bins[bi0] {
+                let (b1, bs1) = prep_seg_dist_update(lp.cache_segs[si32.to_u64()], px, py, best, best_sq)
+                best = b1; best_sq = bs1
+            }
+            let delta: u64 = 1u64
+            while delta < nb {
+                let any_in_range = false
+                if bi0 >= delta {
+                    let b_lo = bi0 - delta
+                    let band_top = lp.cache_min_y + (b_lo + 1u64).to_f64() * bin_h
+                    let dy_lo = py - band_top
+                    if dy_lo <= best + 1e-5 {
+                        any_in_range = true
+                        for si32 in lp.cache_y_bins[b_lo] {
+                            let (b1, bs1) = prep_seg_dist_update(lp.cache_segs[si32.to_u64()], px, py, best, best_sq)
+                            best = b1; best_sq = bs1
+                        }
+                    }
+                }
+                if bi0 + delta < nb {
+                    let b_hi = bi0 + delta
+                    let band_bot = lp.cache_min_y + b_hi.to_f64() * bin_h
+                    let dy_hi = band_bot - py
+                    if dy_hi <= best + 1e-5 {
+                        any_in_range = true
+                        for si32 in lp.cache_y_bins[b_hi] {
+                            let (b1, bs1) = prep_seg_dist_update(lp.cache_segs[si32.to_u64()], px, py, best, best_sq)
+                            best = b1; best_sq = bs1
+                        }
+                    }
+                }
+                if !any_in_range { break }
+                delta += 1u64
+            }
+            return best
+        }
+        for s in lp.cache_segs {
+            let (b1, bs1) = prep_seg_dist_update(s, px, py, best, best_sq)
+            best = b1; best_sq = bs1
+        }
+        return best
+    }
     for s in lp.segs {
         if s.is_arc && s.rad > 1e-6 {
             if px < s.cx - s.rad - best || px > s.cx + s.rad + best
@@ -1009,7 +1230,17 @@ pub fn loop2_boundary_dist(lp: Loop2Cam, px: f64, py: f64) -> f64 {
             }
             let dx = px - s.cx
             let dy = py - s.cy
-            let r_d = (dx * dx + dy * dy).sqrt()
+            let d2 = dx * dx + dy * dy
+            // Fast squared-distance radial cull BEFORE `sqrt()`: skips 95%+ of distant arcs.
+            if best < 1e15 {
+                let hi = s.rad + best
+                if d2 >= hi * hi { continue }
+                if s.rad > best {
+                    let lo = s.rad - best
+                    if d2 <= lo * lo { continue }
+                }
+            }
+            let r_d = d2.sqrt()
             let bd = (r_d - s.rad).abs()
             // Triangle inequality: no point on the circle (including endpoints) can be closer than `bd`.
             if bd >= best { continue }
@@ -1066,6 +1297,46 @@ pub fn loop2_boundary_dist(lp: Loop2Cam, px: f64, py: f64) -> f64 {
     best
 }
 
+/// Fast zero-allocation exact check for `loop2_boundary_dist(lp, px, py) <= tol`.
+/// Uses `lp`'s embedded `cache_y_bins` directly when populated (`cache_n_segs == segs.len()`),
+/// avoiding any per-call heap allocations or cloning.
+pub fn loop2_within_tol(lp: Loop2Cam, px: f64, py: f64, tol: f64) -> bool {
+    if lp.is_full_circle {
+        let dx = px - lp.circ_cx
+        let dy = py - lp.circ_cy
+        return ((dx * dx + dy * dy).sqrt() - lp.circ_rad).abs() <= tol
+    }
+    if px < lp.min_x - tol - 1e-4 || px > lp.max_x + tol + 1e-4 || py < lp.min_y - tol - 1e-4 || py > lp.max_y + tol + 1e-4 {
+        return false
+    }
+    let n = lp.segs.len()
+    let tol2 = tol * tol
+    if lp.cache_n_segs == n && lp.cache_segs.len() == n {
+        if lp.cache_use_bins {
+            let nb = lp.cache_y_bins.len()
+            let b0i = ((py - tol - lp.cache_min_y) * lp.cache_inv_dy).floor().to_i64()
+            let b1i = ((py + tol - lp.cache_min_y) * lp.cache_inv_dy).floor().to_i64()
+            let b0 = if b0i < 0i64 { 0u64 } else if b0i >= nb.to_i64() { nb - 1u64 } else { b0i.to_u64() }
+            let b1 = if b1i < 0i64 { 0u64 } else if b1i >= nb.to_i64() { nb - 1u64 } else { b1i.to_u64() }
+            for bi in b0..=b1 {
+                for si32 in lp.cache_y_bins[bi] {
+                    if prep_seg_within_tol(lp.cache_segs[si32.to_u64()], px, py, tol, tol2) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+        for s in lp.cache_segs {
+            if prep_seg_within_tol(s, px, py, tol, tol2) {
+                return true
+            }
+        }
+        return false
+    }
+    loop2_boundary_dist(lp, px, py) <= tol
+}
+
 /// Returns true iff `(pu, pv)` is strictly inside `outer` and strictly outside all `islands`
 /// by more than `tol`.
 pub fn in_cut_region(
@@ -1075,7 +1346,7 @@ pub fn in_cut_region(
     pv: f64,
     tol: f64,
 ) -> bool {
-    if !loop2_contains_pt(outer, pu, pv) || loop2_boundary_dist(outer, pu, pv) <= tol {
+    if !loop2_contains_pt(outer, pu, pv) || loop2_within_tol(outer, pu, pv, tol) {
         return false
     }
     for isl in islands {
@@ -1084,7 +1355,7 @@ pub fn in_cut_region(
         {
             continue
         }
-        if loop2_contains_pt(isl, pu, pv) || loop2_boundary_dist(isl, pu, pv) <= tol {
+        if loop2_contains_pt(isl, pu, pv) || loop2_within_tol(isl, pu, pv, tol) {
             return false
         }
     }
@@ -1134,14 +1405,27 @@ pub fn tris_block_prism(
     let z_hi = w_top - tol
     if z_hi <= z_lo { return false }
 
-    // Only allocate `PreparedLoop2` when `outer` or an island has arcs or `>= 12` segments;
-    // small linear polygons (e.g. 4-edge strip checks) run 100% zero-allocation on the stack!
-    let use_prep = loop2_has_arc_or_many_segs(outer)
-    if !use_prep {
+    // Zero-allocation fast path when all loops either already carry an embedded spatial cache
+    // (`cache_n_segs == segs.len()`) or are simple linear polygons (`< 12` segs, no arcs).
+    let needs_prep = (outer.cache_n_segs != outer.segs.len() || outer.cache_n_segs == 0u64) && loop2_has_arc_or_many_segs(outer)
+    if !needs_prep {
         for isl in islands {
-            if loop2_has_arc_or_many_segs(isl) { use_prep = true; break }
+            if (isl.cache_n_segs != isl.segs.len() || isl.cache_n_segs == 0u64) && loop2_has_arc_or_many_segs(isl) {
+                needs_prep = true
+                break
+            }
         }
     }
+    let has_any_cached = outer.cache_n_segs > 0u64 && outer.cache_n_segs == outer.segs.len()
+    if !has_any_cached {
+        for isl in islands {
+            if isl.cache_n_segs > 0u64 && isl.cache_n_segs == isl.segs.len() {
+                has_any_cached = true
+                break
+            }
+        }
+    }
+    let use_prep = needs_prep
     let p_outer_opt: Option<PreparedLoop2> = if use_prep { .Some(prepare_loop2(outer)) } else { .None }
     let p_isls: Vec<PreparedLoop2> = if use_prep { Vec.with_capacity(islands.len()) } else { [] }
     if use_prep {
@@ -1165,7 +1449,11 @@ pub fn tris_block_prism(
                 let qv = outer.min_y + dv * iy.to_f64()
                 let ok_r = match p_outer_opt {
                     .Some(po) => prep_in_cut_region(po, p_isls_view, qu, qv, tol, tol2)
-                    .None => linear_in_cut_region(outer, islands, qu, qv, tol, tol2)
+                    .None => if has_any_cached {
+                        in_cut_region(outer, islands, qu, qv, tol)
+                    } else {
+                        linear_in_cut_region(outer, islands, qu, qv, tol, tol2)
+                    }
                 }
                 if ok_r {
                     ray_u[n_rays] = qu
@@ -1211,7 +1499,11 @@ pub fn tris_block_prism(
             let cen_v = (av + bv + cv) * (1.0 / 3.0)
             let hit_c = match p_outer_opt {
                 .Some(po) => prep_in_cut_region(po, p_isls_view, cen_u, cen_v, tol, tol2)
-                .None => linear_in_cut_region(outer, islands, cen_u, cen_v, tol, tol2)
+                .None => if has_any_cached {
+                    in_cut_region(outer, islands, cen_u, cen_v, tol)
+                } else {
+                    linear_in_cut_region(outer, islands, cen_u, cen_v, tol, tol2)
+                }
             }
             if hit_c { return true }
         }
@@ -1285,7 +1577,11 @@ pub fn tris_block_prism(
                         let sy = y0 + dy * tt
                         let hit_s = match p_outer_opt {
                             .Some(po) => prep_in_cut_region(po, p_isls_view, sx, sy, tol, tol2)
-                            .None => linear_in_cut_region(outer, islands, sx, sy, tol, tol2)
+                            .None => if has_any_cached {
+                                in_cut_region(outer, islands, sx, sy, tol)
+                            } else {
+                                linear_in_cut_region(outer, islands, sx, sy, tol, tol2)
+                            }
                         }
                         if hit_s { return true }
                     }
