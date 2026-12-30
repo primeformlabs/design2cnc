@@ -5489,14 +5489,8 @@ priv fn pa_arc_sweep_info(pts: [d2cnc_brep_core.geom.Pt2], cx: f64, cy: f64) -> 
 priv fn pa_poly_to_analytical_segs(pts: [d2cnc_brep_core.geom.Pt2], brep_cyls: [BrepCyl2D]) -> Option<Vec<d2cnc_defeature_cam.cam_common.Seg2Cam>> {
     let n = pts.len()
     if n < 6 { return .None }
-    // Rotate polygon so index 0 starts at the longest straight segment (avoids splitting an arc at wrap!).
-    let best_i = 0u64
-    let best_l2 = -1.0
-    for i in 0..n {
-        let p0 = pts[i]; let p1 = pts[(i + 1) % n]
-        let l2 = (p1.x - p0.x) * (p1.x - p0.x) + (p1.y - p0.y) * (p1.y - p0.y)
-        if l2 > best_l2 { best_l2 = l2; best_i = i }
-    }
+    // Rotate polygon to a real corner / curvature break so smooth circular arcs never split at wrap!
+    let best_i = d2cnc_defeature_cam.cam_common.pick_contour_seam_start_idx(pts)
     let rot: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n + 1)
     for k in 0..n { rot.push(pts[(best_i + k) % n]) }
     rot.push(rot[0])
@@ -5680,7 +5674,12 @@ priv fn pa_poly_to_analytical_segs(pts: [d2cnc_brep_core.geom.Pt2], brep_cyls: [
             i += 1
         }
     }
-    if found_arc && out.len() >= 2 { .Some(out) } else { .None }
+    if found_arc && out.len() >= 2 {
+        let wrapped = d2cnc_defeature_cam.cam_common.wrap_merge_analytical_segs(out.view_of())
+        if wrapped.len() >= 2 { .Some(wrapped) } else { .Some(out) }
+    } else {
+        .None
+    }
 }
 
 @derive(Copy, Default, Eq, Show)
@@ -6088,7 +6087,15 @@ priv fn pa_project_band_to_convex_cyls(
             let dx_e = p1.x - p0.x
             let dy_e = p1.y - p0.y
             let ch = (dx_e * dx_e + dy_e * dy_e).sqrt()
-            let did_sub = false
+            // Pick the best-fitting convex cylinder (smallest radial deviation) instead of the
+            // first cylinder in face order so a large outer cylinder never steals tangent fillet
+            // vertices (`R27 <-> R2` radial micro-zigzags).
+            let best_ci = c_r.len()
+            let best_err = 1e30
+            let best_a0 = 0.0
+            let best_da = 0.0
+            let best_sag = 0.0
+            let best_need_snap = false
             for ci in 0..c_r.len() {
                 let cx = c_cx[ci]; let cy = c_cy[ci]; let r = c_r[ci]
                 if ch >= 1.8 * r || ch < 1e-4 { continue }
@@ -6105,8 +6112,8 @@ priv fn pa_project_band_to_convex_cyls(
                 if da <= 1e-5 || da >= 1.6 { continue }
                 let sag = r * (1.0 - (0.5 * da).cos())
                 let need_snap0 = r0 < r - 0.0005
-                if !need_snap0 && sag <= 0.0025 { continue }
                 // Verify angular span actually belongs to this B-Rep cylinder face.
+                let rad_err = (r0 - r).abs() + (r1 - r).abs()
                 let am = a0 + 0.5 * da
                 let near_m = false; let near_0 = false; let near_1 = false
                 for sa in c_angs[ci] {
@@ -6119,25 +6126,33 @@ priv fn pa_project_band_to_convex_cyls(
                     if near_m && near_0 && near_1 { break }
                 }
                 if !near_m || !near_0 || !near_1 { continue }
+                if rad_err < best_err {
+                    best_err = rad_err
+                    best_ci = ci
+                    best_a0 = a0
+                    best_da = da
+                    best_sag = sag
+                    best_need_snap = need_snap0
+                }
+            }
+            if best_ci < c_r.len() && (best_need_snap || best_sag > 0.0025) {
+                let cx = c_cx[best_ci]; let cy = c_cy[best_ci]; let r = c_r[best_ci]
                 let max_step = if r > 0.004 {
                     2.0 * (1.0 - 0.002 / r).max(-1.0).min(1.0).acos()
                 } else {
                     0.5
                 }
-                let n_sub = if sag > 0.0025 && max_step > 1e-4 {
-                    let ns_raw = (da / max_step).ceil().to_u64()
+                let n_sub = if best_sag > 0.0025 && max_step > 1e-4 {
+                    let ns_raw = (best_da / max_step).ceil().to_u64()
                     if ns_raw < 2u64 { 2u64 } else if ns_raw > 16u64 { 16u64 } else { ns_raw }
                 } else {
                     1u64
                 }
                 for k in 0..n_sub {
-                    let ak = a0 + da * (k.to_f64() / n_sub.to_f64())
+                    let ak = best_a0 + best_da * (k.to_f64() / n_sub.to_f64())
                     res_ply.push(d2cnc_brep_core.geom.Pt2.new(cx + r * ak.cos(), cy + r * ak.sin()))
                 }
-                did_sub = true
-                break
-            }
-            if !did_sub {
+            } else {
                 res_ply.push(p0)
             }
         }
@@ -6183,7 +6198,8 @@ priv fn pa_dedup_micro_pts(pts: [d2cnc_brep_core.geom.Pt2], min_step_mm: f64) ->
 }
 
 priv fn pa_emit_poly_contour(cname: str, pts_in: [d2cnc_brep_core.geom.Pt2], brep_cyls: [BrepCyl2D], is_island: bool) -> str {
-    let clean_pts = pa_dedup_micro_pts(pts_in, 0.02)
+    let dedup_pts = pa_dedup_micro_pts(pts_in, 0.02)
+    let clean_pts = d2cnc_defeature_cam.cam_common.clean_contour_micro_zigzags(dedup_pts.view_of())
     let pts = clean_pts.view_of()
     let fit_tol_c: f64 = if is_island { 0.030 } else { 0.010 }
     if pa_fit_circle_to_poly(pts, fit_tol_c) is .Some((cx, cy, r)) {
@@ -6216,6 +6232,14 @@ priv fn pa_emit_poly_contour(cname: str, pts_in: [d2cnc_brep_core.geom.Pt2], bre
             asegs[si] = s0
             is_snapped[si] = true
         }
+        // Pass 1b: collapse tiny micro-line bridges between two snapped B-Rep arcs directly to
+        // their exact analytical circle-circle intersection/tangency point (`#210`).
+        let (c_asegs, c_snapped) = d2cnc_defeature_cam.cam_common.collapse_snapped_arc_micro_bridges(
+            asegs.view_of(), is_snapped.view_of(),
+        )
+        asegs = c_asegs
+        is_snapped = c_snapped
+        n_s = asegs.len()
         // Pass 2: solve each shared vertex EXACTLY — adjacent snapped arcs use their exact
         // circle-circle intersection/tangency so neither arc overwrites and shifts the other!
         for si in 0..n_s {
@@ -6238,6 +6262,7 @@ priv fn pa_emit_poly_contour(cname: str, pts_in: [d2cnc_brep_core.geom.Pt2], bre
                 sc.x0 = nx; sc.y0 = ny; asegs[si] = sc
             }
         }
+        asegs = d2cnc_defeature_cam.cam_common.wrap_merge_analytical_segs(asegs.view_of())
         return pa_emit_loop_contour(cname, d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam { segs: asegs }))
     }
     let poly_lp = pa_poly_to_loop2d(pts)

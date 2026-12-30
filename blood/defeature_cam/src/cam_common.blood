@@ -1610,9 +1610,10 @@ pub fn wrap_merge_analytical_segs(segs_in: [Seg2Cam]) -> Vec<Seg2Cam> {
     merged
 }
 
-/// Collapses tiny `1..=6`-segment micro-line bridges (total length `<= 0.65mm`) separating two
-/// B-Rep-snapped arcs `A` and `B` when `A` and `B` have an exact circle-circle intersection or
-/// tangency point `(ix, iy)` and every intermediate bridge vertex stays within `0.065mm` of `A` or `B`.
+/// Collapses tiny `1..=6`-segment unsnapped micro-bridges (short lines or short unsnapped Kåsa
+/// transition arcs, total length `<= 1.05mm`) separating two B-Rep-snapped arcs `A` and `B` when
+/// `A` and `B` have an exact circle-circle intersection or tangency point `(ix, iy)` and every
+/// intermediate bridge endpoint (and arc midpoint) stays within `0.065mm` of `A` or `B`.
 pub fn collapse_snapped_arc_micro_bridges(
     segs_in: [Seg2Cam],
     snapped_in: [bool],
@@ -1648,40 +1649,75 @@ pub fn collapse_snapped_arc_micro_bridges(
         if r_sn[i] && r_segs[i].is_arc {
             out_s.push(r_segs[i])
             out_n.push(true)
-            // Look ahead for 1..=6 consecutive non-arc micro-lines leading to another snapped arc.
+            // Look ahead for 1..=6 consecutive unsnapped short bridge segments (lines or tiny
+            // unsnapped Kåsa bridge arcs) leading to another snapped arc.
             let j = i + 1u64
             let tot_len = 0.0
             let cnt = 0u64
-            while j < n && !r_segs[j].is_arc && cnt < 6u64 {
-                let lx = r_segs[j].x1 - r_segs[j].x0
-                let ly = r_segs[j].y1 - r_segs[j].y0
-                tot_len += (lx * lx + ly * ly).sqrt()
+            let has_unsnapped_arc = false
+            let bridge_shape_ok = true
+            while j < n && !r_sn[j] && cnt < 6u64 {
+                let sj = r_segs[j]
+                let lx = sj.x1 - sj.x0
+                let ly = sj.y1 - sj.y0
+                let ch = (lx * lx + ly * ly).sqrt()
+                let seg_len = if sj.is_arc {
+                    has_unsnapped_arc = true
+                    let swj = seg2_arc_sweep_rad(sj)
+                    let al = if swj > 0.0 && sj.rad > 1e-6 { sj.rad * swj } else { ch }
+                    if ch > 1.05 || al > 1.15 { bridge_shape_ok = false }
+                    al
+                } else {
+                    ch
+                }
+                tot_len += seg_len
                 cnt += 1u64
                 j += 1u64
             }
             let next_arc_i = if j < n { j } else { 0u64 }
+            let len_lim = if has_unsnapped_arc { 1.05 } else { 0.65 }
             let collapsed = false
-            if cnt >= 1u64 && cnt <= 6u64 && tot_len <= 0.65 && r_sn[next_arc_i] && r_segs[next_arc_i].is_arc && next_arc_i != i {
+            if bridge_shape_ok && cnt >= 1u64 && cnt <= 6u64 && tot_len <= len_lim && r_sn[next_arc_i] && r_segs[next_arc_i].is_arc && next_arc_i != i {
                 let sa = out_s[out_s.len() - 1u64]
                 let sb = if next_arc_i == 0u64 { out_s[0u64] } else { r_segs[next_arc_i] }
                 let same_c = (sa.cx - sb.cx) * (sa.cx - sb.cx) + (sa.cy - sb.cy) * (sa.cy - sb.cy) <= 1e-4
                     && (sa.rad - sb.rad).abs() <= 1e-3
-                if !same_c {
-                    let mid_k = i + 1u64 + cnt / 2u64
-                    let seed_x = r_segs[mid_k].x0
-                    let seed_y = r_segs[mid_k].y0
+                let sense_ok = !has_unsnapped_arc || sa.cw == sb.cw
+                if !same_c && sense_ok {
+                    let seed_x = 0.5 * (r_segs[i + 1u64].x0 + r_segs[j - 1u64].x1)
+                    let seed_y = 0.5 * (r_segs[i + 1u64].y0 + r_segs[j - 1u64].y1)
                     let (ix, iy, ok_int) = intersect_two_circles_near_cam(
                         sa.cx, sa.cy, sa.rad,
                         sb.cx, sb.cy, sb.rad,
                         seed_x, seed_y, 0.25,
                     )
-                    if ok_int {
+                    // Require `(ix, iy)` to lie accurately on BOTH circles (`<= 0.0025mm`) so we
+                    // never fabricate a midpoint across a real straight-wall gap between non-touching
+                    // circles (which would shift near-180deg arc centers when ClearNC reconstructs them).
+                    let da_ix = (((ix - sa.cx) * (ix - sa.cx) + (iy - sa.cy) * (iy - sa.cy)).sqrt() - sa.rad).abs()
+                    let db_ix = (((ix - sb.cx) * (ix - sb.cx) + (iy - sb.cy) * (iy - sb.cy)).sqrt() - sb.rad).abs()
+                    if ok_int && da_ix <= 0.0025 && db_ix <= 0.0025 {
                         let pts_ok = true
                         for bk in (i + 1u64)..j {
-                            let px = r_segs[bk].x0; let py = r_segs[bk].y0
+                            let sbk = r_segs[bk]
+                            let px = sbk.x0; let py = sbk.y0
                             let da = (((px - sa.cx) * (px - sa.cx) + (py - sa.cy) * (py - sa.cy)).sqrt() - sa.rad).abs()
                             let db = (((px - sb.cx) * (px - sb.cx) + (py - sb.cy) * (py - sb.cy)).sqrt() - sb.rad).abs()
                             if da > 0.065 && db > 0.065 { pts_ok = false; break }
+                            let qx = sbk.x1; let qy = sbk.y1
+                            let da1 = (((qx - sa.cx) * (qx - sa.cx) + (qy - sa.cy) * (qy - sa.cy)).sqrt() - sa.rad).abs()
+                            let db1 = (((qx - sb.cx) * (qx - sb.cx) + (qy - sb.cy) * (qy - sb.cy)).sqrt() - sb.rad).abs()
+                            if da1 > 0.065 && db1 > 0.065 { pts_ok = false; break }
+                            if sbk.is_arc && sbk.rad > 1e-6 {
+                                let swm = seg2_arc_sweep_rad(sbk)
+                                let a0m = (sbk.y0 - sbk.cy).atan2(sbk.x0 - sbk.cx)
+                                let am = if sbk.cw { a0m - 0.5 * swm } else { a0m + 0.5 * swm }
+                                let mx = sbk.cx + sbk.rad * am.cos()
+                                let my = sbk.cy + sbk.rad * am.sin()
+                                let dam = (((mx - sa.cx) * (mx - sa.cx) + (my - sa.cy) * (my - sa.cy)).sqrt() - sa.rad).abs()
+                                let dbm = (((mx - sb.cx) * (mx - sb.cx) + (my - sb.cy) * (my - sb.cy)).sqrt() - sb.rad).abs()
+                                if dam > 0.065 && dbm > 0.065 { pts_ok = false; break }
+                            }
                         }
                         if pts_ok {
                             let sa_new = sa; sa_new.x1 = ix; sa_new.y1 = iy
