@@ -7181,11 +7181,21 @@ pub fn plan_residual_surface_finish(
 // ClearNC DSL Emitters (targeting `ClearNC ab90644` single-shell heightfield)
 // ===========================================================================
 
-/// Emits ClearNC `tool bm_sf_* { ... }` declarations for all ball-nose tools in `plan`.
+/// Emits minimal Intent-Only ClearNC `tool bm_sf_* { ... }` declarations for all ball-nose tools
+/// in `plan` (`#146`: omits ClearNC defaults `flutes`, `shank_dia == dia`, `holder_len`,
+/// `gauge_len`, `center_cutting: true`, and `holder_dia >= 32mm`, while keeping Law 3 `flute_len`/
+/// `reach` and slim `holder_dia < 32mm` explicit).
 pub fn render_residual_ball_tools_dsl(tools: [ResidualBallTool]) -> str {
     let out = ""
     for t in tools {
-        out.push("  tool ${t.dsl_name} { type: ball_end_mill, dia: ${d2cnc_defeature_cam.cam_common.fmt_2(t.dia_mm)}mm, flutes: 2, flute_len: ${d2cnc_defeature_cam.cam_common.fmt_2(t.flute_len_mm)}mm, reach: ${d2cnc_defeature_cam.cam_common.fmt_2(t.reach_mm)}mm, shank_dia: ${d2cnc_defeature_cam.cam_common.fmt_2(t.shank_dia_mm)}mm, holder_dia: ${d2cnc_defeature_cam.cam_common.fmt_2(t.holder_dia_mm)}mm, holder_len: ${d2cnc_defeature_cam.cam_common.fmt_2(t.holder_len_mm)}mm, gauge_len: ${d2cnc_defeature_cam.cam_common.fmt_2(t.gauge_len_mm)}mm, center_cutting: true }\n")
+        out.push("  tool ${t.dsl_name} { type: ball_end_mill, dia: ${d2cnc_defeature_cam.cam_common.fmt_2(t.dia_mm)}mm, flute_len: ${d2cnc_defeature_cam.cam_common.fmt_2(t.flute_len_mm)}mm, reach: ${d2cnc_defeature_cam.cam_common.fmt_2(t.reach_mm)}mm")
+        if (t.shank_dia_mm - t.dia_mm).abs() >= 0.01 {
+            out.push(", shank_dia: ${d2cnc_defeature_cam.cam_common.fmt_2(t.shank_dia_mm)}mm")
+        }
+        if t.holder_dia_mm < 31.99 {
+            out.push(", holder_dia: ${d2cnc_defeature_cam.cam_common.fmt_2(t.holder_dia_mm)}mm")
+        }
+        out.push(" }\n")
     }
     out
 }
@@ -9062,4 +9072,37 @@ test "residual_surface intent-only DSL omits boilerplate speed, feed, and coolan
     assert !dsl.contains("speed:")
     assert !dsl.contains("feed:")
     assert !dsl.contains("coolant:")
+}
+
+test "residual_surface minimal intent-only ball tool DSL omits ClearNC defaults and preserves slim holder_dia" {
+    let t_slim = ResidualBallTool {
+        dsl_name: "bm_sf_2_7",
+        dia_mm: 2.0,
+        flute_len_mm: 7.0,
+        reach_mm: 7.0,
+        shank_dia_mm: 2.0,
+        holder_dia_mm: 10.0,
+        holder_len_mm: 40.0,
+        gauge_len_mm: 60.0,
+    }
+    let t_stepped = ResidualBallTool {
+        dsl_name: "bm_sf_1_6",
+        dia_mm: 1.0,
+        flute_len_mm: 5.0,
+        reach_mm: 6.0,
+        shank_dia_mm: 3.0,
+        holder_dia_mm: 36.0,
+        holder_len_mm: 40.0,
+        gauge_len_mm: 60.0,
+    }
+    let d1 = render_residual_ball_tools_dsl([t_slim])
+    assert d1.contains("type: ball_end_mill, dia: 2.00mm, flute_len: 7.00mm, reach: 7.00mm, holder_dia: 10.00mm")
+    assert !d1.contains("flutes:")
+    assert !d1.contains("shank_dia:")
+    assert !d1.contains("holder_len:")
+    assert !d1.contains("gauge_len:")
+    assert !d1.contains("center_cutting:")
+    let d2 = render_residual_ball_tools_dsl([t_stepped])
+    assert d2.contains("shank_dia: 3.00mm")
+    assert !d2.contains("holder_dia:")
 }
