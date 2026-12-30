@@ -1066,7 +1066,7 @@ priv fn build_mesh_audit_request(
     }
 }
 
-priv fn run_audit_request(step_src: str, only_face_ids: [u32], ax_allow_mm: f64) -> (u8, str) {
+priv fn run_audit_request(step_src: str, only_face_ids: [u32], ax_allow_mm: f64, machine: str) -> (u8, str) {
     let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
     let (placed, _, _) = match d2cnc_step_core.step_brep.import_step_bodies(step_src, mut fuel) {
         .Ok(res) => move res,
@@ -1076,17 +1076,30 @@ priv fn run_audit_request(step_src: str, only_face_ids: [u32], ax_allow_mm: f64)
         return err_out(1u8, "STEP file contains no solid bodies")
     }
     let body = placed[0]
-    let plan = match d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(
-        body.brep,
-        0.0,
-        0.0,
-        mut fuel,
-    ) {
-        .Ok(p) => move p,
+    let eff_ax_allow = if machine == "mill_turn" || machine == "lathe" { 0.0 } else { ax_allow_mm }
+    let stock_vol = match d2cnc_brep_core.measure.compute_mass_properties_snap(body.brep.snap, 1e-2) {
+        .Ok(mp) => mp.volume_mm3.abs(),
+        .Err(_) => 0.0,
+    }
+    let fast_stock = match d2cnc_defeature_cam.surface_graph.detect_stock_envelope(body.brep, 0.0, 0.0, stock_vol) {
+        .Ok(s) => s,
         .Err(err) => { return err_out(1u8, format_cad_error(err)) },
     }
-    let frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(plan.stock)
-    let xf = build_plan_stock_to_cnc_4x4(plan, ax_allow_mm)
+    let (stock_env, xf) = if fast_stock.kind == "cylinder" {
+        let plan = match d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(
+            body.brep,
+            0.0,
+            0.0,
+            mut fuel,
+        ) {
+            .Ok(p) => move p,
+            .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+        }
+        (plan.stock, build_plan_stock_to_cnc_4x4(plan, eff_ax_allow))
+    } else {
+        (fast_stock, build_stock_to_cnc_4x4(fast_stock, eff_ax_allow))
+    }
+    let frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(stock_env)
     let pol = d2cnc_defeature_cam.closed_loop.ClosedLoopPolicy {}
     let n_faces = body.brep.snap.face_count()
     let req = match d2cnc_brep_core.measure.compute_bbox(body.brep, true) {
@@ -3513,8 +3526,12 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
         return err_out(1u8, "STEP file contains no solid bodies")
     }
     let body = placed[0]
-    let plan = match d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(body.brep, 0.0, 0.0, mut fuel) {
-        .Ok(p) => move p,
+    let cmp_stock_vol = match d2cnc_brep_core.measure.compute_mass_properties_snap(body.brep.snap, 1e-2) {
+        .Ok(mp) => mp.volume_mm3.abs(),
+        .Err(_) => 0.0,
+    }
+    let cmp_stock = match d2cnc_defeature_cam.surface_graph.detect_stock_envelope(body.brep, 0.0, 0.0, cmp_stock_vol) {
+        .Ok(s) => s,
         .Err(err) => { return err_out(1u8, format_cad_error(err)) },
     }
     let dec_aud: Result<d2cnc_defeature_cam.closed_loop.FaceAuditResponse, str> = try {
@@ -3547,9 +3564,9 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
     let (sdx, sdy, sdz) = match parse_stock_dims_from_cnc(opts.base_cnc) {
         .Some(t) => t,
         .None => (
-            if plan.stock.dims_mm.len() >= 1u64 { plan.stock.dims_mm[0u64] } else { 10.0 },
-            if plan.stock.dims_mm.len() >= 2u64 { plan.stock.dims_mm[1u64] } else { 10.0 },
-            if plan.stock.dims_mm.len() >= 3u64 { plan.stock.dims_mm[2u64] } else { 10.0 },
+            if cmp_stock.dims_mm.len() >= 1u64 { cmp_stock.dims_mm[0u64] } else { 10.0 },
+            if cmp_stock.dims_mm.len() >= 2u64 { cmp_stock.dims_mm[1u64] } else { 10.0 },
+            if cmp_stock.dims_mm.len() >= 3u64 { cmp_stock.dims_mm[2u64] } else { 10.0 },
         ),
     }
     let has_op2 = opts.base_cnc.contains("flip_front_to_back")
@@ -3565,7 +3582,7 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
             .Err(msg) => { return err_out(2u8, msg) },
         }
     } else {
-        build_stock_to_cnc_4x4(plan.stock, 2.0)
+        build_stock_to_cnc_4x4(cmp_stock, 2.0)
     }
     if xf_vec.len() < 16u64 {
         return err_out(2u8, "stock_frame_to_cnc requires 16 elements")
@@ -3601,7 +3618,7 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
     }
 
     // Tessellate in exact Op 1 CNC frame for uncut face bboxes & Pillar B packets.
-    let frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(plan.stock)
+    let frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(cmp_stock)
     let bb = match d2cnc_brep_core.measure.compute_bbox(body.brep, true) {
         .Ok(b) => b,
         .Err(err) => { return err_out(1u8, format_cad_error(err)) },
@@ -3619,7 +3636,13 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
         .Ok(p) => move p,
         .Err(err) => { return err_out(1u8, format_cad_error(err)) },
     }
-    let cert = match d2cnc_tess_core.mesh.evaluate_tessellation(move tp, mut fuel) {
+    let cmp_use_preview = tp.planned_positions.len() > 75000u64 || nf > 1500u64
+    let cert_cmp_res = if cmp_use_preview {
+        d2cnc_tess_core.mesh.evaluate_tessellation_preview(move tp, mut fuel)
+    } else {
+        d2cnc_tess_core.mesh.evaluate_tessellation(move tp, mut fuel)
+    }
+    let cert = match cert_cmp_res {
         .Ok(c) => move c,
         .Err(err) => { return err_out(1u8, format_cad_error(err)) },
     }
@@ -3714,7 +3737,7 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
             op2_vise_top_z_mm: op2_vz,
             uncut_face_bboxes_cnc: uncut_bbs,
         }
-        match d2cnc_defeature_cam.residual_slicer.synthesize_residual_slicer_for_targets(body.brep, plan.stock, slicer_cfg, comp_opts, mut fuel) {
+        match d2cnc_defeature_cam.residual_slicer.synthesize_residual_slicer_for_targets(body.brep, cmp_stock, slicer_cfg, comp_opts, mut fuel) {
             .Ok(frag) => {
                 slicer_sum = frag.summary
                 if !frag.tools_dsl.is_empty() {
@@ -3920,16 +3943,18 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
         return err_out(1u8, "STEP file contains no solid bodies")
     }
     let body = placed[0]
+    let cached_stock_opt: Option<d2cnc_defeature_cam.surface_graph.StockEnvelope> = .None
     if opts.universal_analytical && opts.audit_json.is_empty() {
         let ua_frame = d2cnc_defeature_cam.prismatic_analytical.choose_prismatic_frame(body.brep.snap)
-        let ua_stock_vol = match d2cnc_brep_core.measure.compute_mass_properties_snap(body.brep.snap, 1e-4) {
+        let ua_stock_vol = match d2cnc_brep_core.measure.compute_mass_properties_snap(body.brep.snap, 1e-2) {
             .Ok(mp) => mp.volume_mm3.abs(),
             .Err(_) => 0.0,
         }
         let ua_stock_opt: Option<d2cnc_defeature_cam.surface_graph.StockEnvelope> = .None
         if d2cnc_defeature_cam.surface_graph.detect_stock_envelope(body.brep, 0.0, 0.0, ua_stock_vol) is .Ok(ua_stock) {
             ua_frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(ua_stock)
-            ua_stock_opt = .Some(ua_stock)
+            ua_stock_opt = .Some(ua_stock.clone())
+            cached_stock_opt = .Some(ua_stock)
         }
         let ua_cfg = d2cnc_defeature_cam.prismatic_analytical.AnalyticalPrismaticConfig {
             stock_margin_xy_mm: opts.radial_allow_mm,
@@ -3981,7 +4006,13 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                 .Ok(p) => move p,
                 .Err(err) => { return err_out(1u8, format_cad_error(err)) },
             }
-            let ucert = match d2cnc_tess_core.mesh.evaluate_tessellation(move utp, mut fuel) {
+            let ua_use_preview = utp.planned_positions.len() > 75000u64 || body.brep.snap.faces.len() > 1500u64
+            let ucert_res = if ua_use_preview {
+                d2cnc_tess_core.mesh.evaluate_tessellation_preview(move utp, mut fuel)
+            } else {
+                d2cnc_tess_core.mesh.evaluate_tessellation(move utp, mut fuel)
+            }
+            let ucert = match ucert_res {
                 .Ok(c) => move c,
                 .Err(err) => { return err_out(1u8, format_cad_error(err)) },
             }
@@ -4017,18 +4048,28 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                 ucpos.push(d2cnc_brep_core.geom.Pt3.new(pf.x - ucx, pf.y - ucy, (pf.z - uz1) - utop))
             }
             let tri_is_planar: Vec<bool> = Vec.with_capacity(un_tri)
-            for _ in 0..un_tri { tri_is_planar.push(false) }
+            let tri_face_ids: Vec<u32> = Vec.with_capacity(un_tri)
+            for _ in 0..un_tri {
+                tri_is_planar.push(false)
+                tri_face_ids.push(4294967295u32)
+            }
             for fr_p in um.face_triangle_ranges {
-                let fi_p = fr_p.face_id.idx.to_u64()
+                let fi_u_p = fr_p.face_id.idx
+                let fi_p = fi_u_p.to_u64()
                 if fi_p >= unf { continue }
-                let .Some(frec_p) = usnap.get_face(fi_p) else { continue }
-                let sid_p = frec_p.surf_id.to_u64()
-                if sid_p >= usnap.surfaces.len() { continue }
-                if usnap.surfaces[sid_p] is .Plane { .. } {
-                    let s0_p = fr_p.start.to_u64(); let c0_p = fr_p.count.to_u64()
-                    for kp in 0..c0_p {
-                        let tip = s0_p + kp
-                        if tip < un_tri { tri_is_planar[tip] = true }
+                let s0_p = fr_p.start.to_u64(); let c0_p = fr_p.count.to_u64()
+                let is_pl_f = false
+                if usnap.get_face(fi_p) is .Some(frec_p) {
+                    let sid_p = frec_p.surf_id.to_u64()
+                    if sid_p < usnap.surfaces.len() && (usnap.surfaces[sid_p] is .Plane { .. }) {
+                        is_pl_f = true
+                    }
+                }
+                for kp in 0..c0_p {
+                    let tip = s0_p + kp
+                    if tip < un_tri {
+                        tri_face_ids[tip] = fi_u_p
+                        if is_pl_f { tri_is_planar[tip] = true }
                     }
                 }
             }
@@ -4053,7 +4094,7 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                     ax: a.x, ay: a.y, az: a.z,
                     bx: b.x, by: b.y, bz: b.z,
                     cx: c.x, cy: c.y, cz: c.z,
-                    face_id: 4294967295u32,
+                    face_id: tri_face_ids[ti_m],
                 })
             }
             let uncut_bbs: Vec<(f64, f64, f64, f64, f64, f64)> = []
@@ -4411,12 +4452,13 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
     }
     if opts.analytical_first && opts.audit_json.is_empty() {
         let pa_frame = d2cnc_defeature_cam.prismatic_analytical.choose_prismatic_frame(body.brep.snap)
-        let pa_stock_vol = match d2cnc_brep_core.measure.compute_mass_properties_snap(body.brep.snap, 1e-4) {
+        let pa_stock_vol = match d2cnc_brep_core.measure.compute_mass_properties_snap(body.brep.snap, 1e-2) {
             .Ok(mp) => mp.volume_mm3.abs(),
             .Err(_) => 0.0,
         }
         if d2cnc_defeature_cam.surface_graph.detect_stock_envelope(body.brep, 0.0, 0.0, pa_stock_vol) is .Ok(pa_stock) {
             pa_frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(pa_stock)
+            cached_stock_opt = .Some(pa_stock)
         }
         let pa_cfg = d2cnc_defeature_cam.prismatic_analytical.AnalyticalPrismaticConfig {
             stock_margin_xy_mm: opts.radial_allow_mm,
@@ -4452,7 +4494,13 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                     relative: false,
                 }
                 if d2cnc_tess_core.mesh.plan_tessellation(body.brep, htol, hbb.diagonal()) is .Ok(htp) {
-                    if d2cnc_tess_core.mesh.evaluate_tessellation(move htp, mut fuel) is .Ok(hcert) {
+                    let h_use_preview = htp.planned_positions.len() > 75000u64 || body.brep.snap.faces.len() > 1500u64
+                    let hcert_res = if h_use_preview {
+                        d2cnc_tess_core.mesh.evaluate_tessellation_preview(move htp, mut fuel)
+                    } else {
+                        d2cnc_tess_core.mesh.evaluate_tessellation(move htp, mut fuel)
+                    }
+                    if hcert_res is .Ok(hcert) {
                         let hm = hcert.mesh
                         let hfx = pa_frame.x_dir
                         let hfy = pa_frame.y_dir
@@ -4476,9 +4524,21 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                         let hcx = 0.5 * (hx0 + hx1)
                         let hcy = 0.5 * (hy0 + hy1)
                         let htop = opts.axial_allow_mm
-                        let htris: Vec<d2cnc_defeature_cam.residual_surface.TriCnc> = Vec.with_capacity(hm.triangles.len())
+                        let hn_tri_h = hm.triangles.len()
+                        let htri_fids: Vec<u32> = Vec.with_capacity(hn_tri_h)
+                        for _ in 0..hn_tri_h { htri_fids.push(4294967295u32) }
+                        for fr_h in hm.face_triangle_ranges {
+                            let fi_uh = fr_h.face_id.idx
+                            let s0_h = fr_h.start.to_u64(); let c0_h = fr_h.count.to_u64()
+                            for kh in 0..c0_h {
+                                let tih = s0_h + kh
+                                if tih < hn_tri_h { htri_fids[tih] = fi_uh }
+                            }
+                        }
+                        let htris: Vec<d2cnc_defeature_cam.residual_surface.TriCnc> = Vec.with_capacity(hn_tri_h)
                         let hn_pos = hfpos.len()
-                        for tri in hm.triangles {
+                        for ti_h in 0..hn_tri_h {
+                            let tri = hm.triangles[ti_h]
                             let i0 = tri.v0.to_u64(); let i1 = tri.v1.to_u64(); let i2 = tri.v2.to_u64()
                             if i0 >= hn_pos || i1 >= hn_pos || i2 >= hn_pos { continue }
                             let pa = hfpos[i0]; let pb = hfpos[i1]; let pc = hfpos[i2]
@@ -4486,7 +4546,7 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                                 ax: pa.x - hcx, ay: pa.y - hcy, az: (pa.z - hz1) - htop,
                                 bx: pb.x - hcx, by: pb.y - hcy, bz: (pb.z - hz1) - htop,
                                 cx: pc.x - hcx, cy: pc.y - hcy, cz: (pc.z - hz1) - htop,
-                                face_id: 4294967295u32,
+                                face_id: htri_fids[ti_h],
                             })
                         }
                         let hpkts: Vec<d2cnc_defeature_cam.residual_surface.UncutFacePacket> = []
@@ -4598,14 +4658,18 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
             }
         }
     }
-    let plan = match d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(
-        body.brep,
-        0.0,
-        0.0,
-        mut fuel,
-    ) {
-        .Ok(p) => move p,
-        .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+    let rs_stock = match cached_stock_opt {
+        .Some(s) => s,
+        .None => {
+            let rs_vol = match d2cnc_brep_core.measure.compute_mass_properties_snap(body.brep.snap, 1e-2) {
+                .Ok(mp) => mp.volume_mm3.abs(),
+                .Err(_) => 0.0,
+            }
+            match d2cnc_defeature_cam.surface_graph.detect_stock_envelope(body.brep, 0.0, 0.0, rs_vol) {
+                .Ok(s) => s,
+                .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+            }
+        }
     }
     let slicer_cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {
         stock_margin_xy_mm: opts.radial_allow_mm,
@@ -4616,7 +4680,7 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
     }
     let (cnc_src, slicer_sum) = match d2cnc_defeature_cam.residual_slicer.synthesize_residual_slicer_cnc(
         body.brep,
-        plan.stock,
+        rs_stock,
         basename_stem(opts.path),
         slicer_cfg,
         mut fuel,
@@ -4626,7 +4690,7 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
     }
 
     // Recompute exact stock-frame -> CNC 4x4 matching `residual_slicer.blood:1084..1122`.
-    let frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(plan.stock)
+    let frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(rs_stock)
     let x0 = std.f64.INFINITY; let x1 = std.f64.NEG_INFINITY
     let y0 = std.f64.INFINITY; let y1 = std.f64.NEG_INFINITY
     let z0 = std.f64.INFINITY; let z1 = std.f64.NEG_INFINITY
@@ -4643,7 +4707,13 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
         .Ok(p) => move p,
         .Err(err) => { return err_out(1u8, format_cad_error(err)) },
     }
-    let cert = match d2cnc_tess_core.mesh.evaluate_tessellation(move tp, mut fuel) {
+    let rs_use_preview = opts.no_surface || tp.planned_positions.len() > 75000u64 || body.brep.snap.faces.len() > 1500u64
+    let cert_rs_res = if rs_use_preview {
+        d2cnc_tess_core.mesh.evaluate_tessellation_preview(move tp, mut fuel)
+    } else {
+        d2cnc_tess_core.mesh.evaluate_tessellation(move tp, mut fuel)
+    }
+    let cert = match cert_rs_res {
         .Ok(c) => move c,
         .Err(err) => { return err_out(1u8, format_cad_error(err)) },
     }
@@ -5180,9 +5250,10 @@ pub fn dispatch_pure(args: Vec<str>, step_source: Option<str>) -> (u8, str) {
         }
         "audit-request" => {
             if args.len() < 2 {
-                return err_out(2u8, "audit-request requires <file.step> [--axial-allowance <mm>]")
+                return err_out(2u8, "audit-request requires <file.step> [--axial-allowance <mm>] [--machine <auto|mill_turn|mill_5axis|mill_3axis|lathe>]")
             }
             let ax_allow = 2.0
+            let machine = "auto"
             let i: u64 = 2
             while i < args.len() {
                 match args[i] {
@@ -5196,6 +5267,13 @@ pub fn dispatch_pure(args: Vec<str>, step_source: Option<str>) -> (u8, str) {
                         ax_allow = v
                         i += 2
                     }
+                    "--machine" => {
+                        if i + 1 >= args.len() {
+                            return err_out(2u8, "--machine requires a value")
+                        }
+                        machine = args[i + 1].clone()
+                        i += 2
+                    }
                     other => {
                         return err_out(2u8, "unknown flag '${other}'")
                     }
@@ -5204,7 +5282,7 @@ pub fn dispatch_pure(args: Vec<str>, step_source: Option<str>) -> (u8, str) {
             let .Some(src) = step_source else {
                 return err_out(1u8, "missing STEP source for audit-request")
             }
-            run_audit_request(src, [], ax_allow)
+            run_audit_request(src, [], ax_allow, machine)
         }
         "defeature-cam" => {
             if args.len() < 2 {
