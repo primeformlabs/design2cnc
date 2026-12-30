@@ -94,6 +94,39 @@ enum Commands {
     Machines(MachinesArgs),
     /// Export an editable starter shop machine & tool-crib JSON template
     InitShop(InitShopArgs),
+    /// Check that a ClearNC milling program's clamps hold the part against the cutting forces of
+    /// every feature (sliding, twisting, tipping, lift), stage by stage
+    CheckHolding(CheckHoldingArgs),
+}
+
+#[derive(ClapArgs, Debug)]
+struct CheckHoldingArgs {
+    /// ClearNC program (.cnc), or a compile JSON with `--compiled`.
+    input: PathBuf,
+    /// The input is ClearNC compile JSON (e.g. `clearnc compile --json`) instead of a .cnc program.
+    #[arg(long)]
+    compiled: bool,
+    /// Controller / machine profile for compiling the program.
+    #[arg(long)]
+    controller: Option<String>,
+    /// Clamp force of one strap / toe clamp at the part, kN (ClearNC programs carry no clamp force).
+    #[arg(long, default_value_t = 10.0)]
+    strap_kn: f64,
+    /// Vise clamp force, kN.
+    #[arg(long, default_value_t = 20.0)]
+    vise_kn: f64,
+    /// Static friction coefficient at clamp pads and table.
+    #[arg(long, default_value_t = 0.15)]
+    friction: f64,
+    /// Safety factor on cutting force.
+    #[arg(long, default_value_t = 2.5)]
+    safety_factor: f64,
+    /// Face mill insert lead angle, degrees.
+    #[arg(long, default_value_t = 90.0)]
+    face_kappa: f64,
+    /// Write the full JSON report to this file.
+    #[arg(long)]
+    json: Option<PathBuf>,
 }
 
 #[derive(ClapArgs, Debug)]
@@ -293,8 +326,64 @@ fn run_cli() -> ExitCode {
         Some(Commands::Compile(args)) => run_compile(args),
         Some(Commands::Machines(args)) => run_machines(args),
         Some(Commands::InitShop(args)) => run_init_shop(args),
+        Some(Commands::CheckHolding(args)) => run_check_holding(args),
         None => run_compile(cli.direct),
     }
+}
+
+fn run_check_holding(args: CheckHoldingArgs) -> ExitCode {
+    let text = match fs::read_to_string(&args.input) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: cannot read {}: {e}", args.input.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let compiled: Value = if args.compiled {
+        match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("error: {} is not compile JSON: {e}", args.input.display());
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        let opts = clearnc::CompileOptions { controller: args.controller.clone(), ..Default::default() };
+        let res = clearnc::compile_program_with_config(&text, &opts);
+        match serde_json::to_value(&res) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("error: compile result: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+    if compiled.pointer("/simulation/setups").is_none() {
+        eprintln!("error: ClearNC produced no milling simulation (compile errors?)");
+        if let Some(d) = compiled.pointer("/validation/diagnostics").and_then(Value::as_array) {
+            for x in d.iter().filter(|x| x["severity"] == "error").take(10) {
+                eprintln!("  {} {}", x["code"].as_str().unwrap_or(""), x["message"].as_str().unwrap_or(""));
+            }
+        }
+        return ExitCode::FAILURE;
+    }
+    let opts = d2cnc_clearnc::clearnc_holding::HoldingOptions {
+        strap_kn: args.strap_kn,
+        vise_kn: args.vise_kn,
+        friction: args.friction,
+        safety_factor: args.safety_factor,
+        face_kappa_deg: args.face_kappa,
+        ..Default::default()
+    };
+    let report = d2cnc_clearnc::clearnc_holding::check_holding(&compiled, &opts);
+    print!("{}", d2cnc_clearnc::clearnc_holding::holding_report_text(&report));
+    if let Some(p) = &args.json {
+        if let Err(e) = fs::write(p, serde_json::to_string_pretty(&report).unwrap_or_default()) {
+            eprintln!("error: cannot write {}: {e}", p.display());
+            return ExitCode::FAILURE;
+        }
+    }
+    if report["ok"].as_bool().unwrap_or(false) { ExitCode::SUCCESS } else { ExitCode::from(2) }
 }
 
 fn run_machines(args: MachinesArgs) -> ExitCode {
