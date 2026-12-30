@@ -3787,6 +3787,32 @@ priv fn render_profile_block(name: str, side: str, pts: [ProfilePt]) -> str {
     out
 }
 
+/// Returns true when the leading rear-bore segment `k == 0` is an exact 45-degree mouth chamfer
+/// transitioning directly into a continuation bore of matching inner diameter `d_lo`.
+pub fn rc_is_rear_bore_45_mouth_chamfer(
+    k: u64,
+    max_dia_cap_mm: f64,
+    n_segs: u64,
+    d_lo: f64,
+    d_hi: f64,
+    z0: f64,
+    z1: f64,
+    next_dia_mm: f64,
+    next_z_back_mach: f64,
+) -> bool {
+    let dr_e = 0.5 * (d_hi - d_lo)
+    let dz_e = z1 - z0
+    k == 0u64
+        && max_dia_cap_mm <= 4.0
+        && n_segs >= 2u64
+        && dz_e >= 0.25
+        && dz_e <= 2.5
+        && dr_e >= 0.25
+        && (dr_e - dz_e).abs() <= 0.15
+        && (next_dia_mm - d_lo).abs() <= 0.5
+        && (next_z_back_mach - z1).abs() <= 0.25
+}
+
 priv fn build_rear_bore_profile_pts(
     rear_bores: [BoreSeg],
     part_len: f64,
@@ -3827,7 +3853,12 @@ priv fn build_rear_bore_profile_pts(
         }
         let z1 = clamp_f(b.z_front_mach, z0 + 0.1, max_z_allowed)
         // Preserve diameter step-down from counterbore into inner bore (monotonically non-increasing dia as Z increases!)
-        let allow_entry_taper = (d_hi - d_lo) > 2.5 && max_dia_cap_mm <= 4.0 && b.depth_mm >= 1.5
+        let is_45_mouth_chamfer = if sorted.len() >= 2u64 {
+            rc_is_rear_bore_45_mouth_chamfer(k, max_dia_cap_mm, sorted.len(), d_lo, d_hi, z0, z1, sorted[1u64].dia_mm, sorted[1u64].z_back_mach)
+        } else {
+            false
+        }
+        let allow_entry_taper = ((d_hi - d_lo) > 2.5 && max_dia_cap_mm <= 4.0 && b.depth_mm >= 1.5) || is_45_mouth_chamfer
         let eff_d = if pts.is_empty() {
             if allow_entry_taper { d_hi } else { d_lo }
         } else {
@@ -13024,7 +13055,7 @@ pub fn synthesize_reverse_cam(
                 bores.push(BoreSeg {
                     source_step: st.step_index,
                     dia_mm: round_01(d_hole),
-                    outer_dia_mm: round_01(d_hole),
+                    outer_dia_mm: round_01(std.f64.max(g.outer_dia_mm, d_hole)),
                     z_front_mach: z_f_b,
                     z_back_mach: z_b_b,
                     depth_mm: dp_b,
