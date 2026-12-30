@@ -1244,10 +1244,19 @@ pub fn rs_simplify_raster_staircase_outward_ccw(
     pts: [d2cnc_brep_core.geom.Pt2],
     cell: f64,
 ) -> Vec<d2cnc_brep_core.geom.Pt2> {
+    rs_simplify_raster_staircase_outward_ccw_ex(pts, cell, 0.32)
+}
+
+pub fn rs_simplify_raster_staircase_outward_ccw_ex(
+    pts: [d2cnc_brep_core.geom.Pt2],
+    cell: f64,
+    max_tooth_tol: f64,
+) -> Vec<d2cnc_brep_core.geom.Pt2> {
     let ccw = rs_ensure_winding(pts, true)
     if ccw.len() <= 4u64 || cell <= 1e-6 { return ccw }
-    let tooth_tol = std.f64.min(1.05 * cell, 0.32)
+    let tooth_tol = std.f64.min(1.05 * cell, max_tooth_tol)
     let leg_lim = 1.05 * cell
+    let diag_lim = std.f64.max(12.0, 12.0 * cell)
     let n = ccw.len()
     let s1: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
     let last_dropped = false
@@ -1266,7 +1275,7 @@ pub fn rs_simplify_raster_staircase_outward_ccw(
             let l0 = prev.distance(cur)
             let l1 = cur.distance(nxt)
             if std.f64.min(l0, l1) <= leg_lim &&
-               prev.distance(nxt) <= 12.0 &&
+               prev.distance(nxt) <= diag_lim &&
                rs_point_to_seg_dist(cur, prev, nxt) <= tooth_tol {
                 last_dropped = true
                 if i == 0u64 { first_dropped = true }
@@ -1799,6 +1808,7 @@ pub fn extract_critical_w_levels(
 ) -> Vec<f64> {
     let raw_w: Vec<f64> = []
     let raw_a: Vec<f64> = []
+    let raw_planar_a: Vec<f64> = []
     let raw_ec: Vec<u64> = []
     let raw_el: Vec<f64> = []
     for t in tris {
@@ -1806,6 +1816,7 @@ pub fn extract_critical_w_levels(
         if t.normal.z > 0.995 {
             let wt = (t.a.z + t.b.z + t.c.z) / 3.0
             if wt < w_min_cut - 0.02 || wt > w_top_stock + 0.02 { continue }
+            let pa_add = if t.is_planar { t.area } else { 0.0 }
             let merged = false
             for i in 0..raw_w.len() {
                 if (raw_w[i] - wt).abs() <= cfg.floor_z_cluster_tol_mm {
@@ -1814,6 +1825,7 @@ pub fn extract_critical_w_levels(
                         raw_w[i] = (raw_w[i] * raw_a[i] + wt * t.area) / na
                     }
                     raw_a[i] = na
+                    raw_planar_a[i] += pa_add
                     merged = true
                     break
                 }
@@ -1821,6 +1833,7 @@ pub fn extract_critical_w_levels(
             if !merged {
                 raw_w.push(wt)
                 raw_a.push(t.area)
+                raw_planar_a.push(pa_add)
                 raw_ec.push(0u64)
                 raw_el.push(0.0)
             }
@@ -1874,6 +1887,7 @@ pub fn extract_critical_w_levels(
     }
     let cand_w: Vec<f64> = []
     let cand_a: Vec<f64> = []
+    let cand_is_planar: Vec<bool> = []
     let peak_w: Vec<f64> = []
     let peak_el: Vec<f64> = []
     for i in 0..raw_w.len() {
@@ -1885,6 +1899,7 @@ pub fn extract_critical_w_levels(
                 cand_w.push(wc)
                 // Weight vertical-rim multiplicity alongside flat shelf area (`0` impact on sparse planes).
                 cand_a.push(raw_a[i] + if dense_rim { raw_el[i] * 0.5 } else { 0.0 })
+                cand_is_planar.push(raw_planar_a[i] >= cfg.min_shelf_area_mm2)
                 if is_peak {
                     peak_w.push(wc)
                     peak_el.push(raw_el[i])
@@ -1899,6 +1914,7 @@ pub fn extract_critical_w_levels(
             if wc < w_top_stock - cfg.min_slab_depth_mm {
                 cand_w.push(wc)
                 cand_a.push(edge_l[i] * 0.5)
+                cand_is_planar.push(false)
                 if is_peak {
                     peak_w.push(wc)
                     peak_el.push(edge_l[i])
@@ -1975,6 +1991,33 @@ pub fn extract_critical_w_levels(
             let too_close = false
             for e in kept {
                 if (e - wc).abs() < min_gap {
+                    too_close = true
+                    break
+                }
+            }
+            if !too_close {
+                kept.push(wc)
+            }
+        }
+    }
+    // Pass 3 (analytical planar shelf bonus slots): multi-stepped housings with `> max_slabs_per_axis`
+    // genuine flat horizontal floors (`t.is_planar && planar_area >= min_shelf_area_mm2`) get up to
+    // `+8` bonus slots so true planar pocket/step floors are never evicted by slab budget saturation,
+    // while non-planar curved-crest horizons stay strictly capped at `max_slabs_per_axis`.
+    let planar_bonus_cap = if cfg.max_slabs_per_axis >= 14u64 {
+        cfg.max_slabs_per_axis + 8u64
+    } else {
+        cfg.max_slabs_per_axis
+    }
+    if kept.len() >= cfg.max_slabs_per_axis && kept.len() < planar_bonus_cap {
+        for k in 0..nc {
+            if kept.len() >= planar_bonus_cap { break }
+            let idx = order[k]
+            if !cand_is_planar[idx] { continue }
+            let wc = cand_w[idx]
+            let too_close = false
+            for e in kept {
+                if (e - wc).abs() < cfg.min_slab_depth_mm {
                     too_close = true
                     break
                 }
@@ -2921,7 +2964,8 @@ pub fn extract_oblique_planar_ops(
                     // Simplify rasterized oblique shadow keep-out islands strictly outward (`0`-gouge
                     // coverage of every original shadow vertex + strictly inside `bnd_out`).
                     if obl_raster_cell > 0.0 && hp_ccw.len() >= 24u64 {
-                        let simp_h = rs_simplify_raster_staircase_outward_ccw(hp_ccw.view_of(), obl_raster_cell)
+                        let obl_tooth_cap = std.f64.max(0.32, std.f64.min(0.85 * obl_raster_cell, 2.0))
+                        let simp_h = rs_simplify_raster_staircase_outward_ccw_ex(hp_ccw.view_of(), obl_raster_cell, obl_tooth_cap)
                         if simp_h.len() >= 3u64 && simp_h.len() < hp_ccw.len() && rs_is_clean_simple_island(simp_h.view_of()) {
                             let s_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(simp_h.view_of())]
                             let s_bbs: Vec<(f64, f64, f64, f64)> = [rs_pt2_bbox(simp_h.view_of())]
