@@ -2162,3 +2162,90 @@ test "tess_cylinder_side_flat_cutouts_preview_watertight_and_crisp" {
     // 6. Through-length D-flat off-seam (+Y, u=PI/2)
     assert_cyl_side_flat_preview_clean(20.0, 80.0, -25.0, 14.0, -5.0, 50.0, 15.0, 90.0, false, 14.0, 0.0, 80.0, false)
 }
+
+
+/// Regression test for `delaunay_flip_curved_face_uv` deflection-aware sagitta guard:
+/// a tall curved cylinder (`R=46.5mm, H=128mm`) with a side notch tessellated at
+/// `linear_deflection_mm = 0.015mm` must stay watertight (`open == 0, inv == 0`) with
+/// EVERY curved-face edge midpoint staying within `0.020mm` of the true cylindrical surface
+/// (preventing UV Delaunay flips from trading compliant strip edges for high-sagitta chords).
+test "tess_tall_notched_cylinder_respects_linear_deflection_chord_sagitta" {
+    let rad = 46.5
+    let h = 128.0
+    let cf = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.origin(),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let cyl_raw = match d2cnc_brep_core.build.make_cylinder(cf, rad, h, std.f64.TAU) {
+        .Ok(c) => move c
+        .Err(_) => { assert false; return }
+    }
+    let cyl = validate_full(move cyl_raw)
+    let bf = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, -60.0, -5.0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let box_raw = match d2cnc_brep_core.build.make_box(bf, 60.0, 120.0, 140.0) {
+        .Ok(bx) => move bx
+        .Err(_) => { assert false; return }
+    }
+    let bx = validate_full(move box_raw)
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let cut_raw = match d2cnc_brep_core.boolean3d.boolean_3d(cyl, bx, .Cut, mut fuel) {
+        .Ok(res) => move res
+        .Err(_) => { assert false; return }
+    }
+    let part = validate_full(move cut_raw)
+    let bb = match d2cnc_brep_core.measure.compute_bbox(part, true) {
+        .Ok(b) => b
+        .Err(_) => { assert false; return }
+    }
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: 0.015,
+        angular_deflection_rad: 0.08,
+        relative: false,
+    }
+    let plan = match d2cnc_tess_core.mesh.plan_tessellation(part, tol, bb.diagonal()) {
+        .Ok(p) => move p
+        .Err(_) => { assert false; return }
+    }
+    let cert = match d2cnc_tess_core.mesh.evaluate_tessellation(move plan, mut fuel) {
+        .Ok(c) => move c
+        .Err(_) => { assert false; return }
+    }
+    assert cert.open_boundary_edges == 0u32
+    assert cert.inverted_triangles == 0u32
+
+    let saw_cyl = false
+    let worst_sag: f64 = 0.0
+    for fr in cert.mesh.face_triangle_ranges {
+        let fi = fr.face_id.idx.to_u64()
+        let .Some(face) = part.snap.get_face(fi) else { continue }
+        let is_cyl = part.snap.surfaces[face.surf_id.to_u64()] is .Cylinder { .. }
+        if !is_cyl { continue }
+        saw_cyl = true
+        let s0 = fr.start.to_u64()
+        let c0 = fr.count.to_u64()
+        for ti in s0..(s0 + c0) {
+            let t = cert.mesh.triangles[ti]
+            let p0 = cert.mesh.positions[t.v0.to_u64()]
+            let p1 = cert.mesh.positions[t.v1.to_u64()]
+            let p2 = cert.mesh.positions[t.v2.to_u64()]
+            let m01 = d2cnc_brep_core.geom.Pt3.lerp(p0, p1, 0.5)
+            let m12 = d2cnc_brep_core.geom.Pt3.lerp(p1, p2, 0.5)
+            let m20 = d2cnc_brep_core.geom.Pt3.lerp(p2, p0, 0.5)
+            let d01 = (std.f64.hypot(m01.x, m01.y) - rad).abs()
+            let d12 = (std.f64.hypot(m12.x, m12.y) - rad).abs()
+            let d20 = (std.f64.hypot(m20.x, m20.y) - rad).abs()
+            if d01 > worst_sag { worst_sag = d01 }
+            if d12 > worst_sag { worst_sag = d12 }
+            if d20 > worst_sag { worst_sag = d20 }
+        }
+    }
+    assert saw_cyl
+    assert worst_sag <= 0.020
+}

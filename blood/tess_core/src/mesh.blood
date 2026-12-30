@@ -1462,6 +1462,7 @@ priv fn delaunay_flip_curved_face_uv(
     surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
     curves3: [d2cnc_brep_core.curves_surfs.Curve3Geom],
     boundary_keys: Map<u64, bool>,
+    eff_deflection: f64,
     positions: [d2cnc_brep_core.geom.Pt3],
     mut tris: Vec<MeshTri>,
     mut tri_uvs: Vec<TriUv>,
@@ -1594,7 +1595,8 @@ priv fn delaunay_flip_curved_face_uv(
                 let new_len3_sq = pc3.distance_sq(pd3)
                 let old_sag3: f64 = 0.0
                 let new_sag3: f64 = 0.0
-                if old_len3_sq > 1.44 || new_len3_sq > 1.44 {
+                let sag_min_len2 = 4.0 * eff_deflection * eff_deflection
+                if old_len3_sq > sag_min_len2 || new_len3_sq > sag_min_len2 {
                     if d2cnc_brep_core.curves_surfs.eval_surface_point(surf, 0.5 * (ua + ub), 0.5 * (va + vb), curves3) is .Ok(pm_o) {
                         old_sag3 = pm_o.distance(d2cnc_brep_core.geom.Pt3.lerp(pa3, pb3, 0.5))
                     }
@@ -1609,16 +1611,16 @@ priv fn delaunay_flip_curved_face_uv(
                     false
                 } else if (u_per && new_du > MAX_CURVED_ANG_RAD && new_du > old_du + 1e-6)
                     || (v_ang && new_dv > MAX_CURVED_ANG_RAD && new_dv > old_dv + 1e-6)
-                    || (new_sag3 > 0.35 && new_sag3 > old_sag3 * 1.35 + 0.05)
+                    || (new_sag3 > eff_deflection && new_sag3 > old_sag3 * 1.05 + 0.1 * eff_deflection)
                 {
-                    // Never trade a local surface edge for a wide angular or high-sagitta chord!
+                    // Never trade a compliant/lower-sagitta surface edge for a chord violating eff_deflection!
                     false
                 } else if (u_per && old_du > MAX_CURVED_ANG_RAD && new_du < old_du * 0.85)
                     || (v_ang && old_dv > MAX_CURVED_ANG_RAD && new_dv < old_dv * 0.85)
-                    || (old_sag3 > 0.30 && new_sag3 < old_sag3 * 0.70)
+                    || (old_sag3 > eff_deflection && new_sag3 < old_sag3 * 0.85)
                 {
-                    // Always prefer shortening a wide angular or high-sagitta curved chord over
-                    // keeping a stray fan diagonal across a curved/B-spline/torus/sphere face.
+                    // Always prefer shortening a wide angular or >eff_deflection sagitta chord over
+                    // keeping a stray fan diagonal across a curved/B-spline/torus/sphere/cylinder face.
                     true
                 } else {
                     let sgn = if want_pos { 1.0 } else { -1.0 }
@@ -1783,7 +1785,7 @@ priv fn refine_curved_face_2to4(
     }
     let pass_cap: u64 = MAX_DIAG_PASSES_PER_FACE
     let modified = delaunay_flip_curved_face_uv(
-        snap, face_idx, surf, curves3, boundary_keys, positions.view_of(), mut tris, mut tri_uvs, 128u64,
+        snap, face_idx, surf, curves3, boundary_keys, eff_deflection, positions.view_of(), mut tris, mut tri_uvs, 128u64,
     )
     let face_fwd_ref = match snap.get_face(face_idx.to_u64()) {
         .Some(f) => f.forward
@@ -2045,7 +2047,7 @@ priv fn refine_curved_face_2to4(
         }
         if any_split {
             if delaunay_flip_curved_face_uv(
-                snap, face_idx, surf, curves3, boundary_keys, positions.view_of(), mut tris, mut tri_uvs, 3u64,
+                snap, face_idx, surf, curves3, boundary_keys, eff_deflection, positions.view_of(), mut tris, mut tri_uvs, 3u64,
             ) {
                 dir_edge_to_tri = build_dir_edge_map(tris.view_of())
             }
@@ -2122,7 +2124,7 @@ priv fn refine_curved_face_2to4(
     }
     if modified {
         let _ = delaunay_flip_curved_face_uv(
-            snap, face_idx, surf, curves3, boundary_keys, positions.view_of(), mut tris, mut tri_uvs, 6u64,
+            snap, face_idx, surf, curves3, boundary_keys, eff_deflection, positions.view_of(), mut tris, mut tri_uvs, 6u64,
         )
     }
 
@@ -2258,7 +2260,7 @@ priv fn refine_curved_face_2to4(
             }
             if p3_changed {
                 let _ = delaunay_flip_curved_face_uv(
-                    snap, face_idx, surf, curves3, boundary_keys, positions.view_of(), mut tris, mut tri_uvs, 6u64,
+                    snap, face_idx, surf, curves3, boundary_keys, eff_deflection, positions.view_of(), mut tris, mut tri_uvs, 6u64,
                 )
             } else {
                 break
