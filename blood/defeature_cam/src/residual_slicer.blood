@@ -1305,6 +1305,129 @@ pub fn rs_simplify_raster_staircase_outward_ccw_ex(
     work
 }
 
+/// Strictly-inward-safe running-anchor simplification for CCW cut hole boundaries:
+/// drops vertex `j` in `(anchor..=i)` ONLY when it lies on/outside (`d_left <= +0.0002`)
+/// chord `(p_a, p_b)` within `tol`, so cut boundaries can only shrink strictly inward (`0`-gouge).
+pub fn rs_simplify_closed_inward_ccw(
+    pts: [d2cnc_brep_core.geom.Pt2],
+    tol: f64,
+    dedup_eps: f64,
+) -> Vec<d2cnc_brep_core.geom.Pt2> {
+    let dedup: Vec<d2cnc_brep_core.geom.Pt2> = []
+    for p in pts {
+        if !p.is_finite() { continue }
+        if dedup.is_empty() || dedup[dedup.len() - 1u64].distance(p) > dedup_eps {
+            dedup.push(p)
+        }
+    }
+    let valid_n = dedup.len()
+    while valid_n > 1u64 && dedup[valid_n - 1u64].distance(dedup[0]) <= dedup_eps {
+        valid_n -= 1u64
+    }
+    if valid_n < 3u64 { return [] }
+    let work: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(valid_n)
+    for i in 0..valid_n { work.push(dedup[i]) }
+    let n = work.len()
+    if n <= 3u64 { return work }
+    let out: Vec<d2cnc_brep_core.geom.Pt2> = [work[0]]
+    let anchor: u64 = 0u64
+    let i: u64 = 1u64
+    while i < n {
+        let nxt_idx = if i + 1u64 < n { i + 1u64 } else { 0u64 }
+        let p_a = work[anchor]
+        let p_b = work[nxt_idx]
+        let seg_len = p_a.distance(p_b)
+        let can_drop = (i - anchor) < 64u64 && seg_len <= 100.0
+        if can_drop {
+            let dx = p_b.x - p_a.x
+            let dy = p_b.y - p_a.y
+            let j = anchor + 1u64
+            while j <= i {
+                let pj = work[j]
+                let d_left = if seg_len > 1e-12 {
+                    (dx * (pj.y - p_a.y) - dy * (pj.x - p_a.x)) / seg_len
+                } else {
+                    0.0
+                }
+                if d_left > 0.0002 || rs_point_to_seg_dist(pj, p_a, p_b) > tol {
+                    can_drop = false
+                    break
+                }
+                j += 1u64
+            }
+        }
+        if !can_drop {
+            out.push(work[i])
+            anchor = i
+        }
+        i += 1u64
+    }
+    if out.len() >= 3u64 { out } else { work }
+}
+
+/// Strictly-inward-safe (`0`-gouge theorem) two-stage raster-staircase simplifier for CCW
+/// cut-hole boundaries produced by subtracting a `cell`-grid shadow raster (`keep_cw_holes`):
+///   1. Single-pass convex 90° axis-aligned pixel-tooth removal (`cr > 1e-9`, strictly orthogonal
+///      legs, `min_leg <= 1.05 * cell`, `dist <= min(1.05 * cell, 0.35)`): shrinks the cut loop
+///      strictly inward across raster shadow staircases while preserving non-axis-aligned exact
+///      mesh walls untouched.
+///   2. Two passes of strictly-inward running-anchor simplification (`d_left <= +0.0002`,
+///      `tol = 0.015mm`) collapsing collinear inner corners into clean line/arc-ready segments.
+pub fn rs_simplify_raster_staircase_inward_ccw(
+    pts: [d2cnc_brep_core.geom.Pt2],
+    cell: f64,
+) -> Vec<d2cnc_brep_core.geom.Pt2> {
+    let ccw = rs_ensure_winding(pts, true)
+    if ccw.len() <= 4u64 || cell <= 1e-6 { return ccw }
+    let tooth_tol = std.f64.min(1.05 * cell, 0.35)
+    let leg_lim = 1.05 * cell
+    let diag_lim = std.f64.max(12.0, 12.0 * cell)
+    let n = ccw.len()
+    let s1: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+    let last_dropped = false
+    let first_dropped = false
+    for i in 0..n {
+        let prev = ccw[(i + n - 1u64) % n]
+        let cur = ccw[i]
+        let nxt = ccw[(i + 1u64) % n]
+        let ux = cur.x - prev.x
+        let uy = cur.y - prev.y
+        let vx = nxt.x - cur.x
+        let vy = nxt.y - cur.y
+        let cr = ux * vy - uy * vx
+        let is_orth = (ux.abs() < 1e-3 && vy.abs() < 1e-3) || (uy.abs() < 1e-3 && vx.abs() < 1e-3)
+        let wrap_ok = !(i + 1u64 == n && first_dropped)
+        if cr > 1e-9 && is_orth && !last_dropped && wrap_ok {
+            let l0 = prev.distance(cur)
+            let l1 = cur.distance(nxt)
+            if std.f64.min(l0, l1) <= leg_lim &&
+               prev.distance(nxt) <= diag_lim &&
+               rs_point_to_seg_dist(cur, prev, nxt) <= tooth_tol {
+                last_dropped = true
+                if i == 0u64 { first_dropped = true }
+                continue
+            }
+        }
+        last_dropped = false
+        s1.push(cur)
+    }
+    let work = if s1.len() >= 3u64 && rs_is_clean_simple_island(s1.view_of()) {
+        s1
+    } else {
+        ccw.clone()
+    }
+    let tol_env = 0.015
+    for _ in 0..2u64 {
+        let nxt = rs_simplify_closed_inward_ccw(work.view_of(), tol_env, 0.004)
+        if nxt.len() >= 3u64 && nxt.len() < work.len() && rs_is_clean_simple_island(nxt.view_of()) {
+            work = nxt
+        } else {
+            break
+        }
+    }
+    work
+}
+
 /// Strictly-outward-safe concave-only simplification of a CCW closed polygon (`0`-gouge theorem):
 /// removes vertex `p_i` ONLY when `(p_{i-1}, p_i, p_{i+1})` bends inward (`cross < 0`, concave notch)
 /// and sits within `tol` of chord `(p_{i-1}, p_{i+1})`. Convex corners are never removed.
@@ -1344,6 +1467,30 @@ priv fn rs_simplify_concave_outward_ccw(
 /// Exact conservative triangle-raster + integer-grid CCW left-turn-first boundary-loop tracer
 /// (`#966` §b). Replaces AABB strip-rectangle spam with clean single outer loops per connected
 /// island — zero `boolean_2d` calls, zero self-intersections, mathematically `0`-gouge!
+priv fn rs_cover_cell_size(
+    polys: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
+    target_cells: i64,
+    min_cell: f64,
+) -> f64 {
+    if polys.is_empty() { return min_cell }
+    let x0 = std.f64.INFINITY
+    let x1 = std.f64.NEG_INFINITY
+    let y0 = std.f64.INFINITY
+    let y1 = std.f64.NEG_INFINITY
+    for i in 0..polys.len() {
+        let bb = rs_pt2_bbox(polys[i].outer.view_of())
+        if bb.0 < x0 { x0 = bb.0 }
+        if bb.1 > x1 { x1 = bb.1 }
+        if bb.2 < y0 { y0 = bb.2 }
+        if bb.3 > y1 { y1 = bb.3 }
+    }
+    let span_x = std.f64.max(x1 - x0, 0.5)
+    let span_y = std.f64.max(y1 - y0, 0.5)
+    let max_dim = std.f64.max((target_cells + 4i64).to_f64(), 16.0)
+    let raw_cell = rs_clamp(std.f64.max(span_x, span_y) / std.f64.max(target_cells.to_f64(), 1.0), min_cell, 2.0)
+    std.f64.max(raw_cell, std.f64.max((span_x + 0.01) / max_dim, (span_y + 0.01) / max_dim))
+}
+
 priv fn rs_conservative_cell_cover(
     polys: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
     target_cells: i64,
@@ -4849,6 +4996,7 @@ pub fn compute_upper_envelope_shadow_band(
                 holes: [],
             }]
             let diff_ok = true
+            let hole_sh_cell: f64 = 0.0
             for ri in 0..sh_union.len() {
                 if cur_regs.is_empty() { break }
                 let sh_clip = region_to_loop_vec(sh_union[ri])
@@ -4875,6 +5023,8 @@ pub fn compute_upper_envelope_shadow_band(
                             break
                         }
                         let one_reg: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = [rs_clone_region(sh_union[ri])]
+                        let one_cell = rs_cover_cell_size(one_reg.view_of(), 256i64, 0.008)
+                        if one_cell > hole_sh_cell { hole_sh_cell = one_cell }
                         let sh_one = rs_conservative_cell_cover_ex(one_reg.view_of(), 256i64, 0.008, true)
                         let one_clip = regions_to_loop_vec(sh_one.view_of())
                         match d2cnc_brep_core.section_bool2d.boolean_2d(subj_loops, one_clip, .Difference) {
@@ -4900,9 +5050,21 @@ pub fn compute_upper_envelope_shadow_band(
             }
             if diff_ok {
                 for cr in cur_regs {
-                    let simp = rs_simplify_closed_collinear(cr.outer.view_of(), 0.008, 0.010)
+                    let base_h = if hole_sh_cell > 0.0 && cr.outer.len() >= 16u64 {
+                        let sh_in = rs_simplify_raster_staircase_inward_ccw(cr.outer.view_of(), hole_sh_cell)
+                        if sh_in.len() >= 3u64 && sh_in.len() < cr.outer.len() && rs_is_clean_simple_island(sh_in.view_of()) {
+                            sh_in
+                        } else {
+                            rs_clone_pt2_vec(cr.outer.view_of())
+                        }
+                    } else {
+                        rs_clone_pt2_vec(cr.outer.view_of())
+                    }
+                    let simp = rs_simplify_closed_collinear(base_h.view_of(), 0.008, 0.010)
                     let cand_h = if simp.len() >= 3 && rs_is_simple_loop_strict(simp.view_of(), 4096u64) {
                         simp
+                    } else if base_h.len() >= 3 && rs_is_simple_loop_strict(base_h.view_of(), 4096u64) {
+                        base_h
                     } else if cr.outer.len() >= 3 && rs_is_simple_loop_strict(cr.outer.view_of(), 4096u64) {
                         rs_clone_pt2_vec(cr.outer.view_of())
                     } else {
@@ -4937,12 +5099,23 @@ pub fn compute_upper_envelope_shadow_band(
             }
             let hs_min_c: f64 = if exact_hs { 0.008 } else { 0.04 }
             let h_subj: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(raw_holes[hi].view_of())]
+            let hs_cell = rs_cover_cell_size(hole_shadows[hi].view_of(), hs_cells, hs_min_c)
             let sh_cov = rs_conservative_cell_cover_ex(hole_shadows[hi].view_of(), hs_cells, hs_min_c, true)
             let cov_clip = regions_to_loop_vec(sh_cov.view_of())
             match d2cnc_brep_core.section_bool2d.boolean_2d(h_subj, cov_clip, .Difference) {
                 .Ok(diffs) => {
                     for dr in diffs {
-                        let simp = rs_simplify_closed_collinear(dr.outer.view_of(), 0.008, 0.010)
+                        let base_h = if hs_cell > 0.0 && dr.outer.len() >= 16u64 {
+                            let sh_in = rs_simplify_raster_staircase_inward_ccw(dr.outer.view_of(), hs_cell)
+                            if sh_in.len() >= 3u64 && sh_in.len() < dr.outer.len() && rs_is_clean_simple_island(sh_in.view_of()) {
+                                sh_in
+                            } else {
+                                rs_clone_pt2_vec(dr.outer.view_of())
+                            }
+                        } else {
+                            rs_clone_pt2_vec(dr.outer.view_of())
+                        }
+                        let simp = rs_simplify_closed_collinear(base_h.view_of(), 0.008, 0.010)
                         let da = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of()).abs()
                         if simp.len() >= 3 && da >= eff_min_hole_area {
                             free_holes.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {

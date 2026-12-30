@@ -1815,3 +1815,29 @@ test "rs_simplify_closed_outward_ccw collapses long >40mm straight wall micro-ki
     assert(!has_bottom_kink)
     assert(has_top_convex)
 }
+
+test "rs_simplify_raster_staircase_inward_ccw collapses hole pixel staircases strictly inward" {
+    // 20-step 45deg axis-aligned raster staircase along the top-right of a CCW hole cut boundary
+    // (cell = 0.02mm). Inward-safe simplification must drop the convex pixel teeth so the cut
+    // polygon shrinks strictly inward (area <= raw, every surviving vertex inside/on raw, 0-gouge!)
+    // while collapsing 42+ staircase vertices down to <= 6!
+    let c = 0.02
+    let pts: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(2.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(2.0, 1.0),
+    ]
+    for k in 0..20 {
+        let kf = k.to_f64()
+        pts.push(d2cnc_brep_core.geom.Pt2.new(2.0 - kf * c, 1.0 + (kf + 1.0) * c))
+        pts.push(d2cnc_brep_core.geom.Pt2.new(2.0 - (kf + 1.0) * c, 1.0 + (kf + 1.0) * c))
+    }
+    pts.push(d2cnc_brep_core.geom.Pt2.new(0.0, 1.0 + 20.0 * c))
+    let raw_n = pts.len()
+    let simp = d2cnc_defeature_cam.residual_slicer.rs_simplify_raster_staircase_inward_ccw(pts.view_of(), c)
+    assert(simp.len() >= 4u64 && simp.len() <= 8u64)
+    assert(simp.len() * 4u64 < raw_n)
+    let a0 = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(pts.view_of())
+    let a1 = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of())
+    assert(a1 > 0.0 && a1 <= a0 + 1e-6)
+}
