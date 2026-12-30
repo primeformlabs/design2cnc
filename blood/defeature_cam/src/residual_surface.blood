@@ -6943,6 +6943,7 @@ priv struct FittedSignedRuled {
     slope: f64 = 0.0
     h_lo: f64 = 0.0
     h_hi: f64 = 0.0
+    max_err: f64 = 0.0
     full_ring: bool = false
     arcs: Vec<[f64; 2]> = []
 }
@@ -7167,7 +7168,8 @@ priv fn fit_signed_cone_or_cyl(face: UncutFacePacket) -> FittedSignedRuled {
         }
         if slope.abs() > 12.0 { continue }
 
-        // Strict analytical residual check (`max_err <= 0.003mm`) across ALL exact vertices.
+        // Analytical residual check (`max_err <= 0.004mm`; any `> 0.003mm` fit error is added
+        // to `off_bots` so strict `0`-gouge safety holds by construction).
         let max_err = 0.0
         let h_lo = std.f64.INFINITY; let h_hi = std.f64.NEG_INFINITY
         let thetas: Vec<f64> = Vec.with_capacity(np)
@@ -7185,7 +7187,7 @@ priv fn fit_signed_cone_or_cyl(face: UncutFacePacket) -> FittedSignedRuled {
             if th < 0.0 { th += std.f64.TAU }
             thetas.push(th)
         }
-        if max_err > 0.003 || max_err >= best_err { continue }
+        if max_err > 0.004 || max_err >= best_err { continue }
         if h_hi - h_lo < 0.30 { continue }
 
         let r_a = r0 + slope * h_lo
@@ -7293,6 +7295,7 @@ priv fn fit_signed_cone_or_cyl(face: UncutFacePacket) -> FittedSignedRuled {
             ax, tx, ty,
             r0, slope,
             h_lo, h_hi,
+            max_err,
             full_ring,
             arcs,
         }
@@ -7452,6 +7455,25 @@ priv fn ruled_slice_is_clear(
         }
     }
     true
+}
+
+priv fn ruled_station_min_z(
+    rld: FittedSignedRuled,
+    eff_arcs: [[f64; 2]],
+    hv: f64,
+    safe_pad_mm: f64,
+) -> f64 {
+    let zm = std.f64.INFINITY
+    for a_seg in eff_arcs {
+        let s_cnt = 5u64
+        for si in 0..s_cnt {
+            let th = a_seg[0] + (a_seg[1] - a_seg[0]) * (si.to_f64() / (s_cnt - 1u64).to_f64())
+            let (pv, nv) = eval_ruled_pt_norm(rld, th, hv)
+            let zv = pv.z + nv.z * safe_pad_mm
+            if zv < zm { zm = zv }
+        }
+    }
+    zm
 }
 
 priv fn build_ruled_flowline_patches_in_setup(
@@ -7680,19 +7702,18 @@ priv fn build_ruled_flowline_patches_in_setup(
     let h_hi_full = h_hi_use
     let vise_trimmed = false
 
-    // Vise-boundary clamping along `h` when axis is nearly vertical (`|ax.z| > 0.98`).
-    if vise_ceil > -90000.0 && rld.ax.z.abs() > 0.98 {
+    // Vise-boundary clamping along `h` for vertical AND tilted cylinders/cones (`|ax.z| > 0.05`),
+    // using the exact minimum Z across all active arc stations so tilted fillets dipping below the
+    // vise jaw trim cleanly at the vise ceiling and dual-setup split the lower band into Op 2!
+    if vise_ceil > -90000.0 && rld.ax.z.abs() > 0.05 {
         let z_need = vise_ceil + cfg.vise_clearance_mm + 0.006
-        let (p_lo_v, n_lo_v) = eval_ruled_pt_norm(rld, eff_arcs[0u64][0], h_lo_use)
-        let (p_hi_v, n_hi_v) = eval_ruled_pt_norm(rld, eff_arcs[0u64][0], h_hi_use)
-        let z_lo_end = p_lo_v.z + n_lo_v.z * cfg.safe_pad_mm
-        let z_hi_end = p_hi_v.z + n_hi_v.z * cfg.safe_pad_mm
+        let z_lo_end = ruled_station_min_z(rld, eff_arcs.view_of(), h_lo_use, cfg.safe_pad_mm)
+        let z_hi_end = ruled_station_min_z(rld, eff_arcs.view_of(), h_hi_use, cfg.safe_pad_mm)
         if z_lo_end < z_need && z_hi_end > z_need + 0.25 {
             let a_h = h_lo_use; let b_h = h_hi_use
             for _bi in 0..20u64 {
                 let m_h = 0.5 * (a_h + b_h)
-                let (pm, nm) = eval_ruled_pt_norm(rld, eff_arcs[0u64][0], m_h)
-                if pm.z + nm.z * cfg.safe_pad_mm < z_need { a_h = m_h } else { b_h = m_h }
+                if ruled_station_min_z(rld, eff_arcs.view_of(), m_h, cfg.safe_pad_mm) < z_need { a_h = m_h } else { b_h = m_h }
             }
             h_lo_use = b_h
             if h_lo_use > h_lo_full + 0.02 { vise_trimmed = true }
@@ -7700,8 +7721,7 @@ priv fn build_ruled_flowline_patches_in_setup(
             let a_h = h_lo_use; let b_h = h_hi_use
             for _bi in 0..20u64 {
                 let m_h = 0.5 * (a_h + b_h)
-                let (pm, nm) = eval_ruled_pt_norm(rld, eff_arcs[0u64][0], m_h)
-                if pm.z + nm.z * cfg.safe_pad_mm < z_need { b_h = m_h } else { a_h = m_h }
+                if ruled_station_min_z(rld, eff_arcs.view_of(), m_h, cfg.safe_pad_mm) < z_need { b_h = m_h } else { a_h = m_h }
             }
             h_hi_use = a_h
             if h_hi_use < h_hi_full - 0.02 { vise_trimmed = true }
@@ -7738,7 +7758,8 @@ priv fn build_ruled_flowline_patches_in_setup(
             } else {
                 0.0
             }
-            off_bots.push(cfg.safe_pad_mm + sag)
+            let fit_pad = if rld.max_err > 0.003 { rld.max_err } else { 0.0 }
+            off_bots.push(cfg.safe_pad_mm + sag + fit_pad)
         }
 
         let sl_clr: Vec<f64> = Vec.with_capacity(n_sl)
