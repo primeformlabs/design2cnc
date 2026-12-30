@@ -2249,3 +2249,86 @@ test "tess_tall_notched_cylinder_respects_linear_deflection_chord_sagitta" {
     assert saw_cyl
     assert worst_sag <= 0.020
 }
+
+priv fn test_add_gc_edge(
+    mut b: d2cnc_brep_core.topo.BrepBuilder,
+    r: f64,
+    p0: d2cnc_brep_core.geom.Pt3,
+    p1: d2cnc_brep_core.geom.Pt3,
+    v0: d2cnc_brep_core.topo.VertexId,
+    v1: d2cnc_brep_core.topo.VertexId,
+) -> d2cnc_brep_core.topo.EdgeId {
+    let u0 = d2cnc_brep_core.geom.Vec3.new(p0.x / r, p0.y / r, p0.z / r)
+    let u1 = d2cnc_brep_core.geom.Vec3.new(p1.x / r, p1.y / r, p1.z / r)
+    let zn = u0.cross(u1)
+    let zl = zn.norm()
+    let zd = d2cnc_brep_core.geom.Vec3.new(zn.x / zl, zn.y / zl, zn.z / zl)
+    let yd = zd.cross(u0)
+    let fr = d2cnc_brep_core.geom.Frame3 { origin: d2cnc_brep_core.geom.Pt3.origin(), x_dir: u0, y_dir: yd, z_dir: zd }
+    let ang = std.f64.clamp(u0.dot(u1), -1.0, 1.0).acos()
+    let cid = b.add_curve3(.Circle { frame: fr, radius: r })
+    b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+        curve3_id: cid, t_min: 0.0, t_max: ang,
+        v_start: v0.idx, v_end: v1.idx, tol_mm: 1e-7, degenerated: false, closed: false,
+    })
+}
+
+/// Regression test for a 3-edge spherical triangle whose boundary strictly encloses the parametric
+/// North Pole `v = +PI/2` with non-constant `v` (exact geometry of 3-edge spherical corner fillets
+/// where `(u, v)` unwrapping previously failed with `du_net = +2*PI` and created inverted bow-ties).
+test "tess_pole_enclosing_spherical_cap_zero_inversions_and_exact_area" {
+    let r: f64 = 10.0
+    let c30 = (std.f64.PI / 6.0).cos()
+    let s30 = (std.f64.PI / 6.0).sin()
+    let a120 = 2.0 * std.f64.PI / 3.0
+    let pa = d2cnc_brep_core.geom.Pt3.new(r * c30, 0.0, r * s30)
+    let pb = d2cnc_brep_core.geom.Pt3.new(r * c30 * a120.cos(), r * c30 * a120.sin(), r * s30)
+    let pc = d2cnc_brep_core.geom.Pt3.new(r * c30 * a120.cos(), -r * c30 * a120.sin(), r * s30)
+
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+    let va = b.add_vertex(pa, 1e-7)
+    let vb = b.add_vertex(pb, 1e-7)
+    let vc = b.add_vertex(pc, 1e-7)
+
+    let e_ab = test_add_gc_edge(mut b, r, pa, pb, va, vb)
+    let e_bc = test_add_gc_edge(mut b, r, pb, pc, vb, vc)
+    let e_ca = test_add_gc_edge(mut b, r, pc, pa, vc, va)
+
+    let s_sph = b.add_surface(.Sphere { frame: d2cnc_brep_core.geom.Frame3.world(), radius: r })
+    let l0 = test_add_loop(mut b, 0u32, [e_ab, e_bc, e_ca], [true, true, true], true)
+    let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s_sph, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min: 0.0, u_max: std.f64.TAU, v_min: 0.0, v_max: 0.5 * std.f64.PI,
+        outer_loop: l0, loop_start: l0, loop_count: 1u32, forward: true, tol_mm: 1e-7,
+    })
+
+    let _ = b.add_shell(d2cnc_brep_core.topo.ShellEntry { face_start: 0u32, face_count: 1u32, is_closed: false })
+    let part = d2cnc_brep_core.validate.ValidatedBrep {
+        snap: d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(b.build()),
+        level: .Full,
+        max_trim_gap_mm: 0.0,
+        is_manifold_closed: false,
+    }
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: 0.02,
+        angular_deflection_rad: 0.12,
+        relative: false,
+    }
+    let cert = tessellate_certified(part, tol, 20.0)
+    assert cert.inverted_triangles == 0u32
+    let sph_area: f64 = 0.0
+    let max_rad_err: f64 = 0.0
+    for t in cert.mesh.triangles {
+        let p0 = cert.mesh.positions[t.v0.to_u64()]
+        let p1 = cert.mesh.positions[t.v1.to_u64()]
+        let p2 = cert.mesh.positions[t.v2.to_u64()]
+        sph_area += 0.5 * p1.sub_pt(p0).cross(p2.sub_pt(p0)).norm()
+        for p in [p0, p1, p2] {
+            let er = (std.f64.sqrt(p.x * p.x + p.y * p.y + p.z * p.z) - r).abs()
+            if er > max_rad_err { max_rad_err = er }
+        }
+    }
+    // Exact spherical excess area of this equilateral triangle enclosing North Pole = 200.08 mm^2!
+    assert (sph_area - 200.08).abs() < 3.0
+    assert max_rad_err < 1e-6
+}
