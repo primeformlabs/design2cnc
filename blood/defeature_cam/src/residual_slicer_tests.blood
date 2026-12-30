@@ -1368,3 +1368,83 @@ test "residual_slicer non-keepout sanitizer peels collinear needle hairpins" {
     let clean = d2cnc_defeature_cam.residual_slicer.rs_sanitize_loop_2d(needle.view_of(), false)
     assert(clean.len() == 4u64)
 }
+
+test "residual_slicer conditional rough-only tilted slabs gate by oblique area ratio" {
+    // 1. Pure cardinal box has 0.0 non-cardinal area ratio -> emits 0 tilted slabs even when enabled.
+    let cbox: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    push_box_tris(mut cbox, -10.0, 10.0, -10.0, 10.0, -12.0, -1.0)
+    assert(d2cnc_defeature_cam.residual_slicer.rs_upward_oblique_area_ratio(cbox.view_of()) < 0.01)
+
+    // 2. Hexagonal/sloped pyramid (>60% non-cardinal upward surface area) triggers rough-only TILT_
+    //    slabs with ZERO Rest Finish steps on tilted axes, and strictly 0 TILT_ when disabled.
+    let pyr: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    let apex = d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -1.0)
+    let base_z = -15.0
+    let r = 18.0
+    let sides: u64 = 6u64
+    let bot_c = d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, base_z)
+    for i in 0..sides {
+        let a0 = (i.to_f64() * 2.0 * std.f64.PI) / sides.to_f64() + 0.35
+        let a1 = ((i + 1u64).to_f64() * 2.0 * std.f64.PI) / sides.to_f64() + 0.35
+        let p0 = d2cnc_brep_core.geom.Pt3.new(r * a0.cos(), r * a0.sin(), base_z)
+        let p1 = d2cnc_brep_core.geom.Pt3.new(r * a1.cos(), r * a1.sin(), base_z)
+        let cr = p1.sub_pt(p0).cross(apex.sub_pt(p0))
+        let ln = cr.norm()
+        pyr.push(d2cnc_defeature_cam.residual_slicer.Tri3 {
+            a: p0, b: p1, c: apex, normal: cr.scale(1.0 / ln), area: 0.5 * ln, is_planar: true,
+        })
+        let crb = p0.sub_pt(bot_c).cross(p1.sub_pt(bot_c))
+        let lnb = crb.norm()
+        pyr.push(d2cnc_defeature_cam.residual_slicer.Tri3 {
+            a: bot_c, b: p0, c: p1, normal: crb.scale(1.0 / lnb), area: 0.5 * lnb, is_planar: true,
+        })
+    }
+    let ratio = d2cnc_defeature_cam.residual_slicer.rs_upward_oblique_area_ratio(pyr.view_of())
+    assert(ratio >= 0.55)
+
+    let cfg_on = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {
+        enable_3p2_cardinal: true,
+        enable_3p2_tilted: true,
+        enable_op2_flip: false,
+        max_tilted_axes: 2u64,
+        max_slabs_per_axis: 6u64,
+    }
+    let .Ok((dsl_on, sum_on)) = d2cnc_defeature_cam.residual_slicer.synthesize_residual_slicer_from_tris(
+        pyr.view_of(), 40.0, 40.0, 16.0, "sloped_hex", cfg_on,
+    ) else { assert(false); return }
+    assert(sum_on.tilted_slabs > 0u64)
+    assert(dsl_on.contains("Residual 3+2 TILT_1 Slab"))
+    assert(!dsl_on.contains("Residual 3+2 TILT_1 Slab 1 Rest"))
+    assert(!dsl_on.contains("Residual 3+2 TILT_1 Hole"))
+
+    let cfg_off = cfg_on
+    cfg_off.enable_3p2_tilted = false
+    let .Ok((dsl_off, _sum_off)) = d2cnc_defeature_cam.residual_slicer.synthesize_residual_slicer_from_tris(
+        pyr.view_of(), 40.0, 40.0, 16.0, "sloped_hex", cfg_off,
+    ) else { assert(false); return }
+    assert(!dsl_off.contains("TILT_"))
+}
+
+test "residual_slicer compound fragment skips pure-2.5D side axes and respects uncut-W bounds" {
+    let p25: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    push_box_tris(mut p25, -12.0, 12.0, -12.0, 12.0, -10.0, -4.0)
+    push_box_tris(mut p25, -6.0, 6.0, -6.0, 6.0, -4.0, 0.0)
+    let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {
+        enable_3p2_cardinal: true,
+        enable_3p2_tilted: true,
+        enable_op2_flip: true,
+    }
+    let opts = d2cnc_defeature_cam.residual_slicer.CompoundSlicerOptions {
+        prefix: "cmp_t",
+        stock_dx_mm: 28.0,
+        stock_dy_mm: 28.0,
+        stock_dz_mm: 12.0,
+        uncut_face_bboxes_cnc: [(-6.0, 6.0, -6.0, 6.0, -4.0, 0.0)],
+    }
+    let .Ok(frag) = d2cnc_defeature_cam.residual_slicer.extract_compound_fragment_from_tris(
+        p25.view_of(), 28.0, 28.0, 12.0, cfg, opts,
+    ) else { assert(false); return }
+    assert(frag.summary.side_slabs == 0u64)
+    assert(frag.summary.tilted_slabs == 0u64)
+    assert(frag.summary.op1_slabs > 0u64)
+}
