@@ -9,6 +9,7 @@
 
 #![allow(unused, non_snake_case, non_camel_case_types, dead_code, clippy::all)]
 
+pub use d2cnc_milling_math::cutting_forces;
 pub mod hooks;
 pub mod mfg_model_bridge;
 pub mod shared;

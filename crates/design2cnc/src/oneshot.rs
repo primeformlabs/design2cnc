@@ -20,6 +20,8 @@ use d2cnc_clearnc::clearnc_geom_verify::{
     verify_lathe_parity_and_geometry, verify_milling_parity_and_geometry, ClearncGeomVerifyReport,
     FindingSeverity, GeomVerifyTolerances, LatheGeomVerifyInput, MillingGeomVerifyInput,
 };
+#[cfg(feature = "clearnc-compile")]
+use d2cnc_clearnc::clearnc_holding::{check_holding, hold_by_feed, hold_fix_text, HoldingOptions};
 use d2cnc_clearnc::clearnc_lathe::render_lathe_clearnc;
 use d2cnc_clearnc::clearnc_milling::render_milling_clearnc;
 #[cfg(feature = "clearnc-compile")]
@@ -139,6 +141,10 @@ pub struct StepToNcRequest {
     /// Optional ClearNC datum pickup mode (`"auto"`, `"manual"`, `"guided_macro"`, `"probe"`).
     #[serde(default)]
     pub pickup_mode: Option<String>,
+    /// Check the clamps of a milling program against its cutting forces, and lower the feed of
+    /// features that would move the part (default `true`).
+    #[serde(default)]
+    pub holding_check: Option<bool>,
     /// When `true`, also run ClearNC's formal safety certifier (`clearnc::certify_program`).
     #[serde(default)]
     pub certify: bool,
@@ -226,6 +232,10 @@ pub struct StepToNcResult {
     pub auto_derived_ops: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub referencing_plans: Vec<Value>,
+    /// Holding check of the compiled milling program (`clearnc_holding::check_holding`) with
+    /// `feed_changes` and `not_held` rows. `None` for lathe programs or when it was switched off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holding_check: Option<Value>,
     #[cfg(feature = "clearnc-compile")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certification: Option<CertificationReport>,
@@ -360,6 +370,7 @@ pub fn step_to_nc(step_bytes: &[u8], req: &StepToNcRequest) -> Result<StepToNcRe
             multi_tool_plans: Vec::new(),
             auto_derived_ops: Vec::new(),
             referencing_plans: Vec::new(),
+            holding_check: None,
             certification: None,
             estimated_cycle_seconds: None,
             warnings: Vec::new(),
@@ -613,6 +624,7 @@ fn run_lathe_oneshot(
             multi_tool_plans: Vec::new(),
             auto_derived_ops: Vec::new(),
             referencing_plans: Vec::new(),
+            holding_check: None,
             certification: None,
             estimated_cycle_seconds: None,
             warnings,
@@ -796,12 +808,39 @@ fn run_lathe_oneshot(
         multi_tool_plans: outcome.multi_tool_plans,
         auto_derived_ops: outcome.auto_derived_ops,
         referencing_plans: outcome.referencing_plans,
+        holding_check: None,
         certification: outcome.certification,
         estimated_cycle_seconds: outcome.estimated_cycle_seconds,
         warnings,
         errors,
         cad_mesh,
     })
+    }
+}
+
+/// The parts of a compile outcome that the holding check reads.
+#[cfg(feature = "clearnc-compile")]
+fn holding_input(outcome: &d2cnc_clearnc::clearnc_pipeline::ClearncCompileOutcome) -> Value {
+    json!({
+        "simulation": outcome.simulation,
+        "process_health": outcome.process_health,
+        "validation": outcome.validation,
+    })
+}
+
+/// Holding options from `request.workholding`: `friction`, `safety_factor`, `jaw_width_mm`. Clamp
+/// forces come from the program itself (`clamp_force_kn`).
+#[cfg(feature = "clearnc-compile")]
+fn holding_options(req: &StepToNcRequest) -> HoldingOptions {
+    let get = |k: &str| {
+        req.workholding.as_ref().and_then(|w| w.get(k)).and_then(Value::as_f64).filter(|v| *v > 0.0)
+    };
+    let d = HoldingOptions::default();
+    HoldingOptions {
+        friction: get("friction").unwrap_or(d.friction),
+        safety_factor: get("safety_factor").unwrap_or(d.safety_factor),
+        jaw_width_mm: get("jaw_width_mm").unwrap_or(d.jaw_width_mm),
+        ..d
     }
 }
 
@@ -922,6 +961,7 @@ fn run_milling_oneshot(
             multi_tool_plans: Vec::new(),
             auto_derived_ops: Vec::new(),
             referencing_plans: Vec::new(),
+            holding_check: None,
             certification: None,
             estimated_cycle_seconds: None,
             warnings,
@@ -943,9 +983,7 @@ fn run_milling_oneshot(
         mill3_post.optional_stop_on_tool_change = true;
     }
 
-    let outcome = compile_and_verify(
-        &clearnc_source,
-        &CompileAndVerifyOptions {
+    let verify_options = CompileAndVerifyOptions {
             controller: Some(controller.clone()),
             tooling_map: Some(tooling_hash),
             tool_offsets: Some(plan.tool_offsets.clone()),
@@ -963,8 +1001,57 @@ fn run_milling_oneshot(
             pickup_mode: req.pickup_mode.clone(),
             certify: req.certify,
             normalize_crlf: req.normalize_crlf,
-        },
-    );
+    };
+    let mut outcome = compile_and_verify(&clearnc_source, &verify_options);
+    let mut clearnc_source = clearnc_source;
+
+    // Do the clamps hold the part against this program? Lower the feed where they do not.
+    let mut holding_check = None;
+    if req.holding_check.unwrap_or(true) {
+        let compiled = holding_input(&outcome);
+        if compiled.pointer("/simulation/setups").is_some() {
+            let options = holding_options(req);
+            let mut report = check_holding(&compiled, &options);
+            let (mut feed_changes, mut not_held) = (Vec::new(), Vec::new());
+            if report["ok"] == false {
+                let mut kept = None;
+                let fixed = hold_by_feed(&clearnc_source, &options, |src| {
+                    let next = compile_and_verify(src, &verify_options);
+                    let value = holding_input(&next);
+                    if src != clearnc_source && next.error_count > outcome.error_count {
+                        return Err("a lower feed makes ClearNC reject the program".to_string());
+                    }
+                    kept = Some(next);
+                    Ok(value)
+                });
+                match fixed {
+                    Ok(fix) => {
+                        warnings.extend(hold_fix_text(&fix).into_iter().map(|w| format!("Holding: {w}")));
+                        if let (false, Some(next)) = (fix.changes.is_empty(), kept) {
+                            outcome = next;
+                            clearnc_source = fix.source;
+                        }
+                        report = fix.report;
+                        feed_changes = fix.changes;
+                        not_held = fix.open;
+                    }
+                    Err(why) => warnings.push(format!("Holding: some features move the part and the feed was not changed: {why}")),
+                }
+            }
+            if let Some(why) = straps_not_planned(req.workholding.as_ref(), &report) {
+                warnings.push(why);
+            }
+            if report["vibration_ok"] == false {
+                warnings.push(
+                    "Holding: the part bends or vibrates where nothing supports it; see holding_check.operations[].vibration"
+                        .to_string(),
+                );
+            }
+            report["feed_changes"] = Value::Array(feed_changes);
+            report["not_held"] = Value::Array(not_held);
+            holding_check = Some(report);
+        }
+    }
 
     let setups_nc = outcome
         .gcode
@@ -1059,6 +1146,7 @@ fn run_milling_oneshot(
         multi_tool_plans: outcome.multi_tool_plans,
         auto_derived_ops: outcome.auto_derived_ops,
         referencing_plans: outcome.referencing_plans,
+        holding_check,
         certification: outcome.certification,
         estimated_cycle_seconds: outcome.estimated_cycle_seconds,
         warnings,
@@ -1498,4 +1586,25 @@ mod tests {
             res.errors
         );
     }
+}
+
+/// Straps were asked for, but a setup is written for a vise: the planner found no strap placement.
+fn straps_not_planned(workholding: Option<&Value>, report: &Value) -> Option<String> {
+    let wh = workholding?;
+    let asked = ["type", "method", "kind"].iter().find_map(|k| wh.get(*k)?.as_str())?.to_ascii_lowercase();
+    if !(asked.contains("strap") || asked.contains("clamp")) {
+        return None;
+    }
+    let vise: Vec<String> = report["setups"]
+        .as_array()?
+        .iter()
+        .filter(|s| s["workholding_type"] == "vise")
+        .map(|s| s["setup"].to_string())
+        .collect();
+    (!vise.is_empty()).then(|| {
+        format!(
+            "Holding: strap clamps were asked for, but no strap positions were found that hold setup {}; it is written for a vise",
+            vise.join(", ")
+        )
+    })
 }

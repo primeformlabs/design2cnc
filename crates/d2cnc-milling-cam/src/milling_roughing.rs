@@ -27,16 +27,7 @@ pub fn insert_cutting_seed(group: &str) -> Option<Value> {
 
 /// `SPECIFIC_CUTTING_FORCE.get(group)` (N/mm²).
 pub fn specific_cutting_force(group: &str) -> Option<f64> {
-    match group {
-        "CN-ST" => Some(2000.0),
-        "CN-SS" => Some(2300.0),
-        "CN-AL" => Some(800.0),
-        "CN-CU" => Some(1300.0),
-        "CN-HD" => Some(3000.0),
-        "CN-PL" => Some(300.0),
-        "CN-GF" => Some(600.0),
-        _ => None,
-    }
+    d2cnc_milling_math::cutting_forces::kc_plan(group)
 }
 
 pub const ASSUMED_SPINDLE_KW: f64 = 7.5;

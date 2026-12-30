@@ -165,6 +165,7 @@ fn make_base_plan(
 
 fn vise_workholding(sx: f64, sy: f64, sz: f64, wo: &str) -> ClearncMillWorkholding {
     ClearncMillWorkholding {
+        clamp_force_kn: None,
         kind: "vise".to_string(),
         vise: Some(ClearncViseSpec {
             jaw_width_mm: sx,
@@ -709,6 +710,7 @@ fn symmetric_four_way_pockets_and_finish_walls_collapse_with_exact_simulation_eq
 fn symmetric_clamps_and_parallels_collapse_and_clamp_swap_remaps_names() {
     let tools = vec![make_tool(1, "t01_em_10", "flat_end_mill", 10.0, 22.0, 38.0)];
     let mut wh = ClearncMillWorkholding {
+        clamp_force_kn: None,
         kind: "strap_clamps".to_string(),
         vise: None,
         clamps: vec![

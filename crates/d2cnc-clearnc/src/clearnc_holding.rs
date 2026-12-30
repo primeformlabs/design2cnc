@@ -9,16 +9,20 @@
 //! (`simulation.setups[].mill.initial_z_b64`), carved segment by segment as the program runs.
 //! Feed per tooth and spindle speed come from `process_health.ops` (same source line).
 //!
-//! Holding: rigid part on the table, strap/toe clamps pressing down at their pad on the part.
-//! Checks per sample point, each with the safety factor:
-//! - `sliding`:  |Fxy| <= mu_top * sum N + mu_table * (sum N + W + Fz_down - Fz_up)
-//! - `twisting`: combined force + moment about the clamp centre (elliptic limit surface,
-//!               (F/Fmax)^2 + (M/Mmax)^2 <= 1), M includes the spindle torque.
-//! - `tipping`:  side force at the cut height and any lift, about the bottom edge it pushes toward,
-//!               against the clamp forces and weight at their lever arms.
-//! - `lift`:     upward pull of the cut against clamp forces + weight.
-//! The clamp force each clamp would need for the check to pass is reported as well.
+//! Holding, each check with the safety factor:
+//! - straps / toe clamps: `sliding`, `twisting` (force + moment about the clamp centre, elliptic
+//!   limit surface, with the spindle torque), `tipping` about the bottom edges, `lift`. Every clamp
+//!   presses with its own force: the program's `force_kn:` / `clamp_force_kn:`, else the option.
+//! - vise: along the jaws friction holds, across them the jaws do; tipping out of the grip and lift
+//!   use the grip height (`jaw_top_z`).
+//! - dowel pins: the pins take side force and twisting (shear of the pin, bearing in the hole);
+//!   only hold-down clamps and weight resist tipping and lift.
+//!
+//! Vibration: where the cut is over an unsupported span or overhang (between parallels, beyond the
+//! jaws), the plate's first natural frequency against the tooth-pass frequency and its harmonics,
+//! and the bending under the cut including resonance. Reported next to the holding verdict.
 
+use d2cnc_milling_cam::cutting_forces::{cutting_material, CuttingMaterial};
 use serde_json::{json, Value};
 use std::f64::consts::PI;
 
@@ -40,6 +44,14 @@ pub struct HoldingOptions {
     pub face_kappa_deg: f64,
     /// Spindle turns sampled per position (edges are stepped through one tooth pitch).
     pub angle_steps: usize,
+    /// Vise jaw width along X (mm).
+    pub jaw_width_mm: f64,
+    /// Shear stress a dowel pin may carry (MPa).
+    pub pin_shear_mpa: f64,
+    /// Damping ratio of the clamped part.
+    pub damping: f64,
+    /// Bending / vibration of the part under the tool that is still accepted (mm).
+    pub vibration_limit_mm: f64,
 }
 
 impl Default for HoldingOptions {
@@ -55,36 +67,11 @@ impl Default for HoldingOptions {
             axial_ratio: 0.3,
             face_kappa_deg: 90.0,
             angle_steps: 12,
+            jaw_width_mm: 150.0,
+            pin_shear_mpa: 250.0,
+            damping: 0.03,
+            vibration_limit_mm: 0.05,
         }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Mat {
-    kc1: f64,
-    mc: f64,
-    rho: f64, // kg/m^3
-}
-
-fn material(family: &str, input: &str) -> (Mat, String) {
-    let t = format!("{} {}", family, input).to_lowercase();
-    let pick = |n: &str, kc1, mc, rho| (Mat { kc1, mc, rho }, n.to_string());
-    if t.contains("stainless") || t.contains("sus") || t.contains("304") || t.contains("316") {
-        pick("stainless steel", 2000.0, 0.21, 7930.0)
-    } else if t.contains("alumin") || t.contains("6061") || t.contains("7075") {
-        pick("aluminium", 700.0, 0.25, 2700.0)
-    } else if t.contains("titan") {
-        pick("titanium", 1400.0, 0.23, 4430.0)
-    } else if t.contains("cast") {
-        pick("cast iron", 1100.0, 0.28, 7200.0)
-    } else if t.contains("brass") || t.contains("bronze") || t.contains("copper") {
-        pick("copper alloy", 780.0, 0.18, 8500.0)
-    } else if t.contains("plastic") || t.contains("pom") || t.contains("nylon") {
-        pick("plastic", 150.0, 0.2, 1400.0)
-    } else if t.contains("alloy") || t.contains("4140") || t.contains("en24") || t.contains("tool") {
-        pick("alloy steel", 2100.0, 0.25, 7850.0)
-    } else {
-        pick("carbon steel", 1700.0, 0.25, 7850.0)
     }
 }
 
@@ -214,6 +201,7 @@ struct Clamp {
     name: String,
     px: f64,
     py: f64,
+    force_n: f64,
     installed: Option<u64>,
     released: Option<u64>,
 }
@@ -242,7 +230,7 @@ fn cut_load(
     fz_mm: f64,
     tip: (f64, f64, f64),
     dir: (f64, f64),
-    mat: Mat,
+    mat: &CuttingMaterial,
     o: &HoldingOptions,
 ) -> Vec<Load> {
     let r = dia / 2.0;
@@ -294,25 +282,280 @@ fn cut_load(
     out
 }
 
+/// What holds the part at one moment.
+enum Holder<'a> {
+    Straps(&'a [&'a Clamp]),
+    Vise { force_n: f64, x: (f64, f64), y: (f64, f64), z: (f64, f64) },
+    Pins { pins: &'a [Pin], cap_n: &'a [f64], clamps: &'a [&'a Clamp] },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Pin {
+    x: f64,
+    y: f64,
+    dia: f64,
+    height: f64,
+}
+
+/// The part: outline, underside, weight and centre of gravity.
+#[derive(Clone, Copy)]
+struct Part {
+    bounds: [f64; 4],
+    bottom: f64,
+    w: f64,
+    gx: f64,
+    gy: f64,
+}
+
+const SLIDE: usize = 0;
+const TWIST: usize = 1;
+const TIP: usize = 2;
+const LIFT: usize = 3;
+const CHECKS: [&str; 4] = ["sliding", "twisting", "tipping", "lift"];
+
+fn ratio(need: f64, hold: f64) -> f64 {
+    if need <= 1e-9 {
+        0.0
+    } else if hold > 0.0 {
+        need / hold
+    } else {
+        f64::INFINITY
+    }
+}
+
+/// Utilisation of the four checks (1 = at the limit, safety factor included) under load `l` at
+/// `p`, with every clamp force multiplied by `k`.
+fn utilisation(h: &Holder, part: &Part, l: &Load, p: [f64; 3], o: &HoldingOptions, k: f64) -> [f64; 4] {
+    let (sf, mu) = (o.safety_factor, o.friction);
+    let fxy = l.fx.hypot(l.fy);
+    let (up, down) = (l.fz.max(0.0), (-l.fz).max(0.0));
+    let b = part.bounds;
+    let dead = (part.w + down - up).max(0.0); // presses the part on the table without clamps
+    let span = (b[1] - b[0]).hypot(b[3] - b[2]) / 1000.0;
+    let mut u = [0.0; 4];
+    // tipping about the bottom edge the side force pushes toward
+    let tip_over = |clamps: &[&Clamp]| {
+        if fxy < 1e-6 {
+            return 0.0;
+        }
+        let (ex, ey) = (l.fx / fxy, l.fy / fxy);
+        let edge = (if ex > 0.0 { b[1] } else { b[0] }) * ex + (if ey > 0.0 { b[3] } else { b[2] }) * ey;
+        let arm = |x: f64, y: f64| (edge - (x * ex + y * ey)).max(0.0) / 1000.0;
+        let height = (p[2] - part.bottom).max(0.0) / 1000.0;
+        let hold = clamps.iter().map(|c| k * c.force_n * arm(c.px, c.py)).sum::<f64>()
+            + part.w * arm(part.gx, part.gy)
+            + down * arm(p[0], p[1]);
+        ratio(sf * (fxy * height + up * arm(p[0], p[1])), hold)
+    };
+    match h {
+        Holder::Straps(clamps) => {
+            let sum: f64 = clamps.iter().map(|c| k * c.force_n).sum();
+            let cap = if clamps.is_empty() { 0.0 } else { 2.0 * mu * sum + mu * (part.w + down - up).max(-sum) };
+            u[SLIDE] = ratio(sf * fxy, cap);
+            let n = clamps.len().max(1) as f64;
+            let cx = clamps.iter().map(|c| c.px).sum::<f64>() / n;
+            let cy = clamps.iter().map(|c| c.py).sum::<f64>() / n;
+            let mz = ((p[0] - cx) * l.fy - (p[1] - cy) * l.fx) / 1000.0 + l.torque;
+            // friction moment of the pads, at least that of pressure spread over the part
+            let pads: f64 = clamps
+                .iter()
+                .map(|c| k * c.force_n * ((c.px - cx).hypot(c.py - cy) / 1000.0).max(span / 6.0))
+                .sum();
+            let mcap = 2.0 * mu * pads + mu * dead * span / 6.0;
+            u[TWIST] = if clamps.is_empty() {
+                f64::INFINITY
+            } else {
+                ratio(sf * fxy, cap).hypot(ratio(sf * mz.abs(), mcap))
+            };
+            u[TIP] = tip_over(clamps);
+            u[LIFT] = ratio(sf * up, sum + part.w);
+        }
+        Holder::Vise { force_n, x, y, z } => {
+            let n = k * force_n;
+            let along = ratio(sf * l.fx.abs(), 2.0 * mu * n + mu * dead);
+            let across = ratio(sf * l.fy.abs(), n); // the jaws themselves stop the part
+            u[SLIDE] = along.hypot(across);
+            let (len, grip) = ((x.1 - x.0).max(1.0), (z.1 - z.0).max(0.1));
+            let (cx, cy) = ((x.0 + x.1) / 2.0, (y.0 + y.1) / 2.0);
+            let mz = ((p[0] - cx) * l.fy - (p[1] - cy) * l.fx) / 1000.0 + l.torque;
+            // turning opens the jaws once the pressure has moved to one end of the contact
+            let mcap = n * len / 2.0 / 1000.0;
+            u[TWIST] = along.hypot(ratio(sf * mz.abs(), mcap));
+            let arm = (p[2] - (z.0 + z.1) / 2.0).max(0.0) / 1000.0;
+            let width = (y.1 - y.0) / 1000.0;
+            let hold_y = n * (grip / 2000.0 + mu * width) + dead * width / 2.0;
+            let hold_x = mu * n * len.hypot(grip) / 1000.0 + dead * len / 2000.0;
+            u[TIP] = ratio(sf * l.fy.abs() * arm, hold_y).hypot(ratio(sf * l.fx.abs() * arm, hold_x));
+            u[LIFT] = ratio(sf * up, 2.0 * mu * n + part.w);
+        }
+        Holder::Pins { pins, cap_n, clamps } => {
+            let n = pins.len() as f64;
+            let cx = pins.iter().map(|q| q.x).sum::<f64>() / n;
+            let cy = pins.iter().map(|q| q.y).sum::<f64>() / n;
+            let mz = ((p[0] - cx) * l.fy - (p[1] - cy) * l.fx) + l.torque * 1000.0; // N mm
+            let polar: f64 = pins.iter().map(|q| (q.x - cx).powi(2) + (q.y - cy).powi(2)).sum();
+            for (q, cap) in pins.iter().zip(cap_n.iter()) {
+                u[SLIDE] = f64::max(u[SLIDE], ratio(sf * fxy / n, *cap));
+                let (tx, ty) = if polar > 1e-6 {
+                    (-(q.y - cy) * mz / polar, (q.x - cx) * mz / polar)
+                } else {
+                    // a single pin does not stop turning
+                    (if mz.abs() > 1.0 { f64::INFINITY } else { 0.0 }, 0.0)
+                };
+                u[TWIST] = f64::max(u[TWIST], ratio(sf * (l.fx / n + tx).hypot(l.fy / n + ty), *cap));
+            }
+            u[TIP] = tip_over(clamps);
+            u[LIFT] = ratio(sf * up, clamps.iter().map(|c| k * c.force_n).sum::<f64>() + part.w);
+        }
+    }
+    u
+}
+
+/// Factor on the clamp forces that brings check `i` to its limit (`None`: more force does not help).
+fn needed_factor(h: &Holder, part: &Part, l: &Load, p: [f64; 3], o: &HoldingOptions, i: usize) -> Option<f64> {
+    let at = |k: f64| utilisation(h, part, l, p, o, k)[i];
+    if at(0.0) <= 1.0 {
+        return Some(0.0);
+    }
+    if at(1.0e4) > 1.0 {
+        return None;
+    }
+    let (mut lo, mut hi) = (0.0, 1.0e4);
+    for _ in 0..60 {
+        let mid = (lo + hi) / 2.0;
+        if at(mid) > 1.0 { lo = mid } else { hi = mid }
+    }
+    Some(hi)
+}
+
+/// Unsupported part of the plate under the tool.
+#[derive(Clone, Copy, Debug)]
+struct Unsupported {
+    kind: &'static str,
+    /// Free length of the span / overhang (mm).
+    length: f64,
+    /// Distance from the nearest support to the tool (mm).
+    at: f64,
+    /// Width of the part across the span (mm).
+    width: f64,
+    /// Point of the nearest support, next to the tool.
+    from: (f64, f64),
+}
+
+/// Where the underside is carried, along one axis: `None` = everywhere (part flat on the table).
+struct Supports {
+    x: Option<Vec<(f64, f64)>>,
+    y: Option<Vec<(f64, f64)>>,
+}
+
+impl Supports {
+    fn from_mill(mill: &Value, bounds: [f64; 4], bottom: f64, vise_x: Option<(f64, f64)>) -> Supports {
+        let mut s = Supports { x: None, y: None };
+        if let Some(j) = vise_x {
+            s.x = Some(vec![j]);
+        }
+        if let (Some(a), Some(b)) = (num(mill.get("front_parallel_y_mm")), num(mill.get("rear_parallel_y_mm"))) {
+            // a pin subplate carries the whole underside
+            if vise_x.is_none() && mill.get("subplate").map_or(true, Value::is_null) {
+                s.y = Some(vec![(a.min(b), a.min(b)), (a.max(b), a.max(b))]);
+            }
+        }
+        let boxes: Vec<[f64; 4]> = mill
+            .get("under_supports")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|b| num(b.get("z_top")).is_some_and(|z| z >= bottom - 2.0))
+            .filter_map(|b| Some([num(b.get("x_min"))?, num(b.get("x_max"))?, num(b.get("y_min"))?, num(b.get("y_max"))?]))
+            .collect();
+        if !boxes.is_empty() {
+            let merge = |i: usize| {
+                let mut v: Vec<(f64, f64)> = boxes
+                    .iter()
+                    .map(|b| (b[i].max(bounds[i]), b[i + 1].min(bounds[i + 1])))
+                    .filter(|b| b.1 > b.0)
+                    .collect();
+                v.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut out: Vec<(f64, f64)> = vec![];
+                for b in v {
+                    match out.last_mut() {
+                        Some(l) if b.0 <= l.1 + 1.0 => l.1 = l.1.max(b.1),
+                        _ => out.push(b),
+                    }
+                }
+                Some(out).filter(|v| !v.is_empty())
+            };
+            s.x = merge(0).or(s.x);
+            s.y = merge(2).or(s.y);
+        }
+        s
+    }
+    fn under(&self, p: [f64; 3], bounds: [f64; 4]) -> Option<Unsupported> {
+        let axis = |sup: &Option<Vec<(f64, f64)>>, c: f64, lo: f64, hi: f64, width: f64, on: &dyn Fn(f64) -> (f64, f64)| -> Option<Unsupported> {
+            let v = sup.as_ref()?;
+            let c = c.clamp(lo, hi);
+            if v.iter().any(|s| c >= s.0 && c <= s.1) {
+                return None;
+            }
+            let left = v.iter().filter(|s| s.1 < c).map(|s| s.1).fold(f64::NEG_INFINITY, f64::max);
+            let right = v.iter().filter(|s| s.0 > c).map(|s| s.0).fold(f64::INFINITY, f64::min);
+            Some(if left.is_finite() && right.is_finite() {
+                Unsupported { kind: "span", length: right - left, at: (c - left).min(right - c), width, from: on(if c - left < right - c { left } else { right }) }
+            } else if left.is_finite() {
+                Unsupported { kind: "overhang", length: hi - left, at: c - left, width, from: on(left) }
+            } else {
+                Unsupported { kind: "overhang", length: right - lo, at: right - c, width, from: on(right) }
+            })
+        };
+        let a = axis(&self.x, p[0], bounds[0], bounds[1], bounds[3] - bounds[2], &|x| (x, p[1]));
+        let b = axis(&self.y, p[1], bounds[2], bounds[3], bounds[1] - bounds[0], &|y| (p[0], y));
+        // the longer free length bends more
+        match (a, b) {
+            (Some(a), Some(b)) => Some(if b.length > a.length { b } else { a }),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct VibAcc {
+    amp_mm: f64,
+    static_mm: f64,
+    natural_hz: f64,
+    tooth_hz: f64,
+    kind: &'static str,
+    length: f64,
+    thickness: f64,
+    at: [f64; 3],
+}
+
+/// Bending of an unsupported plate strip under the vertical cutting force, and how far resonance
+/// with the first three tooth-pass harmonics raises it.
+fn vibration(u: Unsupported, thickness: f64, force_n: f64, tooth_hz: f64, mat: &CuttingMaterial, o: &HoldingOptions) -> VibAcc {
+    let (t, l, a) = (thickness.max(0.1), u.length.max(1.0), u.at.max(0.0).min(u.length));
+    // Euler-Bernoulli strip as wide as it is long, at most the part (the load spreads about 45 degrees)
+    let ei = mat.e_gpa * 1000.0 * l.min(u.width) * t.powi(3) / 12.0; // N mm²
+    let c = (mat.e_gpa * 1e9 / (12.0 * mat.rho)).sqrt() * (t / 1000.0) / (l / 1000.0).powi(2);
+    let (delta, natural) = if u.kind == "span" {
+        (force_n * (a * (l - a)).powi(2) / (3.0 * ei * l), PI / 2.0 * c) // simply supported
+    } else {
+        (force_n * a.powi(3) / (3.0 * ei), 3.516 / (2.0 * PI) * c) // cantilever
+    };
+    let mut gain = 1.0f64;
+    for harmonic in 1..=3 {
+        let r = harmonic as f64 * tooth_hz / natural.max(1e-6);
+        let g = 1.0 / ((1.0 - r * r).powi(2) + (2.0 * o.damping * r).powi(2)).sqrt();
+        gain = gain.max(g / harmonic as f64); // higher harmonics carry less of the force
+    }
+    VibAcc { amp_mm: delta * gain, static_mm: delta, natural_hz: natural, tooth_hz, kind: u.kind, length: l, thickness: t, at: [0.0; 3] }
+}
+
 #[derive(Clone, Debug, Default)]
 struct CheckAcc {
     util: f64,
-    need_kn: f64,
+    need_kn: Option<f64>,
     at: [f64; 3],
     seg: u64,
-}
-
-impl CheckAcc {
-    fn put(&mut self, util: f64, need_kn: f64, at: [f64; 3], seg: u64) {
-        if util > self.util {
-            self.util = util;
-            self.at = at;
-            self.seg = seg;
-        }
-        if need_kn > self.need_kn {
-            self.need_kn = need_kn;
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -325,6 +568,7 @@ struct OpAcc {
     line: i64,
     rpm: f64,
     fz: f64,
+    vf: f64, // mm/min
     samples: usize,
     cutting: usize,
     max_fxy: f64,
@@ -333,11 +577,8 @@ struct OpAcc {
     max_torque: f64,
     clamps: Vec<String>,
     no_clamp: usize,
-    pins_only: usize,
-    slide: CheckAcc,
-    twist: CheckAcc,
-    tip: CheckAcc,
-    lift: CheckAcc,
+    checks: [CheckAcc; 4],
+    vib: Option<VibAcc>,
 }
 
 fn num(v: Option<&Value>) -> Option<f64> {
@@ -354,7 +595,8 @@ pub fn check_holding(compiled: &Value, o: &HoldingOptions) -> Value {
     let ph = compiled.get("process_health");
     let fam = ph.and_then(|p| p.get("material_family")).and_then(Value::as_str).unwrap_or("");
     let inp = ph.and_then(|p| p.get("material_input")).and_then(Value::as_str).unwrap_or("");
-    let (mat, mat_name) = material(fam, inp);
+    let mat = cutting_material(&format!("{fam} {inp}"));
+    let mat_name = mat.name;
     let ph_ops: Vec<&Value> =
         ph.and_then(|p| p.get("ops")).and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default();
     let feed_for = |setup: usize, line: i64| -> (f64, f64, f64) {
@@ -378,6 +620,7 @@ pub fn check_holding(compiled: &Value, o: &HoldingOptions) -> Value {
     let mut ops_out: Vec<Value> = vec![];
     let mut setups_out: Vec<Value> = vec![];
     let mut worst = 0.0f64;
+    let mut vibration_ok = true;
     let sim_setups = compiled.pointer("/simulation/setups").and_then(Value::as_array).cloned().unwrap_or_default();
     for s in &sim_setups {
         let setup_idx = s.get("setup_index").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -392,8 +635,14 @@ pub fn check_holding(compiled: &Value, o: &HoldingOptions) -> Value {
         // toe (edge) clamps: modelled like straps pressing on their pad (they also push the part
         // against the opposite stop, which only adds holding)
         clamp_items.extend(mill.get("toe_clamps").and_then(Value::as_array).cloned().unwrap_or_default());
-        let form_fit = wh_type == "dowel_subplate";
+        let default_n = num(mill.get("clamp_force_kn")).unwrap_or(o.strap_kn) * 1000.0;
         for c in clamp_items {
+            // the list also holds the clamps' studs and the supports under the part
+            if c.get("is_stud").and_then(Value::as_bool) == Some(true)
+                || c.get("mount").and_then(Value::as_str) == Some("under_support")
+            {
+                continue;
+            }
             if let Some(b) = c.get("workpiece_bounds").and_then(Value::as_array) {
                 if b.len() == 4 {
                     for k in 0..4 {
@@ -414,13 +663,38 @@ pub fn check_holding(compiled: &Value, o: &HoldingOptions) -> Value {
                 name: c.get("name").and_then(Value::as_str).unwrap_or("clamp").to_string(),
                 px,
                 py,
+                force_n: num(c.get("force_kn")).map_or(default_n, |kn| kn * 1000.0),
                 installed: c.get("installed_at_segment").and_then(Value::as_u64),
                 released: c.get("released_at_segment").and_then(Value::as_u64),
             });
         }
         let tools = s.get("tools").cloned().unwrap_or(Value::Null);
         let segs = s.get("segments").and_then(Value::as_array).cloned().unwrap_or_default();
-        let part_bottom = field.zmin;
+        let pins: Vec<Pin> = mill
+            .pointer("/subplate/pins")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|q| {
+                let (z0, z1) = (num(q.get("z_bottom"))?, num(q.get("z_top"))?);
+                Some(Pin { x: num(q.get("x"))?, y: num(q.get("y"))?, dia: num(q.get("dia"))?, height: (z1 - z0.max(field.zmin)).max(0.0) })
+            })
+            .collect();
+        // a pin carries the smaller of its own shear strength and the bearing of the hole wall
+        let pin_cap: Vec<f64> = pins
+            .iter()
+            .map(|q| (o.pin_shear_mpa * PI / 4.0 * q.dia * q.dia).min(mat.yield_mpa * q.dia * q.height))
+            .collect();
+        // jaws close along Y; the part is centred in them along X
+        let vise = is_vise.then(|| {
+            let mid = (bounds[0] + bounds[1]) / 2.0;
+            let half = (o.jaw_width_mm / 2.0).min((bounds[1] - bounds[0]) / 2.0);
+            let base = num(mill.get("parallels_top_z_mm")).unwrap_or(field.zmin).max(field.zmin);
+            let top = num(mill.get("jaw_top_z_mm")).unwrap_or(base + 5.0).max(base + 0.1);
+            ((mid - half, mid + half), (bounds[2], bounds[3]), (base, top))
+        });
+        let vise_n = num(mill.get("clamp_force_kn")).unwrap_or(o.vise_kn) * 1000.0;
+        let supports = Supports::from_mill(mill, bounds, field.zmin, vise.map(|v| v.0));
         let mut per_op: Vec<OpAcc> = vec![];
         let mut key_of: std::collections::HashMap<(i64, String, String), usize> = Default::default();
         let (mut w, mut gx, mut gy) = field.weight_n(mat.rho);
@@ -456,6 +730,7 @@ pub fn check_holding(compiled: &Value, o: &HoldingOptions) -> Value {
                     line,
                     rpm,
                     fz,
+                    vf: if vf > 0.0 { vf } else { fz * rpm * flutes as f64 },
                     ..Default::default()
                 });
                 per_op.len() - 1
@@ -510,17 +785,25 @@ pub fn check_holding(compiled: &Value, o: &HoldingOptions) -> Value {
                     cut_load(&field, &op_kind, dia, flutes, op.fz, (p[0], p[1], p[2]), (ddx / dl, ddy / dl), mat, o)
                 };
                 let hit = loads.iter().any(|l| l.fx.abs() + l.fy.abs() + l.fz.abs() > 1e-3);
+                let holder = match vise {
+                    Some((x, y, z)) => Holder::Vise { force_n: vise_n, x, y, z },
+                    None if !pins.is_empty() => Holder::Pins { pins: &pins, cap_n: &pin_cap, clamps: &active },
+                    None => Holder::Straps(&active),
+                };
                 if hit {
                     op.cutting += 1;
-                    if active.is_empty() && !is_vise && !form_fit {
+                    if matches!(holder, Holder::Straps(c) if c.is_empty()) {
                         op.no_clamp += 1;
                     }
-                    if active.is_empty() && form_fit {
-                        op.pins_only += 1;
-                    }
                 }
-                for l in loads.iter().filter(|_| !form_fit || !active.is_empty()) {
-                    let fxy = (l.fx * l.fx + l.fy * l.fy).sqrt();
+                let part = Part { bounds, bottom: field.zmin, w, gx, gy };
+                let mean_n = match vise {
+                    Some(_) => vise_n,
+                    None => active.iter().map(|c| c.force_n).sum::<f64>() / active.len().max(1) as f64,
+                };
+                let mut fz_peak = 0.0f64;
+                for l in &loads {
+                    let fxy = l.fx.hypot(l.fy);
                     if fxy + l.fz.abs() < 1e-3 {
                         continue;
                     }
@@ -528,110 +811,47 @@ pub fn check_holding(compiled: &Value, o: &HoldingOptions) -> Value {
                     op.max_down = op.max_down.max(-l.fz);
                     op.max_up = op.max_up.max(l.fz);
                     op.max_torque = op.max_torque.max(l.torque.abs());
-                    let sf = o.safety_factor;
-                    let mu = o.friction;
-                    let up = l.fz.max(0.0);
-                    let down = (-l.fz).max(0.0);
-                    // ---- holding elements
-                    let (pads, each_n): (Vec<(f64, f64)>, f64) = if is_vise {
-                        // two jaws at the middle of the long faces; jaw force acts sideways, friction holds
-                        let ylong = (bounds[1] - bounds[0]) >= (bounds[3] - bounds[2]);
-                        let cx = (bounds[0] + bounds[1]) / 2.0;
-                        let cy = (bounds[2] + bounds[3]) / 2.0;
-                        let pads = if ylong { vec![(cx, bounds[2]), (cx, bounds[3])] } else { vec![(bounds[0], cy), (bounds[1], cy)] };
-                        (pads, o.vise_kn * 1000.0)
-                    } else {
-                        (active.iter().map(|c| (c.px, c.py)).collect(), o.strap_kn * 1000.0)
-                    };
-                    let n_pads = pads.len() as f64;
-                    let sum_n = if is_vise { each_n } else { each_n * n_pads };
-                    // sliding
-                    let cap_slide = |sum_n: f64| {
-                        if is_vise {
-                            2.0 * mu * sum_n + mu * (w + down - up).max(0.0)
-                        } else {
-                            mu * sum_n + mu * (sum_n + w + down - up).max(0.0)
+                    fz_peak = fz_peak.max(l.fz.abs());
+                    let u = utilisation(&holder, &part, l, p, o, 1.0);
+                    for (i, acc) in op.checks.iter_mut().enumerate() {
+                        if u[i] > acc.util {
+                            // for one holding the force needed grows with the utilisation
+                            *acc = CheckAcc {
+                                util: u[i],
+                                need_kn: needed_factor(&holder, &part, l, p, o, i)
+                                    .filter(|_| mean_n > 0.0)
+                                    .map(|k| k * mean_n / 1000.0),
+                                at: p,
+                                seg: idx,
+                            };
                         }
-                    };
-                    let cap = cap_slide(sum_n);
-                    let u_slide = if cap > 0.0 { sf * fxy / cap } else { f64::INFINITY };
-                    let need_slide = if n_pads > 0.0 {
-                        let per = if is_vise { 2.0 * mu } else { 2.0 * mu * n_pads };
-                        ((sf * fxy - mu * (w + down - up).max(0.0)) / per).max(0.0) / 1000.0
-                    } else {
-                        f64::INFINITY
-                    };
-                    op.slide.put(u_slide, need_slide, p, idx);
-                    // twisting about the centre of the holding pads
-                    let (cx, cy) = if n_pads > 0.0 {
-                        (pads.iter().map(|q| q.0).sum::<f64>() / n_pads, pads.iter().map(|q| q.1).sum::<f64>() / n_pads)
-                    } else {
-                        (gx, gy)
-                    };
-                    let mz = ((p[0] - cx) * l.fy - (p[1] - cy) * l.fx) / 1000.0 + l.torque; // N m
-                    let arm_sum: f64 = pads.iter().map(|q| ((q.0 - cx).powi(2) + (q.1 - cy).powi(2)).sqrt()).sum::<f64>() / 1000.0;
-                    let span = ((bounds[1] - bounds[0]).powi(2) + (bounds[3] - bounds[2]).powi(2)).sqrt() / 1000.0;
-                    let per_n_m = if is_vise { 2.0 * mu * (arm_sum / n_pads.max(1.0)).max(span / 6.0) } else { 2.0 * mu * arm_sum.max(span / 6.0 * n_pads) };
-                    let w_m = mu * (w + down - up).max(0.0) * span / 6.0;
-                    let mcap = per_n_m * each_n + w_m;
-                    let fcap = cap;
-                    let u_twist = if fcap > 0.0 && mcap > 0.0 {
-                        sf * ((fxy / fcap).powi(2) + (mz / mcap).powi(2)).sqrt()
-                    } else {
-                        f64::INFINITY
-                    };
-                    // clamp force for u = 1 (both caps scale ~ linearly with N): bisection
-                    let need_twist = {
-                        let util_at = |n: f64| {
-                            let fc = cap_slide(if is_vise { n } else { n * n_pads });
-                            let mc = per_n_m * n + w_m;
-                            if fc <= 0.0 || mc <= 0.0 {
-                                f64::INFINITY
-                            } else {
-                                sf * ((fxy / fc).powi(2) + (mz / mc).powi(2)).sqrt()
-                            }
-                        };
-                        if n_pads == 0.0 {
-                            f64::INFINITY
-                        } else if util_at(0.0) <= 1.0 {
-                            0.0
-                        } else {
-                            let (mut lo, mut hi) = (0.0, 1.0e6);
-                            for _ in 0..60 {
-                                let mid = (lo + hi) / 2.0;
-                                if util_at(mid) > 1.0 { lo = mid } else { hi = mid }
-                            }
-                            hi / 1000.0
-                        }
-                    };
-                    op.twist.put(u_twist, need_twist, p, idx);
-                    // tipping about the bottom edge the side force pushes toward (straps only)
-                    if !is_vise && fxy > 1e-6 {
-                        let (ex, ey) = (l.fx / fxy, l.fy / fxy);
-                        // support edge: furthest bottom point along (ex, ey)
-                        let corners = [(bounds[0], bounds[2]), (bounds[1], bounds[2]), (bounds[0], bounds[3]), (bounds[1], bounds[3])];
-                        let edge = corners.iter().map(|c| c.0 * ex + c.1 * ey).fold(f64::NEG_INFINITY, f64::max);
-                        let arm = |x: f64, y: f64| (edge - (x * ex + y * ey)).max(0.0) / 1000.0;
-                        let h = (p[2] - part_bottom).max(0.0) / 1000.0;
-                        let over = sf * fxy * h;
-                        let resist_n: f64 = pads.iter().map(|q| arm(q.0, q.1)).sum();
-                        let resist_w = w * arm(gx, gy) + down * arm(p[0], p[1]);
-                        let resist = resist_n * each_n + resist_w;
-                        let u_tip = if resist > 0.0 { over / resist } else { f64::INFINITY };
-                        let need_tip = if resist_n > 0.0 { ((over - resist_w) / resist_n).max(0.0) / 1000.0 } else { f64::INFINITY };
-                        op.tip.put(u_tip, need_tip, p, idx);
                     }
-                    // lift
-                    if up > 0.0 {
-                        let hold = if is_vise { 2.0 * mu * each_n + w } else { sum_n + w };
-                        let u_lift = sf * up / hold.max(1e-9);
-                        let need = if n_pads > 0.0 {
-                            let per = if is_vise { 2.0 * mu } else { n_pads };
-                            ((sf * up - w) / per).max(0.0) / 1000.0
+                }
+                if fz_peak > 0.0 && op.rpm > 0.0 {
+                    if let Some(un) = supports.under(p, bounds) {
+                        // mean stock left between the support and the tool: the floor right under
+                        // the cutter (outside a profile) carries nothing
+                        let path: Vec<f64> = (0..8)
+                            .map(|k| {
+                                let f = (k as f64 + 0.5) / 8.0;
+                                let x = (un.from.0 + (p[0] - un.from.0) * f).clamp(bounds[0] + 0.1, bounds[1] - 0.1);
+                                let y = (un.from.1 + (p[1] - un.from.1) * f).clamp(bounds[2] + 0.1, bounds[3] - 0.1);
+                                (field.at(x, y) - field.zmin).max(0.0)
+                            })
+                            .collect();
+                        // cutting through: the skin below is scrap, the wall beside the cutter bends
+                        let thick = if p[2] - field.zmin <= 0.5 {
+                            field.zmax_near(p[0], p[1], dia / 2.0 + 1.0) - field.zmin
                         } else {
-                            f64::INFINITY
+                            path.iter().sum::<f64>() / 8.0
                         };
-                        op.lift.put(u_lift, need, p, idx);
+                        if thick > 0.2 {
+                            let mut v = vibration(un, thick, fz_peak, op.rpm / 60.0 * flutes as f64, mat, o);
+                            v.at = p;
+                            if op.vib.as_ref().map_or(true, |b| v.amp_mm > b.amp_mm) {
+                                op.vib = Some(v);
+                            }
+                        }
                     }
                 }
                 // remove the material this step cut
@@ -654,27 +874,46 @@ pub fn check_holding(compiled: &Value, o: &HoldingOptions) -> Value {
             if op.cutting == 0 {
                 continue;
             }
-            let check = |name: &str, c: &CheckAcc, holder: &str| -> Value {
-                json!({
-                    "check": name,
-                    "utilisation": if c.util.is_finite() { json!((c.util * 100.0).round() / 100.0) } else { json!("no holding") },
-                    "ok": c.util <= 1.0,
-                    "needed_kn_per_clamp": if c.need_kn.is_finite() { json!((c.need_kn * 100.0).round() / 100.0) } else { Value::Null },
-                    "holder": holder,
-                    "worst_at": [ (c.at[0]*10.0).round()/10.0, (c.at[1]*10.0).round()/10.0, (c.at[2]*100.0).round()/100.0 ],
-                    "worst_segment": c.seg,
-                })
+            let holder = if is_vise {
+                "vise".to_string()
+            } else if !pins.is_empty() {
+                format!("{} pin(s), {} clamp(s)", pins.len(), op.clamps.len())
+            } else {
+                format!("{} clamp(s)", op.clamps.len())
             };
-            let holder = if is_vise { "vise".to_string() } else { format!("{} clamp(s)", op.clamps.len()) };
-            let mut checks = vec![check("sliding", &op.slide, &holder), check("twisting", &op.twist, &holder)];
-            if !is_vise {
-                checks.push(check("tipping", &op.tip, &holder));
-            }
-            if op.max_up > 0.0 {
-                checks.push(check("lift", &op.lift, &holder));
-            }
-            let u = [op.slide.util, op.twist.util, op.tip.util, op.lift.util].iter().cloned().fold(0.0, f64::max);
+            let checks: Vec<Value> = CHECKS
+                .iter()
+                .zip(&op.checks)
+                .filter(|(name, _)| **name != "lift" || op.max_up > 0.0)
+                .map(|(name, c)| {
+                    json!({
+                        "check": name,
+                        "utilisation": if c.util.is_finite() { json!((c.util * 100.0).round() / 100.0) } else { json!("no holding") },
+                        "ok": c.util <= 1.0,
+                        "needed_kn_per_clamp": c.need_kn.map(|v| (v * 100.0).round() / 100.0),
+                        "holder": holder,
+                        "worst_at": [ (c.at[0]*10.0).round()/10.0, (c.at[1]*10.0).round()/10.0, (c.at[2]*100.0).round()/100.0 ],
+                        "worst_segment": c.seg,
+                    })
+                })
+                .collect();
+            let u = op.checks.iter().map(|c| c.util).fold(0.0, f64::max);
             worst = worst.max(u);
+            let vib = op.vib.as_ref().map(|v| {
+                let ok = v.amp_mm <= o.vibration_limit_mm;
+                vibration_ok &= ok;
+                json!({
+                    "ok": ok,
+                    "amplitude_mm": (v.amp_mm * 1000.0).round() / 1000.0,
+                    "static_mm": (v.static_mm * 1000.0).round() / 1000.0,
+                    "natural_hz": v.natural_hz.round(),
+                    "tooth_pass_hz": v.tooth_hz.round(),
+                    "unsupported": v.kind,
+                    "length_mm": (v.length * 10.0).round() / 10.0,
+                    "thickness_mm": (v.thickness * 10.0).round() / 10.0,
+                    "worst_at": [ (v.at[0]*10.0).round()/10.0, (v.at[1]*10.0).round()/10.0, (v.at[2]*100.0).round()/100.0 ],
+                })
+            });
             let r1 = |v: f64| (v * 10.0).round() / 10.0;
             ops_out.push(json!({
                 "setup": op.setup,
@@ -685,11 +924,11 @@ pub fn check_holding(compiled: &Value, o: &HoldingOptions) -> Value {
                 "tool": op.tool,
                 "rpm": op.rpm,
                 "fz_mm": op.fz,
-                "workholding": if is_vise { wh_type.clone() } else { wh_type.clone() },
+                "feed_mm_min": op.vf.round(),
+                "workholding": wh_type,
                 "active_clamps": op.clamps,
                 "cutting_samples": op.cutting,
                 "cutting_with_no_clamp": op.no_clamp,
-                "pins_only_unchecked": op.pins_only,
                 "peak_side_n": r1(op.max_fxy),
                 "peak_down_n": r1(op.max_down),
                 "peak_lift_n": r1(op.max_up),
@@ -697,13 +936,16 @@ pub fn check_holding(compiled: &Value, o: &HoldingOptions) -> Value {
                 "worst_utilisation": if u.is_finite() { json!((u * 100.0).round() / 100.0) } else { json!("no holding") },
                 "ok": u <= 1.0 && op.no_clamp == 0,
                 "checks": checks,
+                "vibration": vib,
             }));
         }
         setups_out.push(json!({
             "setup": setup_idx,
             "title": title,
             "workholding_type": wh_type,
-            "clamps": clamps.iter().map(|c| json!({"name": c.name, "pad": [c.px, c.py], "installed_at_segment": c.installed, "released_at_segment": c.released})).collect::<Vec<_>>(),
+            "clamps": clamps.iter().map(|c| json!({"name": c.name, "pad": [c.px, c.py], "force_kn": c.force_n / 1000.0, "installed_at_segment": c.installed, "released_at_segment": c.released})).collect::<Vec<_>>(),
+            "vise_force_kn": is_vise.then_some(vise_n / 1000.0),
+            "pin_capacity_kn": pin_cap.iter().map(|c| (c / 10.0).round() / 100.0).collect::<Vec<_>>(),
             "part_weight_n": (start_weight * 10.0).round() / 10.0,
             "part_weight_after_n": (field.weight_n(mat.rho).0 * 10.0).round() / 10.0,
         }));
@@ -725,6 +967,7 @@ pub fn check_holding(compiled: &Value, o: &HoldingOptions) -> Value {
     let ok = ops_out.iter().all(|o| o["ok"].as_bool().unwrap_or(false));
     json!({
         "ok": ok,
+        "vibration_ok": vibration_ok,
         "worst_utilisation": if worst.is_finite() { json!((worst * 100.0).round() / 100.0) } else { json!("no holding") },
         "material": mat_name,
         "assumptions": {
@@ -737,8 +980,12 @@ pub fn check_holding(compiled: &Value, o: &HoldingOptions) -> Value {
             "radial_ratio": o.radial_ratio,
             "axial_ratio": o.axial_ratio,
             "face_kappa_deg": o.face_kappa_deg,
+            "jaw_width_mm": o.jaw_width_mm,
+            "pin_shear_mpa": o.pin_shear_mpa,
+            "damping": o.damping,
+            "vibration_limit_mm": o.vibration_limit_mm,
             "spindle": "M03 clockwise",
-            "note": "ClearNC gives clamp positions and stages but no clamp force; strap force is assumed per clamp."
+            "note": "strap_clamp_kn and vise_kn are used where the program gives no force_kn / clamp_force_kn."
         },
         "setups": setups_out,
         "operations": ops_out,
@@ -756,49 +1003,85 @@ fn stage_tag(step: &str) -> String {
     "-".to_string()
 }
 
+/// Clamp force (kN per clamp) at which every check of an operation row passes; `None` when more
+/// force does not help (no clamp, or pins at their limit).
+fn needed_kn(op: &Value) -> Option<f64> {
+    let mut need = 0.0f64;
+    for c in op["checks"].as_array().into_iter().flatten() {
+        match c["needed_kn_per_clamp"].as_f64() {
+            Some(n) => need = need.max(n),
+            None if c["ok"] == true => {}
+            None => return None,
+        }
+    }
+    Some(need)
+}
+
 /// Plain-text report of [`check_holding`].
 pub fn holding_report_text(r: &Value) -> String {
     let mut s = String::new();
     let a = &r["assumptions"];
     s.push_str(&format!(
-        "Holding check ({}): strap {} kN/clamp, friction {}, safety factor {}\n",
-        r["material"].as_str().unwrap_or(""),
-        a["strap_clamp_kn"], a["friction"], a["safety_factor"]
+        "Holding check ({}): friction {}, safety factor {}\n",
+        r["material"].as_str().unwrap_or(""), a["friction"], a["safety_factor"]
     ));
     for st in r["setups"].as_array().into_iter().flatten() {
-        s.push_str(&format!("\n== Setup {}: {} ({}, part {} N)\n", st["setup"], st["title"].as_str().unwrap_or(""), st["workholding_type"].as_str().unwrap_or(""), st["part_weight_n"]));
-        s.push_str("  line  stage  op               tool      clamps  side N  down N  lift N  T N·m  slide  twist  tip   lift  need kN  verdict\n");
+        let kn = |v: &Value| format!("{}", (v.as_f64().unwrap_or(0.0) * 100.0).round() / 100.0);
+        let mut forces: Vec<String> = vec![];
+        for c in st["clamps"].as_array().into_iter().flatten() {
+            let f = format!("{} kN", kn(&c["force_kn"]));
+            if !forces.contains(&f) {
+                forces.push(f);
+            }
+        }
+        let held_by = if !st["vise_force_kn"].is_null() {
+            format!("vise {} kN", kn(&st["vise_force_kn"]))
+        } else if st["pin_capacity_kn"].as_array().is_some_and(|p| !p.is_empty()) {
+            let p: Vec<String> = st["pin_capacity_kn"].as_array().into_iter().flatten().map(kn).collect();
+            format!("pins carry {} kN; hold-down clamps: {}", p.join(" / "), if forces.is_empty() { "none".into() } else { forces.join(" / ") })
+        } else {
+            format!("each clamp {}", if forces.is_empty() { "-".into() } else { forces.join(" / ") })
+        };
+        s.push_str(&format!(
+            "\n== Setup {}: {} ({}, part {} N, {})\n",
+            st["setup"], st["title"].as_str().unwrap_or(""), st["workholding_type"].as_str().unwrap_or(""), st["part_weight_n"], held_by
+        ));
+        s.push_str("  line  stage  op               tool      clamps  side N  down N  lift N  T N·m  slide  twist   tip  lift  need kN  bend mm  verdict\n");
         for op in r["operations"].as_array().into_iter().flatten().filter(|o| o["setup"] == st["setup"]) {
-            let get = |name: &str| -> (String, f64) {
-                for c in op["checks"].as_array().into_iter().flatten() {
-                    if c["check"] == name {
-                        let u = c["utilisation"].as_f64().map(|v| format!("{:.2}", v)).unwrap_or("none".into());
-                        return (u, c["needed_kn_per_clamp"].as_f64().unwrap_or(0.0));
-                    }
-                }
-                ("-".into(), 0.0)
+            let get = |name: &str| -> String {
+                op["checks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|c| c["check"] == name)
+                    .map(|c| c["utilisation"].as_f64().map(|v| format!("{:.2}", v)).unwrap_or("none".into()))
+                    .unwrap_or("-".into())
             };
-            let (us, ns) = get("sliding");
-            let (ut, nt) = get("twisting");
-            let (up, np) = get("tipping");
-            let (ul, nl) = get("lift");
-            let need = ns.max(nt).max(np).max(nl);
-            let verdict = if op["pins_only_unchecked"].as_u64().unwrap_or(0) > 0 {
-                "pins, not checked".to_string()
-            } else if op["ok"].as_bool().unwrap_or(false) {
-                "ok".to_string()
+            let v = &op["vibration"];
+            let bend = v["amplitude_mm"].as_f64().map(|a| format!("{a:.3}")).unwrap_or("-".into());
+            let mut verdict = if op["ok"].as_bool().unwrap_or(false) {
+                "ok"
             } else if op["cutting_with_no_clamp"].as_u64().unwrap_or(0) > 0 {
-                "NO CLAMP".to_string()
+                "NO CLAMP"
+            } else if st["pin_capacity_kn"].as_array().is_some_and(|p| !p.is_empty())
+                && op["active_clamps"].as_array().is_some_and(Vec::is_empty)
+            {
+                "NOT HELD DOWN"
             } else {
-                "MOVES".to_string()
-            };
+                "MOVES"
+            }
+            .to_string();
+            if v["ok"] == false {
+                verdict.push_str(if v["amplitude_mm"].as_f64() > v["static_mm"].as_f64().map(|x| 2.0 * x) { ", VIBRATES" } else { ", BENDS" });
+            }
             s.push_str(&format!(
-                "  {:>4}  {:<5}  {:<16} {:<9} {:>6}  {:>6.0}  {:>6.0}  {:>6.0}  {:>5.1}  {:>5}  {:>5}  {:>4}  {:>4}  {:>7.2}  {}\n",
+                "  {:>4}  {:<5}  {:<16} {:<9} {:>6}  {:>6.0}  {:>6.0}  {:>6.0}  {:>5.1}  {:>5}  {:>5}  {:>4}  {:>4}  {:>7}  {:>7}  {}\n",
                 op["line"], stage_tag(op["step"].as_str().unwrap_or("")), op["op_kind"].as_str().unwrap_or(""), op["tool"].as_str().unwrap_or(""),
                 op["active_clamps"].as_array().map(|a| a.len()).unwrap_or(0),
                 op["peak_side_n"].as_f64().unwrap_or(0.0), op["peak_down_n"].as_f64().unwrap_or(0.0),
                 op["peak_lift_n"].as_f64().unwrap_or(0.0), op["peak_torque_nm"].as_f64().unwrap_or(0.0),
-                us, ut, up, ul, need, verdict
+                get("sliding"), get("twisting"), get("tipping"), get("lift"),
+                needed_kn(op).map(|n| format!("{n:.2}")).unwrap_or("-".into()), bend, verdict
             ));
         }
     }
@@ -812,7 +1095,378 @@ pub fn holding_report_text(r: &Value) -> String {
     s.push_str(&format!(
         "\nWorst utilisation {} (1.00 = at the limit with the safety factor). {}\n",
         r["worst_utilisation"],
-        if r["ok"].as_bool().unwrap_or(false) { "All features held." } else { "Some features are not held: see MOVES / NO CLAMP." }
+        if r["ok"].as_bool().unwrap_or(false) { "All features held." } else { "Some features are not held: see MOVES / NO CLAMP / NOT HELD DOWN." }
     ));
+    if r["vibration_ok"] == false {
+        s.push_str(&format!(
+            "Some features bend the unsupported part by more than {} mm: see BENDS / VIBRATES. Support it under the cut or change the speed.\n",
+            a["vibration_limit_mm"]
+        ));
+    }
     s
+}
+
+/// Lowest feed per tooth [`hold_by_feed`] goes down to (mm): below it the edge rubs.
+const MIN_FEED_PER_TOOTH_MM: f64 = 0.02;
+
+/// Result of [`hold_by_feed`].
+#[derive(Clone, Debug)]
+pub struct HoldFix {
+    /// The program, with lower feeds where features moved.
+    pub source: String,
+    /// Holding report of `source`.
+    pub report: Value,
+    /// Holding report of the program as it came in.
+    pub before: Value,
+    /// One row per changed line: `line`, `feed_from`, `feed_to`, `factor`.
+    pub changes: Vec<Value>,
+    /// One row per feature that still moves: what it needs.
+    pub open: Vec<Value>,
+}
+
+/// The `feed:` number of the operation that starts on `line` (1-based): byte range and value.
+fn feed_field(source: &str, line: i64) -> Option<(std::ops::Range<usize>, f64)> {
+    let start: usize = source.split_inclusive('\n').take((line - 1).max(0) as usize).map(str::len).sum();
+    let b = source.as_bytes();
+    let (mut i, mut depth, mut opened) = (start, 0i32, false);
+    while i < b.len() {
+        if b[i] == b'\n' && !opened {
+            break; // no operation starts on this line
+        }
+        match b[i] {
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += 1;
+                }
+            }
+            b'{' => {
+                depth += 1;
+                opened = true;
+            }
+            b'}' => depth -= 1,
+            b'f' if depth == 1 && source[i..].starts_with("feed") && !b[i - 1].is_ascii_alphanumeric() && b[i - 1] != b'_' => {
+                let rest = source[i + 4..].trim_start();
+                if let Some(v) = rest.strip_prefix(':') {
+                    let v = v.trim_start();
+                    let at = source.len() - v.len();
+                    let n = v.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(v.len());
+                    return v[..n].parse().ok().map(|f| (at..at + n, f));
+                }
+            }
+            _ => {}
+        }
+        if opened && depth <= 0 {
+            break;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Just after the `{` of the operation that starts on `line`.
+fn operation_body(source: &str, line: i64) -> Option<usize> {
+    let start: usize = source.split_inclusive('\n').take((line - 1).max(0) as usize).map(str::len).sum();
+    let text = source[start..].lines().next()?;
+    Some(start + text.split("//").next()?.find('{')? + 1)
+}
+
+/// Lower the feed of every feature that moves until it holds (or the chip gets too thin), checking
+/// the changed program each time. `compile` turns ClearNC source into the compiled JSON.
+pub fn hold_by_feed(
+    source: &str,
+    o: &HoldingOptions,
+    mut compile: impl FnMut(&str) -> Result<Value, String>,
+) -> Result<HoldFix, String> {
+    let mut src = source.to_string();
+    let before = check_holding(&compile(&src)?, o);
+    let mut report = before.clone();
+    let mut changes: std::collections::BTreeMap<i64, (f64, f64)> = Default::default();
+    for _ in 0..4 {
+        // the worst row of each source line decides its feed (a line can run in several stages)
+        let mut factor: std::collections::BTreeMap<i64, f64> = Default::default();
+        for op in report["operations"].as_array().into_iter().flatten() {
+            let (Some(u), Some(line), Some(fz)) = (op["worst_utilisation"].as_f64(), op["line"].as_i64(), op["fz_mm"].as_f64()) else {
+                continue;
+            };
+            if u <= 1.0 || fz <= MIN_FEED_PER_TOOTH_MM {
+                continue;
+            }
+            let mc = report["assumptions"]["mc"].as_f64().unwrap_or(0.25);
+            let f = (0.98 / u).powf(1.0 / (1.0 - mc)).max(MIN_FEED_PER_TOOTH_MM / fz);
+            let e = factor.entry(line).or_insert(1.0);
+            *e = e.min(f);
+        }
+        let mut edits: Vec<(std::ops::Range<usize>, i64, f64, f64)> = factor
+            .iter()
+            .filter_map(|(line, f)| {
+                // No `feed:` in the operation means ClearNC picked it: write the lower one in.
+                let (at, feed) = feed_field(&src, *line).or_else(|| {
+                    let at = operation_body(&src, *line)?;
+                    let used = report["operations"]
+                        .as_array()?
+                        .iter()
+                        .filter(|op| op["line"].as_i64() == Some(*line))
+                        .filter_map(|op| op["feed_mm_min"].as_f64())
+                        .fold(0.0, f64::max);
+                    (used > 0.0).then_some((at..at, used))
+                })?;
+                let scaled = feed * f;
+                let new = if scaled >= 10.0 { scaled.floor() } else { (scaled * 1000.0).floor() / 1000.0 };
+                (new > 0.0 && new < feed).then_some((at, *line, feed, new))
+            })
+            .collect();
+        if edits.is_empty() {
+            break;
+        }
+        edits.sort_by_key(|e| std::cmp::Reverse(e.0.start));
+        let mut next = src.clone();
+        for (at, _, _, new) in &edits {
+            // on the opening line, so that line numbers stay the same
+            let text = if at.is_empty() { format!(" feed: {new} mm/min,") } else { format!("{new}") };
+            next.replace_range(at.clone(), &text);
+        }
+        let next_report = check_holding(&compile(&next)?, o);
+        src = next;
+        report = next_report;
+        for (_, line, feed, new) in edits {
+            changes.entry(line).and_modify(|c| c.1 = new).or_insert((feed, new));
+        }
+        if report["ok"] == true {
+            break;
+        }
+    }
+    let open = report["operations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|op| op["ok"] == false)
+        .map(|op| {
+            let n = op["active_clamps"].as_array().map_or(0, Vec::len);
+            let need = needed_kn(op);
+            let have = report["setups"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|s| s["setup"] == op["setup"])
+                .flat_map(|s| s["clamps"].as_array().into_iter().flatten())
+                .filter(|c| op["active_clamps"].as_array().is_some_and(|a| a.contains(&c["name"])))
+                .filter_map(|c| c["force_kn"].as_f64())
+                .fold(f64::INFINITY, f64::min);
+            let clamps = need.filter(|_| n > 0 && have.is_finite() && have > 0.0).map(|k| (k * n as f64 / have).ceil() as u64);
+            json!({
+                "line": op["line"], "step": op["step"], "op_kind": op["op_kind"],
+                "worst_utilisation": op["worst_utilisation"],
+                "needed_kn_per_clamp": need,
+                "needed_clamps_at_this_force": clamps,
+            })
+        })
+        .collect();
+    let changes = changes
+        .into_iter()
+        .map(|(line, (from, to))| json!({"line": line, "feed_from": from, "feed_to": to, "factor": (to / from * 1000.0).round() / 1000.0}))
+        .collect();
+    Ok(HoldFix { source: src, report, before, changes, open })
+}
+
+/// Plain-text summary of what [`hold_by_feed`] changed and what is still open.
+pub fn hold_fix_text(f: &HoldFix) -> Vec<String> {
+    let mut out: Vec<String> = f
+        .changes
+        .iter()
+        .map(|c| format!("line {}: feed lowered from {} to {} so the clamps hold the part", c["line"], c["feed_from"], c["feed_to"]))
+        .collect();
+    for w in &f.open {
+        let need = match (w["needed_kn_per_clamp"].as_f64(), w["needed_clamps_at_this_force"].as_u64()) {
+            (Some(kn), Some(n)) => format!("needs {kn:.1} kN per clamp, or {n} clamps of the present force"),
+            (Some(kn), None) => format!("needs {kn:.1} kN of clamp force"),
+            _ => "needs a clamp that holds the part down".to_string(),
+        };
+        out.push(format!("line {} ({}) still moves the part: {need}", w["line"], stage_tag(w["step"].as_str().unwrap_or(""))));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PART: Part = Part { bounds: [-100.0, 100.0, -50.0, 50.0], bottom: -20.0, w: 30.0, gx: 0.0, gy: 0.0 };
+
+    fn clamp(px: f64, py: f64, force_n: f64) -> Clamp {
+        Clamp { name: "c".into(), px, py, force_n, installed: None, released: None }
+    }
+    fn side(fx: f64, fy: f64) -> Load {
+        Load { fx, fy, fz: 0.0, torque: 0.0 }
+    }
+
+    #[test]
+    fn far_cut_twists_harder_than_a_near_one() {
+        let (a, b) = (clamp(-80.0, 0.0, 10_000.0), clamp(-60.0, 0.0, 10_000.0));
+        let active = [&a, &b];
+        let h = Holder::Straps(&active);
+        let o = HoldingOptions::default();
+        let near = utilisation(&h, &PART, &side(0.0, 1000.0), [-70.0, 0.0, 0.0], &o, 1.0);
+        let far = utilisation(&h, &PART, &side(0.0, 1000.0), [100.0, 0.0, 0.0], &o, 1.0);
+        assert!((near[SLIDE] - far[SLIDE]).abs() < 1e-9);
+        assert!(far[TWIST] > 2.0 * near[TWIST]);
+    }
+
+    #[test]
+    fn needed_force_brings_the_check_to_its_limit() {
+        let (a, b) = (clamp(-90.0, 0.0, 2_000.0), clamp(90.0, 0.0, 4_000.0));
+        let active = [&a, &b];
+        let h = Holder::Straps(&active);
+        let o = HoldingOptions::default();
+        let (l, p) = (side(300.0, 1500.0), [80.0, 40.0, 0.0]);
+        assert!(utilisation(&h, &PART, &l, p, &o, 1.0)[TWIST] > 1.0);
+        let k = needed_factor(&h, &PART, &l, p, &o, TWIST).unwrap();
+        assert!((utilisation(&h, &PART, &l, p, &o, k)[TWIST] - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn vise_holds_better_across_the_jaws_than_along_them() {
+        let h = Holder::Vise { force_n: 20_000.0, x: (-75.0, 75.0), y: (-50.0, 50.0), z: (-20.0, -10.0) };
+        let o = HoldingOptions::default();
+        let along = utilisation(&h, &PART, &side(2000.0, 0.0), [0.0, 0.0, 0.0], &o, 1.0);
+        let across = utilisation(&h, &PART, &side(0.0, 2000.0), [0.0, 0.0, 0.0], &o, 1.0);
+        assert!(along[SLIDE] > 3.0 * across[SLIDE]);
+        // higher above the jaws tips more
+        let high = utilisation(&h, &PART, &side(0.0, 2000.0), [0.0, 0.0, 40.0], &o, 1.0);
+        assert!(high[TIP] > across[TIP]);
+    }
+
+    #[test]
+    fn pins_stop_sliding_but_not_lift() {
+        let pins = [Pin { x: -44.0, y: 0.0, dia: 8.0, height: 14.0 }, Pin { x: 44.0, y: 0.0, dia: 8.0, height: 14.0 }];
+        let cap = [12_000.0, 12_000.0];
+        let h = Holder::Pins { pins: &pins, cap_n: &cap, clamps: &[] };
+        let o = HoldingOptions::default();
+        let l = Load { fx: 800.0, fy: 0.0, fz: 200.0, torque: 0.0 };
+        let u = utilisation(&h, &PART, &l, [0.0, 0.0, -5.0], &o, 1.0);
+        assert!(u[SLIDE] < 0.2 && u[TWIST] < 0.2);
+        assert!(u[LIFT] > 1.0, "nothing holds the part down");
+        assert_eq!(needed_factor(&h, &PART, &l, [0.0, 0.0, -5.0], &o, LIFT), None);
+        // one pin alone lets the part turn
+        let one = Holder::Pins { pins: &pins[..1], cap_n: &cap[..1], clamps: &[] };
+        assert!(utilisation(&one, &PART, &l, [0.0, 30.0, -5.0], &o, 1.0)[TWIST].is_infinite());
+    }
+
+    #[test]
+    fn overhang_matches_beam_theory_and_resonates_at_its_own_frequency() {
+        let steel = cutting_material("carbon steel");
+        let o = HoldingOptions::default();
+        let u = Unsupported { kind: "overhang", length: 100.0, at: 100.0, width: 100.0, from: (0.0, 0.0) };
+        // 100 x 10 steel cantilever, 100 long: F L³ / 3 E I = 0.02 mm at 1000 N
+        let slow = vibration(u, 10.0, 1000.0, 1.0, steel, &o);
+        assert!((slow.static_mm - 0.2).abs() < 1e-3, "{}", slow.static_mm);
+        assert!((slow.natural_hz - 815.0).abs() < 15.0, "{}", slow.natural_hz);
+        let at = vibration(u, 10.0, 1000.0, slow.natural_hz, steel, &o);
+        assert!(at.amp_mm > 10.0 * slow.amp_mm);
+    }
+
+    #[test]
+    fn supports_tell_span_from_overhang() {
+        let s = Supports { x: None, y: Some(vec![(-30.0, -30.0), (30.0, 30.0)]) };
+        let span = s.under([0.0, 10.0, 0.0], PART.bounds).unwrap();
+        assert_eq!((span.kind, span.length, span.at), ("span", 60.0, 20.0));
+        let over = s.under([0.0, 45.0, 0.0], PART.bounds).unwrap();
+        assert_eq!((over.kind, over.length, over.at), ("overhang", 20.0, 15.0));
+        assert!(Supports { x: None, y: None }.under([0.0, 0.0, 0.0], PART.bounds).is_none());
+    }
+
+    #[test]
+    fn feed_field_reads_only_the_operation_on_that_line() {
+        let src = "a\nslot { tool: t, // feed: 1\n  note: \"feed: 2\", entry: ramp(feed: 9)\n  feed: 350 mm/min }\nx { feed: 7 mm/min }\n";
+        let src = src.replace("entry: ramp(feed: 9)", "plunge_feed: 9 mm/min");
+        let (at, f) = feed_field(&src, 2).unwrap();
+        assert_eq!((f, &src[at]), (350.0, "350"));
+        assert_eq!(feed_field(&src, 5).unwrap().1, 7.0);
+        assert!(feed_field(&src, 1).is_none());
+    }
+
+    const PLATE: &str = r#"
+clearnc v1
+program "Strap plate" { flavor: mill_3axis  units: metric  material: "SS304" }
+stock { form: block  size: (300mm, 100mm, 20mm) }
+tools {
+  tool em12 { pocket: 1, type: flat_end_mill, dia: 12mm, flutes: 4, flute_len: 26mm, reach: 40mm, center_cutting: true, material: coated_carbide }
+}
+contour slot_a { rect center: (0mm, 0mm), size: (150mm, 30mm), corner_rad: 8mm }
+setup "Op 1" (axis: +Z) {
+  workholding {
+    type: strap_clamps
+    clamp_force_kn: FORCE
+    keep_out: [
+      clamp(name: "end", center: (150mm, 0mm), size: (60mm, 40mm), z_top: 16mm, stud_z_top: 40mm, stud_offset: 30mm, stud_dia: 22mm, mirror: [x])
+    ]
+  }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: finished_top_face }
+  safety { retract_z: 50mm, clearance_z: 5mm, cut_direction: climb }
+  step "Pocket" {
+    pocket { tool: em12, boundary: slot_a, z_top: 0mm, z_bottom: -6mm, step_down: 3mm, step_over: 40%, speed: 1800 rpm, feed: 400 mm/min, coolant: flood }
+  }
+}
+"#;
+
+    fn compile(src: &str) -> Result<Value, String> {
+        let v = serde_json::to_value(clearnc::compile_program_full(src, None, None, None, None, None)).unwrap();
+        if v.pointer("/simulation/setups/0/mill").is_none() {
+            return Err(v["validation"]["diagnostics"].to_string());
+        }
+        Ok(v)
+    }
+
+    #[test]
+    fn program_clamp_force_is_used_and_studs_are_not_clamps() {
+        let r = check_holding(&compile(&PLATE.replace("FORCE", "25")).unwrap(), &HoldingOptions::default());
+        let clamps = r["setups"][0]["clamps"].as_array().unwrap();
+        assert_eq!(clamps.len(), 2, "{clamps:?}");
+        assert!(clamps.iter().all(|c| c["force_kn"] == 25.0), "{clamps:?}");
+        assert_eq!(r["ok"], true, "{}", holding_report_text(&r));
+    }
+
+    #[test]
+    fn weak_clamps_get_a_lower_feed_or_a_stated_need() {
+        let o = HoldingOptions::default();
+        let strong = PLATE.replace("FORCE", "25");
+        let u = check_holding(&compile(&strong).unwrap(), &o)["worst_utilisation"].as_f64().unwrap();
+        // clamps at two thirds of what the cut needs: the feed alone can make up for it
+        let weak = PLATE.replace("FORCE", &format!("{:.2}", 25.0 * u / 1.5));
+        let f = hold_by_feed(&weak, &o, compile).unwrap();
+        assert_eq!(f.before["ok"], false);
+        assert_eq!(f.report["ok"], true, "{}", holding_report_text(&f.report));
+        assert_eq!(f.changes.len(), 1);
+        assert!(f.changes[0]["feed_to"].as_f64().unwrap() < 400.0);
+        assert!(f.source.contains(&format!("feed: {} mm/min", f.changes[0]["feed_to"].as_f64().unwrap())));
+        // a program without a feed (ClearNC picks it, as in design2cnc's own programs)
+        let auto = PLATE.replace("speed: 1800 rpm, feed: 400 mm/min, ", "");
+        let u = check_holding(&compile(&auto.replace("FORCE", "25")).unwrap(), &o)["worst_utilisation"].as_f64().unwrap();
+        let f = hold_by_feed(&auto.replace("FORCE", &format!("{:.2}", 25.0 * u / 1.3)), &o, compile).unwrap();
+        assert_eq!(f.before["ok"], false);
+        assert_eq!(f.report["ok"], true, "{}", holding_report_text(&f.report));
+        assert!(f.source.contains(&format!("pocket {{ feed: {} mm/min,", f.changes[0]["feed_to"].as_f64().unwrap())));
+        // clamps far too weak: say what force is needed
+        let f = hold_by_feed(&PLATE.replace("FORCE", "0.2"), &o, compile).unwrap();
+        assert_eq!(f.report["ok"], false);
+        assert!(f.open[0]["needed_kn_per_clamp"].as_f64().unwrap() > 0.2);
+        assert!(f.open[0]["needed_clamps_at_this_force"].as_u64().unwrap() > 2);
+    }
+
+    /// The table agrees with ClearNC's own specific cutting force at a chip of a normal cut.
+    #[test]
+    fn force_table_agrees_with_clearnc() {
+        for grade in ["6061-T6", "SS304", "4140", "EN8", "Ti-6Al-4V", "cast iron", "brass", "Delrin"] {
+            let ours = cutting_material(grade);
+            let theirs = clearnc::turning_geom::material_mechanics(grade).specific_cutting_force_n_mm2;
+            let ratio = ours.kc(0.4) / theirs;
+            assert!((0.7..=1.45).contains(&ratio), "{grade}: {ratio:.2}");
+        }
+    }
 }

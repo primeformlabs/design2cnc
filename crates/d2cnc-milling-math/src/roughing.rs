@@ -37,16 +37,7 @@ pub fn is_insert_roughing_kind(category: Option<&str>) -> bool {
 
 /// Specific cutting force kc (N/mm²) by CNC group (`milling_roughing.SPECIFIC_CUTTING_FORCE`).
 pub fn specific_cutting_force(group: Option<&str>) -> Option<f64> {
-    match group? {
-        "CN-ST" => Some(2000.0),
-        "CN-SS" => Some(2300.0),
-        "CN-AL" => Some(800.0),
-        "CN-CU" => Some(1300.0),
-        "CN-HD" => Some(3000.0),
-        "CN-PL" => Some(300.0),
-        "CN-GF" => Some(600.0),
-        _ => None,
-    }
+    crate::cutting_forces::kc_plan(group?)
 }
 
 /// Engagement `(ae / D for roughing, ae / D for facing)` by cutter kind (`milling_roughing.ENGAGEMENT`).

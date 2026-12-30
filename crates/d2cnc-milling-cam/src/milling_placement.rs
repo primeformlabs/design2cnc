@@ -2777,9 +2777,34 @@ pub fn place_setup(setup: &Value, layout: &Value, kit: &Value, values: &Value, j
             for &y in &y_positions {
                 let plan = _clamp_plan_with_cavities((x, y), size, &lay_, straps, &whole, &fixed, clearance, spacing, Some(tool), Some(min_clamps),
                                        whole_covered, Some(&cuts), &stage2_cavities)?;
-                let Some(plan) = plan.filter(|p| !p.is_empty()) else { continue };
-                let least = plan.iter().map(|c| c.len()).min().unwrap() as i64;
-                let record = holding_force::strap_checks(&force, size, height, least, strap_n, &values, density, &strap_assumed)?;
+                let Some(mut plan) = plan.filter(|p| !p.is_empty()) else { continue };
+                // the count alone holds the force: check it with the pads where they really are
+                let placed_record = |plan: &[Vec<Clamp>]| {
+                    let pads: Vec<Vec<[f64; 2]>> = plan.iter().map(|stage| stage.iter().map(|c| c.local).collect()).collect();
+                    holding_force::strap_plan_checks(&force, size, height, &pads, cut, strap_n, &values, density, &strap_assumed)
+                };
+                let mut record = placed_record(&plan)?;
+                if !truthy(idx(&record, "ok")?) && needed_straps.is_some() {
+                    for n in min_clamps + 1..py_int_of(idx(straps, "count")?)? + 1 {
+                        let more = _clamp_plan_with_cavities((x, y), size, &lay_, straps, &whole, &fixed, clearance, spacing, Some(tool),
+                                                             Some(n), whole_covered, Some(&cuts), &stage2_cavities)?;
+                        let Some(more) = more.filter(|p| !p.is_empty()) else { break };
+                        let next = placed_record(&more)?;
+                        if truthy(idx(&next, "ok")?) {
+                            (plan, record) = (more, next);
+                            break;
+                        }
+                    }
+                }
+                // an assumed cutting force is no reason to refuse a holding: keep the placed checks in
+                // the record and let the count decide, as before
+                if !truthy(idx(&record, "ok")?) && py_eq(get(&force, "source"), &s("assumed")) {
+                    let least = plan.iter().map(|c| c.len()).min().unwrap() as i64;
+                    let counted = holding_force::strap_checks(&force, size, height, least, strap_n, &values, density, &strap_assumed)?;
+                    if truthy(idx(&counted, "ok")?) {
+                        record = merge(&[&counted, &obj(vec![("placed_checks", record["checks"].clone())])]);
+                    }
+                }
                 if !truthy(idx(&record, "ok")?) {
                     if strap_force_reason.is_none() {
                         strap_force_reason = Some(holding_force::failure_text(&record, "strap clamps")?);

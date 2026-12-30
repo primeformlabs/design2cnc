@@ -2,6 +2,7 @@
 //! hole methods, and hole finishing plans (`d2o-milling-math`).
 
 pub mod cutting_data;
+pub mod cutting_forces;
 pub mod end_mill_rule;
 pub mod hole_finishing;
 pub mod hole_methods;

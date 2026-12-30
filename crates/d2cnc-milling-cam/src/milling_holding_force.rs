@@ -884,6 +884,80 @@ pub fn strap_checks(force: &Value, size: (f64, f64), height: f64, straps: i64, s
     _record(force, checks, values, &all, vec![("straps", json!(straps)), ("strap_force_kn", vf(py_round(strap_n / 1000.0, 2)))])
 }
 
+/// The strap check with the real pad positions of every clamp stage. Not in the Python source.
+///
+/// `stages`: the pads of each stage, `cut`: `[x0, x1, y0, y1]` of the cuts, both from the middle of
+/// the workpiece. On top of [`strap_checks`] (count and force only) the worst stage gives
+/// - `twisting`: the side force at the cut corner furthest from the middle of the clamps, with the
+///   spindle torque, against the friction moment of the pads;
+/// - `tipping`: about each bottom edge, with every clamp at its own distance from that edge.
+pub fn strap_plan_checks(force: &Value, size: (f64, f64), height: f64, stages: &[Vec<[f64; 2]>], cut: [f64; 4], strap_n: f64,
+                         values: &Value, density: f64, assumed: &[String]) -> ScResult<Value> {
+    let least = stages.iter().map(Vec::len).min().unwrap_or(0) as i64;
+    let lumped = strap_checks(force, size, height, least, strap_n, values, density, assumed)?;
+    if least == 0 {
+        return Ok(lumped);
+    }
+    let (factor, friction, names) = holding_values(values)?;
+    let side = ff(force, "side_n")?;
+    let (hx, hy) = (size.0 / 2.0, size.1 / 2.0);
+    let weight = density * size.0 * size.1 * height * 1e-6 * GRAVITY;
+    let over = factor * side * _arm(height, 0.0, force)? / 1000.0;
+    let spin = side * _number(get(force, "tool_mm")).unwrap_or(0.0) / 2.0;
+    let cut = [cut[0].max(-hx), cut[1].min(hx), cut[2].max(-hy), cut[3].min(hy)];
+    let (mut twist, mut tip): (Option<Value>, Option<Value>) = (None, None);
+    let worse = |old: &Option<Value>, new: &Value| -> bool {
+        let share = |v: &Value| get(v, "hold").as_f64().unwrap_or(0.0) / get(v, "need").as_f64().unwrap_or(0.0).max(EPS);
+        old.as_ref().map_or(true, |o| share(new) < share(o))
+    };
+    for (index, pads) in stages.iter().enumerate() {
+        let n = pads.len() as f64;
+        let (cx, cy) = (pads.iter().map(|p| p[0]).sum::<f64>() / n, pads.iter().map(|p| p[1]).sum::<f64>() / n);
+        let slide = 2.0 * friction * n * strap_n;
+        // pads close together still turn against the pressure spread over the part
+        let spread = py_hypot(size.0, size.1) / 6.0;
+        let turn = 2.0 * friction * strap_n * pads.iter().map(|p| py_hypot(p[0] - cx, p[1] - cy).max(spread)).sum::<f64>();
+        let arm = [(cut[0], cut[2]), (cut[0], cut[3]), (cut[1], cut[2]), (cut[1], cut[3])]
+            .iter()
+            .map(|c| py_hypot(c.0 - cx, c.1 - cy))
+            .fold(0.0, f64::max);
+        // side force and moment together (elliptic limit), written as one side force
+        let moment = side * arm + spin;
+        let need = factor * py_hypot(side, if turn > 0.0 { moment * slide / turn } else { f64::INFINITY });
+        let stage = json!(index + 1);
+        let row = merge(&[&_check("twisting", need, slide, "N"), &obj(vec![("stage", stage.clone())])]);
+        if worse(&twist, &row) {
+            twist = Some(row);
+        }
+        for (pad_arm, half) in [
+            (pads.iter().map(|p| hx - p[0]).sum::<f64>(), hx),
+            (pads.iter().map(|p| hx + p[0]).sum::<f64>(), hx),
+            (pads.iter().map(|p| hy - p[1]).sum::<f64>(), hy),
+            (pads.iter().map(|p| hy + p[1]).sum::<f64>(), hy),
+        ] {
+            let row = merge(&[
+                &_check("tipping", over, (strap_n * pad_arm + weight * half) / 1000.0, "N·m"),
+                &obj(vec![("stage", stage.clone())]),
+            ]);
+            if worse(&tip, &row) {
+                tip = Some(row);
+            }
+        }
+    }
+    let mut checks = vec![];
+    for check in as_list(get(&lumped, "checks")) {
+        if py_eq(get(check, "check"), &json!("tipping")) {
+            checks.extend(twist.take());
+            checks.extend(tip.take());
+        } else {
+            checks.push(check.clone());
+        }
+    }
+    let mut all = names;
+    all.extend(assumed.iter().cloned());
+    _record(force, checks, values, &all, vec![("straps", json!(least)), ("strap_force_kn", vf(py_round(strap_n / 1000.0, 2)))])
+}
+
 // py: backend/app/services/milling_holding_force.py::edge_checks @ 4f9b152e245a
 pub fn edge_checks(force: &Value, size: (f64, f64), height: f64, clamp_n: f64, values: &Value, density: f64,
                    assumed: &[String]) -> ScResult<Value> {
@@ -923,8 +997,9 @@ pub fn free_checks(force: &Value, size: (f64, f64), height: f64, values: &Value,
     _record(force, checks, values, &all, vec![])
 }
 
-pub const CHECK_WORDS: [(&str, &str); 4] = [
+pub const CHECK_WORDS: [(&str, &str); 5] = [
     ("sliding", "moves it sideways"),
+    ("twisting", "turns it on the table"),
     ("tipping", "tips it"),
     ("pull_out", "lifts it (the upward pull of the cut)"),
     ("deflection", "bends it more than the limit"),

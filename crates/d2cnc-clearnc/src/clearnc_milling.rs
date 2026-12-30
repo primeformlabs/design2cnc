@@ -909,6 +909,13 @@ pub fn translate_milling_program(
             has_clamp_swap,
             idx,
         );
+        // The planner's placement gives no rating when it found none that works: use the shop's own.
+        if workholding.clamp_force_kn.is_none() {
+            let straps = !workholding.clamps.is_empty();
+            workholding.clamp_force_kn = state
+                .get("workholding")
+                .and_then(|wh| shop_clamp_force_kn(wh, straps));
+        }
         let base_frame = frame_of(setup_axis)
             .map_err(|e| ClearncMillingSchemaError(format!("frame_of failed: {e}")))?;
         let rot_val = Value::from(if is_soft_jaw_setup {
@@ -989,6 +996,25 @@ pub fn translate_milling_program(
                     }
                 }
             }
+        }
+
+        // A clamp change must tell the operator where the clamps go next.
+        if has_clamp_swap
+            && workholding.clamps.iter().any(|c| c.clamping_stage <= 1)
+            && !workholding.clamps.iter().any(|c| c.clamping_stage >= 2)
+        {
+            let next = second_clamp_positions(&workholding.clamps, setup_stock).ok_or_else(|| {
+                ClearncMillingSchemaError(format!(
+                    "setup {} changes clamps but has no new clamp positions, and none are free next to the first ones",
+                    idx + 1
+                ))
+            })?;
+            workholding.clamps.extend(next);
+            workholding.has_clamp_swap = true;
+            workholding.datum_lines.push(
+                "WARNING: the plan gave no positions for the clamp change; positions clear of the first clamps were chosen - confirm them on the machine"
+                    .to_string(),
+            );
         }
 
         let ctx = SetupLoweringCtx {
@@ -1920,6 +1946,57 @@ fn clamp_spec_to_expr(c: &ClearncClampSpec) -> clearnc::ast::Expr {
         }
     }
     expr::call("clamp", vec![], kwargs)
+}
+
+/// Clamps for the second stage when the plan gives none: the other edge pair of the stock if it is
+/// clear of the first clamps, else the first clamps moved along their own edge.
+fn second_clamp_positions(first: &[ClearncClampSpec], stock: [f64; 3]) -> Option<Vec<ClearncClampSpec>> {
+    let like = first.first()?;
+    let stage1: Vec<&ClearncClampSpec> = first.iter().collect();
+    let clear = |set: &[ClearncClampSpec]| {
+        !set.is_empty() && !clamps_overlap_xy(&stage1, &set.iter().collect::<Vec<_>>())
+    };
+    let mut both = Vec::new();
+    crate::clearnc_adapter::synthesize_fallback_two_stage_clamps(stock[0], stock[1], &mut both);
+    for c in &mut both {
+        // same clamp kit as stage 1
+        c.z_top_mm = like.z_top_mm;
+        c.stud_z_top_mm = like.stud_z_top_mm;
+        c.stud_dia_mm = like.stud_dia_mm;
+    }
+    let mut sets: Vec<Vec<ClearncClampSpec>> = [2u8, 1]
+        .iter()
+        .map(|s| both.iter().filter(|c| c.clamping_stage == *s).cloned().collect())
+        .collect();
+    for dir in [1.0, -1.0] {
+        sets.push(
+            first
+                .iter()
+                .filter_map(|c| {
+                    let mut c = c.clone();
+                    let (w, h) = (c.x_max_mm - c.x_min_mm, c.y_max_mm - c.y_min_mm);
+                    let on_x_edge = c.x_max_mm > stock[0] / 2.0 || c.x_min_mm < -stock[0] / 2.0;
+                    let (dx, dy) = if on_x_edge { (0.0, dir * (h + 20.0)) } else { (dir * (w + 20.0), 0.0) };
+                    c.x_min_mm = round3(c.x_min_mm + dx);
+                    c.x_max_mm = round3(c.x_max_mm + dx);
+                    c.y_min_mm = round3(c.y_min_mm + dy);
+                    c.y_max_mm = round3(c.y_max_mm + dy);
+                    let on_part = if on_x_edge {
+                        c.y_min_mm >= -stock[1] / 2.0 && c.y_max_mm <= stock[1] / 2.0
+                    } else {
+                        c.x_min_mm >= -stock[0] / 2.0 && c.x_max_mm <= stock[0] / 2.0
+                    };
+                    on_part.then_some(c)
+                })
+                .collect(),
+        );
+    }
+    let mut next = sets.into_iter().find(|s| s.len() >= 2 && clear(s))?;
+    for (i, c) in next.iter_mut().enumerate() {
+        c.clamping_stage = 2;
+        c.name = format!("clamp_s2_{}", i + 1);
+    }
+    Some(next)
 }
 
 fn clamps_overlap_xy(stage1: &[&ClearncClampSpec], stage2: &[&ClearncClampSpec]) -> bool {
@@ -6290,6 +6367,11 @@ pub fn build_milling_clearnc_ast(plan: &MillingClearncPlan) -> clearnc::ProgramA
             // Emit 3D under-part parallels / risers / supports when available (mirror-compressed)
             if !setup_compact.under_supports.is_empty() {
                 emit_compact_under_supports(sb, &setup_compact.under_supports);
+            }
+
+            // Clamp rating the plan relies on (read by the holding check; no effect on the NC).
+            if let Some(kn) = setup.workholding.clamp_force_kn {
+                sb.workholding_field("clamp_force_kn", expr::count(round3(kn)));
             }
 
             if !setup.is_soft_jaw_setup {
@@ -17391,6 +17473,31 @@ mod tests {
     }
 
     #[test]
+    fn clamp_change_without_positions_gets_clamps_clear_of_the_first_ones() {
+        let first = |stock: [f64; 3], stage: u8| {
+            let mut v = Vec::new();
+            crate::clearnc_adapter::synthesize_fallback_two_stage_clamps(stock[0], stock[1], &mut v);
+            v.retain(|c| c.clamping_stage == stage);
+            v
+        };
+        let stock = [400.0, 150.0, 20.0];
+        for stage in [1u8, 2] {
+            let old = first(stock, stage);
+            let next = second_clamp_positions(&old, stock).expect("room for a second stage");
+            assert!(next.len() >= 2 && next.iter().all(|c| c.clamping_stage == 2));
+            assert!(!clamps_overlap_xy(&old.iter().collect::<Vec<_>>(), &next.iter().collect::<Vec<_>>()));
+            assert_eq!(next[0].z_top_mm, old[0].z_top_mm);
+        }
+        // a clamp over the whole part leaves no room
+        let mut all = first(stock, 1);
+        all[0].x_min_mm = -300.0;
+        all[0].x_max_mm = 300.0;
+        all[0].y_min_mm = -200.0;
+        all[0].y_max_mm = 200.0;
+        assert!(second_clamp_positions(&all, stock).is_none());
+    }
+
+    #[test]
     fn translates_real_production_milling_program_with_g52_clamp_swap_and_3d_ball() {
         let program = json!({
             "material": "AL6061-T6",
@@ -21476,6 +21583,7 @@ mod tests {
             tool_axis_name: "+Z".to_string(),
             stock_size_mm: [46.5, 36.5, 9.0],
             workholding: ClearncMillWorkholding {
+                clamp_force_kn: None,
                 kind: "vise".to_string(),
                 vise: None,
                 clamps: vec![],
@@ -22057,5 +22165,32 @@ mod tests {
         let src = render_milling_clearnc(&plan);
         let (val, _) = clearnc::validate_source(&src);
         assert!(val.ok(), "expected zero CNC-M05 errors:\n{}\n{src}", val.format_human());
+    }
+}
+
+/// Clamp force stated in the shop's `workholding` block: per strap, or for the vise.
+fn shop_clamp_force_kn(workholding: &Value, straps: bool) -> Option<f64> {
+    let keys: [&str; 2] = if straps {
+        ["strap_force_kn", "clamp_force_kn"]
+    } else {
+        ["vise_force_kn", "clamp_force_kn"]
+    };
+    let vise = workholding.get("vise");
+    keys.iter()
+        .find_map(|k| workholding.get(*k).or_else(|| vise.and_then(|v| v.get(*k))))
+        .and_then(Value::as_f64)
+        .filter(|f| *f > 0.0)
+}
+
+#[cfg(test)]
+mod shop_clamp_force_tests {
+    use super::*;
+
+    #[test]
+    fn a_strap_rating_is_not_used_for_a_vise() {
+        let shop = json!({"strap_force_kn": 12.0, "vise": {"clamp_force_kn": 39.0}});
+        assert_eq!(shop_clamp_force_kn(&shop, true), Some(12.0));
+        assert_eq!(shop_clamp_force_kn(&shop, false), Some(39.0));
+        assert_eq!(shop_clamp_force_kn(&json!({"strap_force_kn": 12.0}), false), None);
     }
 }

@@ -2,18 +2,41 @@
 
 `design2cnc check-holding <program.cnc>` takes a ClearNC milling program (or ClearNC compile
 JSON with `--compiled`). For every feature, at every stage, it checks that the clamps on the part
-at that moment hold it against the cutting forces. It runs at the command line only.
+at that moment hold it against the cutting forces. `design2cnc compile` runs the same check on
+every milling program it makes.
 
 ```
 design2cnc check-holding examples/mocha01_bedplate_multistage_mill3.cnc
 design2cnc check-holding part.cnc --strap-kn 17.8 --friction 0.2 --safety-factor 2 --json holding.json
 design2cnc check-holding compile.json --compiled
+design2cnc check-holding part.cnc --fix part_held.cnc     # lower the feed of features that move the part
 ```
 
 The exit code is 0 when every feature is held, 2 when any feature moves or has no clamp, and 1
-on an error.
+on an error. Bending or vibration of the part is reported but does not change the exit code.
 
-## 1. What design2cnc and ClearNC already do (checked 30 Dec 2026, design2cnc 913886a, ClearNC d2769fc)
+**Clamp forces.** They come from the program, in kN:
+
+```
+workholding {
+  type: strap_clamps
+  clamp_force_kn: 17.8                                  # every clamp of the setup (or the vise)
+  keep_out: [ clamp(name: "end", force_kn: 12, ...) ]   # this clamp only
+}
+```
+
+`--strap-kn` (10) and `--vise-kn` (20) are used only where the program gives none. design2cnc
+writes the rating its plan used. Without shop data that is 15 kN per strap and 25 kN for the vise:
+set `strap_force_kn` / `clamp_force_kn` in `workholding` of `--request-json` to the real ones.
+
+**In `design2cnc compile`.** When a feature would move the part, its feed is lowered (down to
+0.02 mm per tooth) and the program is compiled and checked again. If that is not enough, a warning
+gives the force per clamp, or the number of clamps, that is needed. Where the program leaves the feed to
+ClearNC, the lower feed is written into the operation. The result has a
+`holding_check` report with `feed_changes` and `not_held`. `"holding_check": false` in the request
+switches it off.
+
+## 1. What design2cnc and ClearNC did before this branch (checked 30 Dec 2026, design2cnc 913886a, ClearNC d2769fc)
 
 | Where | What it does | What it does not do |
 |---|---|---|
@@ -51,22 +74,53 @@ The code is in `crates/d2cnc-clearnc/src/clearnc_holding.rs`, and the CLI is in 
    - For each check it also gives the clamp force each clamp needs to pass.
 5. **Report.** It reports per feature and per stage: peak side, down and lift force, torque, the four utilisations (1.00 = at the limit with the safety factor), the kN needed per clamp, and the worst position and segment. It also lists ClearNC's own workholding findings (M19–M24, SIM02).
 
-**Not modelled yet:**
-- Dowel-pin subplates are reported as "pins, not checked".
-- Vises use 2 jaws at the middle of the long faces with `--vise-kn`.
-- Clamp-induced bending, chatter and the bending between clamps are ClearNC M24's job.
+   - **Vise:** the jaws close along Y. Along X friction holds (2 μ N); along Y the jaws themselves do. Tipping and lift use the grip height (`jaw_top_z`) and the jaw width (`--jaw-width`, 150 mm).
+   - **Dowel pins:** the pins carry all side force and twisting. A pin's limit is the smaller of its shear strength (250 MPa) and the bearing of the hole wall at yield. Pins do not resist lift or tipping: only hold-down clamps and weight do.
+   - **Studs and under-supports** in ClearNC's clamp list are not counted as clamps.
+6. **Bending and vibration.** Where the cut is over an unsupported span or overhang (between parallels, beyond the vise jaws, between under-supports) it computes the bending under the cut, the first natural frequency of that plate strip, and how much the tooth-pass frequency (and its 2nd and 3rd harmonic) raises the bending. Limit `--vibration-limit`, 0.05 mm; damping ratio 0.03. A part flat on the table counts as supported.
 
-## 3. Bedplate result (mocha01_bedplate_multistage_mill3, SUS304, 10 kN per strap, μ 0.15, SF 2.5)
+**Material numbers** are in one table, `crates/d2cnc-milling-math/src/cutting_forces.rs`, used by the
+planner and by this check. A test compares it with ClearNC's own values. The planner uses one fixed
+kc per material, which corresponds to a thick chip; at the 0.02-0.1 mm chips of small end mills
+the real value is 1.5 to 2 times higher. The planner's own numbers were left as they are, because
+changing them changes every program; the holding check after the compile uses the full curve.
 
-- 76 feature-stage rows. 6 rows do not hold, all of them `profile_outside` with rough_12 in the end-clamp-only stages (1A and 2A, 2 clamps):
-  - Line 187, stage 1A: twisting 1.70 and sliding 1.30. Peak side force is 3.0 kN at X±320 Y±36 Z−11.5. It needs 16.9 kN per clamp.
-  - Lines 362–366, stage 2A: twisting 1.01–1.46.
-- **Why line 187 is so high:** the finish pass (step 11.5 mm) reaches stock next to the end clamps that the face mill and the rough passes could not get to, because of the clamp keep-out. The finish pass then cuts 14 mm deep there (unfaced +2.5 down to −11.5) at the finish feed. This is worth confirming in ClearNC Studio: it is a CAM problem as well as a holding problem.
-- **With Carr Lane's M16 strap rating (4000 lbf ≈ 17.8 kN at the part):** worst utilisation is 0.95, so everything holds. So the result depends on how tight the shop really tightens its straps. ClearNC has no clamp force field.
-- **The other 9 ClearNC milling examples:**
-  - 8 hold, with worst utilisation 0.25–0.77. Toe clamps are now read from `mill.toe_clamps`.
-  - In `curved_link_dowel_pins`, the vise setup holds (0.39), and the dowel-pin setup is reported as "pins, not checked".
-  - `clamp_swap_plate`: after the `clamp_swap` the program gives no new clamp positions, so the edge holes are flagged NO CLAMP.
+**Assumed, not measured:** the force table is handbook-level (about +/-25 %), as are friction, pin
+strength and damping. The bending model is a simple beam strip, not a finite-element plate.
+
+**The planner's strap check** (`strap_plan_checks`) now uses the pad positions of every clamp
+stage: twisting from the furthest cut corner, and tipping over each edge with each clamp's own
+distance. If a stage does not hold, it tries more clamps, and then the existing feed limit applies.
+
+## 3. Results (branch `feat/holding-check` of both repositories)
+
+**Bedplate** (mocha01_bedplate_multistage_mill3, SUS304, 10 kN per strap, μ 0.15, SF 2.5):
+
+- 88 feature-stage rows. 4 do not hold, by up to 9 %: `profile_outside` with rough_12, lines 362-365, stage 2A (1.01-1.09).
+- `--fix` lowers those four feeds from 440 to 384, 418, 418 and 423 mm/min, and everything holds (0.98).
+- At Carr Lane's M16 strap rating (4000 lbf, about 17.8 kN at the part) the worst value is 0.61.
+- **Line 187**, the worst row before (1.70), was a fault in ClearNC. Where a finish pass is split at a clamp keep-out,
+  its 4 mm lead-in arc swung out of the roughed corridor into 14 mm of uncut stock at about X323 Y-36. A separate
+  carve in Python showed the same. ClearNC now enters such an uncut wall end straight, and the row holds.
+
+**The other 9 ClearNC milling examples:** 8 hold (0.01-0.50). `curved_link_dowel_pins` setup 2 is reported
+NOT HELD DOWN: its pins take the side force easily (0.08 or less), but the program has no clamp or screw
+that holds the part down.
+
+`curved_arm_two_hole_g68` holds, but gets a bending warning at line 91 (0.10 mm): a 1.2 mm scrap flap at the stock
+corner, outside the part, as the profile cuts through. The check cannot tell scrap from part, so read such warnings
+with the position they give.
+
+**`design2cnc compile`** on `examples/step/hard_jaw_pocket_plate.step` in SS304:
+
+| Vise force | Feed changes | Worst after |
+|---|---|---|
+| 25 kN (default) | none | 0.32 |
+| 7 kN | second-side profile 260 to 210 mm/min | 0.98 |
+| 5 kN | profiles 260 to 244 and 260 to 137 mm/min | 0.98 |
+
+When the shop asks for straps but the planner finds no strap positions that hold, the program is written for a vise.
+That was silent before; now it is a warning.
 
 ## 4. Research: what is out there
 
@@ -86,15 +140,9 @@ The code is in `crates/d2cnc-clearnc/src/clearnc_holding.rs`, and the CLI is in 
 - **ETH "Dry cutting experiments database Ti6Al4V and Ck45":** 520 orthogonal tests with Kienzle coefficients fitted. https://arxiv.org/pdf/2209.04197
 - **KIT multimodal CNC milling dataset** (process monitoring, anomalies). https://publikationen.bibliothek.kit.edu/en/1000182633
 
-## 5. Proposed improvements to design2cnc (in order)
+## 5. Still open
 
-1. **Run `check-holding` after every `design2cnc compile`.** Put its result in the compile report, so generated programs are checked against their own clamps. If any feature moves, either lower that feature's feed (reuse `milling_holding_force::limit_paths` and `lighter_paths`) or add a clamp.
-2. **Give clamps a force in the program.** Add `force:` and `stud: M16` / `torque:` to ClearNC `clamp(...)` and `vise { force: }` (this is ClearNC syntax, so it needs a ClearNC change). design2cnc should write the shop's real clamp ratings into the program. Until then, use `--strap-kn`.
-3. **Make `strap_checks` use the clamp positions.** Use the turning moment and the stage set, as `check-holding` does, in place of `base = min(L, W)` and the sum of all straps. Use a per-position force in place of one setup-wide side force.
-4. **Finish passes next to clamp keep-outs.** When roughing is cut short by a keep-out, check that the finish pass does not meet unroughed stock (bedplate line 187). Either rough that corner in the next stage, or split the finish pass.
-5. **`clamp_swap` must give the new clamp positions** (`install_clamps`), otherwise the rest of the setup cannot be checked.
-6. **Calibrate against the datasets above.** Fit kc1.1, mc, the radial and axial ratios and the peak factor against the NIST and Mendeley dynamometer data, and keep one material table shared by design2cnc and ClearNC. Today there are three: design2cnc, ClearNC `material_mechanics`, and the one in this check.
-7. **Next physics steps:**
-   - Contact-point reactions with friction cones (LP), as in the patent and in Wu 1995. This gives the minimum clamp force for each clamp.
-   - Dowel-pin and vise models.
-   - Dynamic check: natural frequency of the span or overhang against tooth-pass frequency.
+1. **Calibrate against measured cuts.** Fit kc1.1, mc and the radial and axial ratios to the NIST and Mendeley dynamometer data above.
+2. **Contact-point reactions with friction cones** (LP), as in the patent and in Wu 1995, for the minimum force of each single clamp.
+3. **Adding clamps to a finished program.** The planner tries more clamps, but `--fix` and the check after the compile only lower the feed and say how many clamps are needed.
+4. **Measured damping and stiffness** (a tap test) for the vibration check.

@@ -164,6 +164,9 @@ pub struct ClearncMillWorkholding {
     pub dowel_pins: Vec<ClearncDowelPinSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub under_supports: Vec<ClearncUnderSupportSpec>,
+    /// Force of each strap / toe clamp, or of the vise (kN), that the holding plan is based on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clamp_force_kn: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub soft_jaw_spec: Option<ClearncSoftJawSpec>,
     pub has_clamp_swap: bool,
@@ -1101,8 +1104,24 @@ pub fn adapt_milling_workholding(
     let has_two_stages = clamps.iter().any(|c| c.clamping_stage <= 1)
         && clamps.iter().any(|c| c.clamping_stage >= 2);
 
+    // The rating the placement was checked with; else what the caller states for the shop.
+    let clamp_force_kn = placement
+        .and_then(|p| p.get("holding_force"))
+        .and_then(|hf| num_opt(hf.get("strap_force_kn")).or_else(|| num_opt(hf.get("clamp_force_kn"))))
+        .or_else(|| {
+            let p = placement?;
+            if vise.is_some() {
+                num_opt(p.get("clamp_force_kn"))
+                    .or_else(|| p.get("vise").and_then(|v| num_opt(v.get("clamp_force_kn"))))
+            } else {
+                num_opt(p.get("strap_force_kn")).or_else(|| num_opt(p.get("clamp_force_kn")))
+            }
+        })
+        .filter(|f| *f > 0.0);
+
     ClearncMillWorkholding {
         kind,
+        clamp_force_kn,
         vise,
         clamps,
         dowel_pins,
@@ -2684,7 +2703,7 @@ fn extract_angle_plate_from_placement(
     }
 }
 
-fn synthesize_fallback_two_stage_clamps(
+pub(crate) fn synthesize_fallback_two_stage_clamps(
     stock_x: f64,
     stock_y: f64,
     out: &mut Vec<ClearncClampSpec>,

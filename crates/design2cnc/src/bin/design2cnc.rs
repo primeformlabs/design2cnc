@@ -109,10 +109,11 @@ struct CheckHoldingArgs {
     /// Controller / machine profile for compiling the program.
     #[arg(long)]
     controller: Option<String>,
-    /// Clamp force of one strap / toe clamp at the part, kN (ClearNC programs carry no clamp force).
+    /// Clamp force of one strap / toe clamp at the part, kN, where the program gives none
+    /// (`force_kn:` on a clamp, `clamp_force_kn:` on the workholding).
     #[arg(long, default_value_t = 10.0)]
     strap_kn: f64,
-    /// Vise clamp force, kN.
+    /// Vise clamp force, kN, where the program gives none.
     #[arg(long, default_value_t = 20.0)]
     vise_kn: f64,
     /// Static friction coefficient at clamp pads and table.
@@ -124,6 +125,15 @@ struct CheckHoldingArgs {
     /// Face mill insert lead angle, degrees.
     #[arg(long, default_value_t = 90.0)]
     face_kappa: f64,
+    /// Vise jaw width along X, mm.
+    #[arg(long, default_value_t = 150.0)]
+    jaw_width: f64,
+    /// Bending / vibration of unsupported parts of the workpiece that is still accepted, mm.
+    #[arg(long, default_value_t = 0.05)]
+    vibration_limit: f64,
+    /// Lower the feed of features that move the part and write the changed program here.
+    #[arg(long, conflicts_with = "compiled")]
+    fix: Option<PathBuf>,
     /// Write the full JSON report to this file.
     #[arg(long)]
     json: Option<PathBuf>,
@@ -373,9 +383,38 @@ fn run_check_holding(args: CheckHoldingArgs) -> ExitCode {
         friction: args.friction,
         safety_factor: args.safety_factor,
         face_kappa_deg: args.face_kappa,
+        jaw_width_mm: args.jaw_width,
+        vibration_limit_mm: args.vibration_limit,
         ..Default::default()
     };
-    let report = d2cnc_clearnc::clearnc_holding::check_holding(&compiled, &opts);
+    let mut report = d2cnc_clearnc::clearnc_holding::check_holding(&compiled, &opts);
+    if let Some(out) = &args.fix {
+        let fix = d2cnc_clearnc::clearnc_holding::hold_by_feed(&text, &opts, |src| {
+            let o = clearnc::CompileOptions { controller: args.controller.clone(), ..Default::default() };
+            let v = serde_json::to_value(clearnc::compile_program_with_config(src, &o)).map_err(|e| e.to_string())?;
+            if v.pointer("/simulation/setups").is_none() {
+                return Err("ClearNC rejects the program with the lower feed".to_string());
+            }
+            Ok(v)
+        });
+        match fix {
+            Ok(f) => {
+                if let Err(e) = fs::write(out, &f.source) {
+                    eprintln!("error: cannot write {}: {e}", out.display());
+                    return ExitCode::FAILURE;
+                }
+                for line in d2cnc_clearnc::clearnc_holding::hold_fix_text(&f) {
+                    println!("{line}");
+                }
+                println!("Program written to {}\n", out.display());
+                report = f.report;
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     print!("{}", d2cnc_clearnc::clearnc_holding::holding_report_text(&report));
     if let Some(p) = &args.json {
         if let Err(e) = fs::write(p, serde_json::to_string_pretty(&report).unwrap_or_default()) {

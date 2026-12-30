@@ -1217,6 +1217,18 @@ fn build_default_shop_placement(machine: &Value, wh_opt: Option<&Map<String, Val
         .and_then(|wh| wh.get("clamp_clearance_mm").and_then(Value::as_f64))
         .filter(|&v| v > 0.0);
 
+    // The shop's own clamp ratings (kN), else catalogue-typical ones.
+    let rating = |keys: &[&str]| -> Option<f64> {
+        keys.iter()
+            .find_map(|k| {
+                wh_opt
+                    .and_then(|wh| wh.get(*k))
+                    .or_else(|| vise_sub.and_then(|v| v.get(*k)))
+                    .and_then(Value::as_f64)
+            })
+            .filter(|&v| v > 0.0)
+    };
+
     let mut shop_items: Vec<Value> = Vec::new();
     if !force_strap_clamps {
         let body_len = (max_opening_mm + 180.0).min(table_wid);
@@ -1236,7 +1248,7 @@ fn build_default_shop_placement(machine: &Value, wh_opt: Option<&Map<String, Val
                 "body_width_mm": body_wid,
                 "jaw_type": "Smooth",
                 "fixed_jaw": "back",
-                "clamp_force_kn": 25.0
+                "clamp_force_kn": rating(&["clamp_force_kn", "vise_force_kn"]).unwrap_or(25.0)
             }
         }));
     }
@@ -1258,7 +1270,7 @@ fn build_default_shop_placement(machine: &Value, wh_opt: Option<&Map<String, Val
             "strap_sizes": "6x200x32, 6x150x32",
             "capacity_mm": 150.0,
             "stud_thread": "M16",
-            "strap_force_kn": 15.0,
+            "strap_force_kn": rating(&["strap_force_kn", "clamp_force_kn"]).unwrap_or(15.0),
             "strap_thickness_mm": 20.0,
             "nut_height_mm": 18.0,
             "washer_diameter_mm": 30.0,
