@@ -208,3 +208,20 @@ test "pattern_fold Pass 2D folds 4x rotated polygon pockets around offset center
     assert bad_st.polar_repeats_folded == 0u32
     assert bad_out == bad
 }
+
+test "fold_derived_offsets folds concentric circles and rects honoring declaration order and corner_rad guard" {
+    let src = "clearnc v1\ncontour pa_outer_1 {\n  circle center: (0.0000mm, 0.0000mm), dia: 54.9000mm\n}\ncontour pa_hole_1 {\n  circle center: (0.0000mm, 0.0000mm), dia: 34.0000mm\n}\ncontour pa_pkt_7 {\n  circle center: (0.0000mm, 0.0000mm), dia: 59.9000mm\n}\ncontour r_out {\n  rect center: (5mm, -2mm), size: (40mm, 20mm)\n}\ncontour r_in {\n  rect center: (5mm, -2mm), size: (34mm, 14mm)\n}\ncontour rr_out {\n  rect center: (0mm, 0mm), size: (30mm, 20mm), corner_rad: 3mm\n}\ncontour rr_in {\n  rect center: (0mm, 0mm), size: (26mm, 16mm), corner_rad: 1mm\n}\ncontour rr_collapse {\n  rect center: (0mm, 0mm), size: (20mm, 10mm)\n}\ncontour c_tiny {\n  circle center: (0.0000mm, 0.0000mm), dia: 54.6000mm\n}\ncontour c_mod (mirror: x) {\n  circle center: (0.0000mm, 0.0000mm), dia: 20.0000mm\n}\ncontour r_nonunif {\n  rect center: (5mm, -2mm), size: (30mm, 16mm)\n}\ncontour rr_from_sharp {\n  rect center: (5mm, -2mm), size: (44mm, 24mm), corner_rad: 2mm\n}\n"
+    let (out, cnt) = d2cnc_defeature_cam.pattern_fold.fold_derived_offsets(src)
+    assert cnt == 5u32
+    assert out.contains("contour pa_hole_1 {\n  offset pa_outer_1, -10.45mm\n}")
+    assert out.contains("contour pa_pkt_7 {\n  offset pa_outer_1, 2.5mm\n}")
+    assert out.contains("contour r_in {\n  offset r_out, -3mm\n}")
+    assert out.contains("contour rr_in {\n  offset rr_out, -2mm\n}")
+    assert out.contains("contour rr_collapse {\n  offset rr_out, -5mm\n}")
+    // Rejected cases stay untouched: |delta|=0.15 < 0.25 (1-level root match only), modifier header, non-uniform rect, sharp->rounded.
+    assert out.contains("dia: 54.6000mm")
+    assert out.contains("contour c_mod (mirror: x)")
+    assert out.contains("size: (30mm, 16mm)")
+    assert out.contains("corner_rad: 2mm")
+    assert out.len() < src.len()
+}

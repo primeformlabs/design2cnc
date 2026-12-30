@@ -27,6 +27,7 @@ pub struct PatternFoldStats {
     pub axial_repeats_folded: u32 = 0u32
     pub polar_repeats_folded: u32 = 0u32
     pub contour_patterns_folded: u32 = 0u32
+    pub offsets_folded: u32 = 0u32
     pub ops_collapsed: u32 = 0u32
 }
 
@@ -1892,4 +1893,193 @@ pub fn fold_clearnc_patterns_with_stats(src: str) -> (str, PatternFoldStats) {
 pub fn fold_clearnc_patterns(src: str) -> str {
     let (out, _stats) = fold_clearnc_patterns_with_stats(src)
     out
+}
+
+// ---------------------------------------------------------------------------
+// Pass 4: Derived Offset Contour Folding (`contour B { offset A, <delta>mm }`)
+// ---------------------------------------------------------------------------
+
+priv struct OffsetCircleEntry {
+    name: str
+    cx: f64
+    cy: f64
+    dia: f64
+}
+
+priv struct OffsetRectEntry {
+    name: str
+    cx: f64
+    cy: f64
+    w: f64
+    h: f64
+    cr: f64
+}
+
+priv fn parse_circle_body(body: str) -> Option<(f64, f64, f64)> {
+    let t = trim_s(body)
+    if !t.starts_with("circle center:") { return .None }
+    let lp = find_sub_from(t, "(", 0u64)
+    let rp = find_sub_from(t, ")", 0u64)
+    if lp < 0i64 || rp <= lp { return .None }
+    let tup = t[lp.to_u64() + 1u64..rp.to_u64()]
+    let cm = find_sub_from(tup, ",", 0u64)
+    if cm < 0i64 { return .None }
+    let .Some(cx) = parse_mm_val(tup[0u64..cm.to_u64()]) else { return .None }
+    let .Some(cy) = parse_mm_val(tup[cm.to_u64() + 1u64..tup.len()]) else { return .None }
+    let di = find_sub_from(t, "dia:", rp.to_u64())
+    if di < 0i64 { return .None }
+    let .Some(dia) = parse_mm_val(t[di.to_u64() + 4u64..t.len()]) else { return .None }
+    if dia <= 0.1 { return .None }
+    .Some((cx, cy, dia))
+}
+
+priv fn parse_rect_body(body: str) -> Option<(f64, f64, f64, f64, f64)> {
+    let t = trim_s(body)
+    if !t.starts_with("rect center:") { return .None }
+    let lp1 = find_sub_from(t, "(", 0u64)
+    let rp1 = find_sub_from(t, ")", 0u64)
+    if lp1 < 0i64 || rp1 <= lp1 { return .None }
+    let tup1 = t[lp1.to_u64() + 1u64..rp1.to_u64()]
+    let cm1 = find_sub_from(tup1, ",", 0u64)
+    if cm1 < 0i64 { return .None }
+    let .Some(cx) = parse_mm_val(tup1[0u64..cm1.to_u64()]) else { return .None }
+    let .Some(cy) = parse_mm_val(tup1[cm1.to_u64() + 1u64..tup1.len()]) else { return .None }
+    let si = find_sub_from(t, "size:", rp1.to_u64())
+    if si < 0i64 { return .None }
+    let lp2 = find_sub_from(t, "(", si.to_u64())
+    let rp2 = find_sub_from(t, ")", si.to_u64())
+    if lp2 < 0i64 || rp2 <= lp2 { return .None }
+    let tup2 = t[lp2.to_u64() + 1u64..rp2.to_u64()]
+    let cm2 = find_sub_from(tup2, ",", 0u64)
+    if cm2 < 0i64 { return .None }
+    let .Some(w) = parse_mm_val(tup2[0u64..cm2.to_u64()]) else { return .None }
+    let .Some(h) = parse_mm_val(tup2[cm2.to_u64() + 1u64..tup2.len()]) else { return .None }
+    if w <= 0.1 || h <= 0.1 { return .None }
+    let cr: f64 = 0.0
+    let ci = find_sub_from(t, "corner_rad:", rp2.to_u64())
+    if ci >= 0i64 {
+        let .Some(cr_v) = parse_mm_val(t[ci.to_u64() + 11u64..t.len()]) else { return .None }
+        cr = cr_v
+    }
+    .Some((cx, cy, w, h, cr))
+}
+
+/// Folds exact concentric `circle` and `rect` contours into ClearNC v1.1 derived offset syntax
+/// (`contour B { offset A, <delta>mm }`, `< 0` inward shrink, `> 0` outward expand) strictly
+/// honoring declaration order (`A` precedes `B`), `|delta| >= 0.25mm`, `0.005mm` tolerance,
+/// and `geom2d.blood:871` rounded-rect `corner_rad > 0.25mm` safety.
+/// Ready to invoke once ClearNC v1.1 `offset` contour expansion is live.
+pub fn fold_derived_offsets(src: str) -> (str, u32) {
+    if src.is_empty() { return (src.clone(), 0u32) }
+    let lines = split_lines_keep(src)
+    let n = lines.len()
+    let out: Vec<str> = []
+    let circs: Vec<OffsetCircleEntry> = []
+    let rects: Vec<OffsetRectEntry> = []
+    let folded_cnt: u32 = 0u32
+    let tol = 0.005
+    let i: u64 = 0u64
+    while i < n {
+        let t = trim_s(lines[i])
+        if t.starts_with("contour ") && t.ends_with("{") {
+            let hdr_rest = trim_s(t[8u64..t.len() - 1u64])
+            // Skip contours carrying modifiers (`polar_repeat:`, `mirror:`, `coords:`).
+            if hdr_rest.contains("(") || hdr_rest.contains(")") || hdr_rest.contains(" ") {
+                out.push(lines[i].clone())
+                i += 1u64
+                continue
+            }
+            let cname = hdr_rest.clone()
+            let j = i + 1u64
+            let bd: i64 = brace_delta(lines[i])
+            while j < n && bd > 0i64 {
+                bd += brace_delta(lines[j])
+                j += 1u64
+            }
+            if bd == 0i64 && j >= i + 3u64 && j - i <= 5u64 {
+                let body = ""
+                let body_ok = true
+                for li in (i + 1u64)..(j - 1u64) {
+                    let tl = trim_s(lines[li])
+                    if tl.is_empty() { continue }
+                    if !body.is_empty() { body_ok = false; break }
+                    body = tl.clone()
+                }
+                if body_ok && !body.is_empty() {
+                    if parse_circle_body(body) is .Some((cx, cy, dia)) {
+                        let matched_src = ""
+                        let matched_delta = 0.0
+                        for prev in circs {
+                            let d = 0.5 * (dia - prev.dia)
+                            if (cx - prev.cx).abs() <= tol && (cy - prev.cy).abs() <= tol && d.abs() >= 0.25 && dia > 0.1 {
+                                matched_src = prev.name.clone()
+                                matched_delta = d
+                                break
+                            }
+                        }
+                        if !matched_src.is_empty() {
+                            let ind = leading_spaces(lines[i])
+                            let repl = "${ind}  offset ${matched_src}, ${fmt_pf4(matched_delta)}mm"
+                            if repl.len() < ind.len() + 2u64 + body.len() {
+                                out.push(lines[i].clone())
+                                out.push(repl)
+                                out.push(lines[j - 1u64].clone())
+                                folded_cnt += 1u32
+                                i = j
+                                continue
+                            }
+                        }
+                        circs.push(OffsetCircleEntry { name: cname.clone(), cx, cy, dia })
+                    } else if parse_rect_body(body) is .Some((cx, cy, w, h, cr)) {
+                        let matched_src = ""
+                        let matched_delta = 0.0
+                        for prev in rects {
+                            let dw = 0.5 * (w - prev.w)
+                            let dh = 0.5 * (h - prev.h)
+                            let cr_ok = (prev.cr == 0.0 && cr == 0.0)
+                                || (prev.cr > 0.0 && ((cr == 0.0 && prev.cr + dw <= 0.005) || (cr > 0.25 && (prev.cr + dw - cr).abs() <= tol)))
+                            if (cx - prev.cx).abs() <= tol
+                                && (cy - prev.cy).abs() <= tol
+                                && (dw - dh).abs() <= tol
+                                && dw.abs() >= 0.25
+                                && w > 0.1
+                                && h > 0.1
+                                && cr_ok
+                            {
+                                matched_src = prev.name.clone()
+                                matched_delta = dw
+                                break
+                            }
+                        }
+                        if !matched_src.is_empty() {
+                            let ind = leading_spaces(lines[i])
+                            let repl = "${ind}  offset ${matched_src}, ${fmt_pf4(matched_delta)}mm"
+                            if repl.len() < ind.len() + 2u64 + body.len() {
+                                out.push(lines[i].clone())
+                                out.push(repl)
+                                out.push(lines[j - 1u64].clone())
+                                folded_cnt += 1u32
+                                i = j
+                                continue
+                            }
+                        }
+                        rects.push(OffsetRectEntry { name: cname.clone(), cx, cy, w, h, cr })
+                    }
+                }
+            }
+            for li in i..j { out.push(lines[li].clone()) }
+            i = j
+            continue
+        }
+        out.push(lines[i].clone())
+        i += 1u64
+    }
+    if folded_cnt == 0u32 {
+        return (src.clone(), 0u32)
+    }
+    let folded = join_lines(out.view_of())
+    if folded.len() >= src.len() {
+        return (src.clone(), 0u32)
+    }
+    (folded, folded_cnt)
 }
