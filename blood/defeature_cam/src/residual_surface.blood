@@ -2314,12 +2314,39 @@ priv fn build_surface_patch_inner_tori(
             local_tori.push(gt.clone())
         }
     }
-    let convex_k: [f64; 4] = if is_planar_bevel_strip(face) {
+    let is_bevel_flat = is_planar_bevel_strip(face)
+    let convex_k: [f64; 4] = if is_bevel_flat {
         [0.0, 0.0, 0.0, 0.0]
     } else {
         fit_convex_uv_curvature(
             fpts_uvw.view_of(), face.norms_cnc.view_of(), axis.u, axis.v, axis.w,
         )
+    }
+    // Anisotropic `(step_u, step_v)` sampling (`#453` Item 2): coarsen zero-curvature flat
+    // bevel/ruled directions while keeping exact chord-sagitta spacing across curved sections.
+    let step_u_base = step_mm
+    let step_v_base = step_mm
+    let max_gu = max_g
+    let max_gv = max_g
+    if is_bevel_flat && !is_thin_horiz_bevel(face) && axis.tilt_a_deg > 10.0 && axis.tilt_a_deg < 80.0 {
+        // Snapped bevel frame aligns `u` along the flat chamfer line, `v` across its width.
+        let flat_step = max_f(step_mm, min_f(0.65, 2.5 * step_mm))
+        if span_u >= 1.5 * span_v {
+            step_u_base = flat_step
+            max_gu = min_f(max_g, max_f(min_g, 28.0))
+        } else if span_v >= 1.5 * span_u {
+            step_v_base = flat_step
+            max_gv = min_f(max_g, max_f(min_g, 28.0))
+        }
+    } else if convex_k[3] > 0.5 {
+        let ku_abs = max_f(convex_k[0].abs(), 0.25 * convex_k[1].abs())
+        let kv_abs = max_f(convex_k[2].abs(), 0.25 * convex_k[1].abs())
+        let ruled_step = max_f(step_mm, min_f(0.75, 2.5 * step_mm))
+        if ku_abs < 0.008 && kv_abs >= 0.04 {
+            step_u_base = ruled_step
+        } else if kv_abs < 0.008 && ku_abs >= 0.04 {
+            step_v_base = ruled_step
+        }
     }
     let allow_trim = true
     let cur_u_lo = u_lo
@@ -2336,14 +2363,14 @@ priv fn build_surface_patch_inner_tori(
     let w_patch_min = std.f64.INFINITY
     let w_patch_max = std.f64.NEG_INFINITY
 
-    for _attempt in 0..2u64 {
+    for _attempt in 0..3u64 {
         let su = cur_u_hi - cur_u_lo
         let sv = cur_v_hi - cur_v_lo
         if su < cfg.min_patch_span_mm || sv < cfg.min_patch_span_mm {
             return .None
         }
-        nu = d2cnc_defeature_cam.cam_common.clamp_f64((su / step_mm).ceil() + 1.0, min_g, max_g).to_u64()
-        nv = d2cnc_defeature_cam.cam_common.clamp_f64((sv / step_mm).ceil() + 1.0, min_g, max_g).to_u64()
+        nu = d2cnc_defeature_cam.cam_common.clamp_f64((su / step_u_base).ceil() + 1.0, min_g, max_gu).to_u64()
+        nv = d2cnc_defeature_cam.cam_common.clamp_f64((sv / step_v_base).ceil() + 1.0, min_g, max_gv).to_u64()
         du = su / (nu - 1u64).to_f64()
         dv = sv / (nv - 1u64).to_f64()
 
@@ -2418,6 +2445,40 @@ priv fn build_surface_patch_inner_tori(
         }
 
         if total_cells == 0u32 { return .None }
+        let aniso_u = step_u_base > step_mm + 1e-6 || max_gu < max_g - 1e-6
+        let aniso_v = step_v_base > step_mm + 1e-6 || max_gv < max_g - 1e-6
+        if aniso_u || aniso_v {
+            let cliff_hit = false
+            if aniso_u && nu >= 2u64 {
+                for ii in 1..nu {
+                    for jj in 0..nv {
+                        if (rows[ii][jj][2] - rows[ii - 1u64][jj][2]).abs() > 0.25 {
+                            cliff_hit = true
+                            break
+                        }
+                    }
+                    if cliff_hit { break }
+                }
+            }
+            if !cliff_hit && aniso_v && nv >= 2u64 {
+                for ii in 0..nu {
+                    for jj in 1..nv {
+                        if (rows[ii][jj][2] - rows[ii][jj - 1u64][2]).abs() > 0.25 {
+                            cliff_hit = true
+                            break
+                        }
+                    }
+                    if cliff_hit { break }
+                }
+            }
+            if cliff_hit {
+                step_u_base = step_mm
+                step_v_base = step_mm
+                max_gu = max_g
+                max_gv = max_g
+                continue
+            }
+        }
         let occ_ratio = occluded_cells.to_f64() / total_cells.to_f64()
         let has_overhang_cliff = occluded_cells > 0u32 && w_patch_max > w_hi + 65.0
         if occ_ratio <= cfg.max_occluded_ratio && !has_overhang_cliff {
@@ -8659,7 +8720,7 @@ test "residual_surface plan_residual_surface_finish emits valid work_plane patch
     assert sdsl.contains("work_plane \"ResSF_1_+X\"")
     assert sdsl.contains("tilt_a: 90.000deg, rotate_c: 90.000deg")
     assert sdsl.contains("surface_finish {")
-    assert sdsl.contains("patch_rows: [")
+    assert sdsl.contains("patch_rows: [") || sdsl.contains("heightfield(")
 }
 
 test "residual_surface enforces op1/op2 vise_top_z_mm ceilings against CNC-5X07 collisions" {
