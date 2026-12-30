@@ -530,3 +530,49 @@ test "pattern_fold Pass 3P folds N-fold periodic line/arc and polygon contours i
     assert !out_c.contains("contour dup_same_band (polar_repeat:")
     assert out_c.contains("contour inner_step (polar_repeat: 6, center: (16mm, 27.5mm)) {")
 }
+
+test "pattern_fold Pass 2B folds Z-rotated bspline surface_finish steps and Pass 2M merges same-boundary multi-pass pockets" {
+    // 1. Pass 2B: 4-fold Z-rotated bspline surface_finish steps (with 0.00001 u-domain drift) fold into
+    //    `repeat 4 as i { work_plane (rotate_c: i * (360deg / 4), origin: (0mm, 0mm, 0mm)) }`.
+    let bs_src = "clearnc v1\nsetup \"Op1\" {\n"
+    for k in 0..4u64 {
+        let ang = k.to_f64() * (std.f64.TAU / 4.0)
+        let ca = ang.cos()
+        let sa = ang.sin()
+        let p00x = 5.0 * ca - 5.0 * sa; let p00y = 5.0 * sa + 5.0 * ca
+        let p01x = 15.0 * ca - 5.0 * sa; let p01y = 15.0 * sa + 5.0 * ca
+        let p10x = 5.0 * ca - 15.0 * sa; let p10y = 5.0 * sa + 15.0 * ca
+        let p11x = 15.0 * ca - 15.0 * sa; let p11y = 15.0 * sa + 15.0 * ca
+        let u1 = if k == 1u64 { "0.99999" } else { "1.00000" }
+        bs_src.push("  step \"Pillar B Residual Surface ${k + 1u64} (NURBS5X)\" {\n")
+        bs_src.push("    surface_finish {\n")
+        bs_src.push("      tool:    bm_sf_4\n")
+        bs_src.push("      surface: bspline(u_deg: 1, v_deg: 1, u_knots: [0.00000, 0.00000, 1.00000, 1.00000], v_knots: [0.00000, 0.00000, 1.00000, 1.00000], poles: [[(${d2cnc_defeature_cam.cam_common.fmt_4(p00x)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(p00y)}mm, -2.0000mm), (${d2cnc_defeature_cam.cam_common.fmt_4(p01x)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(p01y)}mm, -5.0000mm)], [(${d2cnc_defeature_cam.cam_common.fmt_4(p10x)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(p10y)}mm, -2.0000mm), (${d2cnc_defeature_cam.cam_common.fmt_4(p11x)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(p11y)}mm, -5.0000mm)]], u: [0.00000, ${u1}], v: [0.00000, 1.00000], nu: 6, nv: 6, convex: true, clearance: 1.00000mm, off_bot: 0.02000mm)\n")
+        bs_src.push("      scallop: 0.050mm\n")
+        bs_src.push("    }\n")
+        bs_src.push("  }\n")
+        if k == 1u64 {
+            // Interleaved pure `surface_finish` step between rotated bspline copies must NOT block folding!
+            bs_src.push("  step \"Pillar B Residual Surface 99 (CONE5X)\" {\n    surface_finish {\n      tool:    bm_sf_4\n      surface: cone(origin: (0mm, 0mm, 0mm), axis: (0, 0, 1), r0: 10mm, r1: 8mm, v: [0mm, 5mm], u: [0deg, 360deg], nu: 12, nv: 4, convex: true, clearance: 1mm, off_bot: 0.02mm)\n      scallop: 0.050mm\n    }\n  }\n")
+        }
+    }
+    // 2. Pass 2M: 3 consecutive multi-pass pockets on the same boundary merge into the first step (keeping title verbatim!).
+    bs_src.push("  step \"Residual Op1 Hole 8 (D6.00mm)\" {\n    pocket {\n      tool:      em_rs_6\n      boundary:  rs_h8\n      z_top:     -11.000mm\n      z_bottom:  -18.980mm\n    }\n  }\n")
+    bs_src.push("  step \"Residual Op1 Hole 8 Corner Finish (D1.50mm)\" {\n    pocket {\n      tool:      em_rs_1p5\n      boundary:  rs_h8\n      z_top:     -11.000mm\n      z_bottom:  -18.980mm\n    }\n  }\n")
+    bs_src.push("  step \"Residual Op1 Hole 8 Corner Finish (D0.80mm)\" {\n    pocket {\n      tool:      em_rs_0p8\n      boundary:  rs_h8\n      z_top:     -11.000mm\n      z_bottom:  -17.280mm\n    }\n  }\n}\n")
+
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(bs_src)
+    assert st.polar_repeats_folded == 1u32
+    assert out.contains("step \"Polar P2B bspline (4x)\" {")
+    assert out.contains("repeat 4 as i {")
+    assert out.contains("work_plane (rotate_c: i * (360deg / 4), origin: (0mm, 0mm, 0mm)) {")
+    assert out.contains("step \"Residual Op1 Hole 8 (D6.00mm)\" {")
+    assert !out.contains("step \"Residual Op1 Hole 8 Corner Finish (D1.50mm)\" {")
+    assert !out.contains("step \"Residual Op1 Hole 8 Corner Finish (D0.80mm)\" {")
+    assert out.contains("tool:      em_rs_1p5")
+    assert out.contains("tool:      em_rs_0p8")
+    assert out.len() < bs_src.len()
+    // Idempotency & --resume-from safety: re-running returns verbatim identical output!
+    let (out2, _st2) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+}

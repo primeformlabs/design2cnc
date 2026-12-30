@@ -3384,11 +3384,13 @@ pub fn fold_clearnc_patterns_with_stats(src: str) -> (str, PatternFoldStats) {
     let pass1 = fold_at_lists_in_lines(lines.view_of(), mut stats)
     let pass2 = fold_sibling_steps(pass1.view_of(), mut stats)
     let pass2p = fold_p2b_surface_steps(pass2.view_of(), mut stats)
-    let pass2l = fold_open_line_edge_breaks(pass2p.view_of(), mut stats)
+    let pass2b = fold_bspline_surface_steps(pass2p.view_of(), mut stats)
+    let pass2l = fold_open_line_edge_breaks(pass2b.view_of(), mut stats)
     let pass2f = fold_nested_apply_steps(pass2l.view_of(), mut stats)
     let pass2r = fold_adjacent_repeat_steps(pass2f.view_of())
     let (pass2w, wp_merged) = fold_adjacent_work_plane_steps(pass2r.view_of())
-    let pass3 = fold_sibling_wp_ops(pass2w.view_of(), mut stats)
+    let (pass2m, pkt_merged) = fold_adjacent_same_boundary_pockets(pass2w.view_of())
+    let pass3 = fold_sibling_wp_ops(pass2m.view_of(), mut stats)
     let (pass3d, dup_cnt) = fold_duplicate_contours(pass3.view_of())
     let (pass3p, pr_cnt) = fold_polar_repeat_contours(pass3d.view_of())
     let pre_off = join_lines(pass3p.view_of())
@@ -3404,6 +3406,7 @@ pub fn fold_clearnc_patterns_with_stats(src: str) -> (str, PatternFoldStats) {
         || stats.p2b_surfaces_folded > 0u32
         || stats.offsets_folded > 0u32
         || wp_merged > 0u32
+        || pkt_merged > 0u32
         || dup_cnt > 0u32
         || pr_cnt > 0u32
     let folded = if any_folded { collapse_blank_lines(folded_raw) } else { folded_raw }
@@ -4124,6 +4127,39 @@ priv fn p2b_grids_match(
     false
 }
 
+/// Returns true iff `lines[sline..eline]` is a pure `surface_finish`-only `step` block (optionally
+/// wrapped in `work_plane`/`repeat`/`apply`), containing no stock-altering roughing/drilling/edge ops
+/// so other `surface_finish` steps in the same `setup` may safely commute across it.
+priv fn step_is_pure_surface_finish(lines: [str], sline: u64, eline: u64) -> bool {
+    let has_sf = false
+    let li = sline + 1u64
+    while li + 1u64 < eline {
+        let t = trim_s(lines[li])
+        if t.is_empty() || t.starts_with("//") || t == "}" {
+            li += 1u64
+            continue
+        }
+        if t == "surface_finish {" {
+            has_sf = true
+            let bd = brace_delta(lines[li])
+            let m = li + 1u64
+            while m < eline && bd > 0i64 {
+                bd += brace_delta(lines[m])
+                m += 1u64
+            }
+            if bd != 0i64 { return false }
+            li = m
+            continue
+        }
+        if (t.starts_with("work_plane") || t.starts_with("repeat ") || t.starts_with("apply ")) && t.ends_with("{") {
+            li += 1u64
+            continue
+        }
+        return false
+    }
+    has_sf
+}
+
 priv fn p2b_reorder_safe(lines: [str], steps: [P2bSurfStep], a: u64, b: u64) -> bool {
     if b <= a { return true }
     let su_a = steps[a].setup_id
@@ -4139,7 +4175,19 @@ priv fn p2b_reorder_safe(lines: [str], steps: [P2bSurfStep], a: u64, b: u64) -> 
             continue
         }
         let t = trim_s(lines[cur])
-        if t.starts_with("step ") && t.ends_with("{") { return false }
+        if t.starts_with("step ") && t.ends_with("{") {
+            let j = cur + 1u64
+            let bd = brace_delta(lines[cur])
+            while j < limit && bd > 0i64 {
+                bd += brace_delta(lines[j])
+                j += 1u64
+            }
+            if bd == 0i64 && step_is_pure_surface_finish(lines, cur, j) {
+                cur = j
+                continue
+            }
+            return false
+        }
         cur += 1u64
     }
     true
@@ -4313,15 +4361,15 @@ priv fn fold_p2b_surface_steps(lines: [str], mut stats: PatternFoldStats) -> Vec
     }
 
     // 2P-B: Z-rotated rings (`N >= 3`) -> `repeat N as i { work_plane (rotate_c: i * (360deg / N), origin: (rcx, rcy, 0mm)) { surface_finish ... } }`
-    //       First checks origin `(0, 0)` for `N in [12, 10, 9, 8, 6, 5, 4, 3]`, then centroid-derived `(rcx, rcy)`.
-    let ring_ns: [u64; 8] = [12u64, 10u64, 9u64, 8u64, 6u64, 5u64, 4u64, 3u64]
+    //       First checks origin `(0, 0)` for `N in [24, 20, 18, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3]`, then centroid-derived `(rcx, rcy)`.
+    let ring_ns: [u64; 17] = [24u64, 20u64, 18u64, 16u64, 15u64, 14u64, 13u64, 12u64, 11u64, 10u64, 9u64, 8u64, 7u64, 6u64, 5u64, 4u64, 3u64]
     for a in 0..steps.len() {
         if step_skip[a] { continue }
         let sa = steps[a]
         let r0_xy = std.f64.hypot(sa.spec.centroid[0], sa.spec.centroid[1])
         let folded_ring = false
         if r0_xy >= 1.0 {
-            for ni in 0..8u64 {
+            for ni in 0..17u64 {
                 let nn = ring_ns[ni]
                 let step_deg = 360.0 / nn.to_f64()
                 let found: Vec<u64> = [a]
@@ -4585,6 +4633,420 @@ priv fn fold_p2b_surface_steps(lines: [str], mut stats: PatternFoldStats) -> Vec
             stats.mirrors_folded += 1u32
             stats.p2b_surfaces_folded += 1u32
             stats.ops_collapsed += 1u32
+            did_any = true
+        }
+    }
+
+    if !did_any { return copy_lines(lines) }
+    let out: Vec<str> = []
+    let li: u64 = 0u64
+    while li < n {
+        let rpl = false
+        for si in 0..steps.len() {
+            if step_has_repl[si] && steps[si].start_line == li {
+                for rl in step_repl_lines[si] { out.push(rl.clone()) }
+                li = steps[si].end_line
+                rpl = true
+                break
+            }
+        }
+        if rpl { continue }
+        if !line_skip[li] { out.push(lines[li].clone()) }
+        li += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2B: Rotational `surface: bspline(...)` Folding (`repeat N as i { work_plane(...) }`)
+// ---------------------------------------------------------------------------
+
+priv struct BsSurfStep {
+    setup_id: u32
+    start_line: u64
+    end_line: u64
+    indent: str
+    non_pole_sig: str
+    poles: Vec<(f64, f64, f64)>
+    cx: f64
+    cy: f64
+    cz: f64
+    r_xy: f64
+    inner_lines: Vec<str>
+}
+
+/// Normalizes floating-point literals in a non-pole `bspline` signature to 3 decimal places
+/// so `0.00001` UV-domain quadrature jitter across identical rotated blades matches cleanly
+/// while preserving all discrete topology/tool/flag tokens verbatim.
+priv fn bs_normalize_sig(s: str) -> str {
+    let out = ""
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        let is_start = (b >= 48u8 && b <= 57u8)
+            || ((b == 45u8 || b == 43u8) && i + 1u64 < n && s.byte(i + 1u64) >= 48u8 && s.byte(i + 1u64) <= 57u8)
+        let prev_ident = i > 0u64 && (is_ident_byte(s.byte(i - 1u64)))
+        if is_start && !prev_ident {
+            let j = i + 1u64
+            let has_dot = false
+            while j < n {
+                let c = s.byte(j)
+                if c >= 48u8 && c <= 57u8 { j += 1u64 }
+                else if c == 46u8 && !has_dot { has_dot = true; j += 1u64 }
+                else { break }
+            }
+            if has_dot {
+                if parse_num_prefix(s[i..j]) is .Some((v, _)) {
+                    let vr = (v * 1000.0).round() / 1000.0
+                    out.push(fmt_pf(vr))
+                    i = j
+                    continue
+                }
+            }
+            out.push(s[i..j])
+            i = j
+            continue
+        }
+        out.push(s[i..i + 1u64])
+        i += 1u64
+    }
+    out
+}
+
+priv fn parse_bspline_poles(poles_str: str) -> Option<Vec<(f64, f64, f64)>> {
+    let pts: Vec<(f64, f64, f64)> = []
+    let n = poles_str.len()
+    let i: u64 = 0u64
+    while i < n {
+        if poles_str.byte(i) == 40u8 {
+            let rp = find_sub_from(poles_str, ")", i + 1u64)
+            if rp < 0i64 { return .None }
+            let tup = poles_str[i + 1u64..rp.to_u64()]
+            let c1 = find_sub_from(tup, ",", 0u64)
+            if c1 < 0i64 { return .None }
+            let c2 = find_sub_from(tup, ",", c1.to_u64() + 1u64)
+            if c2 < 0i64 { return .None }
+            let .Some(x) = parse_mm_val(tup[0u64..c1.to_u64()]) else { return .None }
+            let .Some(y) = parse_mm_val(tup[c1.to_u64() + 1u64..c2.to_u64()]) else { return .None }
+            let .Some(z) = parse_mm_val(tup[c2.to_u64() + 1u64..tup.len()]) else { return .None }
+            pts.push((x, y, z))
+            i = rp.to_u64() + 1u64
+            continue
+        }
+        i += 1u64
+    }
+    if pts.len() < 4u64 { .None } else { .Some(pts) }
+}
+
+priv fn try_parse_bs_surf_step(lines: [str], setup_id: u32, sline: u64, eline: u64) -> Option<BsSurfStep> {
+    if eline <= sline + 4u64 { return .None }
+    let t0 = trim_s(lines[sline])
+    if !t0.starts_with("step ") || !t0.ends_with("{") { return .None }
+    let sf_start: i64 = -1i64
+    let sf_end: u64 = 0u64
+    let k = sline + 1u64
+    while k < eline - 1u64 {
+        let tk = trim_s(lines[k])
+        if tk.is_empty() || tk.starts_with("//") { k += 1u64; continue }
+        if sf_start < 0i64 && tk == "surface_finish {" {
+            sf_start = k.to_i64()
+            let bd = brace_delta(lines[k])
+            let m = k + 1u64
+            while m < eline && bd > 0i64 {
+                bd += brace_delta(lines[m])
+                m += 1u64
+            }
+            if bd != 0i64 { return .None }
+            sf_end = m
+            k = m
+            continue
+        }
+        return .None
+    }
+    if sf_start < 0i64 { return .None }
+    let raw_sig = ""
+    let poles_opt: Option<Vec<(f64, f64, f64)>> = .None
+    let inner: Vec<str> = []
+    for li in sf_start.to_u64()..sf_end {
+        inner.push(lines[li].clone())
+        let tl = trim_s(lines[li])
+        if tl.is_empty() || tl.starts_with("//") { continue }
+        if tl.starts_with("surface:") {
+            let expr = trim_s(tl[8u64..tl.len()])
+            if !expr.starts_with("bspline(") { return .None }
+            let pp = find_sub_from(expr, "poles:", 0u64)
+            if pp < 0i64 { return .None }
+            let lb = find_sub_from(expr, "[[", pp.to_u64())
+            if lb < 0i64 { return .None }
+            let rb = find_sub_from(expr, "]]", lb.to_u64() + 2u64)
+            if rb < 0i64 { return .None }
+            let pstr = expr[lb.to_u64()..rb.to_u64() + 2u64]
+            poles_opt = parse_bspline_poles(pstr)
+            let before = expr[0u64..lb.to_u64()]
+            let after = expr[rb.to_u64() + 2u64..expr.len()]
+            raw_sig.push(bs_normalize_sig(before))
+            raw_sig.push("<POLES>")
+            raw_sig.push(bs_normalize_sig(after))
+            raw_sig.push("|")
+        } else {
+            raw_sig.push(bs_normalize_sig(tl))
+            raw_sig.push("|")
+        }
+    }
+    let .Some(poles) = poles_opt else { return .None }
+    let sx = 0.0; let sy = 0.0; let sz = 0.0
+    for p in poles {
+        sx += p.0; sy += p.1; sz += p.2
+    }
+    let inv_n = 1.0 / poles.len().to_f64()
+    let cx = sx * inv_n; let cy = sy * inv_n; let cz = sz * inv_n
+    let r_xy = std.f64.hypot(cx, cy)
+    .Some(BsSurfStep {
+        setup_id,
+        start_line: sline,
+        end_line: eline,
+        indent: leading_spaces(lines[sline]).clone(),
+        non_pole_sig: raw_sig,
+        poles,
+        cx, cy, cz, r_xy,
+        inner_lines: inner,
+    })
+}
+
+priv fn bs_reorder_safe(lines: [str], steps: [BsSurfStep], a: u64, b: u64) -> bool {
+    if b <= a { return true }
+    let su_a = steps[a].setup_id
+    if steps[b].setup_id != su_a { return false }
+    let cur = steps[a].end_line
+    let limit = steps[b].start_line
+    let si = a + 1u64
+    while cur < limit {
+        if si < b && cur == steps[si].start_line {
+            if steps[si].setup_id != su_a { return false }
+            cur = steps[si].end_line
+            si += 1u64
+            continue
+        }
+        let t = trim_s(lines[cur])
+        if t.starts_with("step ") && t.ends_with("{") {
+            let j = cur + 1u64
+            let bd = brace_delta(lines[cur])
+            while j < limit && bd > 0i64 {
+                bd += brace_delta(lines[j])
+                j += 1u64
+            }
+            if bd == 0i64 && step_is_pure_surface_finish(lines, cur, j) {
+                cur = j
+                continue
+            }
+            return false
+        }
+        cur += 1u64
+    }
+    true
+}
+
+priv fn bs_poles_match_rot_z(a: [(f64, f64, f64)], b: [(f64, f64, f64)], deg: f64, tol: f64) -> bool {
+    if a.len() != b.len() { return false }
+    let rad = deg * (std.f64.PI / 180.0)
+    let c = rad.cos()
+    let s = rad.sin()
+    for i in 0..a.len() {
+        let pa = a[i]
+        let pb = b[i]
+        let rx = pa.0 * c - pa.1 * s
+        let ry = pa.0 * s + pa.1 * c
+        if (rx - pb.0).abs() > tol || (ry - pb.1).abs() > tol || (pa.2 - pb.2).abs() > tol {
+            return false
+        }
+    }
+    true
+}
+
+/// Pass 2B: Folds strictly Z-rotated `surface: bspline(...)` `surface_finish` steps (`N >= 2`) into
+/// `repeat N as i { work_plane (rotate_c: i * (360deg / N), origin: (0mm, 0mm, 0mm)) { ... } }`.
+/// Uses ONLY proper rigid rotations (`det = +1`, preserving exact `Su x Sv` surface normal & 5-axis
+/// tool-axis orientation) — never reflections (`mirror_x/y`).
+priv fn fold_bspline_surface_steps(lines: [str], mut stats: PatternFoldStats) -> Vec<str> {
+    let steps: Vec<BsSurfStep> = []
+    let n = lines.len()
+    let i: u64 = 0u64
+    let cur_setup_id: u32 = 0u32
+    let setup_depth: i64 = 0i64
+    while i < n {
+        let t = trim_s(lines[i])
+        if setup_depth == 0i64 && t.starts_with("setup ") && t.ends_with("{") {
+            cur_setup_id += 1u32
+            setup_depth = brace_delta(lines[i])
+            i += 1u64
+            continue
+        }
+        if setup_depth == 1i64 && t.starts_with("step ") && t.ends_with("{") {
+            let j = i + 1u64
+            let bd: i64 = brace_delta(lines[i])
+            while j < n && bd > 0i64 {
+                bd += brace_delta(lines[j])
+                j += 1u64
+            }
+            if bd == 0i64 {
+                if try_parse_bs_surf_step(lines, cur_setup_id, i, j) is .Some(st) {
+                    steps.push(st)
+                }
+                i = j
+                continue
+            }
+        }
+        if setup_depth > 0i64 {
+            setup_depth += brace_delta(lines[i])
+            if setup_depth < 0i64 { setup_depth = 0i64 }
+        }
+        i += 1u64
+    }
+    if steps.len() < 2u64 { return copy_lines(lines) }
+
+    let step_skip: Vec<bool> = []
+    for _ in 0..steps.len() { step_skip.push(false) }
+    let line_skip: Vec<bool> = []
+    for _ in 0..n { line_skip.push(false) }
+    let step_repl_lines: Vec<Vec<str>> = []
+    for _ in 0..steps.len() { step_repl_lines.push([]) }
+    let step_has_repl: Vec<bool> = []
+    for _ in 0..steps.len() { step_has_repl.push(false) }
+    let did_any = false
+    let tol = 0.015
+    let ring_ns: [u64; 18] = [24u64, 20u64, 18u64, 16u64, 15u64, 14u64, 13u64, 12u64, 11u64, 10u64, 9u64, 8u64, 7u64, 6u64, 5u64, 4u64, 3u64, 2u64]
+
+    for a in 0..steps.len() {
+        if step_skip[a] { continue }
+        let sa = steps[a]
+        if sa.r_xy < 1.0 { continue }
+        for ni in 0..18u64 {
+            let nn = ring_ns[ni]
+            let step_deg = 360.0 / nn.to_f64()
+            let found: Vec<u64> = [a]
+            let ok_ring = true
+            for k in 1..nn {
+                let ang = k.to_f64() * step_deg
+                let match_b: i64 = -1i64
+                for b in (a + 1u64)..steps.len() {
+                    if step_skip[b] { continue }
+                    let already = false
+                    for fi in found { if fi == b { already = true; break } }
+                    if already { continue }
+                    let sb = steps[b]
+                    if sb.setup_id != sa.setup_id
+                        || sb.poles.len() != sa.poles.len()
+                        || (sb.r_xy - sa.r_xy).abs() > 0.1
+                        || (sb.cz - sa.cz).abs() > 0.1
+                        || sb.non_pole_sig != sa.non_pole_sig
+                    {
+                        continue
+                    }
+                    if !bs_reorder_safe(lines, steps.view_of(), a, b) { continue }
+                    if bs_poles_match_rot_z(sa.poles.view_of(), sb.poles.view_of(), ang, tol) {
+                        match_b = b.to_i64()
+                        break
+                    }
+                }
+                if match_b < 0i64 { ok_ring = false; break }
+                found.push(match_b.to_u64())
+            }
+            if ok_ring && found.len() == nn {
+                let ind = sa.indent
+                let repl: Vec<str> = [
+                    "${ind}step \"Polar P2B bspline (${nn}x)\" {",
+                    "${ind}  repeat ${nn} as i {",
+                    "${ind}    work_plane (rotate_c: i * (360deg / ${nn}), origin: (0mm, 0mm, 0mm)) {",
+                ]
+                for il in sa.inner_lines {
+                    repl.push("    ${il}")
+                }
+                repl.push("${ind}    }")
+                repl.push("${ind}  }")
+                repl.push("${ind}}")
+                step_repl_lines[a] = repl
+                step_has_repl[a] = true
+                step_skip[a] = true
+                for k in 1..found.len() {
+                    let gi = found[k]
+                    step_skip[gi] = true
+                    for li in steps[gi].start_line..steps[gi].end_line { line_skip[li] = true }
+                }
+                stats.polar_repeats_folded += 1u32
+                stats.p2b_surfaces_folded += 1u32
+                stats.ops_collapsed += (nn - 1u64).to_u32()
+                did_any = true
+                break
+            }
+        }
+        if step_skip[a] { continue }
+
+        // 2B-2: Contiguous partial equal-step Z-rotation arc (`cnt >= 3` along `step_deg = 360 / N`),
+        // e.g. 12 of 13 blades on a fan when one blade was cut by a different strip.
+        let best_arc_cnt: u64 = 0u64
+        let best_arc_step: f64 = 0.0
+        let best_arc_found: Vec<u64> = []
+        for ni in 0..17u64 {
+            let nn = ring_ns[ni]
+            let step_deg = 360.0 / nn.to_f64()
+            let found: Vec<u64> = [a]
+            for k in 1..nn {
+                let ang = k.to_f64() * step_deg
+                let match_b: i64 = -1i64
+                for b in (a + 1u64)..steps.len() {
+                    if step_skip[b] { continue }
+                    let already = false
+                    for fi in found { if fi == b { already = true; break } }
+                    if already { continue }
+                    let sb = steps[b]
+                    if sb.setup_id != sa.setup_id
+                        || sb.poles.len() != sa.poles.len()
+                        || (sb.r_xy - sa.r_xy).abs() > 0.1
+                        || (sb.cz - sa.cz).abs() > 0.1
+                        || sb.non_pole_sig != sa.non_pole_sig
+                    {
+                        continue
+                    }
+                    if !bs_reorder_safe(lines, steps.view_of(), a, b) { continue }
+                    if bs_poles_match_rot_z(sa.poles.view_of(), sb.poles.view_of(), ang, tol) {
+                        match_b = b.to_i64()
+                        break
+                    }
+                }
+                if match_b < 0i64 { break }
+                found.push(match_b.to_u64())
+            }
+            if found.len() >= 3u64 && found.len() > best_arc_cnt {
+                best_arc_cnt = found.len()
+                best_arc_step = step_deg
+                best_arc_found = found
+            }
+        }
+        if best_arc_cnt >= 3u64 {
+            let ind = sa.indent
+            let repl: Vec<str> = [
+                "${ind}step \"Polar P2B bspline (${best_arc_cnt}x)\" {",
+                "${ind}  repeat ${best_arc_cnt} as i {",
+                "${ind}    work_plane (rotate_c: i * ${fmt_pf4(best_arc_step)}deg, origin: (0mm, 0mm, 0mm)) {",
+            ]
+            for il in sa.inner_lines {
+                repl.push("    ${il}")
+            }
+            repl.push("${ind}    }")
+            repl.push("${ind}  }")
+            repl.push("${ind}}")
+            step_repl_lines[a] = repl
+            step_has_repl[a] = true
+            step_skip[a] = true
+            for k in 1..best_arc_found.len() {
+                let gi = best_arc_found[k]
+                step_skip[gi] = true
+                for li in steps[gi].start_line..steps[gi].end_line { line_skip[li] = true }
+            }
+            stats.polar_repeats_folded += 1u32
+            stats.p2b_surfaces_folded += 1u32
+            stats.ops_collapsed += (best_arc_cnt - 1u64).to_u32()
             did_any = true
         }
     }
@@ -5224,7 +5686,6 @@ priv fn fold_open_line_edge_breaks(lines: [str], mut stats: PatternFoldStats) ->
     out
 }
 
-
 // ---------------------------------------------------------------------------
 // Pass 2W: Adjacent Identical `work_plane` Step Consolidation
 // ---------------------------------------------------------------------------
@@ -5380,6 +5841,175 @@ priv fn fold_adjacent_work_plane_steps(lines: [str]) -> (Vec<str>, u32) {
             }
             repl.push("${ind}  }")
             repl.push("${ind}}")
+            repl_lines[a] = repl
+            has_repl[a] = true
+            for k in 1..run.len() {
+                let ri = run[k]
+                for li in blks[ri].start_line..blks[ri].end_line { line_skip[li] = true }
+            }
+            merged_cnt += (run.len() - 1u64).to_u32()
+        }
+        a = b
+    }
+
+    if merged_cnt == 0u32 { return (copy_lines(lines), 0u32) }
+    let out: Vec<str> = []
+    let li: u64 = 0u64
+    while li < n {
+        let rpl = false
+        for bi in 0..blks.len() {
+            if has_repl[bi] && blks[bi].start_line == li {
+                for rl in repl_lines[bi] { out.push(rl.clone()) }
+                li = blks[bi].end_line
+                rpl = true
+                break
+            }
+        }
+        if rpl { continue }
+        if !line_skip[li] { out.push(lines[li].clone()) }
+        li += 1u64
+    }
+    (out, merged_cnt)
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2M: Adjacent Same-Boundary Multi-Pass `pocket` Step Consolidation
+// ---------------------------------------------------------------------------
+
+priv struct AdjPocketStep {
+    setup_id: u32
+    start_line: u64
+    end_line: u64
+    hdr_line: str
+    indent: str
+    bnd_key: str
+    inner_lines: Vec<str>
+}
+
+priv fn parse_adj_pocket_step(lines: [str], setup_id: u32, sline: u64, eline: u64) -> Option<AdjPocketStep> {
+    if eline <= sline + 4u64 { return .None }
+    let pk_start: i64 = -1i64
+    let pk_end: u64 = 0u64
+    let k = sline + 1u64
+    while k < eline - 1u64 {
+        let tk = trim_s(lines[k])
+        if tk.is_empty() || tk.starts_with("//") { k += 1u64; continue }
+        if pk_start < 0i64 && tk == "pocket {" {
+            pk_start = k.to_i64()
+            let bd = brace_delta(lines[k])
+            let m = k + 1u64
+            while m < eline && bd > 0i64 {
+                bd += brace_delta(lines[m])
+                m += 1u64
+            }
+            if bd != 0i64 { return .None }
+            pk_end = m
+            k = m
+            continue
+        }
+        return .None
+    }
+    if pk_start < 0i64 { return .None }
+    let bnd = ""
+    let isl = ""
+    let inner: Vec<str> = []
+    for li in pk_start.to_u64()..pk_end {
+        inner.push(lines[li].clone())
+        let tl = trim_s(lines[li])
+        if tl.starts_with("boundary:") {
+            bnd = trim_s(tl[9u64..tl.len()]).clone()
+        } else if tl.starts_with("islands:") {
+            isl = trim_s(tl[8u64..tl.len()]).clone()
+        }
+    }
+    if bnd.is_empty() { return .None }
+    .Some(AdjPocketStep {
+        setup_id,
+        start_line: sline,
+        end_line: eline,
+        hdr_line: lines[sline].clone(),
+        indent: leading_spaces(lines[sline]).clone(),
+        bnd_key: "${bnd}|${isl}",
+        inner_lines: inner,
+    })
+}
+
+/// Consolidates directly adjacent bare single-`pocket` steps inside the same `setup` that cut the
+/// exact same `boundary:` and `islands:` (e.g. roughing + progressive corner-finish passes on the
+/// same pocket). Preserves the first step's title verbatim so `--resume-from` Stage A titles are
+/// 100% unchanged and operation order is bit-for-bit identical.
+priv fn fold_adjacent_same_boundary_pockets(lines: [str]) -> (Vec<str>, u32) {
+    let blks: Vec<AdjPocketStep> = []
+    let n = lines.len()
+    let i: u64 = 0u64
+    let cur_setup_id: u32 = 0u32
+    let setup_depth: i64 = 0i64
+    while i < n {
+        let t = trim_s(lines[i])
+        if setup_depth == 0i64 && t.starts_with("setup ") && t.ends_with("{") {
+            cur_setup_id += 1u32
+            setup_depth = brace_delta(lines[i])
+            i += 1u64
+            continue
+        }
+        if setup_depth == 1i64 && t.starts_with("step ") && t.ends_with("{") {
+            let j = i + 1u64
+            let bd: i64 = brace_delta(lines[i])
+            while j < n && bd > 0i64 {
+                bd += brace_delta(lines[j])
+                j += 1u64
+            }
+            if bd == 0i64 {
+                if parse_adj_pocket_step(lines, cur_setup_id, i, j) is .Some(b) {
+                    blks.push(b)
+                }
+                i = j
+                continue
+            }
+        }
+        if setup_depth > 0i64 {
+            setup_depth += brace_delta(lines[i])
+            if setup_depth < 0i64 { setup_depth = 0i64 }
+        }
+        i += 1u64
+    }
+    if blks.len() < 2u64 { return (copy_lines(lines), 0u32) }
+
+    let line_skip: Vec<bool> = []
+    for _ in 0..n { line_skip.push(false) }
+    let repl_lines: Vec<Vec<str>> = []
+    for _ in 0..blks.len() { repl_lines.push([]) }
+    let has_repl: Vec<bool> = []
+    for _ in 0..blks.len() { has_repl.push(false) }
+    let merged_cnt: u32 = 0u32
+
+    let a: u64 = 0u64
+    while a < blks.len() {
+        let ba = blks[a]
+        let run: Vec<u64> = [a]
+        let cur_end = ba.end_line
+        let b = a + 1u64
+        while b < blks.len() {
+            let bb = blks[b]
+            if bb.setup_id != ba.setup_id || bb.bnd_key != ba.bnd_key {
+                break
+            }
+            let adj_ok = true
+            for li in cur_end..bb.start_line {
+                let tl = trim_s(lines[li])
+                if !tl.is_empty() && !tl.starts_with("//") { adj_ok = false; break }
+            }
+            if !adj_ok { break }
+            run.push(b)
+            cur_end = bb.end_line
+            b += 1u64
+        }
+        if run.len() >= 2u64 {
+            let repl: Vec<str> = [ba.hdr_line.clone()]
+            for ri in run {
+                for il in blks[ri].inner_lines { repl.push(il.clone()) }
+            }
+            repl.push("${ba.indent}}")
             repl_lines[a] = repl
             has_repl[a] = true
             for k in 1..run.len() {
