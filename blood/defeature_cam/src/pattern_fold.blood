@@ -8657,6 +8657,7 @@ priv fn fold_polar_repeat_contours(lines: [str]) -> (Vec<str>, u32) {
 
 priv const CC_TOL_GOUGE_MM: f64 = 0.002
 priv const CC_TOL_SAFE_MM: f64 = 0.008
+priv const CC_TOL_CIRCLE_MM: f64 = 0.003
 priv const CC_MAX_LOOKAHEAD: u64 = 64u64
 
 priv fn cc_arc_center(x0: f64, y0: f64, x1: f64, y1: f64, rad: f64, is_cw: bool) -> Option<(f64, f64)> {
@@ -8799,7 +8800,7 @@ priv fn cc_append_seg_samples(s: PrSeg, mut pts: Vec<(f64, f64)>) {
     }
 }
 
-priv fn cc_check_line_fit(segs: [PrSeg], lo: u64, hi: u64, gouge_sign: f64) -> bool {
+priv fn cc_check_line_fit(segs: [PrSeg], lo: u64, hi: u64, gouge_sign: f64, tol_g: f64, tol_s: f64) -> bool {
     let x0 = segs[lo].x0
     let y0 = segs[lo].y0
     let x1 = segs[hi - 1u64].x1
@@ -8810,6 +8811,21 @@ priv fn cc_check_line_fit(segs: [PrSeg], lo: u64, hi: u64, gouge_sign: f64) -> b
     if len < 1e-6 { return false }
     let ux = dx / len
     let uy = dy / len
+    // Exact axis-aligned wall lock: never tilt an exact horizontal/vertical CAD wall (`>= 0.25mm`)
+    // off-axis by merging a corner micro-bevel into it (prevents near-coplanar crossing slivers
+    // between stacked analytical pockets in exact CSG!).
+    for k in lo..hi {
+        let sk = segs[k]
+        if sk.kind == 1u8 {
+            let sdx = sk.x1 - sk.x0
+            let sdy = sk.y1 - sk.y0
+            let slen = std.f64.hypot(sdx, sdy)
+            if slen > 1e-6 {
+                if sdx.abs() <= 1e-6 && dx.abs() > 1e-6 { return false }
+                if sdy.abs() <= 1e-6 && dy.abs() > 1e-6 { return false }
+            }
+        }
+    }
     let prev_t: f64 = 0.0
     let spts: Vec<(f64, f64)> = Vec.with_capacity(4u64)
     for k in lo..hi {
@@ -8823,17 +8839,17 @@ priv fn cc_check_line_fit(segs: [PrSeg], lo: u64, hi: u64, gouge_sign: f64) -> b
             if t > prev_t { prev_t = t }
             let s_left = ux * vy - uy * vx
             if gouge_sign == 0.0 {
-                if s_left.abs() > CC_TOL_GOUGE_MM { return false }
+                if s_left.abs() > tol_g { return false }
             } else {
                 let g_err = s_left * gouge_sign
-                if g_err > CC_TOL_GOUGE_MM || (-g_err) > CC_TOL_SAFE_MM { return false }
+                if g_err > tol_g || (-g_err) > tol_s { return false }
             }
         }
     }
     true
 }
 
-priv fn cc_check_arc_fit(segs: [PrSeg], lo: u64, hi: u64, gouge_sign: f64) -> Option<(f64, bool)> {
+priv fn cc_check_arc_fit(segs: [PrSeg], lo: u64, hi: u64, gouge_sign: f64, tol_g: f64, tol_s: f64) -> Option<(f64, bool)> {
     let x0 = segs[lo].x0
     let y0 = segs[lo].y0
     let x1 = segs[hi - 1u64].x1
@@ -8884,16 +8900,16 @@ priv fn cc_check_arc_fit(segs: [PrSeg], lo: u64, hi: u64, gouge_sign: f64) -> Op
         let dq = std.f64.hypot(q.0 - ccx, q.1 - ccy)
         let s_left = if !is_cw { r_rnd - dq } else { dq - r_rnd }
         if gouge_sign == 0.0 {
-            if s_left.abs() > CC_TOL_GOUGE_MM { return .None }
+            if s_left.abs() > tol_g { return .None }
         } else {
             let g_err = s_left * gouge_sign
-            if g_err > CC_TOL_GOUGE_MM || (-g_err) > CC_TOL_SAFE_MM { return .None }
+            if g_err > tol_g || (-g_err) > tol_s { return .None }
         }
     }
     .Some((r_rnd, is_cw))
 }
 
-priv fn cc_simplify_segs(segs_in: [PrSeg], gouge_sign: f64) -> Vec<PrSeg> {
+priv fn cc_simplify_segs(segs_in: [PrSeg], gouge_sign: f64, tol_g: f64, tol_s: f64) -> Vec<PrSeg> {
     let n = segs_in.len()
     if n <= 2u64 {
         let cp: Vec<PrSeg> = Vec.with_capacity(n)
@@ -8913,7 +8929,7 @@ priv fn cc_simplify_segs(segs_in: [PrSeg], gouge_sign: f64) -> Vec<PrSeg> {
         let best_line_end: u64 = 0u64
         let j = i + 2u64
         while j <= lim {
-            if cc_check_line_fit(sv, i, j, gouge_sign) {
+            if cc_check_line_fit(sv, i, j, gouge_sign, tol_g, tol_s) {
                 best_line_end = j
             } else if j > i + 4u64 {
                 break
@@ -8929,7 +8945,7 @@ priv fn cc_simplify_segs(segs_in: [PrSeg], gouge_sign: f64) -> Vec<PrSeg> {
         while ja <= lim {
             if sv[ja - 1u64].kind == 2u8 { has_arc_prefix = true }
             if has_arc_prefix || (ja - i) >= 3u64 {
-                if cc_check_arc_fit(sv, i, ja, gouge_sign) is .Some((rad_f, cw_f)) {
+                if cc_check_arc_fit(sv, i, ja, gouge_sign, tol_g, tol_s) is .Some((rad_f, cw_f)) {
                     best_arc_end = ja
                     best_arc_rad = rad_f
                     best_arc_cw = cw_f
@@ -8994,7 +9010,7 @@ priv fn cc_simplify_segs(segs_in: [PrSeg], gouge_sign: f64) -> Vec<PrSeg> {
     out
 }
 
-priv fn cc_try_full_circle(segs: [PrSeg]) -> Option<(f64, f64, f64)> {
+priv fn cc_try_full_circle(segs: [PrSeg], tol_c: f64) -> Option<(f64, f64, f64)> {
     let m = segs.len()
     if m < 2u64 || m > 4u64 { return .None }
     let cw0 = segs[0u64].is_cw
@@ -9012,7 +9028,7 @@ priv fn cc_try_full_circle(segs: [PrSeg]) -> Option<(f64, f64, f64)> {
         if k == 0u64 {
             c0x = cx; c0y = cy; r0 = s.rad
         } else {
-            if std.f64.hypot(cx - c0x, cy - c0y) > 0.003 || (s.rad - r0).abs() > 0.003 {
+            if std.f64.hypot(cx - c0x, cy - c0y) > tol_c || (s.rad - r0).abs() > tol_c {
                 return .None
             }
         }
@@ -9157,6 +9173,9 @@ priv fn compact_contour_geometry(lines: [str]) -> (Vec<str>, u32) {
                     .None => 0u8,
                 }
                 let role = if mask == 1u8 { 1.0 } else if mask == 2u8 { -1.0 } else { 0.0 }
+                let tol_g = CC_TOL_GOUGE_MM
+                let tol_s = CC_TOL_SAFE_MM
+                let tol_c = CC_TOL_CIRCLE_MM
                 let orig_len = j - i
                 let parsed: Vec<PrSeg> = []
                 let is_poly = false
@@ -9237,10 +9256,10 @@ priv fn compact_contour_geometry(lines: [str]) -> (Vec<str>, u32) {
                     if area.abs() > 1e-3 {
                         let ccw_sign = if area > 0.0 { 1.0 } else { -1.0 }
                         let gouge_sign = role * ccw_sign
-                        let simp = cc_simplify_segs(parsed.view_of(), gouge_sign)
+                        let simp = cc_simplify_segs(parsed.view_of(), gouge_sign, tol_g, tol_s)
                         let ind = leading_spaces(lines[i])
                         let cand: Vec<str> = []
-                        if cc_try_full_circle(simp.view_of()) is .Some((ccx, ccy, cr)) {
+                        if cc_try_full_circle(simp.view_of(), tol_c) is .Some((ccx, ccy, cr)) {
                             cand.push(lines[i].clone())
                             cand.push("${ind}  circle center: (${fmt_pf4(ccx)}mm, ${fmt_pf4(ccy)}mm), dia: ${fmt_pf4(2.0 * cr)}mm")
                             cand.push("${ind}}")
