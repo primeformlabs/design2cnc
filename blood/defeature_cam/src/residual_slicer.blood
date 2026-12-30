@@ -1230,6 +1230,66 @@ pub fn rs_strip_concave_spikes_ccw(pts: [d2cnc_brep_core.geom.Pt2]) -> Vec<d2cnc
     work
 }
 
+/// Strictly-outward-safe (`0`-gouge theorem) two-stage raster-staircase envelope simplifier
+/// for CCW pixel-grid boundary loops of grid spacing `cell`:
+///   1. Single-pass concave pixel-tooth removal: drops ONLY 90° inner staircase corners whose
+///      shorter leg is `<= 1.05 * cell` and chord deviation `<= 1.05 * cell`, collapsing every
+///      diagonal/sloped pixel staircase onto its collinear outer corners while preserving real
+///      macro concave corners (`min_leg > 1.05 * cell`) untouched.
+///   2. Two passes of strictly-outward running-anchor simplification (`d_left >= -0.0002`,
+///      `tol <= 0.040mm`) collapsing collinear outer pixel corners into single straight segments
+///      (and clean smooth polylines ready for exact arc fitting) while guaranteeing `0` gouges
+///      and `<= 0.040mm` concave curve fidelity.
+pub fn rs_simplify_raster_staircase_outward_ccw(
+    pts: [d2cnc_brep_core.geom.Pt2],
+    cell: f64,
+) -> Vec<d2cnc_brep_core.geom.Pt2> {
+    let ccw = rs_ensure_winding(pts, true)
+    if ccw.len() <= 4u64 || cell <= 1e-6 { return ccw }
+    let tooth_tol = std.f64.min(1.05 * cell, 0.32)
+    let leg_lim = 1.05 * cell
+    let n = ccw.len()
+    let s1: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+    let last_dropped = false
+    for i in 0..n {
+        let prev = ccw[(i + n - 1u64) % n]
+        let cur = ccw[i]
+        let nxt = ccw[(i + 1u64) % n]
+        let ux = cur.x - prev.x
+        let uy = cur.y - prev.y
+        let vx = nxt.x - prev.x
+        let vy = nxt.y - prev.y
+        let cr = ux * vy - uy * vx
+        if cr < -1e-9 && !last_dropped {
+            let l0 = prev.distance(cur)
+            let l1 = cur.distance(nxt)
+            if std.f64.min(l0, l1) <= leg_lim &&
+               prev.distance(nxt) <= 12.0 &&
+               rs_point_to_seg_dist(cur, prev, nxt) <= tooth_tol {
+                last_dropped = true
+                continue
+            }
+        }
+        last_dropped = false
+        s1.push(cur)
+    }
+    let work = if s1.len() >= 3u64 && rs_is_simple_loop_strict(s1.view_of(), 4096u64) {
+        s1
+    } else {
+        ccw.clone()
+    }
+    let tol_env = 0.015
+    for _ in 0..2u64 {
+        let nxt = rs_simplify_closed_outward_ccw(work.view_of(), tol_env, 0.004)
+        if nxt.len() >= 3u64 && nxt.len() < work.len() && rs_is_clean_simple_island(nxt.view_of()) {
+            work = nxt
+        } else {
+            break
+        }
+    }
+    work
+}
+
 /// Strictly-outward-safe concave-only simplification of a CCW closed polygon (`0`-gouge theorem):
 /// removes vertex `p_i` ONLY when `(p_{i-1}, p_i, p_{i+1})` bends inward (`cross < 0`, concave notch)
 /// and sits within `tol` of chord `(p_{i-1}, p_{i+1})`. Convex corners are never removed.
@@ -1496,7 +1556,8 @@ pub fn rs_conservative_cell_cover_ex(
     }
 
     // Left-turn-first boundary tracing (`[(d_in + 1) & 3, d_in, (d_in + 3) & 3]`).
-    let loops: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+    let ccw_raw: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+    let cw_raw: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
     let svy: i64 = 0i64
     while svy <= ny {
         let svx: i64 = 0i64
@@ -1559,38 +1620,42 @@ pub fn rs_conservative_cell_cover_ex(
                 }
                 if pts.len() >= 3 {
                     let area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(pts.view_of())
-                    // When `keep_cw_holes` is false (outer keep-out islands), keep ONLY outer CCW loops.
-                    // When `keep_cw_holes` is true (hole-shadow clip mask), emit both CCW outer and
-                    // CW inner void loops verbatim so `boolean_2d` even-odd parity matches `occ` exactly.
                     if area > 0.05 {
-                        if keep_cw_holes {
-                            loops.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
-                                outer: rs_ensure_winding(pts.view_of(), true),
-                                holes: [],
-                            })
-                        } else {
-                            let simp = rs_simplify_concave_outward_ccw(
-                                rs_ensure_winding(pts.view_of(), true).view_of(),
-                                std.f64.max(0.005, 0.35 * cell),
-                            )
-                            if simp.len() >= 3 {
-                                loops.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
-                                    outer: rs_ensure_winding(simp.view_of(), true),
-                                    holes: [],
-                                })
-                            }
-                        }
+                        ccw_raw.push(rs_ensure_winding(pts.view_of(), true))
                     } else if keep_cw_holes && area < -0.05 {
-                        loops.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
-                            outer: rs_ensure_winding(pts.view_of(), false),
-                            holes: [],
-                        })
+                        cw_raw.push(rs_ensure_winding(pts.view_of(), false))
                     }
                 }
             }
             svx += 1i64
         }
         svy += 1i64
+    }
+    let loops: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+    for lp in ccw_raw {
+        // Only simplify outer keep-out islands (`!keep_cw_holes`): hole-shadow clip masks
+        // (`keep_cw_holes == true`) keep verbatim pixel loops so outer/inner CW-hole parity
+        // in `boolean_2d(..., .Difference)` stays exact.
+        if !keep_cw_holes {
+            let simp = rs_simplify_raster_staircase_outward_ccw(lp.view_of(), cell)
+            if simp.len() >= 3u64 {
+                loops.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                    outer: rs_ensure_winding(simp.view_of(), true),
+                    holes: [],
+                })
+            }
+        } else {
+            loops.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                outer: rs_clone_pt2_vec(lp.view_of()),
+                holes: [],
+            })
+        }
+    }
+    for lp in cw_raw {
+        loops.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+            outer: rs_clone_pt2_vec(lp.view_of()),
+            holes: [],
+        })
     }
     loops
 }

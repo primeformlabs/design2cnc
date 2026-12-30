@@ -1641,3 +1641,39 @@ test "compute_upper_envelope_shadow_band splits open hole around interior vertic
     )
     assert(hit is .Outside)
 }
+
+test "rs_simplify_raster_staircase_outward_ccw collapses 45deg pixel staircase while strictly enclosing every vertex" {
+    // 20-step 45-degree diagonal pixel staircase (cell = 0.1mm) on the hypotenuse of a right
+    // triangle: 42 orthogonal vertices -> must collapse to <= 5 vertices while strictly enclosing
+    // every original staircase vertex (0-gouge superset invariant) and preserving macro L-corners!
+    let cell = 0.1
+    let stair: Vec<d2cnc_brep_core.geom.Pt2> = [d2cnc_brep_core.geom.Pt2.new(0.0, 0.0)]
+    for k in 0..20u64 {
+        let kf = k.to_f64()
+        stair.push(d2cnc_brep_core.geom.Pt2.new((kf + 1.0) * cell, kf * cell))
+        stair.push(d2cnc_brep_core.geom.Pt2.new((kf + 1.0) * cell, (kf + 1.0) * cell))
+    }
+    stair.push(d2cnc_brep_core.geom.Pt2.new(0.0, 2.0))
+    let simp = d2cnc_defeature_cam.residual_slicer.rs_simplify_raster_staircase_outward_ccw(stair.view_of(), cell)
+    assert(simp.len() <= 6u64)
+    let orig_a = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(stair.view_of())
+    let simp_a = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of())
+    assert(simp_a >= orig_a - 1e-6)
+    // Every original vertex must lie on or inside the simplified loop (0-gouge!).
+    let sloop: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [simp.clone()]
+    for p in stair {
+        let h = d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(p, sloop.clone(), 1e-4)
+        assert(!(h is .Outside))
+    }
+    // Macro 90-degree L-bracket concave corner (legs = 5mm >> 0.1mm) must NOT be bridged!
+    let lshape: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 5.0),
+        d2cnc_brep_core.geom.Pt2.new(5.0, 5.0),
+        d2cnc_brep_core.geom.Pt2.new(5.0, 10.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 10.0),
+    ]
+    let lsimp = d2cnc_defeature_cam.residual_slicer.rs_simplify_raster_staircase_outward_ccw(lshape.view_of(), cell)
+    assert(lsimp.len() == 6u64)
+}
