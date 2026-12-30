@@ -4187,9 +4187,23 @@ priv fn run_residual_cam(
         }
         probed_stage1_cov = ua_stage1_cov
         probed_stage1_ops = ua_stage1_ops
+        let ua_has_uncovered_curved = false
+        if !opts.no_surface && ua_res.covered_mask.len() == total_faces_all && ua_res.covered_faces < ua_res.total_faces {
+            for fi_uc in 0..total_faces_all {
+                if ua_res.covered_mask[fi_uc] { continue }
+                if body.brep.snap.get_face(fi_uc) is .Some(fr_uc) {
+                    let sid_uc = fr_uc.surf_id.to_u64()
+                    if sid_uc < body.brep.snap.surfaces.len() && !(body.brep.snap.surfaces[sid_uc] is .Plane { .. }) {
+                        ua_has_uncovered_curved = true
+                        break
+                    }
+                }
+            }
+        }
         let ua_is_high_cov = ua_res.total_faces > 0u64
             && ua_res.outer_tier_count > 0u64
-            && ua_res.covered_faces * 100u64 >= ua_res.total_faces * 80u64
+            && (ua_res.covered_faces * 100u64 >= ua_res.total_faces * 95u64
+                || (!ua_has_uncovered_curved && ua_res.covered_faces * 100u64 >= ua_res.total_faces * 80u64))
         if (ua_res.is_pure_prismatic && ua_res.outer_tier_count > 0u64) || ua_is_high_cov {
             let ua_dsl_folded = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns(ua_res.dsl)
             if opts.cnc_only {
@@ -4313,10 +4327,15 @@ priv fn run_residual_cam(
                     face_id: tri_face_ids[ti_m],
                 })
             }
-            let uncut_bbs: Vec<(f64, f64, f64, f64, f64, f64)> = []
+            let uncut_face_ids: Vec<u64> = []
+            let uncut_face_bbs: Vec<(f64, f64, f64, f64, f64, f64)> = []
             let upkts_sf: Vec<d2cnc_defeature_cam.residual_surface.UncutFacePacket> = []
             let need_vg: Vec<bool> = Vec.with_capacity(unf)
-            for fi_v in 0..unf { need_vg.push(!ua_res.covered_mask[fi_v]) }
+            let s2a_skip_face: Vec<bool> = Vec.with_capacity(unf)
+            for fi_v in 0..unf {
+                need_vg.push(!ua_res.covered_mask[fi_v])
+                s2a_skip_face.push(ua_res.covered_mask[fi_v])
+            }
             for fr in um.face_triangle_ranges {
                 let fi_u = fr.face_id.idx
                 let fi = fi_u.to_u64()
@@ -4347,7 +4366,8 @@ priv fn run_residual_cam(
                     }
                 }
                 if bx0 <= bx1 {
-                    uncut_bbs.push((bx0, bx1, by0, by1, bz0, bz1))
+                    uncut_face_ids.push(fi)
+                    uncut_face_bbs.push((bx0, bx1, by0, by1, bz0, bz1))
                 }
                 if !opts.no_surface {
                     let pts_f: Vec<[f64; 3]> = []
@@ -4390,6 +4410,293 @@ priv fn run_residual_cam(
                             })
                         }
                     }
+                }
+            }
+
+            // Plan in exact-first order (`#372` / `#369`): run exact analytical Oblique, V-Groove,
+            // and shallow analytic Surface-Finish stages BEFORE building `uncut_bbs` for brute-force
+            // 10-axis Z-slab `Stage 2A` (`residual_slicer`), while preserving physical rough-before-finish
+            // emission order in the `.cnc` output (`Stage 1 -> Stage 2A -> Oblique -> VGroove -> Surface`).
+
+            // Stage 2A-Oblique: exact analytical 3+2 flat-endmill clearing on uncovered oblique planes
+            // (eliminates ball-end `patch_rows` carpets and redundant Z-slabs on flat chamfers/ramps!).
+            let obl_tools = ""
+            let obl_contours = ""
+            let obl_op1 = ""
+            let obl_op2 = ""
+            let obl_cnt: u64 = 0u64
+            let obl_planes: Vec<(d2cnc_brep_core.geom.Vec3, f64, bool)> = []
+            if !opts.no_3p2 && !opts.no_tilted && !utris_rs.is_empty() {
+                let obl_wp_orig = d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -0.5 * ua_res.stock_dz_mm)
+                let obl_vz = -(opts.axial_allow_mm + ua_res.part_dz_mm)
+                let seen_obl_t: Vec<str> = []
+                let empty_cyls: Vec<d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D> = []
+                let ops_o1 = d2cnc_defeature_cam.residual_slicer.extract_oblique_planar_ops(
+                    utris_rs.view_of(), obl_wp_orig, ua_res.stock_dx_mm, ua_res.stock_dy_mm, ua_res.stock_dz_mm, obl_vz, false, ua_rs_cfg,
+                )
+                for oi in 0..ops_o1.len() {
+                    let op = ops_o1[oi]
+                    // Skip oblique planar ops whose faces were already covered by Stage 1 PA (`#369`).
+                    let hits_uncov_o1 = false
+                    for fr_ob in um.face_triangle_ranges {
+                        let fi_ob = fr_ob.face_id.idx.to_u64()
+                        if fi_ob >= unf || s2a_skip_face[fi_ob] { continue }
+                        let .Some(frec_ob) = usnap.get_face(fi_ob) else { continue }
+                        let sid_ob = frec_ob.surf_id.to_u64()
+                        if sid_ob >= usnap.surfaces.len() { continue }
+                        let .Plane { frame: pf_ob } = usnap.surfaces[sid_ob] else { continue }
+                        let nv_ob = d2cnc_brep_core.geom.Vec3.new(pf_ob.z_dir.dot(ufx), pf_ob.z_dir.dot(ufy), pf_ob.z_dir.dot(ufz))
+                        if !frec_ob.forward { nv_ob = nv_ob.neg() }
+                        if nv_ob.dot(op.axis.w_dir) >= 0.998 {
+                            let po_d = pf_ob.origin.sub_pt(ufo)
+                            let po_cnc = d2cnc_brep_core.geom.Pt3.new(po_d.dot(ufx) - ucx, po_d.dot(ufy) - ucy, (po_d.dot(ufz) - uz1) - utop)
+                            if (po_cnc.sub_pt(obl_wp_orig).dot(op.axis.w_dir) - op.w_face).abs() <= 0.25 {
+                                hits_uncov_o1 = true; break
+                            }
+                        }
+                    }
+                    if !hits_uncov_o1 { continue }
+                    let td = op.dia.max(0.5)
+                    let cut_d = (op.w_top - op.w_face).max(0.2)
+                    // Law 3 physical tool-rigidity gate (`flute_len <= 5*D`, `reach <= 8*D`).
+                    let b_mnx = 1e30; let b_mxx = -1e30; let b_mny = 1e30; let b_mxy = -1e30
+                    for bp in op.boundary {
+                        if bp.x < b_mnx { b_mnx = bp.x }; if bp.x > b_mxx { b_mxx = bp.x }
+                        if bp.y < b_mny { b_mny = bp.y }; if bp.y > b_mxy { b_mxy = bp.y }
+                    }
+                    let b_span = std.f64.min(b_mxx - b_mnx, b_mxy - b_mny)
+                    let d_need_o = (cut_d + 0.15) / 7.8
+                    if td < d_need_o {
+                        let std_o: [f64; 16] = [0.5, 0.6, 0.8, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0]
+                        let upgraded = 0.0
+                        for sd_v in std_o {
+                            if sd_v >= d_need_o - 1e-6 { upgraded = sd_v; break }
+                        }
+                        if upgraded <= 0.0 || upgraded > b_span * 0.96 { continue }
+                        td = upgraded
+                    }
+                    let max_rc_o = ((8.0 * td) * 100.0).floor() / 100.0
+                    let max_fl_o = ((5.0 * td) * 100.0).floor() / 100.0
+                    if cut_d > max_rc_o - 0.02 { continue }
+                    let rcf = (std.f64.min(std.f64.max(cut_d + std.f64.min(1.5, td * 0.5), td * 2.5), max_rc_o) * 100.0).floor() / 100.0
+                    let flf = (std.f64.min(std.f64.min(std.f64.max(cut_d + std.f64.min(1.0, td * 0.25), td * 2.0), max_fl_o), rcf) * 100.0).floor() / 100.0
+                    let dt_k = (td * 100.0 + 0.5).floor().to_i64()
+                    let rb_k = (rcf * 10.0 + 0.5).floor().to_i64()
+                    let tn = "ua_obl_em_${dt_k}_r${rb_k}"
+                    let dup_ot = false
+                    for s_t in seen_obl_t { if s_t == tn { dup_ot = true; break } }
+                    if !dup_ot {
+                        seen_obl_t.push(tn.clone())
+                        let hd = std.f64.max(td + 2.0, 6.0)
+                        let hd_s = if hd < 32.0 { ", holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm" } else { "" }
+                        obl_tools.push("  tool ${tn} { type: flat_end_mill, dia: ${fmt_cb_fixed(td, 2u32)}mm, flute_len: ${fmt_cb_fixed(flf, 2u32)}mm, reach: ${fmt_cb_fixed(rcf, 2u32)}mm${hd_s} }\n")
+                    }
+                    let bnm = "ua_obl1_f${oi + 1}"
+                    obl_contours.push(d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(bnm.clone(), op.boundary.view_of(), empty_cyls.view_of()))
+                    let isl_s = ""
+                    for ii in 0..op.islands.len() {
+                        let inm = "ua_obl1_f${oi + 1}_i${ii + 1}"
+                        obl_contours.push(d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(inm.clone(), op.islands[ii].view_of(), empty_cyls.view_of()))
+                        if ii > 0u64 { isl_s.push(", ") }
+                        isl_s.push(inm)
+                    }
+                    obl_op1.push("\n  step \"Universal Oblique OP1 Face ${oi + 1} (A${fmt_cb_fixed(op.axis.tilt_a_deg, 3u32)} C${fmt_cb_fixed(op.axis.rotate_c_deg, 3u32)})\" {\n")
+                    obl_op1.push("    work_plane \"UA_OBL1_${oi + 1}\" (tilt_a: ${fmt_cb_fixed(op.axis.tilt_a_deg, 3u32)}deg, rotate_c: ${fmt_cb_fixed(op.axis.rotate_c_deg, 3u32)}deg, origin: (0.000mm, 0.000mm, ${fmt_cb_fixed(obl_wp_orig.z, 3u32)}mm)) {\n")
+                    obl_op1.push("      pocket {\n        tool:      ${tn}\n        boundary:  ${bnm}\n")
+                    if !isl_s.is_empty() { obl_op1.push("        islands:   [${isl_s}]\n") }
+                    obl_op1.push("        z_top:     ${fmt_cb_fixed(op.w_top, 3u32)}mm\n        z_bottom:  ${fmt_cb_fixed(op.w_face, 3u32)}mm\n      }\n    }\n  }\n")
+                    obl_planes.push((op.axis.w_dir, op.w_face, false))
+                    obl_cnt += 1u64
+                }
+                if !opts.no_op2 {
+                    let op2_tris_rs = d2cnc_defeature_cam.residual_slicer.flip_tris_front_to_back(utris_rs.view_of(), ua_res.stock_dz_mm)
+                    let ops_o2 = d2cnc_defeature_cam.residual_slicer.extract_oblique_planar_ops(
+                        op2_tris_rs.view_of(), obl_wp_orig, ua_res.stock_dx_mm, ua_res.stock_dy_mm, ua_res.stock_dz_mm, obl_vz, true, ua_rs_cfg,
+                    )
+                    for oi in 0..ops_o2.len() {
+                        let op = ops_o2[oi]
+                        let hits_uncov_o2 = false
+                        for fr_ob in um.face_triangle_ranges {
+                            let fi_ob = fr_ob.face_id.idx.to_u64()
+                            if fi_ob >= unf || s2a_skip_face[fi_ob] { continue }
+                            let .Some(frec_ob) = usnap.get_face(fi_ob) else { continue }
+                            let sid_ob = frec_ob.surf_id.to_u64()
+                            if sid_ob >= usnap.surfaces.len() { continue }
+                            let .Plane { frame: pf_ob } = usnap.surfaces[sid_ob] else { continue }
+                            let nv_ob = d2cnc_brep_core.geom.Vec3.new(pf_ob.z_dir.dot(ufx), pf_ob.z_dir.dot(ufy), pf_ob.z_dir.dot(ufz))
+                            if !frec_ob.forward { nv_ob = nv_ob.neg() }
+                            let nv_o2 = d2cnc_brep_core.geom.Vec3.new(nv_ob.x, -nv_ob.y, -nv_ob.z)
+                            if nv_o2.dot(op.axis.w_dir) >= 0.998 {
+                                let po_d = pf_ob.origin.sub_pt(ufo)
+                                let po_cnc = d2cnc_brep_core.geom.Pt3.new(po_d.dot(ufx) - ucx, po_d.dot(ufy) - ucy, (po_d.dot(ufz) - uz1) - utop)
+                                let p_o2 = d2cnc_brep_core.geom.Pt3.new(po_cnc.x, -po_cnc.y, -ua_res.stock_dz_mm - po_cnc.z)
+                                if (p_o2.sub_pt(obl_wp_orig).dot(op.axis.w_dir) - op.w_face).abs() <= 0.25 {
+                                    hits_uncov_o2 = true; break
+                                }
+                            }
+                        }
+                        if !hits_uncov_o2 { continue }
+                        let td = op.dia.max(0.5)
+                        let cut_d = (op.w_top - op.w_face).max(0.2)
+                        // Law 3 physical tool-rigidity gate (`flute_len <= 5*D`, `reach <= 8*D`).
+                        let b_mnx = 1e30; let b_mxx = -1e30; let b_mny = 1e30; let b_mxy = -1e30
+                        for bp in op.boundary {
+                            if bp.x < b_mnx { b_mnx = bp.x }; if bp.x > b_mxx { b_mxx = bp.x }
+                            if bp.y < b_mny { b_mny = bp.y }; if bp.y > b_mxy { b_mxy = bp.y }
+                        }
+                        let b_span = std.f64.min(b_mxx - b_mnx, b_mxy - b_mny)
+                        let d_need_o = (cut_d + 0.15) / 7.8
+                        if td < d_need_o {
+                            let std_o: [f64; 16] = [0.5, 0.6, 0.8, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0]
+                            let upgraded = 0.0
+                            for sd_v in std_o {
+                                if sd_v >= d_need_o - 1e-6 { upgraded = sd_v; break }
+                            }
+                            if upgraded <= 0.0 || upgraded > b_span * 0.96 { continue }
+                            td = upgraded
+                        }
+                        let max_rc_o = ((8.0 * td) * 100.0).floor() / 100.0
+                        let max_fl_o = ((5.0 * td) * 100.0).floor() / 100.0
+                        if cut_d > max_rc_o - 0.02 { continue }
+                        let rcf = (std.f64.min(std.f64.max(cut_d + std.f64.min(1.5, td * 0.5), td * 2.5), max_rc_o) * 100.0).floor() / 100.0
+                        let flf = (std.f64.min(std.f64.min(std.f64.max(cut_d + std.f64.min(1.0, td * 0.25), td * 2.0), max_fl_o), rcf) * 100.0).floor() / 100.0
+                        let dt_k = (td * 100.0 + 0.5).floor().to_i64()
+                        let rb_k = (rcf * 10.0 + 0.5).floor().to_i64()
+                        let tn = "ua_obl_em_${dt_k}_r${rb_k}"
+                        let dup_ot = false
+                        for s_t in seen_obl_t { if s_t == tn { dup_ot = true; break } }
+                        if !dup_ot {
+                            seen_obl_t.push(tn.clone())
+                            let hd = std.f64.max(td + 2.0, 6.0)
+                            let hd_s = if hd < 32.0 { ", holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm" } else { "" }
+                            obl_tools.push("  tool ${tn} { type: flat_end_mill, dia: ${fmt_cb_fixed(td, 2u32)}mm, flute_len: ${fmt_cb_fixed(flf, 2u32)}mm, reach: ${fmt_cb_fixed(rcf, 2u32)}mm${hd_s} }\n")
+                        }
+                        let bnm = "ua_obl2_f${oi + 1}"
+                        obl_contours.push(d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(bnm.clone(), op.boundary.view_of(), empty_cyls.view_of()))
+                        let isl_s = ""
+                        for ii in 0..op.islands.len() {
+                            let inm = "ua_obl2_f${oi + 1}_i${ii + 1}"
+                            obl_contours.push(d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(inm.clone(), op.islands[ii].view_of(), empty_cyls.view_of()))
+                            if ii > 0u64 { isl_s.push(", ") }
+                            isl_s.push(inm)
+                        }
+                        obl_op2.push("\n  step \"Universal Oblique OP2 Face ${oi + 1} (A${fmt_cb_fixed(op.axis.tilt_a_deg, 3u32)} C${fmt_cb_fixed(op.axis.rotate_c_deg, 3u32)})\" {\n")
+                        obl_op2.push("    work_plane \"UA_OBL2_${oi + 1}\" (tilt_a: ${fmt_cb_fixed(op.axis.tilt_a_deg, 3u32)}deg, rotate_c: ${fmt_cb_fixed(op.axis.rotate_c_deg, 3u32)}deg, origin: (0.000mm, 0.000mm, ${fmt_cb_fixed(obl_wp_orig.z, 3u32)}mm)) {\n")
+                        obl_op2.push("      pocket {\n        tool:      ${tn}\n        boundary:  ${bnm}\n")
+                        if !isl_s.is_empty() { obl_op2.push("        islands:   [${isl_s}]\n") }
+                        obl_op2.push("        z_top:     ${fmt_cb_fixed(op.w_top, 3u32)}mm\n        z_bottom:  ${fmt_cb_fixed(op.w_face, 3u32)}mm\n      }\n    }\n  }\n")
+                        obl_planes.push((op.axis.w_dir, op.w_face, true))
+                        obl_cnt += 1u64
+                    }
+                }
+                // Mark uncovered oblique planar faces already cleared by Stage 2A-Oblique!
+                if !obl_planes.is_empty() {
+                    for fr_ob in um.face_triangle_ranges {
+                        let fi_ob = fr_ob.face_id.idx.to_u64()
+                        if fi_ob >= unf || s2a_skip_face[fi_ob] { continue }
+                        let .Some(frec_ob) = usnap.get_face(fi_ob) else { continue }
+                        let sid_ob = frec_ob.surf_id.to_u64()
+                        if sid_ob >= usnap.surfaces.len() { continue }
+                        let .Plane { frame: pf_ob } = usnap.surfaces[sid_ob] else { continue }
+                        let nv_ob = d2cnc_brep_core.geom.Vec3.new(pf_ob.z_dir.dot(ufx), pf_ob.z_dir.dot(ufy), pf_ob.z_dir.dot(ufz))
+                        if !frec_ob.forward { nv_ob = nv_ob.neg() }
+                        let po_d = pf_ob.origin.sub_pt(ufo)
+                        let po_cnc = d2cnc_brep_core.geom.Pt3.new(po_d.dot(ufx) - ucx, po_d.dot(ufy) - ucy, (po_d.dot(ufz) - uz1) - utop)
+                        for op_pl in obl_planes {
+                            if !op_pl.2 {
+                                if nv_ob.dot(op_pl.0) >= 0.998 {
+                                    let rel_w = po_cnc.sub_pt(obl_wp_orig).dot(op_pl.0)
+                                    if (rel_w - op_pl.1).abs() <= 0.25 {
+                                        s2a_skip_face[fi_ob] = true
+                                        break
+                                    }
+                                }
+                            } else {
+                                let nv_o2 = d2cnc_brep_core.geom.Vec3.new(nv_ob.x, -nv_ob.y, -nv_ob.z)
+                                if nv_o2.dot(op_pl.0) >= 0.998 {
+                                    let p_o2 = d2cnc_brep_core.geom.Pt3.new(po_cnc.x, -po_cnc.y, -ua_res.stock_dz_mm - po_cnc.z)
+                                    let rel_w = p_o2.sub_pt(obl_wp_orig).dot(op_pl.0)
+                                    if (rel_w - op_pl.1).abs() <= 0.25 {
+                                        s2a_skip_face[fi_ob] = true
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Stage 2A-VGroove: exact 3+2 axial clearing of uncovered concave V-groove / hex-socket pairs.
+            let (vg_tools, vg_contours, vg_op1, vg_op2, vg_cnt) = if !opts.no_3p2 && !opts.no_tilted {
+                synthesize_missed_vgrooves_dsl(
+                    usnap, ua_frame, need_vg.view_of(), um, ucpos.view_of(),
+                    1.0, 1.0, ua_res.stock_dx_mm, ua_res.stock_dy_mm, ua_res.stock_dz_mm,
+                    !opts.no_op2, false,
+                )
+            } else {
+                ("", "", "", "", 0u64)
+            }
+
+            let s2b_tools = ""
+            let s2b_op1 = ""
+            let s2b_op2 = ""
+            let sf_tools_u: u64 = 0u64
+            let sf_patches_u: u64 = 0u64
+            let sf_cov_u: u32 = ua_res.covered_faces.to_u32()
+            if !opts.no_surface && !upkts_sf.is_empty() {
+                let uvise_z = -(opts.axial_allow_mm + ua_res.part_dz_mm)
+                let usf_cfg = d2cnc_defeature_cam.residual_surface.ResidualSurfaceConfig {
+                    enable_tilted_axes: !opts.no_3p2 && !opts.no_tilted,
+                    op1_vise_top_z_mm: uvise_z,
+                    op2_vise_top_z_mm: uvise_z,
+                    vise_clearance_mm: 0.50,
+                    freeform_only: true,
+                }
+                let usf_plan = d2cnc_defeature_cam.residual_surface.plan_residual_surface_finish(
+                    upkts_sf.view_of(),
+                    utris_sf.view_of(),
+                    -ua_res.stock_dz_mm,
+                    usf_cfg,
+                )
+                sf_tools_u = usf_plan.tools.len()
+                sf_patches_u = usf_plan.patches.len()
+                sf_cov_u = ua_res.covered_faces.to_u32() + usf_plan.total_covered_faces
+                if sf_patches_u > 0u64 {
+                    s2b_tools = d2cnc_defeature_cam.residual_surface.render_residual_ball_tools_dsl(usf_plan.tools.view_of())
+                    s2b_op1 = d2cnc_defeature_cam.residual_surface.render_residual_surface_steps_dsl(usf_plan, false)
+                    s2b_op2 = d2cnc_defeature_cam.residual_surface.render_residual_surface_steps_dsl(usf_plan, true)
+                    // When Stage 1 PA already cleared the prismatic bulk (`stage1_cov >= 0.70`),
+                    // shallow analytic fillets/rounds (`Cylinder`/`Torus`, `R <= 10mm`) covered by
+                    // Stage 2B `surface_finish` do NOT need brute-force 10-axis Z-slab stair-stepping!
+                    if ua_stage1_cov >= 0.70 {
+                        for ptc in usf_plan.patches {
+                            if ptc.total_cells == 0u32 || ptc.occluded_cells * 4u32 > ptc.total_cells { continue }
+                            for pf_u in ptc.face_ids {
+                                let pfi = pf_u.to_u64()
+                                if pfi >= unf || s2a_skip_face[pfi] { continue }
+                                let .Some(fr_sf) = usnap.get_face(pfi) else { continue }
+                                let sid_sf = fr_sf.surf_id.to_u64()
+                                if sid_sf >= usnap.surfaces.len() { continue }
+                                let is_shallow_fillet = match usnap.surfaces[sid_sf] {
+                                    .Cylinder { radius, .. } => radius >= 0.3 && radius <= 10.0
+                                    .Torus { minor_r, .. } => minor_r >= 0.3 && minor_r <= 10.0
+                                    _ => false
+                                }
+                                if is_shallow_fillet {
+                                    s2a_skip_face[pfi] = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Rebuild `uncut_bbs` strictly from STILL-UNCOVERED faces before running Stage 2A Z-slabs!
+            let uncut_bbs: Vec<(f64, f64, f64, f64, f64, f64)> = []
+            for ui_bb in 0..uncut_face_ids.len() {
+                if !s2a_skip_face[uncut_face_ids[ui_bb]] {
+                    uncut_bbs.push(uncut_face_bbs[ui_bb])
                 }
             }
 
@@ -4444,177 +4751,6 @@ priv fn run_residual_cam(
                     s2a_op2 = frag.op2_steps_dsl
                     s2a_slabs = frag.summary.op1_slabs + frag.summary.side_slabs + frag.summary.tilted_slabs + frag.summary.op2_slabs
                     s2a_holes = frag.summary.total_hole_pockets
-                }
-            }
-
-            // Stage 2A-Oblique: exact analytical 3+2 flat-endmill clearing on uncovered oblique planes
-            // (eliminates ball-end `patch_rows` carpets on flat chamfers/ramps!).
-            let obl_tools = ""
-            let obl_contours = ""
-            let obl_op1 = ""
-            let obl_op2 = ""
-            let obl_cnt: u64 = 0u64
-            if !opts.no_3p2 && !opts.no_tilted && !utris_rs.is_empty() {
-                let obl_wp_orig = d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -0.5 * ua_res.stock_dz_mm)
-                let obl_vz = -(opts.axial_allow_mm + ua_res.part_dz_mm)
-                let seen_obl_t: Vec<str> = []
-                let empty_cyls: Vec<d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D> = []
-                let ops_o1 = d2cnc_defeature_cam.residual_slicer.extract_oblique_planar_ops(
-                    utris_rs.view_of(), obl_wp_orig, ua_res.stock_dx_mm, ua_res.stock_dy_mm, ua_res.stock_dz_mm, obl_vz, false, ua_rs_cfg,
-                )
-                for oi in 0..ops_o1.len() {
-                    let op = ops_o1[oi]
-                    let td = op.dia.max(0.5)
-                    let cut_d = (op.w_top - op.w_face).max(0.2)
-                    // Law 3 physical tool-rigidity gate (`flute_len <= 5*D`, `reach <= 8*D`).
-                    let b_mnx = 1e30; let b_mxx = -1e30; let b_mny = 1e30; let b_mxy = -1e30
-                    for bp in op.boundary {
-                        if bp.x < b_mnx { b_mnx = bp.x }; if bp.x > b_mxx { b_mxx = bp.x }
-                        if bp.y < b_mny { b_mny = bp.y }; if bp.y > b_mxy { b_mxy = bp.y }
-                    }
-                    let b_span = std.f64.min(b_mxx - b_mnx, b_mxy - b_mny)
-                    let d_need_o = (cut_d + 0.15) / 7.8
-                    if td < d_need_o {
-                        let std_o: [f64; 16] = [0.5, 0.6, 0.8, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0]
-                        let upgraded = 0.0
-                        for sd_v in std_o {
-                            if sd_v >= d_need_o - 1e-6 { upgraded = sd_v; break }
-                        }
-                        if upgraded <= 0.0 || upgraded > b_span * 0.96 { continue }
-                        td = upgraded
-                    }
-                    let max_rc_o = ((8.0 * td) * 100.0).floor() / 100.0
-                    let max_fl_o = ((5.0 * td) * 100.0).floor() / 100.0
-                    if cut_d > max_rc_o - 0.02 { continue }
-                    let rcf = (std.f64.min(std.f64.max(cut_d + std.f64.min(1.5, td * 0.5), td * 2.5), max_rc_o) * 100.0).floor() / 100.0
-                    let flf = (std.f64.min(std.f64.min(std.f64.max(cut_d + std.f64.min(1.0, td * 0.25), td * 2.0), max_fl_o), rcf) * 100.0).floor() / 100.0
-                    let dt_k = (td * 100.0 + 0.5).floor().to_i64()
-                    let rb_k = (rcf * 10.0 + 0.5).floor().to_i64()
-                    let tn = "ua_obl_em_${dt_k}_r${rb_k}"
-                    let dup_ot = false
-                    for s_t in seen_obl_t { if s_t == tn { dup_ot = true; break } }
-                    if !dup_ot {
-                        seen_obl_t.push(tn.clone())
-                        let hd = std.f64.max(td + 2.0, 6.0)
-                        let hd_s = if hd < 32.0 { ", holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm" } else { "" }
-                        obl_tools.push("  tool ${tn} { type: flat_end_mill, dia: ${fmt_cb_fixed(td, 2u32)}mm, flute_len: ${fmt_cb_fixed(flf, 2u32)}mm, reach: ${fmt_cb_fixed(rcf, 2u32)}mm${hd_s} }\n")
-                    }
-                    let bnm = "ua_obl1_f${oi + 1}"
-                    obl_contours.push(d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(bnm.clone(), op.boundary.view_of(), empty_cyls.view_of()))
-                    let isl_s = ""
-                    for ii in 0..op.islands.len() {
-                        let inm = "ua_obl1_f${oi + 1}_i${ii + 1}"
-                        obl_contours.push(d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(inm.clone(), op.islands[ii].view_of(), empty_cyls.view_of()))
-                        if ii > 0u64 { isl_s.push(", ") }
-                        isl_s.push(inm)
-                    }
-                    obl_op1.push("\n  step \"Universal Oblique OP1 Face ${oi + 1} (A${fmt_cb_fixed(op.axis.tilt_a_deg, 3u32)} C${fmt_cb_fixed(op.axis.rotate_c_deg, 3u32)})\" {\n")
-                    obl_op1.push("    work_plane \"UA_OBL1_${oi + 1}\" (tilt_a: ${fmt_cb_fixed(op.axis.tilt_a_deg, 3u32)}deg, rotate_c: ${fmt_cb_fixed(op.axis.rotate_c_deg, 3u32)}deg, origin: (0.000mm, 0.000mm, ${fmt_cb_fixed(obl_wp_orig.z, 3u32)}mm)) {\n")
-                    obl_op1.push("      pocket {\n        tool:      ${tn}\n        boundary:  ${bnm}\n")
-                    if !isl_s.is_empty() { obl_op1.push("        islands:   [${isl_s}]\n") }
-                    obl_op1.push("        z_top:     ${fmt_cb_fixed(op.w_top, 3u32)}mm\n        z_bottom:  ${fmt_cb_fixed(op.w_face, 3u32)}mm\n      }\n    }\n  }\n")
-                    obl_cnt += 1u64
-                }
-                if !opts.no_op2 {
-                    let op2_tris_rs = d2cnc_defeature_cam.residual_slicer.flip_tris_front_to_back(utris_rs.view_of(), ua_res.stock_dz_mm)
-                    let ops_o2 = d2cnc_defeature_cam.residual_slicer.extract_oblique_planar_ops(
-                        op2_tris_rs.view_of(), obl_wp_orig, ua_res.stock_dx_mm, ua_res.stock_dy_mm, ua_res.stock_dz_mm, obl_vz, true, ua_rs_cfg,
-                    )
-                    for oi in 0..ops_o2.len() {
-                        let op = ops_o2[oi]
-                        let td = op.dia.max(0.5)
-                        let cut_d = (op.w_top - op.w_face).max(0.2)
-                        // Law 3 physical tool-rigidity gate (`flute_len <= 5*D`, `reach <= 8*D`).
-                        let b_mnx = 1e30; let b_mxx = -1e30; let b_mny = 1e30; let b_mxy = -1e30
-                        for bp in op.boundary {
-                            if bp.x < b_mnx { b_mnx = bp.x }; if bp.x > b_mxx { b_mxx = bp.x }
-                            if bp.y < b_mny { b_mny = bp.y }; if bp.y > b_mxy { b_mxy = bp.y }
-                        }
-                        let b_span = std.f64.min(b_mxx - b_mnx, b_mxy - b_mny)
-                        let d_need_o = (cut_d + 0.15) / 7.8
-                        if td < d_need_o {
-                            let std_o: [f64; 16] = [0.5, 0.6, 0.8, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0]
-                            let upgraded = 0.0
-                            for sd_v in std_o {
-                                if sd_v >= d_need_o - 1e-6 { upgraded = sd_v; break }
-                            }
-                            if upgraded <= 0.0 || upgraded > b_span * 0.96 { continue }
-                            td = upgraded
-                        }
-                        let max_rc_o = ((8.0 * td) * 100.0).floor() / 100.0
-                        let max_fl_o = ((5.0 * td) * 100.0).floor() / 100.0
-                        if cut_d > max_rc_o - 0.02 { continue }
-                        let rcf = (std.f64.min(std.f64.max(cut_d + std.f64.min(1.5, td * 0.5), td * 2.5), max_rc_o) * 100.0).floor() / 100.0
-                        let flf = (std.f64.min(std.f64.min(std.f64.max(cut_d + std.f64.min(1.0, td * 0.25), td * 2.0), max_fl_o), rcf) * 100.0).floor() / 100.0
-                        let dt_k = (td * 100.0 + 0.5).floor().to_i64()
-                        let rb_k = (rcf * 10.0 + 0.5).floor().to_i64()
-                        let tn = "ua_obl_em_${dt_k}_r${rb_k}"
-                        let dup_ot = false
-                        for s_t in seen_obl_t { if s_t == tn { dup_ot = true; break } }
-                        if !dup_ot {
-                            seen_obl_t.push(tn.clone())
-                            let hd = std.f64.max(td + 2.0, 6.0)
-                            let hd_s = if hd < 32.0 { ", holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm" } else { "" }
-                            obl_tools.push("  tool ${tn} { type: flat_end_mill, dia: ${fmt_cb_fixed(td, 2u32)}mm, flute_len: ${fmt_cb_fixed(flf, 2u32)}mm, reach: ${fmt_cb_fixed(rcf, 2u32)}mm${hd_s} }\n")
-                        }
-                        let bnm = "ua_obl2_f${oi + 1}"
-                        obl_contours.push(d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(bnm.clone(), op.boundary.view_of(), empty_cyls.view_of()))
-                        let isl_s = ""
-                        for ii in 0..op.islands.len() {
-                            let inm = "ua_obl2_f${oi + 1}_i${ii + 1}"
-                            obl_contours.push(d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(inm.clone(), op.islands[ii].view_of(), empty_cyls.view_of()))
-                            if ii > 0u64 { isl_s.push(", ") }
-                            isl_s.push(inm)
-                        }
-                        obl_op2.push("\n  step \"Universal Oblique OP2 Face ${oi + 1} (A${fmt_cb_fixed(op.axis.tilt_a_deg, 3u32)} C${fmt_cb_fixed(op.axis.rotate_c_deg, 3u32)})\" {\n")
-                        obl_op2.push("    work_plane \"UA_OBL2_${oi + 1}\" (tilt_a: ${fmt_cb_fixed(op.axis.tilt_a_deg, 3u32)}deg, rotate_c: ${fmt_cb_fixed(op.axis.rotate_c_deg, 3u32)}deg, origin: (0.000mm, 0.000mm, ${fmt_cb_fixed(obl_wp_orig.z, 3u32)}mm)) {\n")
-                        obl_op2.push("      pocket {\n        tool:      ${tn}\n        boundary:  ${bnm}\n")
-                        if !isl_s.is_empty() { obl_op2.push("        islands:   [${isl_s}]\n") }
-                        obl_op2.push("        z_top:     ${fmt_cb_fixed(op.w_top, 3u32)}mm\n        z_bottom:  ${fmt_cb_fixed(op.w_face, 3u32)}mm\n      }\n    }\n  }\n")
-                        obl_cnt += 1u64
-                    }
-                }
-            }
-
-            // Stage 2A-VGroove: exact 3+2 axial clearing of uncovered concave V-groove / hex-socket pairs.
-            let (vg_tools, vg_contours, vg_op1, vg_op2, vg_cnt) = if !opts.no_3p2 && !opts.no_tilted {
-                synthesize_missed_vgrooves_dsl(
-                    usnap, ua_frame, need_vg.view_of(), um, ucpos.view_of(),
-                    1.0, 1.0, ua_res.stock_dx_mm, ua_res.stock_dy_mm, ua_res.stock_dz_mm,
-                    !opts.no_op2, false,
-                )
-            } else {
-                ("", "", "", "", 0u64)
-            }
-
-            let s2b_tools = ""
-            let s2b_op1 = ""
-            let s2b_op2 = ""
-            let sf_tools_u: u64 = 0u64
-            let sf_patches_u: u64 = 0u64
-            let sf_cov_u: u32 = ua_res.covered_faces.to_u32()
-            if !opts.no_surface && !upkts_sf.is_empty() {
-                let uvise_z = -(opts.axial_allow_mm + ua_res.part_dz_mm)
-                let usf_cfg = d2cnc_defeature_cam.residual_surface.ResidualSurfaceConfig {
-                    enable_tilted_axes: !opts.no_3p2 && !opts.no_tilted,
-                    op1_vise_top_z_mm: uvise_z,
-                    op2_vise_top_z_mm: uvise_z,
-                    vise_clearance_mm: 0.50,
-                    freeform_only: true,
-                }
-                let usf_plan = d2cnc_defeature_cam.residual_surface.plan_residual_surface_finish(
-                    upkts_sf.view_of(),
-                    utris_sf.view_of(),
-                    -ua_res.stock_dz_mm,
-                    usf_cfg,
-                )
-                sf_tools_u = usf_plan.tools.len()
-                sf_patches_u = usf_plan.patches.len()
-                sf_cov_u = ua_res.covered_faces.to_u32() + usf_plan.total_covered_faces
-                if sf_patches_u > 0u64 {
-                    s2b_tools = d2cnc_defeature_cam.residual_surface.render_residual_ball_tools_dsl(usf_plan.tools.view_of())
-                    s2b_op1 = d2cnc_defeature_cam.residual_surface.render_residual_surface_steps_dsl(usf_plan, false)
-                    s2b_op2 = d2cnc_defeature_cam.residual_surface.render_residual_surface_steps_dsl(usf_plan, true)
                 }
             }
 
