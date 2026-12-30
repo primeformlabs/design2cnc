@@ -6541,12 +6541,15 @@ priv fn build_nurbs_flowline_patches_for_face(
     }
     if u_dom_hi - u_dom_lo < 1e-5 || v_dom_hi - v_dom_lo < 1e-5 { return (empty, false) }
 
-    // Invert up to 24 evenly strided face samples to find the active trimmed UV span.
+    // Invert up to 24 evenly strided face samples to find the active trimmed UV span and
+    // vote pointwise normal polarity (immune to global mean-normal cancellation on >180deg wraps).
     let np = face_raw.pts_cnc.len()
+    let has_nms = face_raw.norms_cnc.len() == np
     let stride = if np > 24u64 { np / 24u64 } else { 1u64 }
     let u_lo = std.f64.INFINITY; let u_hi = std.f64.NEG_INFINITY
     let v_lo = std.f64.INFINITY; let v_hi = std.f64.NEG_INFINITY
     let inv_ok = 0u64
+    let n_vote = 0.0
     let ki = 0u64
     while ki < np {
         let pw = xf16_inv_pt(xf16, face_raw.pts_cnc[ki])
@@ -6555,6 +6558,16 @@ priv fn build_nurbs_flowline_patches_for_face(
             let vv = d2cnc_defeature_cam.cam_common.clamp_f64(uv.y, v_dom_lo, v_dom_hi)
             if uu < u_lo { u_lo = uu }; if uu > u_hi { u_hi = uu }
             if vv < v_lo { v_lo = vv }; if vv > v_hi { v_hi = vv }
+            if has_nms {
+                if d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf, uu, vv) is .Ok((_, du_k, dv_k)) {
+                    let nk_op1 = xf16_apply_vec(xf16, du_k.cross(dv_k))
+                    let nk_l = nk_op1.norm()
+                    if nk_l > 1e-7 {
+                        let fn_k = face_raw.norms_cnc[ki]
+                        n_vote += (nk_op1.x * fn_k[0] + nk_op1.y * fn_k[1] + nk_op1.z * fn_k[2]) / nk_l
+                    }
+                }
+            }
             inv_ok += 1u64
         }
         ki += stride
@@ -6567,14 +6580,20 @@ priv fn build_nurbs_flowline_patches_for_face(
     let is_op2 = has_op2 && mn_f.z < -0.15
     let vise_ceil = if is_op2 { cfg.op2_vise_top_z_mm } else { cfg.op1_vise_top_z_mm }
 
-    // Sample midpoint of UV span to determine global normal polarity sign.
+    // Use pointwise normal vote when decisive; fall back to midpoint dot against `mn_f`.
     let u_mid = 0.5 * (u_lo + u_hi)
     let v_mid = 0.5 * (v_lo + v_hi)
     let .Ok((_, du_m, dv_m)) = d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf, u_mid, v_mid) else { return (empty, false) }
     let nm_m_op1 = xf16_apply_vec(xf16, du_m.cross(dv_m))
     let nm_ml = nm_m_op1.norm()
     if nm_ml < 1e-7 { return (empty, false) }
-    let n_sign = if nm_m_op1.scale(1.0 / nm_ml).dot(mn_f) < 0.0 { -1.0 } else { 1.0 }
+    let n_sign = if n_vote.abs() >= 1e-4 {
+        if n_vote < 0.0 { -1.0 } else { 1.0 }
+    } else if nm_m_op1.scale(1.0 / nm_ml).dot(mn_f) < 0.0 {
+        -1.0
+    } else {
+        1.0
+    }
 
     // Adaptive grid sizing (10..36 per axis) bounded by full 2D midpoint chord sagitta.
     let nu: u64 = 10u64
