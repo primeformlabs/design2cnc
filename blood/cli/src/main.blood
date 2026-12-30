@@ -4128,17 +4128,21 @@ priv fn run_residual_cam(
             enable_3p2_tilted: !opts.no_3p2 && !opts.no_tilted,
             enable_op2_flip: !opts.no_op2,
         }
-        // Single-pass in-process mesh reuse for UA (`#46` P3): tessellate (or load `--mesh-cache`)
-        // ONCE and share across Stage 1 analytical synthesis AND Stage 2A/2B without re-tessellating!
-        let ua_pre_mesh_ok = match get_or_tessellate_mesh(body.brep, ua_rs_cfg.tess_deflection_mm, 0.08, false, cached_mesh_raw, want_mesh_cache, mut out_mesh_cache, mut fuel) {
-            .Ok(m) => { shared_mesh_opt = .Some(m); true }
-            .Err(_) => false,
+        // Single-pass in-process mesh reuse for UA (`#46` P3):
+        // - On mega-parts (`nf > 1000`), `prismatic_analytical`'s own `op1_defl` is already
+        //   `0.015mm`, so reuse `shared_mesh_opt` (`--mesh-cache`) directly across Stage 1 and 2A/2B.
+        // - On `nf <= 1000`, keep `synthesize_analytical_prismatic`'s exact `0.008mm`/`0.012mm`
+        //   mesh so tight `0.005..0.02mm` pocket/bevel prism guards never false-reject cavities,
+        //   while Stage 2A/2B still hits `--mesh-cache` directly without re-tessellating.
+        if body.brep.snap.faces.len() > 1000u64 {
+            if get_or_tessellate_mesh(body.brep, ua_rs_cfg.tess_deflection_mm, 0.08, false, cached_mesh_raw, want_mesh_cache, mut out_mesh_cache, mut fuel) is .Ok(m) {
+                shared_mesh_opt = .Some(m)
+            }
         }
         let ua_res = match shared_mesh_opt {
             .Some(um_ref) => d2cnc_defeature_cam.prismatic_analytical.synthesize_analytical_prismatic_with_mesh(body.brep.snap, ua_frame, ua_cfg, um_ref),
             .None => d2cnc_defeature_cam.prismatic_analytical.synthesize_analytical_prismatic(body.brep.snap, ua_frame, ua_cfg),
         }
-        let _ = ua_pre_mesh_ok
         let ua_is_high_cov = ua_res.total_faces > 0u64
             && ua_res.outer_tier_count > 0u64
             && ua_res.covered_faces * 100u64 >= ua_res.total_faces * 80u64
