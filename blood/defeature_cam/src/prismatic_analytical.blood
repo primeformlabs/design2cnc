@@ -5180,6 +5180,45 @@ priv fn pa_face_floor_fillet_rad(
     .Some(r_cand)
 }
 
+/// Exact maximum `w = x*wx + y*wy` of any point on or inside closed 2D polygon `pts`
+/// whose horizontal projection `h = x*hx + y*hy` falls inside `[h_min, h_max]`.
+priv fn pa_poly_max_w_in_hband(
+    pts: [d2cnc_brep_core.geom.Pt2],
+    hx: f64, hy: f64,
+    wx: f64, wy: f64,
+    h_min: f64, h_max: f64,
+) -> f64 {
+    let n = pts.len()
+    if n < 3u64 { return -1e30 }
+    let best_w = -1e30
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1u64) % n]
+        let ha = a.x * hx + a.y * hy
+        let hb = b.x * hx + b.y * hy
+        if ha.max(hb) < h_min || ha.min(hb) > h_max { continue }
+        let wa = a.x * wx + a.y * wy
+        let wb = b.x * wx + b.y * wy
+        let dh = hb - ha
+        let t0 = 0.0
+        let t1 = 1.0
+        if dh.abs() > 1e-12 {
+            let ta = (h_min - ha) / dh
+            let tb = (h_max - ha) / dh
+            let lo = ta.min(tb)
+            let hi = ta.max(tb)
+            if lo > t0 { t0 = lo }
+            if hi < t1 { t1 = hi }
+            if t0 > t1 + 1e-12 { continue }
+        }
+        let w0 = wa + t0 * (wb - wa)
+        let w1 = wa + t1 * (wb - wa)
+        let wm = w0.max(w1)
+        if wm > best_w { best_w = wm }
+    }
+    best_w
+}
+
 priv fn pa_stage_planar_pockets(
     snap: d2cnc_brep_core.topo.BrepSnapshot,
     stock_to_op1: d2cnc_brep_core.geom.Frame3,
@@ -6307,13 +6346,12 @@ priv fn pa_stage_planar_pockets(
             continue
         }
 
-        // Side-axis residual stock-top tightening (`#360`): when a cardinal side face (`±X/±Y`)
-        // carries protruding boss islands (`!isls.is_empty()`) and Op 1 `outer_tiers` already
-        // cleared all raw stock outside the boss silhouette across `fi`'s full Z-range, tighten
-        // `z_top_p` from raw stock face `z_ext` down to `w_boss_max + 2.0mm` so Law 3 `reach <= 8xD`
-        // reflects the real residual boss protrusion instead of the full stock length!
+        // Side-axis residual stock-top tightening (`#360` / Wave 78-J): when a cardinal side face
+        // (`±X/±Y`) has its full Op 1 Z-range cleared by Op 1 `outer_tiers`, tighten `z_top_p`
+        // from raw stock face `z_ext` down to the real residual outer silhouette / boss top so
+        // Law 3 `reach <= 8xD` reflects actual cut depth instead of raw stock air!
         let z_top_p = z_ext
-        if ax_i >= 2u8 && ax_i < 6u8 && !isls.is_empty() && !outer_tiers.is_empty() && !op1_tris.is_empty() && fi < cloud.face_bb_op1.len() {
+        if ax_i >= 2u8 && ax_i < 6u8 && !outer_tiers.is_empty() && !op1_tris.is_empty() && fi < cloud.face_bb_op1.len() {
             let fbb = cloud.face_bb_op1[fi]
             let fz0 = fbb.4; let fz1 = fbb.5
             let tiers_span = false
@@ -6328,7 +6366,7 @@ priv fn pa_stage_planar_pockets(
             if tier_z_lo <= fz0 + 0.25 && tier_z_hi >= fz1 - 0.25 {
                 tiers_span = true
             }
-            if tiers_span {
+            if tiers_span && !isls.is_empty() {
                 let w_boss_max = z_bot_p
                 for tr in op1_tris {
                     for tp in [tr.a, tr.b, tr.c] {
@@ -6344,7 +6382,6 @@ priv fn pa_stage_planar_pockets(
                     }
                 }
                 if w_boss_max > z_bot_p + 0.5 && w_boss_max + 2.5 < z_ext {
-                    // Verify no Op 1 outer-tier contour inside `ol_lp`'s horizontal extent protrudes past `w_boss_max + 1.5`.
                     let tiers_clear = true
                     for ot in outer_tiers {
                         if ot.op2_only || ot.poly_pts.is_empty() { continue }
@@ -6368,6 +6405,55 @@ priv fn pa_stage_planar_pockets(
                         z_top_p = (w_boss_max + 2.0).min(z_ext)
                     }
                 }
+            } else if tiers_span && isls.is_empty() {
+                // Non-island pocket on a cardinal side wall already contoured by Op 1 `outer_tiers`:
+                // bound `z_top_p` by BOTH the exact max `w` of every overlapping Op 1 outer-tier
+                // island polygon AND all `op1_tris` vertices across a holder-clearance padded band.
+                let is_u_horiz = (ca.u.z).abs() < 0.5
+                let hx = if is_u_horiz { ca.u.x } else { ca.v.x }
+                let hy = if is_u_horiz { ca.u.y } else { ca.v.y }
+                let h_lo_base = if is_u_horiz { ol_lp.min_x } else { ol_lp.min_y }
+                let h_hi_base = if is_u_horiz { ol_lp.max_x } else { ol_lp.max_y }
+                let w_safe_top = z_bot_p
+                let pad_tri = 6.0
+                for tr in op1_tris {
+                    for tp in [tr.a, tr.b, tr.c] {
+                        let tw = tp.x * ca.w.x + tp.y * ca.w.y + tp.z * ca.w.z
+                        if tw <= w_safe_top { continue }
+                        let tu = tp.x * ca.u.x + tp.y * ca.u.y + tp.z * ca.u.z
+                        let tv = tp.x * ca.v.x + tp.y * ca.v.y + tp.z * ca.v.z
+                        if tu >= ol_lp.min_x - pad_tri && tu <= ol_lp.max_x + pad_tri
+                            && tv >= ol_lp.min_y - pad_tri && tv <= ol_lp.max_y + pad_tri
+                        {
+                            w_safe_top = tw
+                        }
+                    }
+                }
+                let ot_ok = true
+                for ot in outer_tiers {
+                    if ot.op2_only || ot.poly_pts.is_empty() { continue }
+                    if ot.z_top < fz0 + 0.20 || ot.z_bot > fz1 - 0.20 { continue }
+                    let pad_ot = (ot.tool_dia * 0.5 + 1.0).max(6.0)
+                    let w_ot = pa_poly_max_w_in_hband(
+                        ot.poly_pts.view_of(), hx, hy, ca.w.x, ca.w.y,
+                        h_lo_base - pad_ot, h_hi_base + pad_ot,
+                    )
+                    if w_ot > w_safe_top { w_safe_top = w_ot }
+                    for ei in ot.extra_islands {
+                        let w_ei = pa_poly_max_w_in_hband(
+                            ei.view_of(), hx, hy, ca.w.x, ca.w.y,
+                            h_lo_base - pad_ot, h_hi_base + pad_ot,
+                        )
+                        if w_ei > w_safe_top { w_safe_top = w_ei }
+                    }
+                    if w_safe_top + 1.0 >= z_ext {
+                        ot_ok = false
+                        break
+                    }
+                }
+                if ot_ok && w_safe_top > z_bot_p + 0.25 && w_safe_top + 1.0 < z_ext {
+                    z_top_p = (w_safe_top + 0.5).min(z_ext)
+                }
             }
         }
 
@@ -6387,11 +6473,11 @@ priv fn pa_stage_planar_pockets(
         let pref_p = if used_obl_bbox {
             (span_min * 0.45).min(20.0).max(6.0)
         } else if n_sharp > 0u64 && pkt_area <= 600.0 && !ol_lp.is_full_circle {
-            let d_floor_p = if pkt_area <= 180.0 && depth <= 8.0 { 0.40 } else { 1.5 }
+            let d_floor_p = if (pkt_area <= 180.0 && depth <= 8.0) || (pkt_area <= 350.0 && depth <= 5.0) { 0.40 } else { 1.5 }
             let d_rigid = (depth / (if d_floor_p < 1.0 { 7.5 } else { 6.0 })).max(d_floor_p)
             d_rigid.min(min_r * 2.0).max(d_floor_p)
         } else {
-            (min_r * 2.0).min(12.0).max(0.8)
+            (min_r * 2.0).min(12.0).max(if depth <= 8.0 { 0.40 } else { 0.8 })
         }
         let td = pa_pick_rigid_for_depth(pref_p, max_fit_p, depth)
         if td <= 0.0 { continue }
@@ -9561,11 +9647,11 @@ priv fn pa_stage_thru_and_open_pockets(
             let n_sharp_s = pa_count_sharp_concave_corners(slp)
             let area_s = (slp.signed_area).abs()
             let pref_s = if n_sharp_s > 0u64 && area_s <= 600.0 {
-                let d_floor_s = if area_s <= 180.0 && depth_s <= 8.0 { 0.40 } else { 1.5 }
+                let d_floor_s = if (area_s <= 180.0 && depth_s <= 8.0) || (area_s <= 350.0 && depth_s <= 5.0) { 0.40 } else { 1.5 }
                 let d_rigid_s = (depth_s / (if d_floor_s < 1.0 { 7.5 } else { 6.0 })).max(d_floor_s)
                 d_rigid_s.min(min_rs * 2.0).max(d_floor_s)
             } else {
-                (min_rs * 2.0).min(12.0).max(0.8)
+                (min_rs * 2.0).min(12.0).max(if depth_s <= 8.0 { 0.40 } else { 0.8 })
             }
             let td_s = pa_pick_rigid_for_depth(pref_s, (span_s * 0.94).min(25.0), depth_s)
             if td_s <= 0.0 { continue }
