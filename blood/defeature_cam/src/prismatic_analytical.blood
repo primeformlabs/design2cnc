@@ -9054,6 +9054,224 @@ priv fn pa_stage_thru_and_open_pockets(
     }
     }
 
+    // 5b3. General opposing-wall 3+2 side-axis through-window / tunnel detector:
+    //      Recovers rectangular & corner-filleted through-windows along ±X (`PA_PX/NX`) and ±Y
+    //      (`PA_PY/NY`) whose entry faces are split by full-radius rounded bars (so no closed planar
+    //      inner loop exists for Step 5b2). Strictly guarded end-to-end by `tris_block_prism`
+    //      across `[w_opp - 0.05, w_ext + 0.05]` and automatically split across opposite side axes
+    //      for Law 3 rigidity when `full_depth > 7.8 * pref_d`!
+    if cfg.enable_side_axes && !op1_tris.is_empty() && axes.len() >= 6u64 {
+        let side_pairs: [(u8, u8); 2] = [(2u8, 3u8), (4u8, 5u8)]
+        for sp_ax in side_pairs {
+            let pos_ax = sp_ax.0
+            let neg_ax = sp_ax.1
+            let ca = axes[pos_ax.to_u64()]
+            let ca_neg = axes[neg_ax.to_u64()]
+            let (w_opp, w_ext) = pa_axis_stock_bounds(ca.w, stock_half_x, stock_half_y, op1_z_top, op1_z_bot)
+            if w_ext - w_opp < 1.0 { continue }
+
+            // Collect uncovered planar walls perpendicular to `ca.u` (`+u`/`-u`) and `ca.v` (`+v`/`-v`).
+            let up_fid: Vec<u64> = []; let up_c: Vec<f64> = []; let up_v0: Vec<f64> = []; let up_v1: Vec<f64> = []; let up_w0: Vec<f64> = []; let up_w1: Vec<f64> = []
+            let un_fid: Vec<u64> = []; let un_c: Vec<f64> = []; let un_v0: Vec<f64> = []; let un_v1: Vec<f64> = []; let un_w0: Vec<f64> = []; let un_w1: Vec<f64> = []
+            let vp_fid: Vec<u64> = []; let vp_c: Vec<f64> = []; let vp_u0: Vec<f64> = []; let vp_u1: Vec<f64> = []; let vp_w0: Vec<f64> = []; let vp_w1: Vec<f64> = []
+            let vn_fid: Vec<u64> = []; let vn_c: Vec<f64> = []; let vn_u0: Vec<f64> = []; let vn_u1: Vec<f64> = []; let vn_w0: Vec<f64> = []; let vn_w1: Vec<f64> = []
+
+            for fi_w in 0..nf {
+                if covered[fi_w] || fi_w >= cloud.face_pts_op1.len() || cloud.face_pts_op1[fi_w].is_empty() { continue }
+                let .Some(fr_w) = snap.get_face(fi_w) else { continue }
+                let sid_w = fr_w.surf_id.to_u64()
+                if sid_w >= snap.surfaces.len() { continue }
+                let .Plane { frame: pf_w } = snap.surfaces[sid_w] else { continue }
+                let nw = pa_unit(pa_world_to_frame_vec(stock_to_op1, pf_w.z_dir))
+                if !fr_w.forward { nw = nw.neg() }
+                let du_n = nw.dot(ca.u)
+                let dv_n = nw.dot(ca.v)
+                if du_n.abs() < cfg.axis_cos_tol && dv_n.abs() < cfg.axis_cos_tol { continue }
+                let u_mn = 1e30; let u_mx = -1e30; let v_mn = 1e30; let v_mx = -1e30; let w_mn = 1e30; let w_mx = -1e30
+                for p in cloud.face_pts_op1[fi_w] {
+                    let pu = p.x * ca.u.x + p.y * ca.u.y + p.z * ca.u.z
+                    let pv = p.x * ca.v.x + p.y * ca.v.y + p.z * ca.v.z
+                    let pw = p.x * ca.w.x + p.y * ca.w.y + p.z * ca.w.z
+                    if pu < u_mn { u_mn = pu }; if pu > u_mx { u_mx = pu }
+                    if pv < v_mn { v_mn = pv }; if pv > v_mx { v_mx = pv }
+                    if pw < w_mn { w_mn = pw }; if pw > w_mx { w_mx = pw }
+                }
+                if w_mx - w_mn < 1.0 { continue }
+                let po_w = pa_world_to_frame_pt(stock_to_op1, pf_w.origin)
+                if du_n >= cfg.axis_cos_tol {
+                    up_fid.push(fi_w); up_c.push(po_w.x * ca.u.x + po_w.y * ca.u.y + po_w.z * ca.u.z)
+                    up_v0.push(v_mn); up_v1.push(v_mx); up_w0.push(w_mn); up_w1.push(w_mx)
+                } else if du_n <= -cfg.axis_cos_tol {
+                    un_fid.push(fi_w); un_c.push(po_w.x * ca.u.x + po_w.y * ca.u.y + po_w.z * ca.u.z)
+                    un_v0.push(v_mn); un_v1.push(v_mx); un_w0.push(w_mn); un_w1.push(w_mx)
+                } else if dv_n >= cfg.axis_cos_tol {
+                    vp_fid.push(fi_w); vp_c.push(po_w.x * ca.v.x + po_w.y * ca.v.y + po_w.z * ca.v.z)
+                    vp_u0.push(u_mn); vp_u1.push(u_mx); vp_w0.push(w_mn); vp_w1.push(w_mx)
+                } else if dv_n <= -cfg.axis_cos_tol {
+                    vn_fid.push(fi_w); vn_c.push(po_w.x * ca.v.x + po_w.y * ca.v.y + po_w.z * ca.v.z)
+                    vn_u0.push(u_mn); vn_u1.push(u_mx); vn_w0.push(w_mn); vn_w1.push(w_mx)
+                }
+            }
+            if up_fid.is_empty() || un_fid.is_empty() || vp_fid.is_empty() || vn_fid.is_empty() { continue }
+            if up_fid.len() * un_fid.len() > 256u64 || vp_fid.len() * vn_fid.len() > 256u64 { continue }
+
+            for ia in 0..up_fid.len() {
+                if covered[up_fid[ia]] { continue }
+                let u0_t = up_c[ia]
+                for ib in 0..un_fid.len() {
+                    if covered[un_fid[ib]] { continue }
+                    let u1_t = un_c[ib]
+                    if u1_t - u0_t < 2.0 { continue }
+                    let wu0 = up_w0[ia].max(un_w0[ib]); let wu1 = up_w1[ia].min(un_w1[ib])
+                    if wu1 - wu0 < 1.0 { continue }
+                    for ic in 0..vp_fid.len() {
+                        if covered[vp_fid[ic]] { continue }
+                        let v0_t = vp_c[ic]
+                        if vp_u1[ic] < u0_t + 0.5 || vp_u0[ic] > u1_t - 0.5 { continue }
+                        if up_v1[ia] < v0_t + 0.5 || un_v1[ib] < v0_t + 0.5 { continue }
+                        for id in 0..vn_fid.len() {
+                            if covered[vn_fid[id]] { continue }
+                            let v1_t = vn_c[id]
+                            if v1_t - v0_t < 2.0 { continue }
+                            if vn_u1[id] < u0_t + 0.5 || vn_u0[id] > u1_t - 0.5 { continue }
+                            if up_v0[ia] > v1_t - 0.5 || un_v0[ib] > v1_t - 0.5 { continue }
+                            let wv0 = wu0.max(vp_w0[ic]).max(vn_w0[id])
+                            let wv1 = wu1.min(vp_w1[ic]).min(vn_w1[id])
+                            if wv1 - wv0 < 1.0 { continue }
+
+                            // Detect uniform concave corner fillet radius `r_cor` along `ca.w` inside `[u0_t, u1_t] x [v0_t, v1_t]`.
+                            let r_cor = 0.0
+                            let cor_fids: Vec<u32> = []
+                            let min_sp_t = (u1_t - u0_t).min(v1_t - v0_t)
+                            for fc in 0..nf {
+                                if covered[fc] { continue }
+                                let .Some(frc) = snap.get_face(fc) else { continue }
+                                let sidc = frc.surf_id.to_u64()
+                                if sidc >= snap.surfaces.len() { continue }
+                                let .Cylinder { frame: cfc, radius: rc_f } = snap.surfaces[sidc] else { continue }
+                                if rc_f < 0.35 || rc_f >= min_sp_t * 0.45 { continue }
+                                let ax_c = pa_unit(pa_world_to_frame_vec(stock_to_op1, cfc.z_dir))
+                                if (ax_c.dot(ca.w)).abs() < cfg.axis_cos_tol { continue }
+                                let co = pa_world_to_frame_pt(stock_to_op1, cfc.origin)
+                                let cu = co.x * ca.u.x + co.y * ca.u.y + co.z * ca.u.z
+                                let cv = co.x * ca.v.x + co.y * ca.v.y + co.z * ca.v.z
+                                let hu_ok = ((cu - u0_t) - rc_f).abs() <= 0.15 || ((u1_t - cu) - rc_f).abs() <= 0.15
+                                let hv_ok = ((cv - v0_t) - rc_f).abs() <= 0.15 || ((v1_t - cv) - rc_f).abs() <= 0.15
+                                if !hu_ok || !hv_ok { continue }
+                                let (fw_lo_c, fw_hi_c) = pa_face_w_bounds(snap, stock_to_op1, cloud, fc, ca)
+                                if fw_hi_c.min(wv1) - fw_lo_c.max(wv0) < 1.0 { continue }
+                                if rc_f > r_cor { r_cor = rc_f }
+                                cor_fids.push(fc.to_u32())
+                            }
+                            let tun_lp = pa_make_rounded_rect_loop(u0_t, u1_t, v0_t, v1_t, r_cor)
+                            // Skip if already covered by an existing pocket on `pos_ax` or `neg_ax`.
+                            let dup_t = false
+                            for ep in pockets {
+                                if ep.axis_idx == pos_ax
+                                    && (ep.outer.min_x - tun_lp.min_x).abs() <= 0.15
+                                    && (ep.outer.max_x - tun_lp.max_x).abs() <= 0.15
+                                    && (ep.outer.min_y - tun_lp.min_y).abs() <= 0.15
+                                    && (ep.outer.max_y - tun_lp.max_y).abs() <= 0.15
+                                {
+                                    dup_t = true; break
+                                }
+                            }
+                            if dup_t { continue }
+                            // Strict end-to-end zero-gouge check across `[w_opp - 0.05, w_ext + 0.05]`!
+                            if pa_has_material_above_loop(cloud, tun_lp, [], ca.u, ca.v, ca.w, w_opp, w_ext, 0.03) {
+                                continue
+                            }
+                            if d2cnc_defeature_cam.cam_common.tris_block_prism(
+                                op1_tris, tun_lp, [], ca.u, ca.v, ca.w, w_opp - 0.05, w_ext + 0.05,
+                                d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.03 },
+                            ) {
+                                continue
+                            }
+                            let full_d = (w_ext - w_opp).max(0.5)
+                            let pref_t = if r_cor >= 0.4 { (r_cor * 2.0).min(12.0) } else { (min_sp_t * 0.45).min(12.0).max(1.5) }
+                            let max_t = (min_sp_t * 0.94).min(25.0)
+                            let split_2 = full_d > pref_t * 7.8 && full_d > 6.0
+                            let eff_d = if split_2 { 0.5 * full_d + 0.25 } else { full_d }
+                            let td_t = pa_pick_rigid_for_depth(pref_t, max_t, eff_d)
+                            if td_t <= 0.0 { continue }
+                            let tn_t = pa_register_tool(mut tools, td_t, eff_d)
+                            let cov_t: Vec<u32> = [up_fid[ia].to_u32(), un_fid[ib].to_u32(), vp_fid[ic].to_u32(), vn_fid[id].to_u32()]
+                            covered[up_fid[ia]] = true; covered[un_fid[ib]] = true
+                            covered[vp_fid[ic]] = true; covered[vn_fid[id]] = true
+                            for cf_c in cor_fids {
+                                covered[cf_c.to_u64()] = true
+                                pa_push_unique_u32(mut cov_t, cf_c)
+                            }
+                            if !split_2 {
+                                let p_idx_t = pockets.len() + 1u64
+                                pockets.push(PlanarPocketOp {
+                                    floor_face: up_fid[ia].to_u32(),
+                                    axis_idx: pos_ax,
+                                    outer: tun_lp,
+                                    islands: [],
+                                    z_top: w_ext,
+                                    z_bot: w_opp,
+                                    tool_dia: td_t,
+                                    tool_name: tn_t,
+                                    cname: "pa_tun_${p_idx_t}",
+                                    island_cnames: [],
+                                    covered_faces: cov_t,
+                                })
+                            } else {
+                                let w_mid_t = 0.5 * (w_ext + w_opp)
+                                let p_idx_t1 = pockets.len() + 1u64
+                                pockets.push(PlanarPocketOp {
+                                    floor_face: up_fid[ia].to_u32(),
+                                    axis_idx: pos_ax,
+                                    outer: tun_lp,
+                                    islands: [],
+                                    z_top: w_ext,
+                                    z_bot: (w_mid_t - 0.25).max(w_opp),
+                                    tool_dia: td_t,
+                                    tool_name: tn_t.clone(),
+                                    cname: "pa_tun_${p_idx_t1}",
+                                    island_cnames: [],
+                                    covered_faces: cov_t,
+                                })
+                                // Project exact 3D tunnel corners onto opposite side axis `ca_neg`!
+                                let un0 = 1e30; let un1 = -1e30; let vn0 = 1e30; let vn1 = -1e30
+                                for cu_k in [u0_t, u1_t] {
+                                    for cv_k in [v0_t, v1_t] {
+                                        let px_k = ca.u.x * cu_k + ca.v.x * cv_k + ca.w.x * w_mid_t
+                                        let py_k = ca.u.y * cu_k + ca.v.y * cv_k + ca.w.y * w_mid_t
+                                        let pz_k = ca.u.z * cu_k + ca.v.z * cv_k + ca.w.z * w_mid_t
+                                        let nu_k = px_k * ca_neg.u.x + py_k * ca_neg.u.y + pz_k * ca_neg.u.z
+                                        let nv_k = px_k * ca_neg.v.x + py_k * ca_neg.v.y + pz_k * ca_neg.v.z
+                                        if nu_k < un0 { un0 = nu_k }; if nu_k > un1 { un1 = nu_k }
+                                        if nv_k < vn0 { vn0 = nv_k }; if nv_k > vn1 { vn1 = nv_k }
+                                    }
+                                }
+                                let tun_lp_neg = pa_make_rounded_rect_loop(un0, un1, vn0, vn1, r_cor)
+                                let p_idx_t2 = pockets.len() + 1u64
+                                pockets.push(PlanarPocketOp {
+                                    floor_face: un_fid[ib].to_u32(),
+                                    axis_idx: neg_ax,
+                                    outer: tun_lp_neg,
+                                    islands: [],
+                                    z_top: -w_opp,
+                                    z_bot: (-w_mid_t - 0.25).max(-w_ext),
+                                    tool_dia: td_t,
+                                    tool_name: tn_t,
+                                    cname: "pa_tun_${p_idx_t2}",
+                                    island_cnames: [],
+                                    covered_faces: [],
+                                })
+                            }
+                            break
+                        }
+                        if covered[up_fid[ia]] || covered[un_fid[ib]] { break }
+                    }
+                    if covered[up_fid[ia]] { break }
+                }
+            }
+        }
+    }
+
     // 5b-open. Open-rim annular outer rebate promotion (`#214` Item 2):
     //     When an Op 1 (+Z) or Op 2 (-Z) pocket with islands touches a circular full-depth
     //     `outer_tiers[0]` perimeter, promote its scalloped outer boundary to a clean expanded
@@ -9496,6 +9714,38 @@ priv fn pa_stage_arch_channels(
             break
         }
     }
+}
+
+/// Builds a CCW axis-aligned rectangle (or rounded rectangle when `r_cor > 0.1mm`) `Loop2Cam`.
+priv fn pa_make_rounded_rect_loop(
+    u0: f64,
+    u1: f64,
+    v0: f64,
+    v1: f64,
+    r_cor: f64,
+) -> d2cnc_defeature_cam.cam_common.Loop2Cam {
+    if r_cor <= 0.10 {
+        return d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam {
+            segs: [
+                d2cnc_defeature_cam.cam_common.Seg2Cam { x0: u0, y0: v0, x1: u1, y1: v0, is_arc: false },
+                d2cnc_defeature_cam.cam_common.Seg2Cam { x0: u1, y0: v0, x1: u1, y1: v1, is_arc: false },
+                d2cnc_defeature_cam.cam_common.Seg2Cam { x0: u1, y0: v1, x1: u0, y1: v1, is_arc: false },
+                d2cnc_defeature_cam.cam_common.Seg2Cam { x0: u0, y0: v1, x1: u0, y1: v0, is_arc: false },
+            ],
+        })
+    }
+    let r = r_cor.min(0.45 * (u1 - u0).min(v1 - v0))
+    let segs: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = [
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: u0 + r, y0: v0, x1: u1 - r, y1: v0, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: u1 - r, y0: v0, x1: u1, y1: v0 + r, is_arc: true, rad: r, cw: false, cx: u1 - r, cy: v0 + r },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: u1, y0: v0 + r, x1: u1, y1: v1 - r, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: u1, y0: v1 - r, x1: u1 - r, y1: v1, is_arc: true, rad: r, cw: false, cx: u1 - r, cy: v1 - r },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: u1 - r, y0: v1, x1: u0 + r, y1: v1, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: u0 + r, y0: v1, x1: u0, y1: v1 - r, is_arc: true, rad: r, cw: false, cx: u0 + r, cy: v1 - r },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: u0, y0: v1 - r, x1: u0, y1: v0 + r, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: u0, y0: v0 + r, x1: u0 + r, y1: v0, is_arc: true, rad: r, cw: false, cx: u0 + r, cy: v0 + r },
+    ]
+    d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam { segs })
 }
 
 priv fn pa_translate_loop2(
