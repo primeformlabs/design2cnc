@@ -2079,11 +2079,14 @@ priv fn build_surface_patch_inner_tori(
         }
 
         if total_cells == 0u32 { return .None }
-        if occluded_cells.to_f64() / total_cells.to_f64() <= cfg.max_occluded_ratio {
+        let occ_ratio = occluded_cells.to_f64() / total_cells.to_f64()
+        let has_overhang_cliff = occluded_cells > 0u32 && w_patch_max > w_hi + 65.0
+        if occ_ratio <= cfg.max_occluded_ratio && !has_overhang_cliff {
             break
         }
         // Partial-occlusion salvage: if enough unoccluded nodes survive inside a strictly smaller
-        // UV sub-box, retry once over that accessible sub-region instead of discarding the whole patch.
+        // UV sub-box, retry once over that accessible sub-region instead of discarding the whole
+        // patch or leaving a giant occluded overhang cliff that bloats Law 3 tool reach/diameter.
         if allow_trim && vis_cells >= 4u32 && vis_u0.is_finite() && vis_v0.is_finite() {
             let tsu = vis_u1 - vis_u0
             let tsv = vis_v1 - vis_v0
@@ -2096,6 +2099,9 @@ priv fn build_surface_patch_inner_tori(
                 allow_trim = false
                 continue
             }
+        }
+        if occ_ratio <= cfg.max_occluded_ratio {
+            break
         }
         return .None
     }
@@ -2698,11 +2704,17 @@ priv fn build_swarf_strip_for_face(
     let span_t = t_hi - t_lo
     let span_a = a_hi - a_lo
     if span_t < 2.0 || span_a < 1.5 { return .None }
-    let dia_0 = d2cnc_defeature_cam.cam_common.clamp_f64(min_f(2.0, min_f(span_t * 0.30, span_a * 0.50)), max_f(min_ball_dia_mm, 0.8), 2.5)
-    let dia_tries: [f64; 2] = [dia_0, max_f(min_ball_dia_mm, 0.8)]
+    // Snap candidate diameters through Law 3 BEFORE rail offsetting & 0G slab checks so
+    // `intern_ball_tool` can never step up the emitted cutter radius past the verified `r`!
+    let reach_est = max_f(4.0, span_a + 2.0)
+    let dia_0_raw = d2cnc_defeature_cam.cam_common.clamp_f64(min_f(2.0, min_f(span_t * 0.30, span_a * 0.50)), max_f(min_ball_dia_mm, 0.8), 2.5)
+    let dia_0 = select_law3_rigid_ball_dia(dia_0_raw, reach_est)
+    let dia_1 = select_law3_rigid_ball_dia(max_f(min_ball_dia_mm, 0.8), reach_est)
+    let dia_tries: [f64; 2] = [dia_0, dia_1]
     for dt_idx in 0..2u64 {
         let dia = dia_tries[dt_idx]
-        if dt_idx == 1u64 && dia >= dia_0 - 0.15 { break }
+        if dt_idx == 1u64 && (dia - dia_0).abs() < 0.05 { break }
+        if dia > 2.5 + 1e-6 || dia > span_t * 0.65 { continue }
         let r = 0.5 * dia
         let end_pad = 0.85 * r
         let t_s0 = t_lo + end_pad
@@ -2774,6 +2786,16 @@ priv fn build_swarf_strip_for_face(
             continue
         }
         let n_st_eff = top_rail.len()
+        // Guarantee exact diameter parity with Law 3 `intern_ball_tool` across all emitted stations.
+        let reach_act = 4.0
+        for si in 0..n_st_eff {
+            let tp = top_rail[si]; let bp = bot_rail[si]
+            let dxs = tp[0] - bp[0]; let dys = tp[1] - bp[1]; let dzs = tp[2] - bp[2]
+            reach_act = max_f(reach_act, (dxs * dxs + dys * dys + dzs * dzs).sqrt() + 2.0)
+        }
+        if select_law3_rigid_ball_dia(dia, reach_act) > dia + 0.05 {
+            continue
+        }
 
         // Strict zero-gouge solid clearance check against ALL target triangle vertices, edge
         // midpoints, and centroids inside the swept cutter slab bbox (`±r` laterally, `±0.85*r`
@@ -2991,11 +3013,14 @@ priv fn build_lofted_5x_patch_inner(
     let span_v = v_hi - v_lo
     if span_u < 1.5 || span_v < 1.5 { return .None }
 
-    // Crisp `6..10` grid for single faces (`6..12` for larger multi-face continuous sheets)
-    // keeps ClearNC lofted CSG fast while MLS eliminates IDW border shrinkage.
-    let eff_max_g = if max_f(span_u, span_v) >= 12.0 { max_grid_dim_f } else { min_f(max_grid_dim_f, 10.0) }
-    let nu = d2cnc_defeature_cam.cam_common.clamp_f64((span_u / 1.8).ceil() + 1.0, 6.0, eff_max_g).to_u64()
-    let nv = d2cnc_defeature_cam.cam_common.clamp_f64((span_v / 1.8).ceil() + 1.0, 6.0, eff_max_g).to_u64()
+    // Crisp `6..14` grid on larger doubly-curved freeform surfaces (`<= 160` nodes/patch) keeps
+    // ClearNC lofted CSG fast while eliminating coarse-chord MLS sagitta collapses into shrunken IDW.
+    let eff_max_g = if max_f(span_u, span_v) >= 12.0 { max_f(max_grid_dim_f, 14.0) } else { min_f(max_grid_dim_f, 10.0) }
+    let nu = d2cnc_defeature_cam.cam_common.clamp_f64((span_u / 1.6).ceil() + 1.0, 6.0, eff_max_g).to_u64()
+    let nv = d2cnc_defeature_cam.cam_common.clamp_f64((span_v / 1.6).ceil() + 1.0, 6.0, eff_max_g).to_u64()
+    while nu * nv > 160u64 {
+        if nu >= nv && nu > 6u64 { nu -= 1u64 } else if nv > 6u64 { nv -= 1u64 } else { break }
+    }
     let du0 = span_u / (nu - 1u64).to_f64()
     let dv0 = span_v / (nv - 1u64).to_f64()
     let max_d = max_f(du0, dv0) * 2.25
@@ -3279,6 +3304,9 @@ priv fn build_lofted_5x_patch_inner(
                         let tvl = tv_raw.norm()
                         let tv = if tvl > 1e-5 { tv_raw.scale(1.0 / tvl) } else { ev }
                         let tv_half = 0.5 * max_f(t01.sub(t00).dot(tv).abs(), t11.sub(t10).dot(tv).abs()) + 0.02
+                        // Enclose 100% of the flared 8-corner swept frustum (prevents convex side-flare gouges!).
+                        let chk_s_half = max_f(s_half, ts_half)
+                        let chk_v_half = max_f(v_half, tv_half)
                         let c_u: [f64; 4] = [b00.sub(m_b).dot(eu), b10.sub(m_b).dot(eu), b01.sub(m_b).dot(eu), b11.sub(m_b).dot(eu)]
                         let c_v: [f64; 4] = [b00.sub(m_b).dot(ev), b10.sub(m_b).dot(ev), b01.sub(m_b).dot(ev), b11.sub(m_b).dot(ev)]
                         let c_idx: [u64; 4] = [i * nv + j, (i + 1u64) * nv + j, i * nv + j + 1u64, (i + 1u64) * nv + j + 1u64]
@@ -3295,7 +3323,7 @@ priv fn build_lofted_5x_patch_inner(
                             let la: [f64; 3] = [ra.dot(eu), ra.dot(ev), ra.dot(ew) - w_mid]
                             let lb: [f64; 3] = [rb.dot(eu), rb.dot(ev), rb.dot(ew) - w_mid]
                             let lc_v: [f64; 3] = [rc.dot(eu), rc.dot(ev), rc.dot(ew) - w_mid]
-                            let poly_b = clip_tri_swarf_slab(la, lb, lc_v, -s_half, s_half, v_half, w_half)
+                            let poly_b = clip_tri_swarf_slab(la, lb, lc_v, -chk_s_half, chk_s_half, chk_v_half, w_half)
                             if !poly_b.is_empty() {
                                 valid = false
                                 if !use_mls || _lp + 1u64 >= max_lift_passes {
@@ -3315,7 +3343,8 @@ priv fn build_lofted_5x_patch_inner(
                                 let hit_rad = max_f(0.55 * max_f(s_half, v_half), 0.35)
                                 let hit_r2 = hit_rad * hit_rad
                                 for kk in 0..4u64 {
-                                    if !is_bdy[kk] { continue }
+                                    let lift_cap: f64 = if is_bdy[kk] { 0.35 } else if pen_max <= 0.032 { 0.035 } else { 0.0 }
+                                    if lift_cap <= 0.0 { continue }
                                     let near = false
                                     for qp in poly_b {
                                         let du_k = qp[0] - c_u[kk]
@@ -3326,7 +3355,8 @@ priv fn build_lofted_5x_patch_inner(
                                         }
                                     }
                                     if near {
-                                        let req_l = min_f(0.35, n_lift[c_idx[kk]] + pen_max + 0.02)
+                                        let pad_l = if is_bdy[kk] { 0.02 } else { 0.004 }
+                                        let req_l = min_f(lift_cap, n_lift[c_idx[kk]] + pen_max + pad_l)
                                         if req_l > n_lift[c_idx[kk]] + 1e-4 {
                                             n_lift[c_idx[kk]] = req_l
                                             any_lift = true
@@ -3779,10 +3809,11 @@ priv fn rs_stage_swarf_strips(
                 if f_cand.face_id == sk_fid && f_cand.is_curved_or_tilted {
                     if build_swarf_strip_for_face(f_cand, faces, tris_cnc, cfg.safe_pad_mm, cfg.min_ball_dia_mm) is .Some(sw) {
                         let reach_sw = 4.0
-                        if !sw.top_rail.is_empty() && !sw.bot_rail.is_empty() {
-                            let dx = sw.top_rail[0u64][0] - sw.bot_rail[0u64][0]
-                            let dy = sw.top_rail[0u64][1] - sw.bot_rail[0u64][1]
-                            let dz = sw.top_rail[0u64][2] - sw.bot_rail[0u64][2]
+                        let n_sr = min_f(sw.top_rail.len().to_f64(), sw.bot_rail.len().to_f64()).to_u64()
+                        for sri in 0..n_sr {
+                            let dx = sw.top_rail[sri][0] - sw.bot_rail[sri][0]
+                            let dy = sw.top_rail[sri][1] - sw.bot_rail[sri][1]
+                            let dz = sw.top_rail[sri][2] - sw.bot_rail[sri][2]
                             reach_sw = max_f(reach_sw, (dx * dx + dy * dy + dz * dz).sqrt() + 2.0)
                         }
                         let sw_name = intern_ball_tool(mut tools, sw.tool_dia_mm, reach_sw)
@@ -4557,32 +4588,19 @@ priv fn torus_slice_is_clear(
     true
 }
 
-/// Stage 0: Synthesizes smooth, exact polar `(theta, psi)` 5-axis lofted UV flowline strips
-/// (`patch_rows` + `top_rows`, `TOR5X`) for analytical convex & concave toroidal rings/fillets
-/// in both `Op 1` and `Op 2`, using exact differential-geometry sagitta compensation, 360-bin
-/// unstrided self-torus arc recovery, vise-boundary meridian clamping, and 72-sector
-/// angular-bucketed 6-plane cell-prism zero-gouge collision validation.
-/// Returns `(emitted_patches, fully_covered)`.
-priv fn build_torus_flowline_patches_for_face(
+/// Inner helper for Stage 0 (`TOR5X`) inside one setup (`Op 1` or `Op 2`).
+/// Returns `(emitted_patches, fully_covered, vise_trimmed)`.
+priv fn build_torus_flowline_patches_in_setup(
     face_raw: UncutFacePacket,
-    tris_cnc: [TriCnc],
-    tris_op2: [TriCnc],
-    op2_z_offset_mm: f64,
+    face: UncutFacePacket,
+    is_op2: bool,
+    tris_work: [TriCnc],
+    vise_ceil: f64,
     cfg: ResidualSurfaceConfig,
-) -> (Vec<ResidualSurfacePatch>, bool) {
+) -> (Vec<ResidualSurfacePatch>, bool, bool) {
     let empty: Vec<ResidualSurfacePatch> = []
-    if !cfg.enable_lofted_5x || !face_raw.is_curved_or_tilted || face_raw.pts_cnc.len() < 12u64 {
-        return (empty, false)
-    }
-    let mn = mean_unit_normal(face_raw.norms_cnc.view_of())
-    let has_op2 = op2_z_offset_mm < -1e-3 && cfg.op2_vise_top_z_mm > -90000.0
-    let is_op2 = has_op2 && mn.z < -0.10
-    let face = if is_op2 { flip_face_op2(face_raw, op2_z_offset_mm) } else { face_raw.clone() }
     let tor = fit_signed_torus(face)
-    if !tor.active { return (empty, false) }
-
-    let vise_ceil = if is_op2 { cfg.op2_vise_top_z_mm } else { cfg.op1_vise_top_z_mm }
-    let tris_work = if is_op2 { tris_op2 } else { tris_cnc }
+    if !tor.active { return (empty, false, false) }
 
     let clr_cands: Vec<f64> = []
     if tor.is_convex {
@@ -4599,11 +4617,11 @@ priv fn build_torus_flowline_patches_for_face(
         if c2 >= 0.15 && (c1 - c2).abs() > 0.05 { clr_cands.push(c2) }
         if c3 >= 0.15 && (c2 - c3).abs() > 0.05 { clr_cands.push(c3) }
     }
-    if clr_cands.is_empty() { return (empty, false) }
+    if clr_cands.is_empty() { return (empty, false, false) }
     let clr_max = clr_cands[0u64]
 
-    // Fast annulus + axial pre-filter, 360-bin exact self-torus arc recovery, and 72-sector
-    // obstacle bucketing around the torus axis.
+    // Fast annulus + axial pre-filter, 360-bin exact self-torus arc recovery, exact unstrided
+    // meridian recovery, and 72-sector obstacle bucketing around the torus axis.
     let r_in_bb = max_f(0.0, tor.major_r - tor.minor_r - clr_max - 0.5)
     let r_out_bb = tor.major_r + tor.minor_r + clr_max + 0.5
     let z_lim_bb = tor.minor_r + clr_max + 0.5
@@ -4773,9 +4791,12 @@ priv fn build_torus_flowline_patches_for_face(
 
     // Vise-boundary meridian clamping: if a Z-axis torus rim dips slightly below `vise_ceil + vise_clr`
     // at one end of `[psi_lo, psi_hi]`, trim ONLY that bottom `psi` bound cleanly above the vise
-    // ceiling instead of discarding the entire ring!
-    let psi_lo_use = tor.psi_lo
-    let psi_hi_use = tor.psi_hi
+    // ceiling and record `vise_trimmed = true` so the caller can complete the lower band in Op 2!
+    let psi_lo_full = tor.psi_lo
+    let psi_hi_full = tor.psi_hi
+    let psi_lo_use = psi_lo_full
+    let psi_hi_use = psi_hi_full
+    let vise_trimmed = false
     if vise_ceil > -90000.0 && tor.ax.z.abs() > 0.98 {
         let z_need = vise_ceil + cfg.vise_clearance_mm + 0.006
         let (p_lo_v, n_lo_v) = eval_torus_pt_norm(tor, eff_arcs[0u64][0], psi_lo_use)
@@ -4790,6 +4811,7 @@ priv fn build_torus_flowline_patches_for_face(
                 if pm.z + nm.z * cfg.safe_pad_mm < z_need { a_p = m_p } else { b_p = m_p }
             }
             psi_lo_use = b_p
+            if psi_lo_use > psi_lo_full + 0.004 { vise_trimmed = true }
         } else if z_hi_end < z_need && z_lo_end > z_need + 0.25 {
             let a_p = psi_lo_use; let b_p = psi_hi_use
             for _bi in 0..20u64 {
@@ -4798,11 +4820,12 @@ priv fn build_torus_flowline_patches_for_face(
                 if pm.z + nm.z * cfg.safe_pad_mm < z_need { b_p = m_p } else { a_p = m_p }
             }
             psi_hi_use = a_p
+            if psi_hi_use < psi_hi_full - 0.004 { vise_trimmed = true }
         }
     }
 
     let dpsi = psi_hi_use - psi_lo_use
-    if dpsi < 0.20 { return (empty, false) }
+    if dpsi < 0.20 { return (empty, false, vise_trimmed) }
     let s_target = 0.011
     let dpsi_max = (8.0 * s_target / max_f(tor.minor_r, 0.25)).sqrt()
     let n_psi = d2cnc_defeature_cam.cam_common.clamp_f64((dpsi / dpsi_max).ceil() + 1.0, 6.0, 18.0).to_u64()
@@ -4937,7 +4960,67 @@ priv fn build_torus_flowline_patches_for_face(
     }
 
     let fully_covered = total_slices > 0u64 && clean_slices * 100u64 >= total_slices * 85u64
-    (out_patches, fully_covered)
+    (out_patches, fully_covered, vise_trimmed)
+}
+
+/// Stage 0: Synthesizes smooth, exact polar `(theta, psi)` 5-axis lofted UV flowline strips
+/// (`patch_rows` + `top_rows`, `TOR5X`) for analytical convex & concave toroidal rings/fillets
+/// in both `Op 1` and `Op 2` (including dual-setup vise-split when a torus rim crosses Op 1 vise).
+/// Returns `(emitted_patches, fully_covered)`.
+priv fn build_torus_flowline_patches_for_face(
+    face_raw: UncutFacePacket,
+    tris_cnc: [TriCnc],
+    tris_op2: [TriCnc],
+    op2_z_offset_mm: f64,
+    cfg: ResidualSurfaceConfig,
+) -> (Vec<ResidualSurfacePatch>, bool) {
+    let empty: Vec<ResidualSurfacePatch> = []
+    if !cfg.enable_lofted_5x || !face_raw.is_curved_or_tilted || face_raw.pts_cnc.len() < 12u64 {
+        return (empty, false)
+    }
+    let mn = mean_unit_normal(face_raw.norms_cnc.view_of())
+    let has_op2 = op2_z_offset_mm < -1e-3 && cfg.op2_vise_top_z_mm > -90000.0
+    let prefer_op2 = has_op2 && mn.z < -0.10
+    if prefer_op2 {
+        let f2 = flip_face_op2(face_raw, op2_z_offset_mm)
+        let (ps2, cov2, _) = build_torus_flowline_patches_in_setup(
+            face_raw, f2, true, tris_op2, cfg.op2_vise_top_z_mm, cfg,
+        )
+        return (ps2, cov2)
+    }
+    let (ps1, cov1, trim1) = build_torus_flowline_patches_in_setup(
+        face_raw, face_raw.clone(), false, tris_cnc, cfg.op1_vise_top_z_mm, cfg,
+    )
+    if trim1 && has_op2 && !ps1.is_empty() {
+        // Dual-setup vise-split: Op 1 cut the upper band above `op1_vise_top_z_mm`; finish the
+        // complementary lower band (+0.45mm seamless overlap) from flipped Op 2!
+        let f2 = flip_face_op2(face_raw, op2_z_offset_mm)
+        let op2_split_ceil = max_f(
+            cfg.op2_vise_top_z_mm,
+            op2_z_offset_mm - (cfg.op1_vise_top_z_mm + cfg.vise_clearance_mm + 0.45) - cfg.vise_clearance_mm,
+        )
+        let (ps2, cov2, _) = build_torus_flowline_patches_in_setup(
+            face_raw, f2, true, tris_op2, op2_split_ceil, cfg,
+        )
+        if !ps2.is_empty() {
+            let combined: Vec<ResidualSurfacePatch> = []
+            for p in ps1 { combined.push(p.clone()) }
+            for p in ps2 { combined.push(p.clone()) }
+            return (combined, cov1 && cov2)
+        }
+        return (ps1, false)
+    }
+    if cov1 || !has_op2 || mn.z > 0.15 {
+        return (ps1, cov1 && !trim1)
+    }
+    let f2 = flip_face_op2(face_raw, op2_z_offset_mm)
+    let (ps2, cov2, _) = build_torus_flowline_patches_in_setup(
+        face_raw, f2, true, tris_op2, cfg.op2_vise_top_z_mm, cfg,
+    )
+    if ps2.len() > ps1.len() || cov2 {
+        return (ps2, cov2)
+    }
+    (ps1, cov1 && !trim1)
 }
 
 
@@ -5472,10 +5555,10 @@ priv fn build_ruled_flowline_patches_in_setup(
     tris_work: [TriCnc],
     vise_ceil: f64,
     cfg: ResidualSurfaceConfig,
-) -> (Vec<ResidualSurfacePatch>, bool) {
+) -> (Vec<ResidualSurfacePatch>, bool, bool) {
     let empty: Vec<ResidualSurfacePatch> = []
     let rld = fit_signed_cone_or_cyl(face)
-    if !rld.active { return (empty, false) }
+    if !rld.active { return (empty, false, false) }
 
     // Clamp `h` cleanly away from singular cone apex (`r >= 0.35mm`).
     let h_lo_use = rld.h_lo
@@ -5494,7 +5577,7 @@ priv fn build_ruled_flowline_patches_in_setup(
     let r_b = rld.r0 + rld.slope * h_hi_use
     let r_min = min_f(r_a, r_b)
     let r_max = max_f(r_a, r_b)
-    if r_min < 0.30 || h_hi_use - h_lo_use < 0.25 { return (empty, false) }
+    if r_min < 0.30 || h_hi_use - h_lo_use < 0.25 { return (empty, false, false) }
 
     let sec_s = (1.0 + rld.slope * rld.slope).sqrt()
     let r_curv_min = r_min * sec_s
@@ -5513,7 +5596,7 @@ priv fn build_ruled_flowline_patches_in_setup(
         if c2 >= 0.15 && (c1 - c2).abs() > 0.05 { clr_cands.push(c2) }
         if c3 >= 0.15 && (c2 - c3).abs() > 0.05 { clr_cands.push(c3) }
     }
-    if clr_cands.is_empty() { return (empty, false) }
+    if clr_cands.is_empty() { return (empty, false, false) }
     let clr_max = clr_cands[0u64]
 
     let f_bx0 = std.f64.INFINITY; let f_bx1 = std.f64.NEG_INFINITY
@@ -5670,6 +5753,10 @@ priv fn build_ruled_flowline_patches_in_setup(
         for a in rld.arcs { eff_arcs.push(a) }
     }
 
+    let h_lo_full = h_lo_use
+    let h_hi_full = h_hi_use
+    let vise_trimmed = false
+
     // Vise-boundary clamping along `h` when axis is nearly vertical (`|ax.z| > 0.98`).
     if vise_ceil > -90000.0 && rld.ax.z.abs() > 0.98 {
         let z_need = vise_ceil + cfg.vise_clearance_mm + 0.006
@@ -5685,6 +5772,7 @@ priv fn build_ruled_flowline_patches_in_setup(
                 if pm.z + nm.z * cfg.safe_pad_mm < z_need { a_h = m_h } else { b_h = m_h }
             }
             h_lo_use = b_h
+            if h_lo_use > h_lo_full + 0.02 { vise_trimmed = true }
         } else if z_hi_end < z_need && z_lo_end > z_need + 0.25 {
             let a_h = h_lo_use; let b_h = h_hi_use
             for _bi in 0..20u64 {
@@ -5693,11 +5781,12 @@ priv fn build_ruled_flowline_patches_in_setup(
                 if pm.z + nm.z * cfg.safe_pad_mm < z_need { b_h = m_h } else { a_h = m_h }
             }
             h_hi_use = a_h
+            if h_hi_use < h_hi_full - 0.02 { vise_trimmed = true }
         }
     }
 
     let dh = h_hi_use - h_lo_use
-    if dh < 0.25 { return (empty, false) }
+    if dh < 0.25 { return (empty, false, vise_trimmed) }
     // Straight rulings have zero meridian curvature: `2..6` rows give exact surface & blazing CSG!
     let n_h = d2cnc_defeature_cam.cam_common.clamp_f64((dh / 6.0).ceil() + 1.0, 2.0, 6.0).to_u64()
     let dh_step = dh / (n_h - 1u64).to_f64()
@@ -5827,7 +5916,7 @@ priv fn build_ruled_flowline_patches_in_setup(
     }
 
     let fully_covered = total_slices > 0u64 && clean_slices * 100u64 >= total_slices * 85u64
-    (out_patches, fully_covered)
+    (out_patches, fully_covered, vise_trimmed)
 }
 
 priv fn build_ruled_flowline_patches_for_face(
@@ -5846,21 +5935,45 @@ priv fn build_ruled_flowline_patches_for_face(
     let prefer_op2 = has_op2 && mn.z < -0.10
     if prefer_op2 {
         let f2 = flip_face_op2(face_raw, op2_z_offset_mm)
-        return build_ruled_flowline_patches_in_setup(face_raw, f2, true, tris_op2, cfg.op2_vise_top_z_mm, cfg)
+        let (ps2, cov2, _) = build_ruled_flowline_patches_in_setup(
+            face_raw, f2, true, tris_op2, cfg.op2_vise_top_z_mm, cfg,
+        )
+        return (ps2, cov2)
     }
-    let (ps1, cov1) = build_ruled_flowline_patches_in_setup(
+    let (ps1, cov1, trim1) = build_ruled_flowline_patches_in_setup(
         face_raw, face_raw.clone(), false, tris_cnc, cfg.op1_vise_top_z_mm, cfg,
     )
+    if trim1 && has_op2 && !ps1.is_empty() {
+        // Dual-setup vise-split: Op 1 machined the upper band above `op1_vise_top_z_mm`; finish
+        // the complementary lower band (+0.45mm seamless overlap) from flipped Op 2!
+        let f2 = flip_face_op2(face_raw, op2_z_offset_mm)
+        let op2_split_ceil = max_f(
+            cfg.op2_vise_top_z_mm,
+            op2_z_offset_mm - (cfg.op1_vise_top_z_mm + cfg.vise_clearance_mm + 0.45) - cfg.vise_clearance_mm,
+        )
+        let (ps2, cov2, _) = build_ruled_flowline_patches_in_setup(
+            face_raw, f2, true, tris_op2, op2_split_ceil, cfg,
+        )
+        if !ps2.is_empty() {
+            let combined: Vec<ResidualSurfacePatch> = []
+            for p in ps1 { combined.push(p.clone()) }
+            for p in ps2 { combined.push(p.clone()) }
+            return (combined, cov1 && cov2)
+        }
+        return (ps1, false)
+    }
     if cov1 || !has_op2 || mn.z > 0.15 {
-        return (ps1, cov1)
+        return (ps1, cov1 && !trim1)
     }
     // Horizontal/lateral cylinder or cone partially/fully blocked by Op 1 vise -> retry in Op 2!
     let f2 = flip_face_op2(face_raw, op2_z_offset_mm)
-    let (ps2, cov2) = build_ruled_flowline_patches_in_setup(face_raw, f2, true, tris_op2, cfg.op2_vise_top_z_mm, cfg)
+    let (ps2, cov2, _) = build_ruled_flowline_patches_in_setup(
+        face_raw, f2, true, tris_op2, cfg.op2_vise_top_z_mm, cfg,
+    )
     if ps2.len() > ps1.len() || cov2 {
         return (ps2, cov2)
     }
-    (ps1, cov1)
+    (ps1, cov1 && !trim1)
 }
 
 /// Top-level Pillar B planner: clusters uncut curved/tilted faces across `{+Z, -Z, ±X, ±Y}` +
@@ -5893,14 +6006,21 @@ pub fn plan_residual_surface_finish(
     let covered = 0u32
     let total_nodes: u64 = 0u64
 
-    // Precompute flipped Op 2 triangles lazily if any face may need Op 2.
+    // Precompute flipped Op 2 triangles lazily if any face faces downward or crosses Op 1 vise.
     let tris_op2: Vec<TriCnc> = []
     let tris_op2_built = false
     if op2_z_offset_mm < -1e-3 && cfg.op2_vise_top_z_mm > -90000.0 {
+        let op1_lim_z = cfg.op1_vise_top_z_mm + cfg.vise_clearance_mm + 0.05
         for fin in filtered_in.view_of() {
             if fin.norms_cnc.is_empty() { continue }
             let mn_chk = mean_unit_normal(fin.norms_cnc.view_of())
-            if mn_chk.z < 0.15 {
+            let crosses_vise = false
+            if cfg.op1_vise_top_z_mm > -90000.0 {
+                for p in fin.pts_cnc {
+                    if p[2] < op1_lim_z { crosses_vise = true; break }
+                }
+            }
+            if mn_chk.z < 0.15 || crosses_vise {
                 for t in tris_cnc { tris_op2.push(flip_tri_op2(t, op2_z_offset_mm)) }
                 tris_op2_built = true
                 break
@@ -8052,5 +8172,120 @@ test "residual_surface L5X supports Op 2 flipped doubly-curved freeform faces" {
         assert lp.is_op2
         assert lp.axis_label == "L5X"
         assert !lp.top_rows.is_empty()
+    }
+}
+
+test "residual_surface swarf matches Law 3 emitted tool diameter exactly with zero radius mismatch" {
+    // 8mm x 2.4mm side flank where raw `span_a * 0.50 = 1.20mm` is NOT a standard Law 3 metric
+    // diameter; swarf must snap `dia` to standard Law 3 (`1.50mm`) BEFORE rail offset & 0G checks!
+    let flank = UncutFacePacket {
+        face_id: 940u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 5.0,
+        pts_cnc: [
+            [0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [8.0, 0.0, 0.0],
+            [0.0, 0.0, -2.4], [4.0, 0.0, -2.4], [8.0, 0.0, -2.4],
+        ],
+        norms_cnc: [
+            [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0],
+        ],
+    }
+    let empty_tris: Vec<TriCnc> = []
+    let sw_opt = build_swarf_strip_for_face(flank, [], empty_tris.view_of(), 0.012, 0.5)
+    assert sw_opt is .Some(_)
+    if sw_opt is .Some(sw) {
+        let tools: Vec<ResidualBallTool> = []
+        let reach_sw = 4.0
+        for sri in 0..sw.top_rail.len() {
+            let dx = sw.top_rail[sri][0] - sw.bot_rail[sri][0]
+            let dy = sw.top_rail[sri][1] - sw.bot_rail[sri][1]
+            let dz = sw.top_rail[sri][2] - sw.bot_rail[sri][2]
+            reach_sw = max_f(reach_sw, (dx * dx + dy * dy + dz * dz).sqrt() + 2.0)
+        }
+        let _ = intern_ball_tool(mut tools, sw.tool_dia_mm, reach_sw)
+        assert tools.len() == 1u64
+        // Emitted Law 3 tool diameter MUST match the exact diameter used to offset rails!
+        assert (tools[0u64].dia_mm - sw.tool_dia_mm).abs() < 1e-6
+        // Rail offset `y` must equal `0.5 * tools[0].dia_mm + 0.012` (zero radius overhang).
+        assert (sw.top_rail[0u64][1] - (0.5 * tools[0u64].dia_mm + 0.012)).abs() < 1e-4
+    }
+}
+
+test "residual_surface CYL5X dual-setup vise-split finishes upper band in Op 1 and lower band in Op 2" {
+    // 10mm tall convex vertical cylinder spanning z in [-10.0, -2.0] on 12mm stock (`op2_off=-12.0`).
+    // Op 1 vise top is at -8.0 (`z_need = -7.5`), so Op 1 cuts [-7.5, -2.0] and Op 2 MUST cut
+    // the complementary lower band (z_op1 in [-10.0, -7.05] -> z_op2 in [-4.95, -2.0])!
+    let r = 10.0
+    let pts: Vec<[f64; 3]> = []
+    let nms: Vec<[f64; 3]> = []
+    for i in 0..24u64 {
+        let th = i.to_f64() * (std.f64.TAU / 24.0)
+        let ct = th.cos(); let st = th.sin()
+        for j in 0..5u64 {
+            let z = -10.0 + j.to_f64() * 2.0
+            pts.push([r * ct, r * st, z])
+            nms.push([ct, st, 0.0])
+        }
+    }
+    let cyl = UncutFacePacket {
+        face_id: 941u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: r,
+        pts_cnc: pts,
+        norms_cnc: nms,
+    }
+    let tris: Vec<TriCnc> = []
+    let cfg = ResidualSurfaceConfig { op1_vise_top_z_mm: -8.0, op2_vise_top_z_mm: -10.0, vise_clearance_mm: 0.50 }
+    let plan = plan_residual_surface_finish([cyl], tris.view_of(), -12.0, cfg)
+    assert plan.total_covered_faces == 1u32
+    let has_op1 = false
+    let has_op2 = false
+    for p in plan.patches {
+        if p.axis_label == "CYL5X" {
+            if p.is_op2 {
+                has_op2 = true
+                // Op 2 complement must stay cleanly above Op 2 vise AND cover z_op2 = -2.0!
+                assert p.z_bottom_mm >= -9.5
+                assert p.z_top_mm >= -2.1
+            } else {
+                has_op1 = true
+                assert p.z_bottom_mm >= -7.51
+            }
+        }
+    }
+    assert has_op1 && has_op2
+}
+
+test "residual_surface trims sparse occluded overhang cliff to prevent giant Law 3 reach bloat" {
+    // 10mm x 2mm face at z = -100.0 with an overhanging roof at z = +20.0 covering only 15% of its left edge.
+    let face = UncutFacePacket {
+        face_id: 942u32,
+        is_curved_or_tilted: true,
+        is_concave: false,
+        min_concave_r_mm: 2.0,
+        pts_cnc: [[0.0, 0.0, -100.0], [10.0, 0.0, -100.0], [10.0, 2.0, -100.0], [0.0, 2.0, -100.0]],
+        norms_cnc: [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+    }
+    let tris: Vec<TriCnc> = [
+        // Face itself at z = -100
+        TriCnc { ax: 0.0, ay: 0.0, az: -100.0, bx: 10.0, by: 0.0, bz: -100.0, cx: 10.0, cy: 2.0, cz: -100.0, face_id: 942u32 },
+        TriCnc { ax: 0.0, ay: 0.0, az: -100.0, bx: 10.0, by: 2.0, bz: -100.0, cx: 0.0, cy: 2.0, cz: -100.0, face_id: 942u32 },
+        // High overhang covering only x in [0.0, 1.5] at z = +20.0 (120mm cliff!)
+        TriCnc { ax: -1.0, ay: -1.0, az: 20.0, bx: 1.5, by: -1.0, bz: 20.0, cx: 1.5, cy: 3.0, cz: 20.0, face_id: 943u32 },
+        TriCnc { ax: -1.0, ay: -1.0, az: 20.0, bx: 1.5, by: 3.0, bz: 20.0, cx: -1.0, cy: 3.0, cz: 20.0, face_id: 943u32 },
+    ]
+    let (u, v, w) = trunnion_ac_basis(0.0, 0.0)
+    let ax = SurfaceAxisSpec { label: "+Z", tilt_a_deg: 0.0, rotate_c_deg: 0.0, u, v, w, is_op2: false }
+    let idx = build_uvw_tri_index(tris.view_of(), u, v, w, 2.0)
+    let cfg = ResidualSurfaceConfig {}
+    let p_opt = build_surface_patch_for_face(face, ax, idx, "bm_sf_2", 2.0, cfg)
+    assert p_opt is .Some(_)
+    if p_opt is .Some(p) {
+        // Trimmed away the 120mm occluded left edge: reach must be ~1mm, NOT 120mm!
+        assert p.z_top_mm - p.z_bottom_mm < 2.0
+        assert p.reach_needed_mm < 2.0
     }
 }
