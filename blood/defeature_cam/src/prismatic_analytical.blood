@@ -2882,6 +2882,146 @@ priv fn pa_stage_cyl_holes(
         for fid in holes[hi].top_faces { covered[fid.to_u64()] = true }
     }
 
+    // Coaxial pilot-through-counterbore depth normalization (`#232` Item 1):
+    // When an open-bottom hole sits above a contiguous larger coaxial bore/counterbore
+    // AND has a coplanar non-coaxial sibling hole (same axis, diameter, `cut_z_top`, and
+    // rigid tool diameter) whose deeper `cut_z_bot` lies inside the air-clear counterbore
+    // span, normalize `cut_z_bot` to that sibling's exact depth so `pattern_fold` folds
+    // the full hole pattern into a single `bolt_circle` / `grid` without increasing tool
+    // reach/flute length or splitting existing uniform-depth patterns!
+    for hi in 0..holes.len() {
+        if !holes[hi].emitted || holes[hi].is_through || holes[hi].split_op2 { continue }
+        let chosen_i = holes[hi].chosen_axis
+        if chosen_i < 0 || chosen_i.to_u64() >= axes.len() { continue }
+        let ca = axes[chosen_i.to_u64()]
+        let ax_d = holes[hi].axis_dir
+        let has_cap_bot = if (ax_d).dot(ca.w) >= 0.0 {
+            holes[hi].has_bottom_cap
+        } else {
+            holes[hi].has_top_cap
+        }
+        if has_cap_bot { continue }
+
+        let rad = holes[hi].radius
+        let zt = holes[hi].cut_z_top
+        let zb = holes[hi].cut_z_bot
+        let td_hi = holes[hi].tool_dia
+        let u_hi = holes[hi].cut_u
+        let v_hi = holes[hi].cut_v
+
+        // Quick pre-check: is there at least one deeper matching sibling on the same axis?
+        let has_deeper_sib = false
+        for hs in 0..holes.len() {
+            if hs == hi || !holes[hs].emitted || holes[hs].split_op2 { continue }
+            if holes[hs].chosen_axis != chosen_i { continue }
+            if (holes[hs].radius - rad).abs() > 0.02 { continue }
+            if (holes[hs].cut_z_top - zt).abs() > 0.05 { continue }
+            if (holes[hs].tool_dia - td_hi).abs() > 1e-6 { continue }
+            if holes[hs].cut_z_bot >= zb - 0.05 { continue }
+            let du = holes[hs].cut_u - u_hi
+            let dv = holes[hs].cut_v - v_hi
+            if du * du + dv * dv <= 0.01 { continue }
+            has_deeper_sib = true
+            break
+        }
+        if !has_deeper_sib { continue }
+
+        let s_mid = 0.5 * (holes[hi].s_min + holes[hi].s_max)
+        let cx_s = d2cnc_brep_core.geom.Pt3.new(
+            holes[hi].axis_origin.x + ax_d.x * s_mid,
+            holes[hi].axis_origin.y + ax_d.y * s_mid,
+            holes[hi].axis_origin.z + ax_d.z * s_mid,
+        )
+        let r_tol = (rad * 0.015).max(0.06).min(0.12)
+        let w_lim_cb = if (ca.w.z).abs() > 0.9 {
+            if ca.w.z > 0.0 { op1_z_bot } else { -op1_z_top }
+        } else if (ca.w.x).abs() > 0.9 {
+            -stock_half_x
+        } else {
+            -stock_half_y
+        }
+
+        // Compute deepest contiguous coaxial air-clear counterbore floor `max_air_bot <= zb`.
+        let max_air_bot = zb
+        for _hop in 0u64..4u64 {
+            let best_ext = max_air_bot
+            for hj in 0..holes.len() {
+                if hj == hi { continue }
+                let big = holes[hj]
+                if big.radius <= rad + 0.1 { continue }
+                if ((big.axis_dir).dot(ax_d)).abs() < cfg.axis_cos_tol { continue }
+                if pa_pt_line_dist(cx_s, big.axis_origin, big.axis_dir) > 0.05 { continue }
+                let bp0 = d2cnc_brep_core.geom.Pt3.new(
+                    big.axis_origin.x + big.axis_dir.x * big.s_min,
+                    big.axis_origin.y + big.axis_dir.y * big.s_min,
+                    big.axis_origin.z + big.axis_dir.z * big.s_min,
+                )
+                let bp1 = d2cnc_brep_core.geom.Pt3.new(
+                    big.axis_origin.x + big.axis_dir.x * big.s_max,
+                    big.axis_origin.y + big.axis_dir.y * big.s_max,
+                    big.axis_origin.z + big.axis_dir.z * big.s_max,
+                )
+                let bw0 = bp0.x * ca.w.x + bp0.y * ca.w.y + bp0.z * ca.w.z
+                let bw1 = bp1.x * ca.w.x + bp1.y * ca.w.y + bp1.z * ca.w.z
+                let bw_lo = bw0.min(bw1)
+                let bw_hi = bw0.max(bw1)
+                if bw_hi < max_air_bot - 0.15 || bw_hi > max_air_bot + 0.15 || bw_lo >= max_air_bot - 0.05 { continue }
+                if bw_lo < w_lim_cb - 0.05 { continue }
+                let air_blk = d2cnc_defeature_cam.cam_common.tris_block_cylinder(
+                    op1_tris, ca.u, ca.v, ca.w, u_hi, v_hi, rad, bw_lo, max_air_bot,
+                    d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: r_tol },
+                ) || pa_tris_hit_cyl_shaft(
+                    op1_tris, ca.u, ca.v, ca.w, u_hi, v_hi, rad, bw_lo + 0.06, max_air_bot - 0.06, r_tol, [],
+                )
+                if !air_blk && bw_lo < best_ext {
+                    best_ext = bw_lo
+                }
+            }
+            if best_ext < max_air_bot - 0.05 {
+                max_air_bot = best_ext
+            } else {
+                break
+            }
+        }
+        if max_air_bot >= zb - 0.05 { continue }
+
+        // Pick the deepest matching sibling `cut_z_bot` lying within `[max_air_bot - 0.05, zb - 0.05]`
+        // that preserves the exact same Law 3 rigid tool diameter.
+        let target_zb = zb
+        for hs in 0..holes.len() {
+            if hs == hi || !holes[hs].emitted || holes[hs].split_op2 { continue }
+            if holes[hs].chosen_axis != chosen_i { continue }
+            if (holes[hs].radius - rad).abs() > 0.02 { continue }
+            if (holes[hs].cut_z_top - zt).abs() > 0.05 { continue }
+            if (holes[hs].tool_dia - td_hi).abs() > 1e-6 { continue }
+            let szb = holes[hs].cut_z_bot
+            if szb >= zb - 0.05 || szb < max_air_bot - 0.05 || szb < w_lim_cb - 0.05 { continue }
+            let du = holes[hs].cut_u - u_hi
+            let dv = holes[hs].cut_v - v_hi
+            if du * du + dv * dv <= 0.01 { continue }
+            let cand_d = (zt - szb).abs().max(0.5)
+            let cand_td = pa_pick_rigid_for_depth(rad * 2.0, rad * 1.96, cand_d)
+            if cand_td > 0.0 && (cand_td - td_hi).abs() <= 1e-6 && szb < target_zb {
+                target_zb = szb
+            }
+        }
+        if target_zb < zb - 0.05 {
+            // Re-verify air clearance if `target_zb` is slightly below `max_air_bot` (within 0.05mm).
+            let final_blk = target_zb < max_air_bot - 1e-6
+                && (d2cnc_defeature_cam.cam_common.tris_block_cylinder(
+                    op1_tris, ca.u, ca.v, ca.w, u_hi, v_hi, rad, target_zb, zb,
+                    d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: r_tol },
+                ) || pa_tris_hit_cyl_shaft(
+                    op1_tris, ca.u, ca.v, ca.w, u_hi, v_hi, rad, target_zb + 0.06, zb - 0.06, r_tol, [],
+                ))
+            if !final_blk {
+                let new_d = (zt - target_zb).abs().max(0.5)
+                let _ = pa_register_tool(mut tools, td_hi, new_d)
+                holes[hi].cut_z_bot = target_zb
+            }
+        }
+    }
+
     holes
 }
 

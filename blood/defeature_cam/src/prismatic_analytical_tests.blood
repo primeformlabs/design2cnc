@@ -422,3 +422,87 @@ test "prismatic_analytical open-rim circular disk promotes outer rebate and over
     assert !res.dsl.contains("step_down:")
     assert !res.dsl.contains("speed:")
 }
+
+test "prismatic_analytical unifies coaxial pilot-through-counterbore depths for 6x bolt_circle" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let f0 = d2cnc_brep_core.geom.Frame3.world()
+    // Circular disk OD=60 (R=30), height=6mm
+    let .Ok(od_raw) = d2cnc_brep_core.build.make_cylinder(f0, 30.0, 6.0, std.f64.TAU) else { assert false; return }
+    let .Some(cur) = pa_test_validate_l0(move od_raw) else { assert false; return }
+    // Cut 6x D3.0mm through-holes on a D40mm (R=20mm) bolt circle; add rear D5.0mm counterbores
+    // (z=[0, 4.0]) on 5 of the 6 slots (leaving slot 1 as plain full-depth D3.0mm through-hole).
+    for k in 0u64..6u64 {
+        let ang = k.to_f64() * (std.f64.TAU / 6.0)
+        let hx = 20.0 * ang.cos()
+        let hy = 20.0 * ang.sin()
+        let .Ok(fh) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(hx, hy, -1.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+        let .Ok(hl_r) = d2cnc_brep_core.build.make_cylinder(fh, 1.5, 8.0, std.f64.TAU) else { assert false; return }
+        let .Some(hl) = pa_test_validate_l0(move hl_r) else { assert false; return }
+        let .Ok(nxt_r) = d2cnc_brep_core.boolean3d.boolean_3d(cur, hl, .Cut, mut fuel) else { assert false; return }
+        let .Some(nxt) = pa_test_validate_l0(move nxt_r) else { assert false; return }
+        cur = move nxt
+        if k != 1u64 {
+            let .Ok(cb_r) = d2cnc_brep_core.build.make_cylinder(fh, 2.5, 5.0, std.f64.TAU) else { assert false; return }
+            let .Some(cb) = pa_test_validate_l0(move cb_r) else { assert false; return }
+            let .Ok(nxt2_r) = d2cnc_brep_core.boolean3d.boolean_3d(cur, cb, .Cut, mut fuel) else { assert false; return }
+            let .Some(nxt2) = pa_test_validate_l0(move nxt2_r) else { assert false; return }
+            cur = move nxt2
+        }
+    }
+    let cfg = d2cnc_defeature_cam.prismatic_analytical.AnalyticalPrismaticConfig {
+        program_name: "MixedCounterboreBC",
+    }
+    let res = d2cnc_defeature_cam.prismatic_analytical.synthesize_analytical_prismatic(cur.snap, f0, cfg)
+    assert res.total_faces > 0u64
+    assert res.is_pure_prismatic
+    let folded = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns(res.dsl)
+    assert folded.contains("bolt_circle(center: (0mm, 0mm), dia: 40mm, count: 6")
+    assert !folded.contains("z_bottom: -3.0000mm")
+}
+
+test "prismatic_analytical preserves uniform pilots over heterogeneous rear counterbores" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let f0 = d2cnc_brep_core.geom.Frame3.world()
+    // Block 80x80x16mm centered at XY=(0,0), Z=[0,16]
+    let .Ok(fb) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(-40.0, -40.0, 0.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    let .Ok(blk_raw) = d2cnc_brep_core.build.make_box(fb, 80.0, 80.0, 16.0) else { assert false; return }
+    let .Some(cur) = pa_test_validate_l0(move blk_raw) else { assert false; return }
+    // Rear bottom step on x < 0 (z=[0, 4]), so rear counterbores on x < 0 span z=[4, 8]
+    // while rear counterbores on x > 0 span z=[0, 8], yet all 4 top pilots uniformly span z=[8, 16].
+    let .Ok(fs) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(-42.0, -42.0, -1.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    let .Ok(stp_r) = d2cnc_brep_core.build.make_box(fs, 42.0, 84.0, 5.0) else { assert false; return }
+    let .Some(stp) = pa_test_validate_l0(move stp_r) else { assert false; return }
+    let .Ok(c0_r) = d2cnc_brep_core.boolean3d.boolean_3d(cur, stp, .Cut, mut fuel) else { assert false; return }
+    let .Some(c0) = pa_test_validate_l0(move c0_r) else { assert false; return }
+    cur = move c0
+
+    // 6x D6.0mm pilots on D40mm bolt circle (30, 90, 150, 210, 270, 330 deg -> none at x=0 except 90/270;
+    // use 0, 60, 120, 180, 240, 300 deg so 3 holes lie in x < 0 over the z=[0,4] step and 3 in x > 0),
+    // all top pilots uniformly span z=[8, 16] with rear D10.0mm counterbores.
+    for k in 0u64..6u64 {
+        let ang = k.to_f64() * (std.f64.TAU / 6.0)
+        let hx = 20.0 * ang.cos()
+        let hy = 20.0 * ang.sin()
+        let .Ok(fh) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(hx, hy, -1.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+        let .Ok(hl_r) = d2cnc_brep_core.build.make_cylinder(fh, 3.0, 18.0, std.f64.TAU) else { assert false; return }
+        let .Some(hl) = pa_test_validate_l0(move hl_r) else { assert false; return }
+        let .Ok(n1_r) = d2cnc_brep_core.boolean3d.boolean_3d(cur, hl, .Cut, mut fuel) else { assert false; return }
+        let .Some(n1) = pa_test_validate_l0(move n1_r) else { assert false; return }
+        cur = move n1
+        let .Ok(cb_r) = d2cnc_brep_core.build.make_cylinder(fh, 5.0, 9.0, std.f64.TAU) else { assert false; return }
+        let .Some(cb) = pa_test_validate_l0(move cb_r) else { assert false; return }
+        let .Ok(n2_r) = d2cnc_brep_core.boolean3d.boolean_3d(cur, cb, .Cut, mut fuel) else { assert false; return }
+        let .Some(n2) = pa_test_validate_l0(move n2_r) else { assert false; return }
+        cur = move n2
+    }
+    let cfg = d2cnc_defeature_cam.prismatic_analytical.AnalyticalPrismaticConfig {
+        program_name: "UniformPilotHeteroCB",
+    }
+    let res = d2cnc_defeature_cam.prismatic_analytical.synthesize_analytical_prismatic(cur.snap, f0, cfg)
+    assert res.total_faces > 0u64
+    assert res.is_pure_prismatic
+    let folded = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns(res.dsl)
+    assert folded.contains("bolt_circle(center: (0mm, 0mm), dia: 40mm, count: 6")
+    assert folded.contains("z_bottom: -9.0000mm")
+    assert !folded.contains("z_bottom: -13.0000mm")
+}
