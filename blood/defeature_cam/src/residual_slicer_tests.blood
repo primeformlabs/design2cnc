@@ -176,7 +176,9 @@ test "residual_slicer hydraulic span and tool selection" {
 test "residual_slicer synthesize_residual_slicer_from_tris emits valid 5axis dsl" {
     let tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
     push_hollow_rect_prism(mut tris, -10.0, 10.0, -10.0, 10.0, -6.0, 6.0, -6.0, 6.0, -11.0, -1.0)
+    // Upper + lower side lugs forming a true Z-undercut slot at x in [10..14], z in [-8..-4]
     push_box_tris(mut tris, 10.0, 14.0, -4.0, 4.0, -4.0, -1.0)
+    push_box_tris(mut tris, 10.0, 14.0, -4.0, 4.0, -11.0, -8.0)
     let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {}
     let res = d2cnc_defeature_cam.residual_slicer.synthesize_residual_slicer_from_tris(
         tris.view_of(), 32.0, 24.0, 13.0, "test_part", cfg,
@@ -1262,4 +1264,61 @@ test "residual_slicer far-side overhang gate skips redundant full-silhouette sla
     push_box_tris(mut flange_tris, -10.0, 10.0, -10.0, 10.0, -10.0, 20.0)
     push_box_tris(mut flange_tris, -18.0, 18.0, -10.0, 10.0, -20.0, -10.0)
     assert(d2cnc_defeature_cam.residual_slicer.rs_has_far_side_overhang(flange_tris.view_of(), -10.0, k_full.view_of()))
+}
+
+test "residual_slicer outward staircase simplify reduces sawtooth vertices with zero inward sag" {
+    // Build a CCW triangle whose hypotenuse is a 20-step 0.50mm x 0.25mm orthogonal staircase
+    // (42 vertices -> should collapse sawtooth steps while strictly enclosing the staircase!).
+    let pts: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 0.0),
+    ]
+    let k: i64 = 0i64
+    while k < 20i64 {
+        let x_cur = 10.0 - 0.5 * k.to_f64()
+        let y_cur = 0.25 * k.to_f64()
+        let y_nxt = 0.25 * (k + 1i64).to_f64()
+        let x_nxt = 10.0 - 0.5 * (k + 1i64).to_f64()
+        pts.push(d2cnc_brep_core.geom.Pt2.new(x_cur, y_nxt))
+        if k + 1i64 < 20i64 {
+            pts.push(d2cnc_brep_core.geom.Pt2.new(x_nxt, y_nxt))
+        }
+        k += 1i64
+    }
+    pts.push(d2cnc_brep_core.geom.Pt2.new(0.0, 5.0))
+    let raw_area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(pts.view_of())
+    let simp = d2cnc_defeature_cam.residual_slicer.rs_simplify_closed_outward_ccw(pts.view_of(), 0.26, 0.004)
+    assert(simp.len() >= 3u64 && simp.len() < pts.len())
+    let simp_area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of())
+    // Outward-safe guarantee: simplified CCW keep-out island area >= raw staircase area (zero inward gouge!).
+    assert(simp_area >= raw_area - 1e-4)
+}
+
+test "residual_slicer pure 2.5D side-axis necessity gate skips redundant side axes and keeps undercuts" {
+    // Pure 2.5D stepped boss (only horizontal + vertical faces, zero Z-undercut) -> pure 2.5D = true!
+    let p25: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    push_box_tris(mut p25, -10.0, 10.0, -10.0, 10.0, -10.0, -4.0)
+    push_box_tris(mut p25, -5.0, 5.0, -5.0, 5.0, -4.0, 0.0)
+    assert(d2cnc_defeature_cam.residual_slicer.rs_part_is_pure_2p5d_z(p25.view_of(), 10.0, true))
+
+    // T-shaped part with Z-undercut (wider top flange overhanging narrower middle waist) -> pure 2.5D = false!
+    let t_part: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    push_box_tris(mut t_part, -10.0, 10.0, -10.0, 10.0, -10.0, -7.0)
+    push_box_tris(mut t_part, -4.0, 4.0, -10.0, 10.0, -7.0, -3.0)
+    push_box_tris(mut t_part, -10.0, 10.0, -10.0, 10.0, -3.0, 0.0)
+    assert(!d2cnc_defeature_cam.residual_slicer.rs_part_is_pure_2p5d_z(t_part.view_of(), 10.0, true))
+
+    // Part with a 45-deg drafted bevel face -> pure 2.5D = false!
+    let inv = 0.7071067811865476
+    let sloped: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = [
+        d2cnc_defeature_cam.residual_slicer.Tri3 {
+            a: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0),
+            b: d2cnc_brep_core.geom.Pt3.new(10.0, 0.0, 0.0),
+            c: d2cnc_brep_core.geom.Pt3.new(10.0, 5.0, -5.0),
+            normal: d2cnc_brep_core.geom.Vec3.new(0.0, inv, inv),
+            area: 35.0,
+            is_planar: true,
+        },
+    ]
+    assert(!d2cnc_defeature_cam.residual_slicer.rs_part_is_pure_2p5d_z(sloped.view_of(), 10.0, true))
 }
