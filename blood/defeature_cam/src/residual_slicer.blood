@@ -7460,11 +7460,180 @@ pub fn rs_hole_max_concave_cusp(pts: [d2cnc_brep_core.geom.Pt2], rough_dia: f64)
     max_cusp
 }
 
+/// Detects internal concave corners on a CCW `free_hole` pocket boundary (`cross(u, v) > 0`,
+/// where solid lies to the right and empty pocket to the left), computes the Law-1 fillet cusp
+/// `h = R_rough * (1 / sin(alpha) - 1)`, merges overlapping windows, and returns the top `max_ops`
+/// windows sorted by descending cusp height (`#480` Spec #7 Item 2).
+pub fn extract_hole_concave_corner_rest_windows(
+    outer: [d2cnc_brep_core.geom.Pt2],
+    rough_dia: f64,
+    max_ops: u64,
+) -> Vec<RestCornerWindow> {
+    if max_ops == 0u64 || rough_dia < 1.0 || outer.len() < 3u64 { return [] }
+    let r_rough = 0.5 * rough_dia
+    let half = r_rough * 1.15
+    let n = outer.len()
+    let raw: Vec<RestCornerWindow> = []
+    for i in 0..n {
+        let p_prev = outer[(i + n - 1u64) % n]
+        let p_cur = outer[i]
+        let p_next = outer[(i + 1u64) % n]
+        let ux = p_cur.x - p_prev.x; let uy = p_cur.y - p_prev.y
+        let vx = p_next.x - p_cur.x; let vy = p_next.y - p_cur.y
+        let l0 = std.f64.hypot(ux, uy)
+        let l1 = std.f64.hypot(vx, vy)
+        if l0 <= 0.05 || l1 <= 0.05 { continue }
+        // On a CCW pocket boundary (empty pocket LEFT, solid wall RIGHT), a left turn
+        // (`cross > 0`) is an internal concave corner where a circular cutter leaves a cusp.
+        let cr = ux * vy - uy * vx
+        if cr <= 1e-6 { continue }
+        let dot_uv = rs_clamp((-(ux * vx + uy * vy)) / (l0 * l1), -1.0, 1.0)
+        let alpha = 0.5 * std.f64.acos(dot_uv)
+        let sin_a = alpha.sin()
+        if sin_a <= 0.05 || sin_a >= 0.990 { continue }
+        let cusp = r_rough * (1.0 / sin_a - 1.0)
+        if cusp < 0.06 { continue }
+        raw.push(RestCornerWindow {
+            x0: p_cur.x - half,
+            x1: p_cur.x + half,
+            y0: p_cur.y - half,
+            y1: p_cur.y + half,
+            rest_dia: 0.0,
+            cusp_mm: cusp,
+        })
+    }
+    if raw.is_empty() { return [] }
+    let merged: Vec<RestCornerWindow> = []
+    for rw in raw {
+        let hit = false
+        for mi in 0..merged.len() {
+            let m = merged[mi]
+            if rw.x1 >= m.x0 - 0.5 && m.x1 >= rw.x0 - 0.5 && rw.y1 >= m.y0 - 0.5 && m.y1 >= rw.y0 - 0.5 {
+                merged[mi] = RestCornerWindow {
+                    x0: std.f64.min(m.x0, rw.x0),
+                    x1: std.f64.max(m.x1, rw.x1),
+                    y0: std.f64.min(m.y0, rw.y0),
+                    y1: std.f64.max(m.y1, rw.y1),
+                    rest_dia: 0.0,
+                    cusp_mm: std.f64.max(m.cusp_mm, rw.cusp_mm),
+                }
+                hit = true
+                break
+            }
+        }
+        if !hit { merged.push(rw) }
+    }
+    let mlen = merged.len()
+    let order: Vec<u64> = Vec.with_capacity(mlen)
+    for i in 0..mlen { order.push(i) }
+    for i in 1..mlen {
+        let key = order[i]
+        let j = i
+        while j > 0u64 && merged[order[j - 1u64]].cusp_mm < merged[key].cusp_mm {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = key
+    }
+    let lim = if mlen > max_ops { max_ops } else { mlen }
+    let out: Vec<RestCornerWindow> = Vec.with_capacity(lim)
+    for k in 0..lim { out.push(merged[order[k]]) }
+    out
+}
+
+/// Intersects a local concave-corner rest rectangle `wbb` strictly with a CCW `free_hole`
+/// pocket boundary (`(wbb ∩ hole_outer) \ hole_islands`), returning clean, simple,
+/// hairpin-free sub-pockets mathematically guaranteed to lie inside `hole_outer` (`0`-gouge).
+pub fn rs_clip_rest_window_to_hole(
+    wbb: (f64, f64, f64, f64),
+    hole_outer: [d2cnc_brep_core.geom.Pt2],
+    hole_islands: [Vec<d2cnc_brep_core.geom.Pt2>],
+    min_span_mm: f64,
+) -> Vec<Vec<d2cnc_brep_core.geom.Pt2>> {
+    if wbb.1 - wbb.0 < 0.05 || wbb.3 - wbb.2 < 0.05 || hole_outer.len() < 3u64 { return [] }
+    let hole_ccw = rs_ensure_winding(hole_outer, true)
+    let hole_bb = rs_pt2_bbox(hole_ccw.view_of())
+    let win_poly: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(wbb.0, wbb.2),
+        d2cnc_brep_core.geom.Pt2.new(wbb.1, wbb.2),
+        d2cnc_brep_core.geom.Pt2.new(wbb.1, wbb.3),
+        d2cnc_brep_core.geom.Pt2.new(wbb.0, wbb.3),
+    ]
+    let subj0: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [win_poly]
+    let clip0: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [hole_ccw.clone()]
+    let cur_regs: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+    match d2cnc_brep_core.section_bool2d.boolean_2d(subj0, clip0, .Intersection) {
+        .Ok(ints) => {
+            for ir in ints {
+                if ir.outer.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(ir.outer.view_of()).abs() >= 0.08 {
+                    cur_regs.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                        outer: rs_ensure_winding(ir.outer.view_of(), true),
+                        holes: rs_clone_holes(ir.holes.view_of()),
+                    })
+                }
+            }
+        }
+        .Err(_) => { return [] }
+    }
+    for k in 0..hole_islands.len() {
+        if cur_regs.is_empty() { break }
+        let isl_ccw = rs_ensure_winding(hole_islands[k].view_of(), true)
+        if isl_ccw.len() < 3u64 { continue }
+        let subj = regions_to_loop_vec(cur_regs.view_of())
+        let clip: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [isl_ccw]
+        match d2cnc_brep_core.section_bool2d.boolean_2d(subj, clip, .Difference) {
+            .Ok(diffs) => {
+                let nxt: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+                for dr in diffs {
+                    if dr.outer.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(dr.outer.view_of()).abs() >= 0.08 {
+                        nxt.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                            outer: rs_ensure_winding(dr.outer.view_of(), true),
+                            holes: rs_clone_holes(dr.holes.view_of()),
+                        })
+                    }
+                }
+                cur_regs = nxt
+            }
+            .Err(_) => { return [] }
+        }
+    }
+    let hole_wrap: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [hole_ccw]
+    let hole_bb_wrap: Vec<(f64, f64, f64, f64)> = [hole_bb]
+    let out: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+    for dr in cur_regs {
+        if !dr.holes.is_empty() { continue }
+        let san = rs_sanitize_loop_2d(dr.outer.view_of(), false)
+        if san.len() < 3u64 { continue }
+        let ccw = rs_ensure_winding(san.view_of(), true)
+        let rq3 = rs_round_pt2_1e3(ccw.view_of())
+        let fin = if rs_is_simple_loop_strict(rq3.view_of(), 4096u64) && !rs_loop_has_thin_hairpin(rq3.view_of()) {
+            rq3
+        } else {
+            let san3 = rs_sanitize_loop_2d(rq3.view_of(), false)
+            if san3.len() >= 3u64 && rs_is_simple_loop_strict(san3.view_of(), 4096u64) && !rs_loop_has_thin_hairpin(san3.view_of()) {
+                rs_ensure_winding(san3.view_of(), true)
+            } else {
+                []
+            }
+        }
+        if fin.len() < 3u64 { continue }
+        let area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(fin.view_of()).abs()
+        if area < 0.08 { continue }
+        if min_span_mm > 0.0 && loop_hydraulic_span(fin.view_of()) < min_span_mm { continue }
+        if !rs_loop_contained_in_union(fin.view_of(), hole_wrap.view_of(), hole_bb_wrap.view_of(), 0.002) { continue }
+        out.push(fin)
+    }
+    out
+}
+
 /// Emits a rigid Law-3 Option A corner-cleanup finish pocket reusing the exact `free_hole`
 /// boundary & islands when a sharp internal corner cusp exceeds `0.04mm`, sizing reach from
-/// exact polygon-distance local holder obstacle height per candidate cutter.
+/// exact polygon-distance local holder obstacle height per candidate cutter. When a tall nearby
+/// wall blocks whole-hole small tools (`eff_rough >= 1.2mm`), also emits per-corner local
+/// holder-obstacle rest pockets strictly intersected with `free_hole \ islands`.
 priv fn rs_emit_hole_corner_finish(
     mut steps_out: str,
+    mut contours: str,
     mut tool_names: Vec<str>,
     mut tool_dias: Vec<f64>,
     mut tool_flutes: Vec<f64>,
@@ -7473,6 +7642,7 @@ priv fn rs_emit_hole_corner_finish(
     hnm: str,
     h_isl_names: [str],
     outer: [d2cnc_brep_core.geom.Pt2],
+    hole_islands: [Vec<d2cnc_brep_core.geom.Pt2>],
     rough_dia: f64,
     z_top: f64,
     z_bot: f64,
@@ -7506,77 +7676,150 @@ priv fn rs_emit_hole_corner_finish(
         f_base_rc = base_rc
         break
     }
-    if f_dia <= 0.0 { return }
-    let fin_rc = f_base_rc + rs_law3_rc_pad(f_dia)
-    let t_dias: Vec<f64> = [f_dia]
-    let t_bots: Vec<f64> = [z_bot]
-    let t_rcs: Vec<f64> = [fin_rc]
-    // Progressive upper-zone rigid corner cleanup under Law 3 Option A (`reach <= 8×D`, up to 2 tiers).
-    if depth > 1.2 && rs_hole_max_concave_cusp(outer, f_dia) > 0.04 {
-        let u_cands: [f64; 11] = [6.0, 5.0, 4.0, 3.0, 2.0, 1.5, 1.0, 0.8, 0.5, 0.4, 0.3]
-        let cur_dia = f_dia
-        let tiers_added: u64 = 0u64
-        for cd in u_cands {
-            if tiers_added >= 2u64 { break }
-            if cd < 0.3 { continue }
-            if cd >= cur_dia - 0.10 { continue }
-            let loc_obs = rs_local_holder_obstacle_w_grid(tris, tri_grid, hbb, outer, z_top, cd)
-            let top_clr = std.f64.max(loc_obs - z_top, 0.0)
-            let rc_p = rs_law3_rc_pad(cd)
-            let max_by_rc = d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * cd - top_clr - rc_p
-            let sub_d = std.f64.min(depth, max_by_rc)
-            if sub_d < 0.8 || sub_d >= depth - 0.20 { continue }
-            let sub_rc = top_clr + sub_d + rc_p
-            t_dias.push(cd)
-            t_bots.push(z_top - sub_d)
-            t_rcs.push(sub_rc)
-            cur_dia = cd
-            tiers_added += 1u64
+    if f_dia > 0.0 {
+        let fin_rc = f_base_rc + rs_law3_rc_pad(f_dia)
+        let t_dias: Vec<f64> = [f_dia]
+        let t_bots: Vec<f64> = [z_bot]
+        let t_rcs: Vec<f64> = [fin_rc]
+        // Progressive upper-zone rigid corner cleanup under Law 3 Option A (`reach <= 8×D`, up to 2 tiers).
+        if depth > 1.2 && rs_hole_max_concave_cusp(outer, f_dia) > 0.04 {
+            let u_cands: [f64; 11] = [6.0, 5.0, 4.0, 3.0, 2.0, 1.5, 1.0, 0.8, 0.5, 0.4, 0.3]
+            let cur_dia = f_dia
+            let tiers_added: u64 = 0u64
+            for cd in u_cands {
+                if tiers_added >= 2u64 { break }
+                if cd < 0.3 { continue }
+                if cd >= cur_dia - 0.10 { continue }
+                let loc_obs = rs_local_holder_obstacle_w_grid(tris, tri_grid, hbb, outer, z_top, cd)
+                let top_clr = std.f64.max(loc_obs - z_top, 0.0)
+                let rc_p = rs_law3_rc_pad(cd)
+                let max_by_rc = d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * cd - top_clr - rc_p
+                let sub_d = std.f64.min(depth, max_by_rc)
+                if sub_d < 0.8 || sub_d >= depth - 0.20 { continue }
+                let sub_rc = top_clr + sub_d + rc_p
+                t_dias.push(cd)
+                t_bots.push(z_top - sub_d)
+                t_rcs.push(sub_rc)
+                cur_dia = cd
+                tiers_added += 1u64
+            }
+        }
+        for ti in 0..t_dias.len() {
+            let tdia = t_dias[ti]
+            let tbot = t_bots[ti]
+            let trc = t_rcs[ti]
+            let td = z_top - tbot
+            let fl_p = rs_clamp(0.25 * tdia, 0.10, 1.0)
+            let req_fl = std.f64.min(td + fl_p, d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_FLUTE_LD * tdia)
+            let ft = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, tdia, req_fl, trc)
+            steps_out.push("\n  step \"${label} Corner Finish (D${rs_fmt_2(tdia)}mm)\" {\n")
+            if !wp_header.is_empty() {
+                steps_out.push("    ${wp_header} {\n")
+                steps_out.push("      pocket {\n")
+                steps_out.push("        tool:      ${ft}\n")
+                steps_out.push("        boundary:  ${hnm}\n")
+                if !h_isl_names.is_empty() {
+                    steps_out.push("        islands:   [")
+                    for k in 0..h_isl_names.len() {
+                        if k > 0u64 { steps_out.push(", ") }
+                        steps_out.push(h_isl_names[k].clone())
+                    }
+                    steps_out.push("]\n")
+                }
+                steps_out.push("        z_top:     ${rs_fmt_3(z_top)}mm\n")
+                steps_out.push("        z_bottom:  ${rs_fmt_3(tbot)}mm\n")
+                steps_out.push("      }\n")
+                steps_out.push("    }\n")
+            } else {
+                steps_out.push("    pocket {\n")
+                steps_out.push("      tool:      ${ft}\n")
+                steps_out.push("      boundary:  ${hnm}\n")
+                if !h_isl_names.is_empty() {
+                    steps_out.push("      islands:   [")
+                    for k in 0..h_isl_names.len() {
+                        if k > 0u64 { steps_out.push(", ") }
+                        steps_out.push(h_isl_names[k].clone())
+                    }
+                    steps_out.push("]\n")
+                }
+                steps_out.push("      z_top:     ${rs_fmt_3(z_top)}mm\n")
+                steps_out.push("      z_bottom:  ${rs_fmt_3(tbot)}mm\n")
+                steps_out.push("    }\n")
+            }
+            steps_out.push("  }\n")
         }
     }
-    for ti in 0..t_dias.len() {
-        let tdia = t_dias[ti]
-        let tbot = t_bots[ti]
-        let trc = t_rcs[ti]
-        let td = z_top - tbot
-        let fl_p = rs_clamp(0.25 * tdia, 0.10, 1.0)
-        let req_fl = std.f64.min(td + fl_p, d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_FLUTE_LD * tdia)
-        let ft = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, tdia, req_fl, trc)
-        steps_out.push("\n  step \"${label} Corner Finish (D${rs_fmt_2(tdia)}mm)\" {\n")
-        if !wp_header.is_empty() {
-            steps_out.push("    ${wp_header} {\n")
-            steps_out.push("      pocket {\n")
-            steps_out.push("        tool:      ${ft}\n")
-            steps_out.push("        boundary:  ${hnm}\n")
-            if !h_isl_names.is_empty() {
-                steps_out.push("        islands:   [")
-                for k in 0..h_isl_names.len() {
-                    if k > 0u64 { steps_out.push(", ") }
-                    steps_out.push(h_isl_names[k].clone())
-                }
-                steps_out.push("]\n")
+    // Per-corner local holder-obstacle rest cleanup inside `free_hole` (`#480` Spec #7 Item 2):
+    // when a tall wall on one side of a pocket forced a coarse whole-hole tool (`eff_rough >= 1.2mm`),
+    // finish unobstructed internal corners with smaller rigid Law-3 cutters clipped strictly to
+    // `(window ∩ free_hole) \ islands` (mathematically `0`-gouge, island-free!).
+    let eff_rough = if f_dia > 0.0 { f_dia } else { rough_dia }
+    if eff_rough < 1.2 || rs_hole_max_concave_cusp(outer, eff_rough) <= 0.06 { return }
+    let max_hw = if cfg.max_rest_ops_per_slab < 4u64 { cfg.max_rest_ops_per_slab } else { 4u64 }
+    let hwins = extract_hole_concave_corner_rest_windows(outer, eff_rough, max_hw)
+    if hwins.is_empty() { return }
+    let w_cands: [f64; 12] = [0.3, 0.4, 0.5, 0.8, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0]
+    for wi in 0..hwins.len() {
+        let w = hwins[wi]
+        let wbb = (w.x0, w.x1, w.y0, w.y1)
+        // Clip window strictly inside `free_hole \ islands` FIRST so local holder-obstacle height
+        // is measured from the exact true cut polygon (not unclipped box overhang in solid wall!).
+        let clipped_loops = rs_clip_rest_window_to_hole(wbb, outer, hole_islands, 0.30 * eff_min_f)
+        if clipped_loops.is_empty() { continue }
+        for ci in 0..clipped_loops.len() {
+            let clp = clipped_loops[ci].view_of()
+            let cbb = rs_pt2_bbox(clp)
+            let cspan = loop_hydraulic_span(clp)
+            let loc_dia: f64 = 0.0
+            let loc_rc: f64 = depth
+            for cd in w_cands {
+                if cd < eff_min_f { continue }
+                if cd >= eff_rough - 0.15 { continue }
+                if cspan < 0.30 * cd { continue }
+                let rc_p_w = rs_law3_rc_pad(cd)
+                if depth + rc_p_w > d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * cd { continue }
+                let win_obs = rs_local_holder_obstacle_w_grid(tris, tri_grid, cbb, clp, z_top, cd)
+                let base_w_rc = std.f64.min(std.f64.max(win_obs - z_bot, depth), global_cap)
+                if base_w_rc + rc_p_w > d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * cd { continue }
+                loc_dia = cd
+                loc_rc = base_w_rc + rc_p_w
+                break
             }
-            steps_out.push("        z_top:     ${rs_fmt_3(z_top)}mm\n")
-            steps_out.push("        z_bottom:  ${rs_fmt_3(tbot)}mm\n")
-            steps_out.push("      }\n")
-            steps_out.push("    }\n")
-        } else {
-            steps_out.push("    pocket {\n")
-            steps_out.push("      tool:      ${ft}\n")
-            steps_out.push("      boundary:  ${hnm}\n")
-            if !h_isl_names.is_empty() {
-                steps_out.push("      islands:   [")
-                for k in 0..h_isl_names.len() {
-                    if k > 0u64 { steps_out.push(", ") }
-                    steps_out.push(h_isl_names[k].clone())
-                }
-                steps_out.push("]\n")
+            if loc_dia <= 0.0 { continue }
+            let fl_p_w = rs_clamp(0.25 * loc_dia, 0.10, 1.0)
+            let req_fl_w = std.f64.min(depth + fl_p_w, d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_FLUTE_LD * loc_dia)
+            let rt = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, loc_dia, req_fl_w, loc_rc)
+            let bnm = if clipped_loops.len() == 1u64 {
+                "${hnm}_cr${wi + 1}"
+            } else {
+                "${hnm}_cr${wi + 1}_${ci + 1}"
             }
-            steps_out.push("      z_top:     ${rs_fmt_3(z_top)}mm\n")
-            steps_out.push("      z_bottom:  ${rs_fmt_3(tbot)}mm\n")
-            steps_out.push("    }\n")
+            let rtag = if clipped_loops.len() == 1u64 {
+                "${wi + 1}"
+            } else {
+                "${wi + 1}.${ci + 1}"
+            }
+            emit_poly_contour_decl(mut contours, bnm.clone(), clp)
+            steps_out.push("\n  step \"${label} Corner Rest ${rtag} (D${rs_fmt_2(loc_dia)}mm)\" {\n")
+            if !wp_header.is_empty() {
+                steps_out.push("    ${wp_header} {\n")
+                steps_out.push("      pocket {\n")
+                steps_out.push("        tool:      ${rt}\n")
+                steps_out.push("        boundary:  ${bnm}\n")
+                steps_out.push("        z_top:     ${rs_fmt_3(z_top)}mm\n")
+                steps_out.push("        z_bottom:  ${rs_fmt_3(z_bot)}mm\n")
+                steps_out.push("      }\n")
+                steps_out.push("    }\n")
+            } else {
+                steps_out.push("    pocket {\n")
+                steps_out.push("      tool:      ${rt}\n")
+                steps_out.push("      boundary:  ${bnm}\n")
+                steps_out.push("      z_top:     ${rs_fmt_3(z_top)}mm\n")
+                steps_out.push("      z_bottom:  ${rs_fmt_3(z_bot)}mm\n")
+                steps_out.push("    }\n")
+            }
+            steps_out.push("  }\n")
         }
-        steps_out.push("  }\n")
     }
 }
 
@@ -8236,9 +8479,9 @@ priv fn synthesize_residual_slicer_from_tris_impl(
         }
         mut_summary.total_hole_pockets += 1u64
         rs_emit_hole_corner_finish(
-            mut op1_steps, mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches,
+            mut op1_steps, mut contours, mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches,
             "Residual Op1 Hole ${hi + 1}", hnm.clone(), h_isl_names.view_of(),
-            ch.outer.view_of(), ch.dia, ch.w_top, eff_w_bot, (-eff_w_bot) + 1.0, "",
+            ch.outer.view_of(), ch.islands.view_of(), ch.dia, ch.w_top, eff_w_bot, (-eff_w_bot) + 1.0, "",
             op1_tris, op1_grid, cfg,
         )
     }
@@ -8358,9 +8601,9 @@ priv fn synthesize_residual_slicer_from_tris_impl(
             mut_summary.total_hole_pockets += 1u64
             let rsh_hdr = "work_plane \"RSH_${ax.name}_${hi + 1}_R\" (tilt_a: ${rs_fmt_3(ax.tilt_a_deg)}deg, rotate_c: ${rs_fmt_3(ax.rotate_c_deg)}deg, origin: (${rs_fmt_3(wp_origin.x)}mm, ${rs_fmt_3(wp_origin.y)}mm, ${rs_fmt_3(wp_origin.z)}mm))"
             rs_emit_hole_corner_finish(
-                mut op1_steps, mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches,
+                mut op1_steps, mut contours, mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches,
                 "Residual 3+2 ${ax.name} Hole ${hi + 1}", hnm.clone(), h_isl_names.view_of(),
-                ch.outer.view_of(), ch.dia, ch.w_top, eff_w_bot, (bb.5 - eff_w_bot) + 1.0, rsh_hdr,
+                ch.outer.view_of(), ch.islands.view_of(), ch.dia, ch.w_top, eff_w_bot, (bb.5 - eff_w_bot) + 1.0, rsh_hdr,
                 ax_tris_ref, ax_grid_ref, cfg,
             )
         }
@@ -8470,9 +8713,9 @@ priv fn synthesize_residual_slicer_from_tris_impl(
         }
         mut_summary.total_hole_pockets += 1u64
         rs_emit_hole_corner_finish(
-            mut op2_steps, mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches,
+            mut op2_steps, mut contours, mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches,
             "Residual Op2 Hole ${hi + 1}", hnm.clone(), h_isl_names.view_of(),
-            ch.outer.view_of(), ch.dia, ch.w_top, eff_w_bot, (-eff_w_bot) + 1.0, "",
+            ch.outer.view_of(), ch.islands.view_of(), ch.dia, ch.w_top, eff_w_bot, (-eff_w_bot) + 1.0, "",
             op2_tris.view_of(), op2_grid, cfg,
         )
     }

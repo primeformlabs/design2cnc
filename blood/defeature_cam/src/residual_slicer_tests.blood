@@ -1918,3 +1918,34 @@ test "rs_simplify_raster_staircase_outward_ccw_ex recovers pinched neck without 
     let a1 = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of())
     assert(a1 >= a0 - 1e-6)
 }
+
+test "extract_hole_concave_corner_rest_windows detects sharp CCW pocket corners and clips strictly inside hole" {
+    // 20mm x 14mm rectangular CCW free_hole with 4 sharp 90deg corners roughed by D4.0mm:
+    // each corner has Law-1 cusp = 2.0 * (sqrt(2) - 1) = 0.828mm > 0.06mm.
+    let hole: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(20.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(20.0, 14.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 14.0),
+    ]
+    let wins = d2cnc_defeature_cam.residual_slicer.extract_hole_concave_corner_rest_windows(hole.view_of(), 4.0, 4u64)
+    assert(wins.len() == 4u64)
+    for w in wins {
+        assert(w.cusp_mm > 0.80 && w.cusp_mm < 0.86)
+        let clipped = d2cnc_defeature_cam.residual_slicer.rs_clip_rest_window_to_hole(
+            (w.x0, w.x1, w.y0, w.y1), hole.view_of(), [], 0.3,
+        )
+        assert(clipped.len() == 1u64)
+        for p in clipped[0].view_of() {
+            assert(p.x >= -0.002 && p.x <= 20.002 && p.y >= -0.002 && p.y <= 14.002)
+        }
+    }
+    // Smooth 32-gon circle pocket must emit 0 corner rest windows (sin(alpha) >= 0.990).
+    let circ: Vec<d2cnc_brep_core.geom.Pt2> = []
+    for k in 0..32 {
+        let ang = (k.to_f64() / 32.0) * 6.283185307179586
+        circ.push(d2cnc_brep_core.geom.Pt2.new(5.0 * ang.cos(), 5.0 * ang.sin()))
+    }
+    let cwins = d2cnc_defeature_cam.residual_slicer.extract_hole_concave_corner_rest_windows(circ.view_of(), 4.0, 4u64)
+    assert(cwins.is_empty())
+}
