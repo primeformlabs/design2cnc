@@ -6198,6 +6198,437 @@ priv fn build_sphere_flowline_patches_for_face(
     (ps1, cov1)
 }
 
+priv fn xf16_apply_pt(xf: [f64; 16], p: d2cnc_brep_core.geom.Pt3) -> d2cnc_brep_core.geom.Vec3 {
+    d2cnc_brep_core.geom.Vec3.new(
+        xf[0] * p.x + xf[1] * p.y + xf[2] * p.z + xf[3],
+        xf[4] * p.x + xf[5] * p.y + xf[6] * p.z + xf[7],
+        xf[8] * p.x + xf[9] * p.y + xf[10] * p.z + xf[11],
+    )
+}
+
+priv fn xf16_apply_vec(xf: [f64; 16], v: d2cnc_brep_core.geom.Vec3) -> d2cnc_brep_core.geom.Vec3 {
+    d2cnc_brep_core.geom.Vec3.new(
+        xf[0] * v.x + xf[1] * v.y + xf[2] * v.z,
+        xf[4] * v.x + xf[5] * v.y + xf[6] * v.z,
+        xf[8] * v.x + xf[9] * v.y + xf[10] * v.z,
+    )
+}
+
+priv fn xf16_inv_pt(xf: [f64; 16], p: [f64; 3]) -> d2cnc_brep_core.geom.Pt3 {
+    let dx = p[0] - xf[3]
+    let dy = p[1] - xf[7]
+    let dz = p[2] - xf[11]
+    d2cnc_brep_core.geom.Pt3.new(
+        xf[0] * dx + xf[4] * dy + xf[8] * dz,
+        xf[1] * dx + xf[5] * dy + xf[9] * dz,
+        xf[2] * dx + xf[6] * dy + xf[10] * dz,
+    )
+}
+
+priv fn nurbs_cell_is_clear(
+    b00: d2cnc_brep_core.geom.Vec3, b10: d2cnc_brep_core.geom.Vec3,
+    b01: d2cnc_brep_core.geom.Vec3, b11: d2cnc_brep_core.geom.Vec3,
+    t00: d2cnc_brep_core.geom.Vec3, t10: d2cnc_brep_core.geom.Vec3,
+    t01: d2cnc_brep_core.geom.Vec3, t11: d2cnc_brep_core.geom.Vec3,
+    n_avg: d2cnc_brep_core.geom.Vec3,
+    vise_ceil: f64, vise_clr: f64,
+    loc_tris: [TriCnc], loc_bb: [[f64; 6]],
+) -> bool {
+    let has_vise = vise_ceil > -90000.0
+    if has_vise {
+        let zmin = min_f(min_f(min_f(b00.z, b10.z), min_f(b01.z, b11.z)), min_f(min_f(t00.z, t10.z), min_f(t01.z, t11.z)))
+        if zmin < vise_ceil + vise_clr { return false }
+    }
+    let cx0 = min_f(min_f(min_f(b00.x, b10.x), min_f(b01.x, b11.x)), min_f(min_f(t00.x, t10.x), min_f(t01.x, t11.x))) - 0.05
+    let cx1 = max_f(max_f(max_f(b00.x, b10.x), max_f(b01.x, b11.x)), max_f(max_f(t00.x, t10.x), max_f(t01.x, t11.x))) + 0.05
+    let cy0 = min_f(min_f(min_f(b00.y, b10.y), min_f(b01.y, b11.y)), min_f(min_f(t00.y, t10.y), min_f(t01.y, t11.y))) - 0.05
+    let cy1 = max_f(max_f(max_f(b00.y, b10.y), max_f(b01.y, b11.y)), max_f(max_f(t00.y, t10.y), max_f(t01.y, t11.y))) + 0.05
+    let cz0 = min_f(min_f(min_f(b00.z, b10.z), min_f(b01.z, b11.z)), min_f(min_f(t00.z, t10.z), min_f(t01.z, t11.z))) - 0.05
+    let cz1 = max_f(max_f(max_f(b00.z, b10.z), max_f(b01.z, b11.z)), max_f(max_f(t00.z, t10.z), max_f(t01.z, t11.z))) + 0.05
+
+    let m_b = b00.add(b10).add(b01).add(b11).scale(0.25)
+    let eu_v = b10.sub(b00).add(b11.sub(b01)).scale(0.5)
+    let eul = eu_v.norm()
+    if eul < 1e-5 { return false }
+    let eu = eu_v.scale(1.0 / eul)
+    let ewl = n_avg.norm()
+    if ewl < 1e-6 { return false }
+    let ew = n_avg.scale(1.0 / ewl)
+    if ew.dot(t00.sub(b00)) < 0.0 { ew = ew.scale(-1.0) }
+    let ev_raw = ew.cross(eu)
+    let evl = ev_raw.norm()
+    if evl < 1e-5 { return false }
+    let ev = ev_raw.scale(1.0 / evl)
+    let s_half = 0.5 * eul + 0.002
+    let v_half = max_f(0.002, 0.5 * max_f(b01.sub(b00).dot(ev).abs(), b11.sub(b10).dot(ev).abs()) - 0.002)
+    let w_bot_max = max_f(max_f(b00.sub(m_b).dot(ew), b10.sub(m_b).dot(ew)), max_f(b01.sub(m_b).dot(ew), b11.sub(m_b).dot(ew)))
+    let w_top_max = max_f(max_f(t00.sub(m_b).dot(ew), t10.sub(m_b).dot(ew)), max_f(t01.sub(m_b).dot(ew), t11.sub(m_b).dot(ew)))
+    let w_lo = w_bot_max + 0.004
+    let w_hi = w_top_max + 0.02
+    let w_mid = 0.5 * (w_lo + w_hi)
+    let w_half = 0.5 * (w_hi - w_lo)
+    if w_half <= 0.0 { return false }
+
+    let m_t = t00.add(t10).add(t01).add(t11).scale(0.25)
+    let tu_v = t10.sub(t00).add(t11.sub(t01)).scale(0.5)
+    let tul = tu_v.norm()
+    let ts_half = if tul > 1e-5 { 0.5 * tul + 0.002 } else { s_half }
+    let tu = if tul > 1e-5 { tu_v.scale(1.0 / tul) } else { eu }
+    let tv_raw = ew.cross(tu)
+    let tvl = tv_raw.norm()
+    let tv = if tvl > 1e-5 { tv_raw.scale(1.0 / tvl) } else { ev }
+    let tv_half = max_f(0.002, 0.5 * max_f(t01.sub(t00).dot(tv).abs(), t11.sub(t10).dot(tv).abs()) - 0.002)
+    let chk_s_half = max_f(s_half, ts_half)
+    let chk_v_half = max_f(v_half, tv_half)
+
+    for ti in 0..loc_tris.len() {
+        let tb = loc_bb[ti]
+        if tb[1] < cx0 || tb[0] > cx1 || tb[3] < cy0 || tb[2] > cy1 || tb[5] < cz0 || tb[4] > cz1 {
+            continue
+        }
+        let tri = loc_tris[ti]
+        let ra = d2cnc_brep_core.geom.Vec3.new(tri.ax - m_b.x, tri.ay - m_b.y, tri.az - m_b.z)
+        let rb = d2cnc_brep_core.geom.Vec3.new(tri.bx - m_b.x, tri.by - m_b.y, tri.bz - m_b.z)
+        let rc = d2cnc_brep_core.geom.Vec3.new(tri.cx - m_b.x, tri.cy - m_b.y, tri.cz - m_b.z)
+        if tri_hits_swarf_slab(
+            [ra.dot(eu), ra.dot(ev), ra.dot(ew) - w_mid],
+            [rb.dot(eu), rb.dot(ev), rb.dot(ew) - w_mid],
+            [rc.dot(eu), rc.dot(ev), rc.dot(ew) - w_mid],
+            -chk_s_half, chk_s_half, chk_v_half, w_half,
+        ) {
+            return false
+        }
+        let tra = d2cnc_brep_core.geom.Vec3.new(tri.ax - m_t.x, tri.ay - m_t.y, tri.az - m_t.z)
+        let trb = d2cnc_brep_core.geom.Vec3.new(tri.bx - m_t.x, tri.by - m_t.y, tri.bz - m_t.z)
+        let trc = d2cnc_brep_core.geom.Vec3.new(tri.cx - m_t.x, tri.cy - m_t.y, tri.cz - m_t.z)
+        if tri_hits_swarf_slab(
+            [tra.dot(tu), tra.dot(tv), tra.dot(ew)],
+            [trb.dot(tu), trb.dot(tv), trb.dot(ew)],
+            [trc.dot(tu), trc.dot(tv), trc.dot(ew)],
+            -ts_half, ts_half, tv_half, 0.04,
+        ) {
+            return false
+        }
+    }
+    true
+}
+
+/// Stage 0D: Normal-aligned 5-axis UV flowline strip emitter (`NURBS5X`) for `.NurbsSurf` faces.
+/// Eliminates 3-axis `1/cos(theta)` slope blowup on sculpted freeform patches by evaluating exact
+/// B-Rep `(pt, du, dv)` via `eval_nurbs_surf_d1_geom`, offsetting strictly along the surface normal,
+/// and greedily extracting collision-free maximal rectangular sub-blocks (`patch_rows` + `top_rows`).
+priv fn build_nurbs_flowline_patches_for_face(
+    face_raw: UncutFacePacket,
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    xf16: [f64; 16],
+    tris_op1: [TriCnc],
+    bvh_op1: Tri3DBvh,
+    tris_op2: [TriCnc],
+    bvh_op2: Tri3DBvh,
+    op2_z_offset_mm: f64,
+    cfg: ResidualSurfaceConfig,
+) -> (Vec<ResidualSurfacePatch>, bool) {
+    let empty: Vec<ResidualSurfacePatch> = []
+    if !cfg.enable_lofted_5x || !face_raw.is_curved_or_tilted || face_raw.pts_cnc.len() < 4u64 {
+        return (empty, false)
+    }
+    let .Some(fr) = snap.get_face(face_raw.face_id.to_u64()) else { return (empty, false) }
+    let sid = fr.surf_id.to_u64()
+    if sid >= snap.surfaces.len() { return (empty, false) }
+    let surf = snap.surfaces[sid]
+    let (u_dom_lo, u_dom_hi, v_dom_lo, v_dom_hi) = match surf {
+        .NurbsSurf { u_deg, v_deg, u_knots, v_knots, nu: npu, nv: npv, .. } => {
+            let ud = u_deg.to_u64()
+            let vd = v_deg.to_u64()
+            let nup = npu.to_u64()
+            let nvp = npv.to_u64()
+            if ud >= u_knots.len() || nup >= u_knots.len() || vd >= v_knots.len() || nvp >= v_knots.len() {
+                return (empty, false)
+            }
+            (u_knots[ud], u_knots[nup], v_knots[vd], v_knots[nvp])
+        }
+        _ => { return (empty, false) }
+    }
+    if u_dom_hi - u_dom_lo < 1e-5 || v_dom_hi - v_dom_lo < 1e-5 { return (empty, false) }
+
+    // Invert up to 24 evenly strided face samples to find the active trimmed UV span.
+    let np = face_raw.pts_cnc.len()
+    let stride = if np > 24u64 { np / 24u64 } else { 1u64 }
+    let u_lo = std.f64.INFINITY; let u_hi = std.f64.NEG_INFINITY
+    let v_lo = std.f64.INFINITY; let v_hi = std.f64.NEG_INFINITY
+    let inv_ok = 0u64
+    let ki = 0u64
+    while ki < np {
+        let pw = xf16_inv_pt(xf16, face_raw.pts_cnc[ki])
+        if d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves_seeded(surf, snap.curves3.view_of(), pw, .None) is .Ok(uv) {
+            let uu = d2cnc_defeature_cam.cam_common.clamp_f64(uv.x, u_dom_lo, u_dom_hi)
+            let vv = d2cnc_defeature_cam.cam_common.clamp_f64(uv.y, v_dom_lo, v_dom_hi)
+            if uu < u_lo { u_lo = uu }; if uu > u_hi { u_hi = uu }
+            if vv < v_lo { v_lo = vv }; if vv > v_hi { v_hi = vv }
+            inv_ok += 1u64
+        }
+        ki += stride
+    }
+    if inv_ok < 4u64 || u_hi - u_lo < 1e-4 || v_hi - v_lo < 1e-4 { return (empty, false) }
+
+    // Determine normal orientation relative to `face_raw.norms_cnc` and choose Op 1 vs Op 2.
+    let mn_f = mean_unit_normal(face_raw.norms_cnc.view_of())
+    let has_op2 = op2_z_offset_mm < -1e-3 && cfg.op2_vise_top_z_mm > -90000.0
+    let is_op2 = has_op2 && mn_f.z < -0.15
+    let vise_ceil = if is_op2 { cfg.op2_vise_top_z_mm } else { cfg.op1_vise_top_z_mm }
+
+    // Sample midpoint of UV span to determine global normal polarity sign.
+    let u_mid = 0.5 * (u_lo + u_hi)
+    let v_mid = 0.5 * (v_lo + v_hi)
+    let .Ok((_, du_m, dv_m)) = d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf, u_mid, v_mid) else { return (empty, false) }
+    let nm_m_op1 = xf16_apply_vec(xf16, du_m.cross(dv_m))
+    let nm_ml = nm_m_op1.norm()
+    if nm_ml < 1e-7 { return (empty, false) }
+    let n_sign = if nm_m_op1.scale(1.0 / nm_ml).dot(mn_f) < 0.0 { -1.0 } else { 1.0 }
+
+    // Adaptive grid sizing (8..18 per axis, <= 324 nodes) bounded by midpoint chord sagitta.
+    let nu: u64 = 10u64
+    let nv: u64 = 10u64
+    let max_sag: f64 = 0.0
+    for _pass in 0..2u64 {
+        let du_t = (u_hi - u_lo) / (nu - 1u64).to_f64()
+        let dv_t = (v_hi - v_lo) / (nv - 1u64).to_f64()
+        let sag_u = 0.0
+        let sag_v = 0.0
+        let n_chk = 3u64
+        for ci_u in 0..n_chk {
+            let uu0 = u_lo + (u_hi - u_lo) * ((ci_u.to_f64() + 0.5) / n_chk.to_f64())
+            let vv0 = v_lo + (v_hi - v_lo) * ((ci_u.to_f64() + 0.5) / n_chk.to_f64())
+            if d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf, uu0, vv0) is .Ok((p00, _, _)) {
+                if d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf, min_f(uu0 + du_t, u_hi), vv0) is .Ok((p10, _, _)) {
+                    if d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf, min_f(uu0 + 0.5 * du_t, u_hi), vv0) is .Ok((pmu, _, _)) {
+                        let mx = 0.5 * (p00.x + p10.x); let my = 0.5 * (p00.y + p10.y); let mz = 0.5 * (p00.z + p10.z)
+                        let s = ((pmu.x - mx) * (pmu.x - mx) + (pmu.y - my) * (pmu.y - my) + (pmu.z - mz) * (pmu.z - mz)).sqrt()
+                        if s > sag_u { sag_u = s }
+                    }
+                }
+                if d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf, uu0, min_f(vv0 + dv_t, v_hi)) is .Ok((p01, _, _)) {
+                    if d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf, uu0, min_f(vv0 + 0.5 * dv_t, v_hi)) is .Ok((pmv, _, _)) {
+                        let mx = 0.5 * (p00.x + p01.x); let my = 0.5 * (p00.y + p01.y); let mz = 0.5 * (p00.z + p01.z)
+                        let s = ((pmv.x - mx) * (pmv.x - mx) + (pmv.y - my) * (pmv.y - my) + (pmv.z - mz) * (pmv.z - mz)).sqrt()
+                        if s > sag_v { sag_v = s }
+                    }
+                }
+            }
+        }
+        max_sag = max_f(sag_u, sag_v)
+        if sag_u <= 0.012 && sag_v <= 0.012 { break }
+        if sag_u > 0.012 && nu < 18u64 { nu = min_f(18.0, (nu.to_f64() * (sag_u / 0.010).sqrt()).ceil()).to_u64() }
+        if sag_v > 0.012 && nv < 18u64 { nv = min_f(18.0, (nv.to_f64() * (sag_v / 0.010).sqrt()).ceil()).to_u64() }
+    }
+    let off_bot = cfg.safe_pad_mm + min_f(max_sag, 0.022)
+    let du_g = (u_hi - u_lo) / (nu - 1u64).to_f64()
+    let dv_g = (v_hi - v_lo) / (nv - 1u64).to_f64()
+
+    // Evaluate exact (pt, nrm) grid in active setup frame (Op 1 or flipped Op 2).
+    let g_pts: Vec<d2cnc_brep_core.geom.Vec3> = Vec.with_capacity(nu * nv)
+    let g_nms: Vec<d2cnc_brep_core.geom.Vec3> = Vec.with_capacity(nu * nv)
+    let bx0 = std.f64.INFINITY; let bx1 = std.f64.NEG_INFINITY
+    let by0 = std.f64.INFINITY; let by1 = std.f64.NEG_INFINITY
+    let bz0 = std.f64.INFINITY; let bz1 = std.f64.NEG_INFINITY
+    for ri in 0..nu {
+        let u = u_lo + ri.to_f64() * du_g
+        for ci in 0..nv {
+            let v = v_lo + ci.to_f64() * dv_g
+            let .Ok((pw, duw, dvw)) = d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf, u, v) else { return (empty, false) }
+            let p1 = xf16_apply_pt(xf16, pw)
+            let n1_raw = xf16_apply_vec(xf16, duw.cross(dvw))
+            let n1l = n1_raw.norm()
+            if n1l < 1e-7 { return (empty, false) }
+            let n1 = n1_raw.scale(n_sign / n1l)
+            let (p_s, n_s) = if is_op2 {
+                (d2cnc_brep_core.geom.Vec3.new(p1.x, -p1.y, op2_z_offset_mm - p1.z), d2cnc_brep_core.geom.Vec3.new(n1.x, -n1.y, -n1.z))
+            } else {
+                (p1, n1)
+            }
+            if p_s.x < bx0 { bx0 = p_s.x }; if p_s.x > bx1 { bx1 = p_s.x }
+            if p_s.y < by0 { by0 = p_s.y }; if p_s.y > by1 { by1 = p_s.y }
+            if p_s.z < bz0 { bz0 = p_s.z }; if p_s.z > bz1 { bz1 = p_s.z }
+            g_pts.push(p_s)
+            g_nms.push(n_s)
+        }
+    }
+
+    // Collect non-self obstacle triangles in active setup BVH once.
+    let tris_work = if is_op2 { tris_op2 } else { tris_op1 }
+    let bvh_work = if is_op2 { bvh_op2 } else { bvh_op1 }
+    let clr_cands: [f64; 4] = [4.0, 2.0, 1.0, 0.40]
+    let pad_bb = 4.5
+    let cand_tis = bvh_collect_aabb(bvh_work, bx0 - pad_bb, bx1 + pad_bb, by0 - pad_bb, by1 + pad_bb, bz0 - pad_bb, bz1 + pad_bb)
+    let loc_tris: Vec<TriCnc> = []
+    let loc_bb: Vec<[f64; 6]> = []
+    for cti in cand_tis {
+        let tri = tris_work[cti]
+        // Skip triangles strictly belonging to this face's own tessellation (all 3 verts within 0.02mm of surface grid).
+        let is_self = true
+        let vs: [[f64; 3]; 3] = [[tri.ax, tri.ay, tri.az], [tri.bx, tri.by, tri.bz], [tri.cx, tri.cy, tri.cz]]
+        for vv in vs {
+            let hit_s = false
+            for gi in 0..g_pts.len() {
+                let gp = g_pts[gi]
+                let gn = g_nms[gi]
+                let dx = vv[0] - gp.x; let dy = vv[1] - gp.y; let dz = vv[2] - gp.z
+                let d_n = (dx * gn.x + dy * gn.y + dz * gn.z).abs()
+                if d_n <= 0.025 && dx * dx + dy * dy + dz * dz <= 9.0 {
+                    hit_s = true
+                    break
+                }
+            }
+            if !hit_s { is_self = false; break }
+        }
+        if is_self { continue }
+        loc_bb.push([
+            min_f(tri.ax, min_f(tri.bx, tri.cx)), max_f(tri.ax, max_f(tri.bx, tri.cx)),
+            min_f(tri.ay, min_f(tri.by, tri.cy)), max_f(tri.ay, max_f(tri.by, tri.cy)),
+            min_f(tri.az, min_f(tri.bz, tri.cz)), max_f(tri.az, max_f(tri.bz, tri.cz)),
+        ])
+        loc_tris.push(tri)
+    }
+
+    // Build per-cell trim validity + maximum clear height mask.
+    let face_pts_work: Vec<[f64; 3]> = Vec.with_capacity(np)
+    for fp in face_raw.pts_cnc {
+        if is_op2 { face_pts_work.push([fp[0], -fp[1], op2_z_offset_mm - fp[2]]) } else { face_pts_work.push(fp) }
+    }
+    let nr_c = nu - 1u64
+    let nc_c = nv - 1u64
+    let cell_clr: Vec<f64> = Vec.with_capacity(nr_c * nc_c)
+    let valid_cells = 0u64
+    let trim_cells = 0u64
+    for ri in 0..nr_c {
+        for ci in 0..nc_c {
+            let i00 = ri * nv + ci
+            let i10 = (ri + 1u64) * nv + ci
+            let i01 = ri * nv + ci + 1u64
+            let i11 = (ri + 1u64) * nv + ci + 1u64
+            let p00 = g_pts[i00]; let p10 = g_pts[i10]; let p01 = g_pts[i01]; let p11 = g_pts[i11]
+            let n00 = g_nms[i00]; let n10 = g_nms[i10]; let n01 = g_nms[i01]; let n11 = g_nms[i11]
+            let mid = p00.add(p10).add(p01).add(p11).scale(0.25)
+            let diag = max_f(p11.sub(p00).norm(), p10.sub(p01).norm())
+            let thr2 = (1.5 * max_f(diag, 0.5)) * (1.5 * max_f(diag, 0.5))
+            let in_trim = false
+            for fp in face_pts_work {
+                let dx = fp[0] - mid.x; let dy = fp[1] - mid.y; let dz = fp[2] - mid.z
+                if dx * dx + dy * dy + dz * dz <= thr2 { in_trim = true; break }
+            }
+            if !in_trim {
+                cell_clr.push(0.0)
+                continue
+            }
+            trim_cells += 1u64
+            let b00 = p00.add(n00.scale(off_bot))
+            let b10 = p10.add(n10.scale(off_bot))
+            let b01 = p01.add(n01.scale(off_bot))
+            let b11 = p11.add(n11.scale(off_bot))
+            let n_avg = n00.add(n10).add(n01).add(n11)
+            let chosen = 0.0
+            for ch in clr_cands {
+                let t00 = b00.add(n00.scale(ch))
+                let t10 = b10.add(n10.scale(ch))
+                let t01 = b01.add(n01.scale(ch))
+                let t11 = b11.add(n11.scale(ch))
+                if nurbs_cell_is_clear(b00, b10, b01, b11, t00, t10, t01, t11, n_avg, vise_ceil, cfg.vise_clearance_mm, loc_tris.view_of(), loc_bb.view_of()) {
+                    chosen = ch
+                    break
+                }
+            }
+            if chosen > 0.0 { valid_cells += 1u64 }
+            cell_clr.push(chosen)
+        }
+    }
+    if valid_cells < 4u64 { return (empty, false) }
+
+    // Greedy maximal valid rectangular sub-blocks (>= 2x2 cells).
+    let used: Vec<bool> = Vec.with_capacity(nr_c * nc_c)
+    for _ in 0..(nr_c * nc_c) { used.push(false) }
+    let out_patches: Vec<ResidualSurfacePatch> = []
+    let dia = select_ball_tool_dia(face_raw.min_concave_r_mm, cfg.min_ball_dia_mm, cfg.max_ball_dia_mm)
+    for r0 in 0..nr_c {
+        for c0 in 0..nc_c {
+            let idx0 = r0 * nc_c + c0
+            if used[idx0] || cell_clr[idx0] <= 0.0 { continue }
+            let w_end = c0 + 1u64
+            let blk_clr = cell_clr[idx0]
+            while w_end < nc_c && !used[r0 * nc_c + w_end] && cell_clr[r0 * nc_c + w_end] > 0.0 {
+                if cell_clr[r0 * nc_c + w_end] < blk_clr { blk_clr = cell_clr[r0 * nc_c + w_end] }
+                w_end += 1u64
+            }
+            let h_end = r0 + 1u64
+            while h_end < nr_c {
+                let row_ok = true
+                let row_min_clr = blk_clr
+                for cc in c0..w_end {
+                    let ii = h_end * nc_c + cc
+                    if used[ii] || cell_clr[ii] <= 0.0 { row_ok = false; break }
+                    if cell_clr[ii] < row_min_clr { row_min_clr = cell_clr[ii] }
+                }
+                if !row_ok { break }
+                blk_clr = row_min_clr
+                h_end += 1u64
+            }
+            if (h_end - r0) < 2u64 || (w_end - c0) < 2u64 { continue }
+            for rr in r0..h_end {
+                for cc in c0..w_end { used[rr * nc_c + cc] = true }
+            }
+            let bot_rows: Vec<Vec<[f64; 3]>> = Vec.with_capacity(h_end - r0 + 1u64)
+            let top_rows: Vec<Vec<[f64; 3]>> = Vec.with_capacity(h_end - r0 + 1u64)
+            let z_lo = std.f64.INFINITY; let z_hi = std.f64.NEG_INFINITY
+            let max_step = 0.0
+            for rr in r0..(h_end + 1u64) {
+                let br: Vec<[f64; 3]> = Vec.with_capacity(w_end - c0 + 1u64)
+                let tr: Vec<[f64; 3]> = Vec.with_capacity(w_end - c0 + 1u64)
+                for cc in c0..(w_end + 1u64) {
+                    let gi = rr * nv + cc
+                    let b = g_pts[gi].add(g_nms[gi].scale(off_bot))
+                    let t = b.add(g_nms[gi].scale(blk_clr))
+                    z_lo = min_f(z_lo, min_f(b.z, t.z))
+                    z_hi = max_f(z_hi, max_f(b.z, t.z))
+                    if cc > c0 {
+                        let dprev = b.sub(d2cnc_brep_core.geom.Vec3.new(br[cc - c0 - 1u64][0], br[cc - c0 - 1u64][1], br[cc - c0 - 1u64][2])).norm()
+                        if dprev > max_step { max_step = dprev }
+                    }
+                    br.push([b.x, b.y, b.z])
+                    tr.push([t.x, t.y, t.z])
+                }
+                bot_rows.push(br)
+                top_rows.push(tr)
+            }
+            if z_hi - z_lo > 254.0 { continue }
+            let nr_b = h_end - r0 + 1u64
+            let nc_b = w_end - c0 + 1u64
+            out_patches.push(ResidualSurfacePatch {
+                face_ids: [face_raw.face_id],
+                axis_label: "NURBS5X",
+                tilt_a_deg: 0.0,
+                rotate_c_deg: 0.0,
+                is_op2,
+                origin_cnc: [0.0, 0.0, 0.0],
+                tool_name: "",
+                tool_dia_mm: dia,
+                z_top_mm: z_hi,
+                z_bottom_mm: z_lo,
+                scallop_mm: max_f(0.03, 0.25 * max_step),
+                reach_needed_mm: max_f(4.0, max_f(blk_clr, z_hi - z_lo) + 1.0),
+                min_concave_r_mm: face_raw.min_concave_r_mm,
+                grid_step_mm: max_step,
+                nu: nr_b.to_u32(),
+                nv: nc_b.to_u32(),
+                rows: bot_rows,
+                top_rows,
+                occluded_cells: 0u32,
+                total_cells: ((h_end - r0) * (w_end - c0)).to_u32(),
+            })
+        }
+    }
+    let fully_covered = trim_cells > 0u64 && valid_cells * 100u64 >= trim_cells * 90u64 && !out_patches.is_empty()
+    (out_patches, fully_covered)
+}
+
 
 // ===========================================================================
 // Stage 0B: Unified Polar Cone & Curved Cylinder 5-Axis Flowlines (`CONE5X` / `CYL5X`)
@@ -7174,11 +7605,55 @@ priv fn build_ruled_flowline_patches_for_face(
 /// Top-level Pillar B planner: clusters uncut curved/tilted faces across `{+Z, -Z, ±X, ±Y}` +
 /// dominant tilted normal axes, ray-casts all target triangles for strict `0`-gouge safety,
 /// auto-sizes `CNC-5X03`-safe ball-nose tools, and returns a complete `ResidualSurfacePlan`.
+priv fn empty_brep_snapshot() -> d2cnc_brep_core.topo.BrepSnapshot {
+    d2cnc_brep_core.topo.BrepSnapshot {
+        version: 0u32,
+        vertices: d2cnc_brep_core.topo.VertexRow.SoA.new(),
+        edges: d2cnc_brep_core.topo.EdgeRow.SoA.new(),
+        faces: d2cnc_brep_core.topo.FaceRow.SoA.new(),
+        loops: [],
+        edge_uses: [],
+        shells: [],
+        curves3: [],
+        curves2: [],
+        surfaces: [],
+        face_step_ids: [],
+        edge_step_ids: [],
+    }
+}
+
 pub fn plan_residual_surface_finish(
     faces_in: [UncutFacePacket],
     tris_cnc: [TriCnc],
     op2_z_offset_mm: f64,
     cfg: ResidualSurfaceConfig,
+) -> ResidualSurfacePlan {
+    let empty_xf: [f64; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let empty_snap = empty_brep_snapshot()
+    plan_residual_surface_finish_inner(faces_in, tris_cnc, op2_z_offset_mm, cfg, empty_snap, empty_xf, false)
+}
+
+/// Extended Pillar B planner that also enables Stage 0D (`NURBS5X`) exact B-Rep normal-aligned
+/// UV flowline surfacing on `.NurbsSurf` faces using `(snap, xf16)` (world -> Op 1 CNC).
+pub fn plan_residual_surface_finish_with_nurbs(
+    faces_in: [UncutFacePacket],
+    tris_cnc: [TriCnc],
+    op2_z_offset_mm: f64,
+    cfg: ResidualSurfaceConfig,
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    xf16: [f64; 16],
+) -> ResidualSurfacePlan {
+    plan_residual_surface_finish_inner(faces_in, tris_cnc, op2_z_offset_mm, cfg, snap, xf16, true)
+}
+
+priv fn plan_residual_surface_finish_inner(
+    faces_in: [UncutFacePacket],
+    tris_cnc: [TriCnc],
+    op2_z_offset_mm: f64,
+    cfg: ResidualSurfaceConfig,
+    nurbs_snap: d2cnc_brep_core.topo.BrepSnapshot,
+    nurbs_xf16: [f64; 16],
+    has_nurbs_snap: bool,
 ) -> ResidualSurfacePlan {
     let skipped_non_curved: Vec<u32> = []
     let filtered_in: Vec<UncutFacePacket> = []
@@ -7287,6 +7762,26 @@ pub fn plan_residual_surface_finish(
                 if sph_cov {
                     covered += 1u32
                     continue
+                }
+            }
+            // Stage 0D: Normal-Aligned 5-Axis NURBS UV Flowlines (`NURBS5X`, `#480` Spec #6).
+            if has_nurbs_snap {
+                let (nb_ps, nb_cov) = build_nurbs_flowline_patches_for_face(
+                    fin, nurbs_snap, nurbs_xf16, tris_cnc, bvh_op1, tris_op2.view_of(), bvh_op2, op2_z_offset_mm, cfg,
+                )
+                if !nb_ps.is_empty() {
+                    for np in nb_ps {
+                        if patches.len() >= cfg.max_patches.to_u64() || total_nodes >= cfg.max_total_nodes { break }
+                        let nname = intern_ball_tool(mut tools, np.tool_dia_mm, np.reach_needed_mm)
+                        let np_mut = np.clone()
+                        np_mut.tool_name = nname
+                        total_nodes += np_mut.nu.to_u64() * np_mut.nv.to_u64()
+                        patches.push(np_mut)
+                    }
+                    if nb_cov {
+                        covered += 1u32
+                        continue
+                    }
                 }
             }
         }
@@ -9850,4 +10345,53 @@ test "render_residual_surface_steps_dsl emits compact P2C-1 heightfield for unif
     assert dsl.contains("surface:    heightfield(x: [10.00000mm, 16.00000mm], y: [-4.00000mm, 2.00000mm], nu: 4, nv: 5, z: [")
     assert !dsl.contains("patch_rows:")
     assert !dsl.contains("transpose:")
+}
+
+test "residual_surface NURBS5X emits normal-aligned 5-axis lofted patch on curved bicubic wave" {
+    // Build a minimal BrepSnapshot containing one degree-(2,2) quadratic Bezier dome (`z = -10 + 2*sin`).
+    let poles: Vec<d2cnc_brep_core.geom.Pt3> = [
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -10.0), d2cnc_brep_core.geom.Pt3.new(0.0, 5.0, -9.0), d2cnc_brep_core.geom.Pt3.new(0.0, 10.0, -10.0),
+        d2cnc_brep_core.geom.Pt3.new(5.0, 0.0, -9.0),  d2cnc_brep_core.geom.Pt3.new(5.0, 5.0, -7.0), d2cnc_brep_core.geom.Pt3.new(5.0, 10.0, -9.0),
+        d2cnc_brep_core.geom.Pt3.new(10.0, 0.0, -10.0), d2cnc_brep_core.geom.Pt3.new(10.0, 5.0, -9.0), d2cnc_brep_core.geom.Pt3.new(10.0, 10.0, -10.0),
+    ]
+    let surf = d2cnc_brep_core.curves_surfs.SurfaceGeom.NurbsSurf {
+        u_deg: 2u8, v_deg: 2u8, u_rational: false, v_rational: false,
+        u_knots: [0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        v_knots: [0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        weights: [],
+        poles,
+        nu: 3u32, nv: 3u32,
+    }
+    let snap = empty_brep_snapshot()
+    snap.surfaces.push(surf.clone())
+    snap.faces.push(d2cnc_brep_core.topo.FaceRow { surf_id: 0u32, forward: true })
+    let pts: Vec<[f64; 3]> = []
+    let nms: Vec<[f64; 3]> = []
+    for i in 0..7u64 {
+        let u = i.to_f64() / 6.0
+        for j in 0..7u64 {
+            let v = j.to_f64() / 6.0
+            if d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf, u, v) is .Ok((p, du, dv)) {
+                let n = du.cross(dv)
+                let nl = n.norm()
+                if nl > 1e-6 {
+                    pts.push([p.x, p.y, p.z])
+                    nms.push([n.x / nl, n.y / nl, n.z / nl])
+                }
+            }
+        }
+    }
+    let face = UncutFacePacket { face_id: 0u32, is_curved_or_tilted: true, is_concave: false, min_concave_r_mm: 5.0, pts_cnc: pts, norms_cnc: nms }
+    let tris: Vec<TriCnc> = []
+    let id_xf: [f64; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let cfg = ResidualSurfaceConfig { op1_vise_top_z_mm: -25.0, vise_clearance_mm: 0.50 }
+    let plan = plan_residual_surface_finish_with_nurbs([face], tris.view_of(), -28.0, cfg, snap, id_xf)
+    assert plan.total_covered_faces == 1u32
+    assert !plan.patches.is_empty()
+    assert plan.patches[0u64].axis_label == "NURBS5X"
+    assert !plan.patches[0u64].top_rows.is_empty()
+    for t in plan.tools {
+        assert t.flute_len_mm <= 5.0 * t.dia_mm + 1e-6
+        assert t.reach_mm <= 8.0 * t.dia_mm + 1e-6
+    }
 }
