@@ -1677,3 +1677,61 @@ test "rs_simplify_raster_staircase_outward_ccw collapses 45deg pixel staircase w
     let lsimp = d2cnc_defeature_cam.residual_slicer.rs_simplify_raster_staircase_outward_ccw(lshape.view_of(), cell)
     assert(lsimp.len() == 6u64)
 }
+
+test "rs_fit_line_arc_segments fits non-uniform gentle mesh-slice arc without swallowing long tangent wall" {
+    // Smooth R=60mm quarter-circle with alternating short/long Delaunay-like chords (0.002..0.012 rad)
+    // joined to a long straight tangent wall (20mm) and closing box edges.
+    let r = 60.0
+    let pts: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(-20.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+    ]
+    let a = 0.0
+    let step_idx: u64 = 0u64
+    while a < 0.5 * std.f64.PI - 0.015 {
+        let da = if step_idx % 2u64 == 0u64 { 0.002 } else { 0.009 }
+        a += da
+        if a > 0.5 * std.f64.PI { a = 0.5 * std.f64.PI }
+        // Circle centered at (0, 60), starting at (0, 0) = angle -pi/2 going CCW to (60, 60) = angle 0.
+        let ang = -0.5 * std.f64.PI + a
+        pts.push(d2cnc_brep_core.geom.Pt2.new(r * ang.cos(), r + r * ang.sin()))
+        step_idx += 1u64
+    }
+    pts.push(d2cnc_brep_core.geom.Pt2.new(60.0, 80.0))
+    pts.push(d2cnc_brep_core.geom.Pt2.new(-20.0, 80.0))
+    assert(pts.len() > 150u64)
+    let segs = d2cnc_defeature_cam.residual_slicer.rs_fit_line_arc_segments(pts.view_of(), 0.006)
+    assert(!segs.is_empty())
+    // Entire >150-vertex curved run must collapse into <= 10 segments total, keeping straight wall as a line!
+    assert(segs.len() <= 10u64)
+    let n_arcs: u64 = 0u64
+    let n_lines: u64 = 0u64
+    for s in segs {
+        if s.is_arc { n_arcs += 1u64 } else { n_lines += 1u64 }
+    }
+    assert(n_arcs >= 1u64)
+    assert(n_lines >= 3u64)
+}
+
+test "rs_clean_poly_1e3_no_hairpins strips fmt_3 quantization backtrack spikes" {
+    let poly: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(-40.412, 7.398),
+        d2cnc_brep_core.geom.Pt2.new(-50.098, 7.398),
+        d2cnc_brep_core.geom.Pt2.new(-50.098, 2.589),
+        d2cnc_brep_core.geom.Pt2.new(-50.098, 2.590),
+        d2cnc_brep_core.geom.Pt2.new(-45.000, 5.000),
+    ]
+    let cleaned = d2cnc_defeature_cam.residual_slicer.rs_clean_poly_1e3_no_hairpins(poly.view_of())
+    assert(cleaned.len() == 4u64)
+    // Verify zero remaining hairpins (dot >= -0.995 at every corner).
+    let n = cleaned.len()
+    for i in 0..n {
+        let p0 = cleaned[(i + n - 1u64) % n]
+        let p1 = cleaned[i]
+        let p2 = cleaned[(i + 1u64) % n]
+        let ux = p1.x - p0.x; let uy = p1.y - p0.y
+        let vx = p2.x - p1.x; let vy = p2.y - p1.y
+        let l0 = std.f64.hypot(ux, uy); let l1 = std.f64.hypot(vx, vy)
+        assert((ux * vx + uy * vy) / (l0 * l1) >= -0.995)
+    }
+}

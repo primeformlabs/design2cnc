@@ -1251,6 +1251,7 @@ pub fn rs_simplify_raster_staircase_outward_ccw(
     let n = ccw.len()
     let s1: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
     let last_dropped = false
+    let first_dropped = false
     for i in 0..n {
         let prev = ccw[(i + n - 1u64) % n]
         let cur = ccw[i]
@@ -1260,20 +1261,22 @@ pub fn rs_simplify_raster_staircase_outward_ccw(
         let vx = nxt.x - prev.x
         let vy = nxt.y - prev.y
         let cr = ux * vy - uy * vx
-        if cr < -1e-9 && !last_dropped {
+        let wrap_ok = !(i + 1u64 == n && first_dropped)
+        if cr < -1e-9 && !last_dropped && wrap_ok {
             let l0 = prev.distance(cur)
             let l1 = cur.distance(nxt)
             if std.f64.min(l0, l1) <= leg_lim &&
                prev.distance(nxt) <= 12.0 &&
                rs_point_to_seg_dist(cur, prev, nxt) <= tooth_tol {
                 last_dropped = true
+                if i == 0u64 { first_dropped = true }
                 continue
             }
         }
         last_dropped = false
         s1.push(cur)
     }
-    let work = if s1.len() >= 3u64 && rs_is_simple_loop_strict(s1.view_of(), 4096u64) {
+    let work = if s1.len() >= 3u64 && rs_is_clean_simple_island(s1.view_of()) {
         s1
     } else {
         ccw.clone()
@@ -2755,6 +2758,7 @@ pub fn extract_oblique_planar_ops(
 
         // Compute `free_regs = face_regs \ shadows` (exact first, local per-region fallback before full raster).
         let free_regs: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+        let obl_raster_cell: f64 = 0.0
         if shadows.is_empty() {
             free_regs = rs_clone_regions(face_regs.view_of())
         } else {
@@ -2787,6 +2791,9 @@ pub fn extract_oblique_planar_ops(
                                 break
                             }
                             let one_reg: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = [rs_clone_region(sh_u[ri])]
+                            let rbb1 = rs_pt2_bbox(sh_u[ri].outer.view_of())
+                            let cell1 = std.f64.max(std.f64.max(rbb1.1 - rbb1.0, rbb1.3 - rbb1.2) / 256.0, 0.01)
+                            if cell1 > obl_raster_cell { obl_raster_cell = cell1 }
                             let sh_one = rs_conservative_cell_cover_ex(one_reg.view_of(), 256i64, 0.01, true)
                             let one_clip = regions_to_loop_vec(sh_one.view_of())
                             match d2cnc_brep_core.section_bool2d.boolean_2d(subj, one_clip, .Difference) {
@@ -2818,6 +2825,8 @@ pub fn extract_oblique_planar_ops(
             if !sub_ok {
                 let span = std.f64.max(fx1 - fx0, fy1 - fy0)
                 let cells: i64 = rs_clamp((span / 0.08).ceil(), 128.0, 480.0).to_i64()
+                let sh_cell = std.f64.max(span / cells.to_f64(), 0.02)
+                if sh_cell > obl_raster_cell { obl_raster_cell = sh_cell }
                 let sh_cov = rs_conservative_cell_cover_ex(shadows.view_of(), cells, 0.02, true)
                 let subj = regions_to_loop_vec(face_regs.view_of())
                 let clip = regions_to_loop_vec(sh_cov.view_of())
@@ -2898,6 +2907,7 @@ pub fn extract_oblique_planar_ops(
             if reg_depth < 0.05 || reg_depth > 120.0 { continue }
 
             let bnd_out = rs_ensure_winding(simp.view_of(), true)
+            let bnd_set: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(bnd_out.view_of())]
             let isls: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
             for hi in 0..fr.holes.len() {
                 let hp = fr.holes[hi].view_of()
@@ -2907,7 +2917,27 @@ pub fn extract_oblique_planar_ops(
                     rs_clone_pt2_vec(hp)
                 }
                 if hp_use.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(hp_use.view_of()).abs() >= 0.05 {
-                    isls.push(rs_ensure_winding(hp_use.view_of(), true))
+                    let hp_ccw = rs_ensure_winding(hp_use.view_of(), true)
+                    // Simplify rasterized oblique shadow keep-out islands strictly outward (`0`-gouge
+                    // coverage of every original shadow vertex + strictly inside `bnd_out`).
+                    if obl_raster_cell > 0.0 && hp_ccw.len() >= 24u64 {
+                        let simp_h = rs_simplify_raster_staircase_outward_ccw(hp_ccw.view_of(), obl_raster_cell)
+                        if simp_h.len() >= 3u64 && simp_h.len() < hp_ccw.len() && rs_is_clean_simple_island(simp_h.view_of()) {
+                            let s_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(simp_h.view_of())]
+                            let s_bbs: Vec<(f64, f64, f64, f64)> = [rs_pt2_bbox(simp_h.view_of())]
+                            if rs_loop_contained_in_union(hp_ccw.view_of(), s_loops.view_of(), s_bbs.view_of(), 0.002) {
+                                let in_bnd = true
+                                for sp in simp_h {
+                                    if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(sp, bnd_set.clone(), 1e-4) is .Outside {
+                                        in_bnd = false
+                                        break
+                                    }
+                                }
+                                if in_bnd { hp_ccw = simp_h }
+                            }
+                        }
+                    }
+                    isls.push(hp_ccw)
                 }
             }
             // Open-sky & one-sided shoulder-clear bevel clearing (0-gouge half-space prism theorem):
@@ -5407,8 +5437,15 @@ pub fn rs_fit_line_arc_segments(
         if l0 > 1e-6 && l1 > 1e-6 && l0 <= 12.0 && l1 <= 12.0 {
             let ct = (u0 * u1 + v0 * v1) / (l0 * l1)
             let st = (u0 * v1 - v0 * u1) / (l0 * l1)
-            if ct > 0.70 && st.abs() >= 0.007 && st.abs() <= 0.71 {
+            if ct > 0.70 && st.abs() >= 0.0003 && st.abs() <= 0.71 {
                 turn_sign.push(if st > 0.0 { 1i8 } else { -1i8 })
+                is_smooth.push(true)
+                continue
+            }
+            // Nearly collinear short mesh-slice chord (`< 0.017 deg`): mark neutral-smooth so
+            // micro-steps along a large-radius curve never shatter a smooth circular arc run.
+            if ct > 0.999 && st.abs() < 0.0003 && l0 <= 6.0 && l1 <= 6.0 {
+                turn_sign.push(0i8)
                 is_smooth.push(true)
                 continue
             }
@@ -5431,21 +5468,21 @@ pub fn rs_fit_line_arc_segments(
         let best_k: u64 = 0u64
         let best_cx: f64 = 0.0; let best_cy: f64 = 0.0; let best_r: f64 = 0.0
         let best_sweep: f64 = 0.0
-        if pos + 3u64 <= n && is_smooth[i1] {
+        if pos + 3u64 <= n && is_smooth[i1] && turn_sign[i1] != 0i8 {
             let sgn = turn_sign[i1]
             let i2_init = (start_i + pos + 2u64) % n
-            if is_smooth[i2_init] && turn_sign[i2_init] == sgn {
+            if is_smooth[i2_init] && (turn_sign[i2_init] == sgn || turn_sign[i2_init] == 0i8) {
             let max_k: u64 = n - pos
-            if max_k > 64u64 { max_k = 64u64 }
+            if max_k > 128u64 { max_k = 128u64 }
             let k: u64 = 3u64
             while k < max_k {
                 let vi = (start_i + pos + k) % n
                 if k + 1u64 <= max_k && k > 3u64 {
                     let prev_v = (start_i + pos + k - 1u64) % n
-                    if !is_smooth[prev_v] || turn_sign[prev_v] != sgn { break }
+                    if !is_smooth[prev_v] || (turn_sign[prev_v] != sgn && turn_sign[prev_v] != 0i8) { break }
                 }
                 let (ok, cx, cy, r, me) = rs_fit_kasa_circle_run(pts, i0, k + 1u64)
-                if !ok || me > tol_mm || r < 0.20 || r > 250.0 { break }
+                if !ok || me > tol_mm || r < 0.20 || r > 500.0 { break }
                 // Measure total angular sweep, verify monotonic progression, AND verify every
                 // sub-chord midpoint stays close to the fitted circle (prevents swallowing a
                 // long straight edge into a shallow arc whose bulge gouges adjacent walls).
@@ -5458,23 +5495,26 @@ pub fn rs_fit_line_arc_segments(
                     let dax = pa.x - cx; let day = pa.y - cy
                     let dbx = pb.x - cx; let dby = pb.y - cy
                     let da = std.f64.atan2(dax * dby - day * dbx, dax * dbx + day * dby)
-                    if (sgn > 0i8 && da <= 1e-5) || (sgn < 0i8 && da >= -1e-5) || da.abs() > 1.2 {
+                    if (sgn > 0i8 && da <= -1e-4) || (sgn < 0i8 && da >= 1e-4) || da.abs() > 1.2 {
                         mono = false; break
                     }
                     let pmx = 0.5 * (pa.x + pb.x); let pmy = 0.5 * (pa.y + pb.y)
                     if (std.f64.hypot(pmx - cx, pmy - cy) - r).abs() > chord_mid_tol {
                         mono = false; break
                     }
-                    sw += da.abs()
+                    let d_pos = if sgn > 0i8 { da } else { -da }
+                    if d_pos > 0.0 { sw += d_pos }
                 }
                 if !mono || sw > 5.8 { break }
-                // Reject runs whose first or last chord is disproportionately long compared to its
-                // neighbor (signature of a straight tangent wall accidentally absorbed into an arc).
+                // Reject runs whose first or last chord is a long straight tangent wall (`> 2.0mm`)
+                // disproportionately longer than its neighbor, without rejecting normal short
+                // non-uniform mesh chords (`0.08..0.5mm`) along smooth curves.
                 let l_first = pts[i0].distance(pts[(i0 + 1u64) % n])
                 let l_second = pts[(i0 + 1u64) % n].distance(pts[(i0 + 2u64) % n])
                 let l_last = pts[(i0 + k - 1u64) % n].distance(pts[(i0 + k) % n])
                 let l_prev = pts[(i0 + k - 2u64) % n].distance(pts[(i0 + k - 1u64) % n])
-                if (l_second > 1e-4 && l_first > 2.5 * l_second) || (l_prev > 1e-4 && l_last > 2.5 * l_prev) {
+                if (l_first > 2.0 && l_second > 1e-4 && l_first > 2.5 * l_second) ||
+                   (l_last > 2.0 && l_prev > 1e-4 && l_last > 2.5 * l_prev) {
                     k += 1u64
                     continue
                 }
@@ -5483,7 +5523,9 @@ pub fn rs_fit_line_arc_segments(
                 let pb0 = pts[vi]
                 let p_mid_idx = (i0 + k / 2u64) % n
                 let pm_err = (std.f64.hypot(pts[p_mid_idx].x - cx, pts[p_mid_idx].y - cy) - r).abs()
-                if pm_err <= tol_mm && (pa0.distance(pb0) >= 0.05 || sw >= 0.14) {
+                let chord_span = pa0.distance(pb0)
+                let sweep_ok = (sw >= 0.14 && (chord_span >= 0.05 || sw >= 0.14)) || (k >= 5u64 && sw >= 0.04 && chord_span >= 0.5)
+                if pm_err <= tol_mm && sweep_ok {
                     best_k = k
                     best_cx = cx; best_cy = cy; best_r = r
                     best_sweep = sw
@@ -5492,7 +5534,8 @@ pub fn rs_fit_line_arc_segments(
             }
             }
         }
-        if best_k >= 3u64 && best_sweep >= 0.14 {
+        let end_chord = if best_k >= 3u64 { pts[i0].distance(pts[(start_i + pos + best_k) % n]) } else { 0.0 }
+        if (best_k >= 3u64 && best_sweep >= 0.14) || (best_k >= 5u64 && best_sweep >= 0.04 && end_chord >= 0.5) {
             let is_cw = turn_sign[i1] < 0i8
             let a0 = std.f64.atan2(pts[i0].y - best_cy, pts[i0].x - best_cx)
             let p_end = pts[(start_i + pos + best_k) % n]
@@ -5790,6 +5833,15 @@ priv fn rs_dsl_matches_poly_safe(
     true
 }
 
+priv fn rs_count_newlines(s: str) -> u64 {
+    let bs = std.bytes.of_str(s)
+    let cnt: u64 = 0u64
+    for b in bs {
+        if b == 10u8 { cnt += 1u64 }
+    }
+    cnt
+}
+
 priv fn rs_dsl_is_polygon_fallback(dsl: str) -> bool {
     let bs = std.bytes.of_str(dsl)
     if bs.len() < 14u64 { return true }
@@ -5862,6 +5914,17 @@ priv fn emit_island_contour_decl_cyls(
     if !brep_cyls.is_empty() {
         let snapped_dsl = d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(name.clone(), uview, brep_cyls)
         if !rs_dsl_is_polygon_fallback(snapped_dsl.clone()) && rs_dsl_matches_poly_safe(snapped_dsl.clone(), uview, 0.016) {
+            if uview.len() >= 16u64 {
+                let segs_c = rs_fit_line_arc_segments(uview, 0.006)
+                if !segs_c.is_empty() && segs_c.len() + 10u64 < rs_count_newlines(snapped_dsl.clone()) {
+                    let seg_dsl = ""
+                    emit_segs_contour_decl(mut seg_dsl, name.clone(), segs_c.view_of())
+                    if rs_dsl_matches_poly_safe(seg_dsl.clone(), uview, 0.014) {
+                        out.push(seg_dsl)
+                        return
+                    }
+                }
+            }
             out.push(snapped_dsl)
             return
         }
@@ -5921,6 +5984,17 @@ priv fn emit_contour_decl_cyls(
     if !brep_cyls.is_empty() {
         let snapped_dsl = d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(name.clone(), uview, brep_cyls)
         if !rs_dsl_is_polygon_fallback(snapped_dsl.clone()) && rs_dsl_matches_poly_safe(snapped_dsl.clone(), uview, 0.012) {
+            if uview.len() >= 16u64 {
+                let segs_c = rs_fit_line_arc_segments(uview, 0.004)
+                if !segs_c.is_empty() && segs_c.len() + 10u64 < rs_count_newlines(snapped_dsl.clone()) {
+                    let seg_dsl = ""
+                    emit_segs_contour_decl(mut seg_dsl, name.clone(), segs_c.view_of())
+                    if rs_dsl_matches_poly_safe(seg_dsl.clone(), uview, 0.010) {
+                        out.push(seg_dsl)
+                        return
+                    }
+                }
+            }
             out.push(snapped_dsl)
             return
         }
@@ -5937,12 +6011,48 @@ priv fn emit_contour_decl(mut out: str, name: str, pts: [d2cnc_brep_core.geom.Pt
     emit_contour_decl_cyls(mut out, name, pts, [])
 }
 
+/// Removes post-`fmt_3` (`0.001mm`) consecutive duplicate vertices and near-180° hairpin
+/// backtracks (`dot < -0.995`) before emitting `polygon points:` so decimal quantization can
+/// never synthesize a microscopic backtrack spike.
+pub fn rs_clean_poly_1e3_no_hairpins(
+    pts: [d2cnc_brep_core.geom.Pt2],
+) -> Vec<d2cnc_brep_core.geom.Pt2> {
+    let cur = rs_dedup_closed_loop(rs_round_pt2_1e3(pts).view_of(), 1e-5)
+    let pass: u64 = 0u64
+    while pass < 8u64 && cur.len() >= 4u64 {
+        pass += 1u64
+        let n = cur.len()
+        let nxt: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+        let changed = false
+        for i in 0..n {
+            let p0 = cur[(i + n - 1u64) % n]
+            let p1 = cur[i]
+            let p2 = cur[(i + 1u64) % n]
+            let ux = p1.x - p0.x; let uy = p1.y - p0.y
+            let vx = p2.x - p1.x; let vy = p2.y - p1.y
+            let l0 = std.f64.hypot(ux, uy)
+            let l1 = std.f64.hypot(vx, vy)
+            if l0 <= 1e-5 || l1 <= 1e-5 || (ux * vx + uy * vy) / (l0 * l1) < -0.995 {
+                changed = true
+                continue
+            }
+            nxt.push(p1)
+        }
+        if !changed { break }
+        let clean_nxt = rs_dedup_closed_loop(nxt.view_of(), 1e-5)
+        if clean_nxt.len() < 3u64 { break }
+        cur = clean_nxt
+    }
+    if cur.len() >= 3u64 { cur } else { rs_clone_pt2_vec(pts) }
+}
+
 priv fn emit_poly_contour_decl(mut out: str, name: str, pts: [d2cnc_brep_core.geom.Pt2]) {
+    let emit_pts = rs_clean_poly_1e3_no_hairpins(pts)
     out.push("contour ${name} {\n")
     out.push("  polygon points: [\n")
-    for i in 0..pts.len() {
-        let comma = if i + 1u64 < pts.len() { "," } else { "" }
-        out.push("    (${rs_fmt_3(pts[i].x)}mm, ${rs_fmt_3(pts[i].y)}mm)${comma}\n")
+    for i in 0..emit_pts.len() {
+        let comma = if i + 1u64 < emit_pts.len() { "," } else { "" }
+        out.push("    (${rs_fmt_3(emit_pts[i].x)}mm, ${rs_fmt_3(emit_pts[i].y)}mm)${comma}\n")
     }
     out.push("  ]\n")
     out.push("}\n\n")
