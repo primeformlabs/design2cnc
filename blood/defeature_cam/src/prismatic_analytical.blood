@@ -8705,6 +8705,7 @@ priv fn pa_stage_thru_and_open_pockets(
     let nf = snap.faces.len()
     let stock_half_x = part_dx * 0.5
     let stock_half_y = part_dy * 0.5
+    let adj_5b = d2cnc_brep_core.adjacency.TopoAdjacency.build(snap)
     // 5b. Extract exact analytical THROUGH-CUTOUT loops (stadium slots, polygons, keyways,
     //     non-circular cutouts) from inner loops of top/bottom datum planes!
     //     A through-cutout has NO horizontal floor face, so Step 5 alone misses it;
@@ -8887,8 +8888,53 @@ priv fn pa_stage_thru_and_open_pockets(
             {
                 continue
             }
-            // Find exact deepest open-air planar exit depth `w_bot_s < w_face` (deduplicated &
-            // sorted ascending so we test `tris_block_prism` from deepest upward and break early!).
+            // Compute the actual slot-wall bottom `w_wall_lo` from the B-Rep faces bordering inner loop `l_idx`
+            // (so a thin-flange slot on an L-bracket/housing cuts its real `3mm` wall thickness instead of
+            // plunging 50mm through open air to the far stock boundary and failing Law 3 `reach <= 8xD`!).
+            let w_wall_lo = w_face
+            if l_idx < snap.loops.len() {
+                let lp_5b = snap.loops[l_idx]
+                let us_5b = lp_5b.use_start.to_u64()
+                let uc_5b = lp_5b.use_count.to_u64()
+                if us_5b + uc_5b <= snap.edge_uses.len() {
+                    for k_5b in 0..uc_5b {
+                        let eid_5b = snap.edge_uses[us_5b + k_5b].edge_id
+                        let ef_5b = d2cnc_brep_core.adjacency.edge_faces(adj_5b, eid_5b)
+                        for fw_u32 in ef_5b {
+                            let fw = fw_u32.to_u64()
+                            if fw == fi_s { continue }
+                            let (fw_lo, _) = pa_face_w_bounds(snap, stock_to_op1, cloud, fw, ca_s)
+                            if fw_lo < w_wall_lo { w_wall_lo = fw_lo }
+                        }
+                    }
+                }
+            }
+            // If `r_rim_s > 0`, the loop's direct neighbors are the rim fillets (`w_face - r_rim_s`),
+            // so extend `w_wall_lo` across one more ring of faces adjacent to those rim fillets!
+            if r_rim_s >= 0.35 && l_idx < snap.loops.len() {
+                let lp_5b = snap.loops[l_idx]
+                let us_5b = lp_5b.use_start.to_u64()
+                let uc_5b = lp_5b.use_count.to_u64()
+                if us_5b + uc_5b <= snap.edge_uses.len() {
+                    for k_5b in 0..uc_5b {
+                        let eid_5b = snap.edge_uses[us_5b + k_5b].edge_id
+                        for fw_u32 in d2cnc_brep_core.adjacency.edge_faces(adj_5b, eid_5b) {
+                            if fw_u32.to_u64() == fi_s { continue }
+                            for fe_u32 in d2cnc_brep_core.adjacency.face_edges(adj_5b, fw_u32) {
+                                for fw2_u32 in d2cnc_brep_core.adjacency.edge_faces(adj_5b, fe_u32) {
+                                    let fw2 = fw2_u32.to_u64()
+                                    if fw2 == fi_s || fw2 == fw_u32.to_u64() { continue }
+                                    let (fw2_lo, fw2_hi) = pa_face_w_bounds(snap, stock_to_op1, cloud, fw2, ca_s)
+                                    if fw2_hi <= w_face + 0.15 && fw2_lo < w_wall_lo { w_wall_lo = fw2_lo }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Find exact open-air planar exit depth `w_bot_s < w_face`: prefer the SHALLOWEST planar exit
+            // `<= w_wall_lo + 0.05` (exact flange back face, minimum rigid tool reach!), falling back to
+            // deepest open-air exit if `w_wall_lo` wasn't bounded by adjacent walls.
             let cand_ws: Vec<f64> = []
             for fj in 0..nf {
                 let .Some(fr_j) = snap.get_face(fj) else { continue }
@@ -8914,10 +8960,25 @@ priv fn pa_stage_thru_and_open_pockets(
                 }
             }
             let w_bot_s = w_face
-            for w_j in cand_ws {
-                if !d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, slp, [], ca_s.u, ca_s.v, ca_s.w, w_j + 0.05, w_face - 0.05, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.05 }) {
-                    w_bot_s = w_j
-                    break
+            if w_wall_lo < w_face - 0.15 {
+                // Scan shallowest-first among planes at or slightly below `w_wall_lo`!
+                let ci_w = cand_ws.len()
+                while ci_w > 0u64 {
+                    ci_w -= 1u64
+                    let w_j = cand_ws[ci_w]
+                    if w_j > w_wall_lo + 0.08 { continue }
+                    if !d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, slp, [], ca_s.u, ca_s.v, ca_s.w, w_j + 0.05, w_face - 0.05, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.05 }) {
+                        w_bot_s = w_j
+                        break
+                    }
+                }
+            }
+            if w_bot_s >= w_face - 0.15 {
+                for w_j in cand_ws {
+                    if !d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, slp, [], ca_s.u, ca_s.v, ca_s.w, w_j + 0.05, w_face - 0.05, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.05 }) {
+                        w_bot_s = w_j
+                        break
+                    }
                 }
             }
             if w_bot_s >= w_face - 0.15 { continue }
