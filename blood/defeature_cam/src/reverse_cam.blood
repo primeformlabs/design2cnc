@@ -806,24 +806,27 @@ pub fn rc_pick_radial_corner_finish_dia(rough_dia: f64, cut_d: f64) -> f64 {
     }
 }
 
-pub fn rc_match_rcb_edge_break(
+pub fn rc_match_rcb_edge_break_bins(
     rcb: d2cnc_defeature_cam.fill_engine.AxialRimCounterboreSpec,
     ebs: [d2cnc_defeature_cam.fill_engine.EdgeBreakSpec],
-) -> f64 {
+    flip_z: bool,
+) -> (f64, Vec<bool>, u64) {
+    let empty_bins: Vec<bool> = []
     if rcb.repeat_count < 3u32 || ebs.is_empty() {
-        return 0.0
+        return (0.0, empty_bins, 0u64)
     }
     let sc_d = (rcb.z_open_mm - rcb.z_scallop_floor_mm).abs()
     if sc_d < 1.5 {
-        return 0.0
+        return (0.0, empty_bins, 0u64)
     }
     let n_u = rcb.repeat_count.to_u64()
     let pitch_deg = 360.0 / n_u.to_f64()
+    let sa_m = if flip_z { -rcb.start_angle_deg } else { rcb.start_angle_deg }
     let cand_sizes: Vec<f64> = []
     let cand_bins: Vec<u64> = []
     for eb in ebs {
         if eb.is_coaxial || eb.kind != "fillet_convex" { continue }
-        if eb.size_mm < 0.25 || eb.size_mm > 2.0 || eb.size_mm > 0.35 * sc_d { continue }
+        if eb.size_mm < 0.25 || eb.size_mm > 2.0 || eb.size_mm > 0.55 * sc_d { continue }
         if eb.approach_dir.len() < 3u64 || eb.approach_dir[2u64].abs() < 0.90 { continue }
         if (eb.z_face_mm - rcb.z_open_mm).abs() > eb.size_mm + 0.35 { continue }
         if eb.spine_segments.len() < 12u64 { continue }
@@ -856,18 +859,23 @@ pub fn rc_match_rcb_edge_break(
             }
         }
         if npts < 6u64 || !r_lo.is_finite() { continue }
-        if r_lo > rcb.r_bcd_mm + rcb.cb_rad_mm + 1.0 || r_hi < rcb.local_od_r_mm - 2.0 || (r_hi - r_lo) < 3.0 {
+        if r_lo > rcb.r_bcd_mm + 1.0 || r_hi < rcb.r_bcd_mm || (r_hi - r_lo) < 3.0 {
             continue
         }
-        let ang = std.f64.rem_euclid(std.f64.atan2(sy / npts.to_f64(), sx / npts.to_f64()) * RAD_TO_DEG - rcb.start_angle_deg + 0.5 * pitch_deg, 360.0)
+        let ang_raw = std.f64.atan2(sy / npts.to_f64(), sx / npts.to_f64()) * RAD_TO_DEG
+        let ang_m = if flip_z { -ang_raw } else { ang_raw }
+        let ang = std.f64.rem_euclid(ang_m - sa_m + 0.5 * pitch_deg, 360.0)
         let b_idx = (ang / pitch_deg).floor().to_u64() % n_u
         let q_sz = ((eb.size_mm * 20.0).round()) * 0.05
         cand_sizes.push(q_sz)
         cand_bins.push(b_idx)
     }
-    if cand_sizes.len() < n_u {
-        return 0.0
+    if cand_sizes.len() < 2u64 {
+        return (0.0, empty_bins, 0u64)
     }
+    let best_sz = 0.0
+    let best_cov: u64 = 0u64
+    let best_bins: Vec<bool> = []
     for ci in 0..cand_sizes.len() {
         let target_sz = cand_sizes[ci]
         let seen_bins: Vec<bool> = []
@@ -881,7 +889,52 @@ pub fn rc_match_rcb_edge_break(
         for sb in seen_bins {
             if sb { covered += 1u64 }
         }
-        if covered == n_u {
+        if covered > best_cov {
+            best_cov = covered
+            best_sz = target_sz
+            best_bins = seen_bins
+        }
+    }
+    if best_cov >= 2u64 {
+        (best_sz, best_bins, best_cov)
+    } else {
+        (0.0, empty_bins, 0u64)
+    }
+}
+
+pub fn rc_match_rcb_step_edge_break(
+    rcb: d2cnc_defeature_cam.fill_engine.AxialRimCounterboreSpec,
+    ebs: [d2cnc_defeature_cam.fill_engine.EdgeBreakSpec],
+) -> f64 {
+    if rcb.repeat_count < 3u32 || ebs.is_empty() {
+        return 0.0
+    }
+    let sc_d = (rcb.z_open_mm - rcb.z_scallop_floor_mm).abs()
+    if sc_d < 1.5 {
+        return 0.0
+    }
+    let n_u = rcb.repeat_count.to_u64()
+    let cand_sizes: Vec<f64> = []
+    for eb in ebs {
+        if !eb.is_coaxial || eb.kind != "fillet_convex" { continue }
+        if eb.size_mm < 0.25 || eb.size_mm > 2.0 || eb.size_mm > 0.5 * sc_d { continue }
+        if (eb.floor_z_mm - rcb.z_scallop_floor_mm).abs() > 0.35 { continue }
+        if (eb.dia_mm + 2.0 * eb.size_mm - 2.0 * rcb.local_od_r_mm).abs() > 0.6 { continue }
+        let q_sz = ((eb.size_mm * 20.0).round()) * 0.05
+        cand_sizes.push(q_sz)
+    }
+    if cand_sizes.len() < n_u {
+        return 0.0
+    }
+    for ci in 0..cand_sizes.len() {
+        let target_sz = cand_sizes[ci]
+        let cnt: u64 = 0u64
+        for cj in 0..cand_sizes.len() {
+            if (cand_sizes[cj] - target_sz).abs() <= 0.06 {
+                cnt += 1u64
+            }
+        }
+        if cnt >= n_u {
             return target_sz
         }
     }
@@ -4571,10 +4624,12 @@ priv fn rc_emit_mill_turn(
             let hd_rcb = std.f64.max(td_rcb + 4.0, 8.0)
             let gl_rcb = std.f64.max(rc_rcb + 48.0, 90.0)
             src.push("  tool em_rcb_${rcb_i + 1} { type: flat_end_mill, dia: ${fmt_num(td_rcb)}mm, flute_len: ${fmt_2(fl_rcb)}mm, reach: ${fmt_2(rc_rcb)}mm, holder_dia: ${fmt_2(hd_rcb)}mm, gauge_len: ${fmt_2(gl_rcb)}mm }\n")
-            let rcb_eb_sz_t = rc_match_rcb_edge_break(rcb, plan.edge_breaks.view_of())
-            if rcb_eb_sz_t > 0.0 {
-                let cr_d_rcb = std.f64.max(4.0, 2.0 * rcb_eb_sz_t + 2.0)
-                let cr_rc_rcb = std.f64.min(std.f64.max(12.0, 2.0 * rcb_eb_sz_t + 8.0), 8.0 * cr_d_rcb)
+            let (rcb_eb_sz_t, _, _) = rc_match_rcb_edge_break_bins(rcb, plan.edge_breaks.view_of(), flip_z)
+            let rcb_step_sz_t = rc_match_rcb_step_edge_break(rcb, plan.edge_breaks.view_of())
+            let max_cr_sz = std.f64.max(rcb_eb_sz_t, rcb_step_sz_t)
+            if max_cr_sz > 0.0 {
+                let cr_d_rcb = std.f64.max(4.0, 2.0 * max_cr_sz + 2.0)
+                let cr_rc_rcb = std.f64.min(std.f64.max(12.0, std.f64.max(sc_d + 4.0, 2.0 * max_cr_sz + 8.0)), 8.0 * cr_d_rcb)
                 let cr_hd_rcb = std.f64.max(cr_d_rcb + 6.0, 12.0)
                 src.push("  tool cr_rcb_${rcb_i + 1} { type: corner_round, dia: ${fmt_2(cr_d_rcb)}mm, reach: ${fmt_2(cr_rc_rcb)}mm, holder_dia: ${fmt_2(cr_hd_rcb)}mm, gauge_len: 90mm }\n")
             }
@@ -4929,6 +4984,30 @@ priv fn rc_emit_mill_turn(
                     }
                 }
             }
+            if rear_od_pts.is_empty() && !od_chamfer_ramps.is_empty() {
+                for cr_r in od_chamfer_ramps {
+                    let (d_lo_r, d_hi_r, z_lo_r, z_hi_r) = cr_r
+                    let d_hi_emit = std.f64.min(d_hi_r, part_dia)
+                    let d_rear_t = od_at_z_mach(target_od_bins.view_of(), part_len, z_hi_r + 0.25, part_dia)
+                    let dr_r = 0.5 * (d_hi_emit - d_lo_r)
+                    let dz_r = z_hi_r - z_lo_r
+                    if z_lo_r <= -part_len + 0.25
+                        && dz_r > 0.15
+                        && z_hi_r <= max_rear_od_z + 0.05
+                        && d_lo_r > min_rear_od_fl
+                        && d_hi_emit >= part_dia - 0.5
+                        && d_rear_t >= part_dia - 0.5
+                        && d_hi_emit > d_lo_r + 0.35
+                        && (dr_r - dz_r).abs() <= 0.15
+                    {
+                        rear_od_pts = [
+                            ProfilePt { dia_mm: d_lo_r, z_mm: -part_len, chamfer_mm: 0.0, fillet_mm: 0.0 },
+                            ProfilePt { dia_mm: d_hi_emit, z_mm: z_hi_r, chamfer_mm: 0.0, fillet_mm: 0.0 },
+                        ]
+                        break
+                    }
+                }
+            }
             if !rear_od_pts.is_empty() {
                 snap_profile_shoulders_to_exact_zs(mut rear_od_pts, exact_od_step_zs.view_of(), od_snap_tol)
                 // Also snap the final shoulder of `rear_od` (skipped by `k + 1 == n - 1` guard)
@@ -5153,6 +5232,34 @@ priv fn rc_emit_mill_turn(
                     src.push(",\n    (${fmt_5(px)}mm, ${fmt_5(py)}mm)")
                 }
                 src.push("\n  ]\n}\n\n")
+            }
+            let rcb_step_sz_c = rc_match_rcb_step_edge_break(rcb, plan.edge_breaks.view_of())
+            if rcb_step_sz_c > 0.0 {
+                let pitch_rad_s = (2.0 * std.f64.PI) / rcb.repeat_count.to_u64().to_f64()
+                let tf_step = if r_f >= 0.3 && rcb.lip_is_circ_tangent && r_c > 0.5 {
+                    let cos_tfs = clamp_f(
+                        (rcb.r_bcd_mm * rcb.r_bcd_mm + r_c * r_c - fy * fy) / (2.0 * rcb.r_bcd_mm * r_c),
+                        -1.0, 1.0,
+                    )
+                    let tfs = std.f64.acos(cos_tfs)
+                    let max_es = std.f64.max(0.0, 0.5 * pitch_rad_s - tfs - (1.5 * std.f64.PI / 180.0))
+                    let aes = std.f64.min(8.0 * std.f64.PI / 180.0, max_es)
+                    tfs + 0.5 * aes
+                } else {
+                    std.f64.min(std.f64.atan2(rcb.cb_rad_mm + 0.5, std.f64.max(rcb.r_bcd_mm, 1.0)), 0.45 * pitch_rad_s)
+                }
+                src.push("contour rcb_step_arc_${rcb_i + 1} {\n")
+                for si_a in 0..17u64 {
+                    let ang_a = -tf_step + 2.0 * tf_step * (si_a.to_f64() / 16.0)
+                    let px_a = r_od * ang_a.cos()
+                    let py_a = r_od * ang_a.sin()
+                    if si_a == 0u64 {
+                        src.push("  start (${fmt_5(px_a)}mm, ${fmt_5(py_a)}mm);\n")
+                    } else {
+                        src.push("  line to (${fmt_5(px_a)}mm, ${fmt_5(py_a)}mm);\n")
+                    }
+                }
+                src.push("}\n\n")
             }
         }
         for pp_i in 0..plan.axial_poly_pockets.len() {
@@ -7216,8 +7323,9 @@ priv fn rc_emit_mill_turn(
             src.push("          z_bottom:  ${fmt_5(-sc_d)}mm\n")
             src.push("          entry:     ramp\n")
             src.push("        }\n")
-            let rcb_eb_sz_1 = rc_match_rcb_edge_break(rcb, plan.edge_breaks.view_of())
-            if rcb_eb_sz_1 > 0.0 {
+            let (rcb_eb_sz_1, rcb_eb_bins_1, rcb_eb_cov_1) = rc_match_rcb_edge_break_bins(rcb, plan.edge_breaks.view_of(), flip_z)
+            let rcb_step_sz_1 = rc_match_rcb_step_edge_break(rcb, plan.edge_breaks.view_of())
+            if rcb_eb_sz_1 > 0.0 && rcb_eb_cov_1 == n_rcb.to_u64() {
                 src.push("        edge_break {\n")
                 src.push("          tool:     cr_rcb_${rcb_i + 1}\n")
                 src.push("          contour:  rcb_slot_${rcb_i + 1}\n")
@@ -7228,9 +7336,44 @@ priv fn rc_emit_mill_turn(
                 src.push("          size:     ${fmt_2(rcb_eb_sz_1)}mm\n")
                 src.push("        }\n")
             }
+            if rcb_step_sz_1 > 0.0 {
+                src.push("        edge_break {\n")
+                src.push("          tool:     cr_rcb_${rcb_i + 1}\n")
+                src.push("          contour:  rcb_step_arc_${rcb_i + 1}\n")
+                src.push("          closed:   false\n")
+                src.push("          side:     outside\n")
+                src.push("          kind:     fillet\n")
+                src.push("          segments: 6\n")
+                src.push("          z_face:   ${fmt_5(-sc_d)}mm\n")
+                src.push("          size:     ${fmt_2(rcb_step_sz_1)}mm\n")
+                src.push("        }\n")
+            }
             src.push("      }\n")
             src.push("    }\n")
             src.push("  }\n")
+            if rcb_eb_sz_1 > 0.0 && rcb_eb_cov_1 < n_rcb.to_u64() {
+                src.push("\n  step \"B0 Open-Rim Scallop Edge Breaks ${rcb_i + 1} (${rcb_eb_cov_1}x, R${fmt_2(rcb_eb_sz_1)}mm)\" {\n")
+                for bi_eb in 0..rcb_eb_bins_1.len() {
+                    if !rcb_eb_bins_1[bi_eb] { continue }
+                    let ang_bi = std.f64.rem_euclid(s_ang_rcb + bi_eb.to_f64() * pitch_rcb, 360.0)
+                    src.push("    work_plane (\n")
+                    src.push("      tilt_b:   0deg,\n")
+                    src.push("      rotate_c: ${fmt_5(ang_bi)}deg,\n")
+                    src.push("      origin:   (0mm, 0mm, 0mm)\n")
+                    src.push("    ) {\n")
+                    src.push("      edge_break {\n")
+                    src.push("        tool:     cr_rcb_${rcb_i + 1}\n")
+                    src.push("        contour:  rcb_slot_${rcb_i + 1}\n")
+                    src.push("        side:     inside\n")
+                    src.push("        kind:     fillet\n")
+                    src.push("        segments: 6\n")
+                    src.push("        z_face:   0mm\n")
+                    src.push("        size:     ${fmt_2(rcb_eb_sz_1)}mm\n")
+                    src.push("      }\n")
+                    src.push("    }\n")
+                }
+                src.push("  }\n")
+            }
             cum_vol = push_cam_step(
                 mut cam_steps, cum_vol, total_vol_removed,
                 0u32, "axial_rim_counterbore", "em_rcb_${rcb_i + 1}", n_rcb, 0.0,
@@ -8257,8 +8400,9 @@ priv fn rc_emit_mill_turn(
                 src.push("          z_bottom:  ${fmt_5(-sc_d)}mm\n")
                 src.push("          entry:     ramp\n")
                 src.push("        }\n")
-                let rcb_eb_sz_2 = rc_match_rcb_edge_break(rcb, plan.edge_breaks.view_of())
-                if rcb_eb_sz_2 > 0.0 {
+                let (rcb_eb_sz_2, rcb_eb_bins_2, rcb_eb_cov_2) = rc_match_rcb_edge_break_bins(rcb, plan.edge_breaks.view_of(), flip_z)
+                let rcb_step_sz_2 = rc_match_rcb_step_edge_break(rcb, plan.edge_breaks.view_of())
+                if rcb_eb_sz_2 > 0.0 && rcb_eb_cov_2 == n_rcb.to_u64() {
                     src.push("        edge_break {\n")
                     src.push("          tool:     cr_rcb_${rcb_i + 1}\n")
                     src.push("          contour:  rcb_slot_${rcb_i + 1}\n")
@@ -8269,9 +8413,44 @@ priv fn rc_emit_mill_turn(
                     src.push("          size:     ${fmt_2(rcb_eb_sz_2)}mm\n")
                     src.push("        }\n")
                 }
+                if rcb_step_sz_2 > 0.0 {
+                    src.push("        edge_break {\n")
+                    src.push("          tool:     cr_rcb_${rcb_i + 1}\n")
+                    src.push("          contour:  rcb_step_arc_${rcb_i + 1}\n")
+                    src.push("          closed:   false\n")
+                    src.push("          side:     outside\n")
+                    src.push("          kind:     fillet\n")
+                    src.push("          segments: 6\n")
+                    src.push("          z_face:   ${fmt_5(-sc_d)}mm\n")
+                    src.push("          size:     ${fmt_2(rcb_step_sz_2)}mm\n")
+                    src.push("        }\n")
+                }
                 src.push("      }\n")
                 src.push("    }\n")
                 src.push("  }\n")
+                if rcb_eb_sz_2 > 0.0 && rcb_eb_cov_2 < n_rcb.to_u64() {
+                    src.push("\n  step \"Op 2 Rear Open-Rim Scallop Edge Breaks ${rcb_i + 1} (${rcb_eb_cov_2}x, R${fmt_2(rcb_eb_sz_2)}mm)\" {\n")
+                    for bi_eb in 0..rcb_eb_bins_2.len() {
+                        if !rcb_eb_bins_2[bi_eb] { continue }
+                        let ang_bi = std.f64.rem_euclid(s_ang_rcb + bi_eb.to_f64() * pitch_rcb, 360.0)
+                        src.push("    work_plane (\n")
+                        src.push("      tilt_b:   180deg,\n")
+                        src.push("      rotate_c: ${fmt_5(ang_bi)}deg,\n")
+                        src.push("      origin:   (0mm, 0mm, ${fmt_5(z_orig_rcb)}mm)\n")
+                        src.push("    ) {\n")
+                        src.push("      edge_break {\n")
+                        src.push("        tool:     cr_rcb_${rcb_i + 1}\n")
+                        src.push("        contour:  rcb_slot_${rcb_i + 1}\n")
+                        src.push("        side:     inside\n")
+                        src.push("        kind:     fillet\n")
+                        src.push("        segments: 6\n")
+                        src.push("        z_face:   0mm\n")
+                        src.push("        size:     ${fmt_2(rcb_eb_sz_2)}mm\n")
+                        src.push("      }\n")
+                        src.push("    }\n")
+                    }
+                    src.push("  }\n")
+                }
                 cum_vol = push_cam_step(
                     mut cam_steps, cum_vol, total_vol_removed,
                     0u32, "op2_rear_axial_rim_counterbore", "em_rcb_${rcb_i + 1}", n_rcb, 0.0,
