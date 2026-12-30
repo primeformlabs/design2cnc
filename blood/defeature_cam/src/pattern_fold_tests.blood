@@ -338,11 +338,13 @@ test "pattern_fold 65F folds P2B surface_finish grid, bolt_circle, polar repeat,
     assert out_m.contains("origin: (227mm, -245mm, 0mm)")
     assert out_m.len() < src_mx.len()
 
-    // Asymmetric u-range MUST NOT mirror-fold!
+    // Asymmetric u-range MUST NOT mirror-fold (Pass 2S may still consolidate adjacent steps without mirror_x)!
     let src_bad = "clearnc v1\nsetup \"Op1\" {\n  step \"M1\" {\n    surface_finish {\n      tool:    bm_sf_8_28\n      surface: cone(origin: (227mm, -245mm, 0mm), axis: (0, 0, 1), ref_x: (0, -1, 0), r0: 30mm, r1: 29mm, convex: false, u: 120deg..210deg, v: -20mm..-10mm, nu: 16, nv: 3, clearance: 8mm, off_bot: 0.012mm)\n      scallop: 0.25mm\n    }\n  }\n  step \"M2\" {\n    surface_finish {\n      tool:    bm_sf_8_28\n      surface: cone(origin: (-227mm, -245mm, 0mm), axis: (0, 0, 1), ref_x: (0, -1, 0), r0: 30mm, r1: 29mm, convex: false, u: 100deg..190deg, v: -20mm..-10mm, nu: 16, nv: 3, clearance: 8mm, off_bot: 0.012mm)\n      scallop: 0.25mm\n    }\n  }\n}\n"
     let (out_b, st_b) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src_bad)
     assert st_b.p2b_surfaces_folded == 0u32
-    assert out_b == src_bad
+    assert !out_b.contains("apply mirror_x")
+    assert out_b.contains("u: 120deg..210deg")
+    assert out_b.contains("u: 100deg..190deg")
 }
 
 test "pattern_fold 65F preserves 65E vector off_bot and groups adjacent mirrored P2B ops" {
@@ -575,4 +577,52 @@ test "pattern_fold Pass 2B folds Z-rotated bspline surface_finish steps and Pass
     // Idempotency & --resume-from safety: re-running returns verbatim identical output!
     let (out2, _st2) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
     assert out2 == out
+}
+
+test "pattern_fold Pass 2H folds tilted rotational heightfields conservatively and Pass 2S consolidates adjacent surface_finish steps" {
+    // 1. Pass 2H: 4-fold tilted work_plane heightfield ring (22.5 + i*90deg) with 0.008mm z-jitter
+    //    folds into `repeat 4 as i { work_plane(...) }` using conservative elementwise max(z)!
+    let hf_src = "clearnc v1\nsetup \"Op1\" {\n"
+    let c_angs: [f64; 4] = [22.5, 112.5, 202.5, -67.5]
+    let z_offs: [f64; 4] = [0.000, -0.004, 0.004, -0.002]
+    for k in 0..4u64 {
+        let z0 = -10.000 + z_offs[k]
+        let z1 = -10.200 + z_offs[k]
+        hf_src.push("  step \"Pillar B Residual Surface ${k + 1u64} (BN)\" {\n")
+        hf_src.push("    work_plane \"ResSF_${k + 1u64}\" (tilt_a: 45.000deg, rotate_c: ${d2cnc_defeature_cam.cam_common.fmt_3(c_angs[k])}deg, origin: (0.000mm, 0.000mm, 0.000mm)) {\n")
+        hf_src.push("      surface_finish {\n")
+        hf_src.push("        tool:       bm_sf_2\n")
+        hf_src.push("        surface:    heightfield(x: [-5.000mm, 5.000mm], y: [10.000mm, 15.000mm], nu: 2, nv: 2, z: [\n")
+        hf_src.push("          ${d2cnc_defeature_cam.cam_common.fmt_3(z0)}, ${d2cnc_defeature_cam.cam_common.fmt_3(z1)},\n")
+        hf_src.push("          ${d2cnc_defeature_cam.cam_common.fmt_3(z1)}, ${d2cnc_defeature_cam.cam_common.fmt_3(z0)}\n")
+        hf_src.push("        ])\n")
+        hf_src.push("        scallop:    0.050mm\n")
+        hf_src.push("      }\n")
+        hf_src.push("    }\n")
+        hf_src.push("  }\n")
+    }
+    // 2. Pass 2S: 3 directly adjacent unwrapped surface_finish steps merge into the first step verbatim.
+    hf_src.push("  step \"Pillar B Residual Surface 10 (CONE5X, F1)\" {\n    surface_finish {\n      tool:    bm_sf_4\n      surface: cone(origin: (10mm, 0mm, 0mm), axis: (0, 0, 1), r0: 4mm, r1: 3mm, v: [0mm, 5mm], u: [0deg, 180deg], nu: 10, nv: 4, convex: true, clearance: 1mm, off_bot: 0.02mm)\n      scallop: 0.050mm\n    }\n  }\n")
+    hf_src.push("  step \"Pillar B Residual Surface 11 (CONE5X, F2)\" {\n    surface_finish {\n      tool:    bm_sf_5\n      surface: cone(origin: (-15mm, 20mm, 0mm), axis: (0, 0, 1), r0: 6mm, r1: 5mm, v: [0mm, 4mm], u: [0deg, 180deg], nu: 10, nv: 4, convex: true, clearance: 1mm, off_bot: 0.02mm)\n      scallop: 0.050mm\n    }\n  }\n")
+    hf_src.push("  step \"Pillar B Residual Surface 12 (CYL5X, F3)\" {\n    surface_finish {\n      tool:    bm_sf_4\n      surface: cylinder(origin: (5mm, -12mm, 0mm), axis: (0, 0, 1), r: 3mm, v: [0mm, 6mm], u: [0deg, 180deg], nu: 10, nv: 4, convex: true, clearance: 1mm, off_bot: 0.02mm)\n      scallop: 0.050mm\n    }\n  }\n}\n")
+
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(hf_src)
+    assert st.polar_repeats_folded == 1u32
+    assert out.contains("repeat 4 as i {")
+    assert out.contains("tilt_a: 45deg, rotate_c: 22.5deg + i * 90deg")
+    // Conservative max(z) = -10.000 + 0.004 = -9.996 and -10.200 + 0.004 = -10.196!
+    assert out.contains("-9.996, -10.196, -10.196, -9.996")
+    assert out.contains("step \"Pillar B Residual Surface 10 (CONE5X, F1)\" {")
+    assert !out.contains("step \"Pillar B Residual Surface 11 (CONE5X, F2)\" {")
+    assert !out.contains("step \"Pillar B Residual Surface 12 (CYL5X, F3)\" {")
+    assert out.contains("tool:    bm_sf_5")
+    assert out.len() < hf_src.len()
+    // Idempotency check
+    let (out2, _st2) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+
+    // 3. Pass 2H MUST reject heightfield rings whose z-spread exceeds 0.015mm (strict 0-gouge safety).
+    let hf_bad = "clearnc v1\nsetup \"Op1\" {\n  step \"HF1\" {\n    work_plane \"W1\" (tilt_a: 45.000deg, rotate_c: 0.000deg, origin: (0.000mm, 0.000mm, 0.000mm)) {\n      surface_finish {\n        tool: bm_sf_2\n        surface: heightfield(x: [-5mm, 5mm], y: [10mm, 15mm], nu: 2, nv: 2, z: [\n          -10.000, -10.200, -10.200, -10.000\n        ])\n        scallop: 0.050mm\n      }\n    }\n  }\n  step \"HF2\" {\n    work_plane \"W2\" (tilt_a: 45.000deg, rotate_c: 180.000deg, origin: (0.000mm, 0.000mm, 0.000mm)) {\n      surface_finish {\n        tool: bm_sf_2\n        surface: heightfield(x: [-5mm, 5mm], y: [10mm, 15mm], nu: 2, nv: 2, z: [\n          -10.000, -10.250, -10.200, -10.000\n        ])\n        scallop: 0.050mm\n      }\n    }\n  }\n}\n"
+    let (out_bad, _st_bad) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(hf_bad)
+    assert !out_bad.contains("repeat 2 as i")
 }

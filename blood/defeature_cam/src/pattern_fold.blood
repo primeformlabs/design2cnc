@@ -3385,12 +3385,14 @@ pub fn fold_clearnc_patterns_with_stats(src: str) -> (str, PatternFoldStats) {
     let pass2 = fold_sibling_steps(pass1.view_of(), mut stats)
     let pass2p = fold_p2b_surface_steps(pass2.view_of(), mut stats)
     let pass2b = fold_bspline_surface_steps(pass2p.view_of(), mut stats)
-    let pass2l = fold_open_line_edge_breaks(pass2b.view_of(), mut stats)
+    let pass2h = fold_heightfield_surface_steps(pass2b.view_of(), mut stats)
+    let pass2l = fold_open_line_edge_breaks(pass2h.view_of(), mut stats)
     let pass2f = fold_nested_apply_steps(pass2l.view_of(), mut stats)
     let pass2r = fold_adjacent_repeat_steps(pass2f.view_of())
     let (pass2w, wp_merged) = fold_adjacent_work_plane_steps(pass2r.view_of())
     let (pass2m, pkt_merged) = fold_adjacent_same_boundary_pockets(pass2w.view_of())
-    let pass3 = fold_sibling_wp_ops(pass2m.view_of(), mut stats)
+    let (pass2s, sf_merged) = fold_adjacent_surface_finish_steps(pass2m.view_of())
+    let pass3 = fold_sibling_wp_ops(pass2s.view_of(), mut stats)
     let (pass3d, dup_cnt) = fold_duplicate_contours(pass3.view_of())
     let (pass3p, pr_cnt) = fold_polar_repeat_contours(pass3d.view_of())
     let pre_off = join_lines(pass3p.view_of())
@@ -3407,6 +3409,7 @@ pub fn fold_clearnc_patterns_with_stats(src: str) -> (str, PatternFoldStats) {
         || stats.offsets_folded > 0u32
         || wp_merged > 0u32
         || pkt_merged > 0u32
+        || sf_merged > 0u32
         || dup_cnt > 0u32
         || pr_cnt > 0u32
     let folded = if any_folded { collapse_blank_lines(folded_raw) } else { folded_raw }
@@ -5071,6 +5074,473 @@ priv fn fold_bspline_surface_steps(lines: [str], mut stats: PatternFoldStats) ->
     out
 }
 
+// ---------------------------------------------------------------------------
+// Pass 2H: Rotational Tilted-Workplane `surface: heightfield(...)` Folding
+// ---------------------------------------------------------------------------
+
+priv struct HfWpStep {
+    setup_id: u32
+    start_line: u64
+    end_line: u64
+    hdr_line: str
+    indent: str
+    tilt_a: f64
+    rot_c_norm: f64
+    origin_str: str
+    non_z_sig: str
+    prefix_lines: Vec<str>
+    suffix_lines: Vec<str>
+    z_indent: str
+    z_vals: Vec<f64>
+}
+
+priv fn pf_norm_deg360(deg: f64) -> f64 {
+    let r = deg % 360.0
+    if r < 0.0 { r + 360.0 } else { r }
+}
+
+priv fn pf_ang_diff_deg(a: f64, b: f64) -> f64 {
+    let d = pf_norm_deg360(a - b)
+    if d > 180.0 { 360.0 - d } else { d }
+}
+
+priv fn pf_parse_key_deg(s: str, key: str) -> Option<f64> {
+    let pos = find_sub_from(s, key, 0u64)
+    if pos < 0i64 { return .None }
+    let sub = trim_s(s[pos.to_u64() + key.len()..s.len()])
+    if parse_num_prefix(sub) is .Some((v, _)) { .Some(v) } else { .None }
+}
+
+priv fn pf_parse_origin_tuple(s: str) -> Option<str> {
+    let pos = find_sub_from(s, "origin:", 0u64)
+    if pos < 0i64 { return .None }
+    let lp = find_sub_from(s, "(", pos.to_u64() + 7u64)
+    if lp < 0i64 { return .None }
+    let rp = find_sub_from(s, ")", lp.to_u64() + 1u64)
+    if rp < 0i64 { return .None }
+    .Some(s[lp.to_u64()..rp.to_u64() + 1u64].clone())
+}
+
+priv fn pf_parse_z_array_nums(s: str, mut out: Vec<f64>) -> bool {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        let is_start = (b >= 48u8 && b <= 57u8)
+            || ((b == 45u8 || b == 43u8) && i + 1u64 < n && s.byte(i + 1u64) >= 48u8 && s.byte(i + 1u64) <= 57u8)
+        if is_start {
+            if parse_num_prefix(s[i..n]) is .Some((v, used)) {
+                out.push(v)
+                i += used
+                continue
+            }
+            return false
+        }
+        if b == 32u8 || b == 9u8 || b == 44u8 || b == 13u8 {
+            i += 1u64
+            continue
+        }
+        return false
+    }
+    true
+}
+
+priv fn try_parse_hf_wp_step(lines: [str], setup_id: u32, sline: u64, eline: u64) -> Option<HfWpStep> {
+    if eline <= sline + 6u64 { return .None }
+    let t0 = trim_s(lines[sline])
+    if !t0.starts_with("step ") || !t0.ends_with("{") { return .None }
+    if parse_step_title(lines[sline]).starts_with("3+2 Indexed ") { return .None }
+    let wp_i: i64 = -1i64
+    let k = sline + 1u64
+    while k < eline - 1u64 {
+        let tk = trim_s(lines[k])
+        if tk.is_empty() || tk.starts_with("//") { k += 1u64; continue }
+        if tk.starts_with("work_plane") && tk.ends_with("{") { wp_i = k.to_i64() }
+        break
+    }
+    if wp_i < 0i64 { return .None }
+    let wi = wp_i.to_u64()
+    let wp_t = trim_s(lines[wi])
+    let .Some(tilt_a) = pf_parse_key_deg(wp_t, "tilt_a:") else { return .None }
+    let .Some(rot_c) = pf_parse_key_deg(wp_t, "rotate_c:") else { return .None }
+    let .Some(origin_str) = pf_parse_origin_tuple(wp_t) else { return .None }
+    if tilt_a.abs() < 1e-4 { return .None }
+    let bd_w = brace_delta(lines[wi])
+    let wj = wi + 1u64
+    while wj < eline && bd_w > 0i64 {
+        bd_w += brace_delta(lines[wj])
+        wj += 1u64
+    }
+    if bd_w != 0i64 { return .None }
+    for tail in wj..(eline - 1u64) {
+        let tt = trim_s(lines[tail])
+        if !tt.is_empty() && !tt.starts_with("//") { return .None }
+    }
+    let sf_start: i64 = -1i64
+    let sf_end: u64 = 0u64
+    let m = wi + 1u64
+    while m < wj - 1u64 {
+        let tm = trim_s(lines[m])
+        if tm.is_empty() || tm.starts_with("//") { m += 1u64; continue }
+        if sf_start < 0i64 && tm == "surface_finish {" {
+            sf_start = m.to_i64()
+            let bd_s = brace_delta(lines[m])
+            let p = m + 1u64
+            while p < wj && bd_s > 0i64 {
+                bd_s += brace_delta(lines[p])
+                p += 1u64
+            }
+            if bd_s != 0i64 { return .None }
+            sf_end = p
+            m = p
+            continue
+        }
+        return .None
+    }
+    if sf_start < 0i64 { return .None }
+    let prefix_lines: Vec<str> = []
+    let suffix_lines: Vec<str> = []
+    let z_vals: Vec<f64> = []
+    let non_z_sig = "${bs_normalize_sig(origin_str)}|"
+    let in_z = false
+    let saw_hf = false
+    let z_indent = ""
+    for li in sf_start.to_u64()..sf_end {
+        let raw_l = lines[li]
+        let tl = trim_s(raw_l)
+        if !in_z {
+            if tl.contains("heightfield(") && tl.ends_with("z: [") {
+                saw_hf = true
+                in_z = true
+                prefix_lines.push(raw_l.clone())
+                non_z_sig.push(bs_normalize_sig(tl))
+                non_z_sig.push("|")
+            } else {
+                if saw_hf { suffix_lines.push(raw_l.clone()) } else { prefix_lines.push(raw_l.clone()) }
+                if !tl.is_empty() && !tl.starts_with("//") {
+                    non_z_sig.push(bs_normalize_sig(tl))
+                    non_z_sig.push("|")
+                }
+            }
+        } else {
+            let rb = find_sub_from(tl, "]", 0u64)
+            if rb >= 0i64 {
+                let before_rb = tl[0u64..rb.to_u64()]
+                if !before_rb.is_empty() {
+                    if !pf_parse_z_array_nums(before_rb, mut z_vals) { return .None }
+                }
+                suffix_lines.push(raw_l.clone())
+                non_z_sig.push(bs_normalize_sig(tl[rb.to_u64()..tl.len()]))
+                non_z_sig.push("|")
+                in_z = false
+            } else {
+                if z_indent.is_empty() { z_indent = leading_spaces(raw_l).clone() }
+                if !pf_parse_z_array_nums(tl, mut z_vals) { return .None }
+            }
+        }
+    }
+    if !saw_hf || in_z || z_vals.len() < 4u64 { return .None }
+    .Some(HfWpStep {
+        setup_id,
+        start_line: sline,
+        end_line: eline,
+        hdr_line: lines[sline].clone(),
+        indent: leading_spaces(lines[sline]).clone(),
+        tilt_a,
+        rot_c_norm: pf_norm_deg360(rot_c),
+        origin_str,
+        non_z_sig,
+        prefix_lines,
+        suffix_lines,
+        z_indent,
+        z_vals,
+    })
+}
+
+priv fn hf_reorder_safe(lines: [str], steps: [HfWpStep], a: u64, b: u64) -> bool {
+    if b <= a { return true }
+    let su_a = steps[a].setup_id
+    if steps[b].setup_id != su_a { return false }
+    let cur = steps[a].end_line
+    let limit = steps[b].start_line
+    let si = a + 1u64
+    while cur < limit {
+        if si < b && cur == steps[si].start_line {
+            if steps[si].setup_id != su_a { return false }
+            cur = steps[si].end_line
+            si += 1u64
+            continue
+        }
+        let t = trim_s(lines[cur])
+        if t.starts_with("step ") && t.ends_with("{") {
+            let j = cur + 1u64
+            let bd = brace_delta(lines[cur])
+            while j < limit && bd > 0i64 {
+                bd += brace_delta(lines[j])
+                j += 1u64
+            }
+            if bd == 0i64 && step_is_pure_surface_finish(lines, cur, j) {
+                cur = j
+                continue
+            }
+            return false
+        }
+        cur += 1u64
+    }
+    true
+}
+
+priv fn hf_z_match(a: [f64], b: [f64], tol: f64) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if (a[i] - b[i]).abs() > tol { return false }
+    }
+    true
+}
+
+/// Pass 2H: Folds rotationally periodic tilted `work_plane(tilt_a, rotate_c)` `heightfield(...)`
+/// steps (`N >= 2` full rings or `cnt >= 3` equal-step arcs) into `repeat N as i { work_plane(...) }`.
+/// Emits the conservative elementwise maximum `max_m z_m[k]` (strictly bounded within `<= 0.015mm`
+/// spread across every cell), guaranteeing mathematically 0-gouge heightfield folding.
+priv fn fold_heightfield_surface_steps(lines: [str], mut stats: PatternFoldStats) -> Vec<str> {
+    let steps: Vec<HfWpStep> = []
+    let n = lines.len()
+    let i: u64 = 0u64
+    let cur_setup_id: u32 = 0u32
+    let setup_depth: i64 = 0i64
+    while i < n {
+        let t = trim_s(lines[i])
+        if setup_depth == 0i64 && t.starts_with("setup ") && t.ends_with("{") {
+            cur_setup_id += 1u32
+            setup_depth = brace_delta(lines[i])
+            i += 1u64
+            continue
+        }
+        if setup_depth == 1i64 && t.starts_with("step ") && t.ends_with("{") {
+            let j = i + 1u64
+            let bd: i64 = brace_delta(lines[i])
+            while j < n && bd > 0i64 {
+                bd += brace_delta(lines[j])
+                j += 1u64
+            }
+            if bd == 0i64 {
+                if try_parse_hf_wp_step(lines, cur_setup_id, i, j) is .Some(hs) {
+                    steps.push(hs)
+                }
+                i = j
+                continue
+            }
+        }
+        if setup_depth > 0i64 {
+            setup_depth += brace_delta(lines[i])
+            if setup_depth < 0i64 { setup_depth = 0i64 }
+        }
+        i += 1u64
+    }
+    if steps.len() < 2u64 { return copy_lines(lines) }
+
+    let step_skip: Vec<bool> = []
+    for _ in 0..steps.len() { step_skip.push(false) }
+    let line_skip: Vec<bool> = []
+    for _ in 0..n { line_skip.push(false) }
+    let step_repl_lines: Vec<Vec<str>> = []
+    for _ in 0..steps.len() { step_repl_lines.push([]) }
+    let step_has_repl: Vec<bool> = []
+    for _ in 0..steps.len() { step_has_repl.push(false) }
+    let did_any = false
+    let z_tol = 0.015
+    let ring_ns: [u64; 17] = [24u64, 20u64, 18u64, 16u64, 15u64, 14u64, 13u64, 12u64, 11u64, 10u64, 9u64, 8u64, 7u64, 6u64, 5u64, 4u64, 3u64]
+
+    for a in 0..steps.len() {
+        if step_skip[a] { continue }
+        let sa = steps[a]
+        let chosen_found: Vec<u64> = []
+        let chosen_step_deg: f64 = 0.0
+        let chosen_full = false
+
+        for ni in 0..18u64 {
+            let nn = if ni < 17u64 { ring_ns[ni] } else { 2u64 }
+            let step_deg = 360.0 / nn.to_f64()
+            let found: Vec<u64> = [a]
+            let all_ok = true
+            for k in 1..nn {
+                let want_c = pf_norm_deg360(sa.rot_c_norm + k.to_f64() * step_deg)
+                let match_b: i64 = -1i64
+                for b in (a + 1u64)..steps.len() {
+                    if step_skip[b] { continue }
+                    let already = false
+                    for fi in found { if fi == b { already = true; break } }
+                    if already { continue }
+                    let sb = steps[b]
+                    if sb.setup_id != sa.setup_id
+                        || (sb.tilt_a - sa.tilt_a).abs() > 0.01
+                        || pf_ang_diff_deg(sb.rot_c_norm, want_c) > 0.02
+                        || sb.non_z_sig != sa.non_z_sig
+                    {
+                        continue
+                    }
+                    if !hf_reorder_safe(lines, steps.view_of(), a, b) { continue }
+                    if hf_z_match(sa.z_vals.view_of(), sb.z_vals.view_of(), z_tol) {
+                        match_b = b.to_i64()
+                        break
+                    }
+                }
+                if match_b < 0i64 { all_ok = false; break }
+                found.push(match_b.to_u64())
+            }
+            if all_ok && found.len() == nn {
+                let spread_ok = true
+                for zi in 0..sa.z_vals.len() {
+                    let lo = sa.z_vals[zi]
+                    let hi = lo
+                    for fi in found {
+                        let v = steps[fi].z_vals[zi]
+                        if v < lo { lo = v }
+                        if v > hi { hi = v }
+                    }
+                    if hi - lo > z_tol { spread_ok = false; break }
+                }
+                if spread_ok {
+                    chosen_found = found
+                    chosen_step_deg = step_deg
+                    chosen_full = true
+                    break
+                }
+            }
+        }
+
+        if chosen_found.is_empty() {
+            let best_cnt: u64 = 0u64
+            for ni in 0..17u64 {
+                let nn = ring_ns[ni]
+                let step_deg = 360.0 / nn.to_f64()
+                let found: Vec<u64> = [a]
+                for k in 1..nn {
+                    let want_c = pf_norm_deg360(sa.rot_c_norm + k.to_f64() * step_deg)
+                    let match_b: i64 = -1i64
+                    for b in (a + 1u64)..steps.len() {
+                        if step_skip[b] { continue }
+                        let already = false
+                        for fi in found { if fi == b { already = true; break } }
+                        if already { continue }
+                        let sb = steps[b]
+                        if sb.setup_id != sa.setup_id
+                            || (sb.tilt_a - sa.tilt_a).abs() > 0.01
+                            || pf_ang_diff_deg(sb.rot_c_norm, want_c) > 0.02
+                            || sb.non_z_sig != sa.non_z_sig
+                        {
+                            continue
+                        }
+                        if !hf_reorder_safe(lines, steps.view_of(), a, b) { continue }
+                        if hf_z_match(sa.z_vals.view_of(), sb.z_vals.view_of(), z_tol) {
+                            match_b = b.to_i64()
+                            break
+                        }
+                    }
+                    if match_b < 0i64 { break }
+                    found.push(match_b.to_u64())
+                }
+                if found.len() >= 3u64 && found.len() > best_cnt {
+                    let spread_ok = true
+                    for zi in 0..sa.z_vals.len() {
+                        let lo = sa.z_vals[zi]
+                        let hi = lo
+                        for fi in found {
+                            let v = steps[fi].z_vals[zi]
+                            if v < lo { lo = v }
+                            if v > hi { hi = v }
+                        }
+                        if hi - lo > z_tol { spread_ok = false; break }
+                    }
+                    if spread_ok {
+                        best_cnt = found.len()
+                        chosen_found = found
+                        chosen_step_deg = step_deg
+                    }
+                }
+            }
+        }
+
+        if chosen_found.len() >= 2u64 {
+            let cnt = chosen_found.len()
+            let ind = sa.indent
+            let rot_expr = if sa.rot_c_norm.abs() < 1e-4 && chosen_full {
+                "i * (360deg / ${cnt})"
+            } else {
+                "${fmt_pf4(sa.rot_c_norm)}deg + i * ${fmt_pf4(chosen_step_deg)}deg"
+            }
+            let repl: Vec<str> = [
+                sa.hdr_line.clone(),
+                "${ind}  repeat ${cnt} as i {",
+                "${ind}    work_plane (tilt_a: ${fmt_pf4(sa.tilt_a)}deg, rotate_c: ${rot_expr}, origin: ${sa.origin_str}) {",
+            ]
+            for pl in sa.prefix_lines {
+                repl.push("  ${pl}")
+            }
+            let nz = sa.z_vals.len()
+            let zline = ""
+            for zi in 0..nz {
+                let zmax = sa.z_vals[zi]
+                for fi in chosen_found {
+                    let v = steps[fi].z_vals[zi]
+                    if v > zmax { zmax = v }
+                }
+                if zi % 32u64 == 0u64 {
+                    zline = "  ${sa.z_indent}"
+                } else {
+                    zline.push(", ")
+                }
+                zline.push(d2cnc_defeature_cam.cam_common.fmt_3(zmax))
+                let is_last = zi + 1u64 == nz
+                let is_row_end = (zi + 1u64) % 32u64 == 0u64
+                if !is_last && is_row_end {
+                    zline.push(",")
+                    repl.push(zline.clone())
+                } else if is_last {
+                    repl.push(zline.clone())
+                }
+            }
+            for sl in sa.suffix_lines {
+                repl.push("  ${sl}")
+            }
+            repl.push("${ind}    }")
+            repl.push("${ind}  }")
+            repl.push("${ind}}")
+            step_repl_lines[a] = repl
+            step_has_repl[a] = true
+            step_skip[a] = true
+            for k in 1..cnt {
+                let gi = chosen_found[k]
+                step_skip[gi] = true
+                for li in steps[gi].start_line..steps[gi].end_line { line_skip[li] = true }
+            }
+            stats.polar_repeats_folded += 1u32
+            stats.p2b_surfaces_folded += 1u32
+            stats.ops_collapsed += (cnt - 1u64).to_u32()
+            did_any = true
+        }
+    }
+
+    if !did_any { return copy_lines(lines) }
+    let out: Vec<str> = []
+    let li: u64 = 0u64
+    while li < n {
+        let rpl = false
+        for si in 0..steps.len() {
+            if step_has_repl[si] && steps[si].start_line == li {
+                for rl in step_repl_lines[si] { out.push(rl.clone()) }
+                li = steps[si].end_line
+                rpl = true
+                break
+            }
+        }
+        if rpl { continue }
+        if !line_skip[li] { out.push(lines[li].clone()) }
+        li += 1u64
+    }
+    out
+}
+
 priv struct RepeatWpStep {
     setup_id: u32
     start_line: u64
@@ -6008,6 +6478,203 @@ priv fn fold_adjacent_same_boundary_pockets(lines: [str]) -> (Vec<str>, u32) {
             let repl: Vec<str> = [ba.hdr_line.clone()]
             for ri in run {
                 for il in blks[ri].inner_lines { repl.push(il.clone()) }
+            }
+            repl.push("${ba.indent}}")
+            repl_lines[a] = repl
+            has_repl[a] = true
+            for k in 1..run.len() {
+                let ri = run[k]
+                for li in blks[ri].start_line..blks[ri].end_line { line_skip[li] = true }
+            }
+            merged_cnt += (run.len() - 1u64).to_u32()
+        }
+        a = b
+    }
+
+    if merged_cnt == 0u32 { return (copy_lines(lines), 0u32) }
+    let out: Vec<str> = []
+    let li: u64 = 0u64
+    while li < n {
+        let rpl = false
+        for bi in 0..blks.len() {
+            if has_repl[bi] && blks[bi].start_line == li {
+                for rl in repl_lines[bi] { out.push(rl.clone()) }
+                li = blks[bi].end_line
+                rpl = true
+                break
+            }
+        }
+        if rpl { continue }
+        if !line_skip[li] { out.push(lines[li].clone()) }
+        li += 1u64
+    }
+    (out, merged_cnt)
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2S: Adjacent Pure `surface_finish` Step Consolidation
+// ---------------------------------------------------------------------------
+
+priv struct AdjSfStep {
+    setup_id: u32
+    start_line: u64
+    end_line: u64
+    hdr_line: str
+    indent: str
+    wp_hdr: str
+    wp_key: str
+    inner_lines: Vec<str>
+}
+
+priv fn parse_adj_sf_step(lines: [str], setup_id: u32, sline: u64, eline: u64) -> Option<AdjSfStep> {
+    if eline <= sline + 4u64 { return .None }
+    let title = parse_step_title(lines[sline])
+    if title.starts_with("3+2 Indexed ") { return .None }
+    let ind = leading_spaces(lines[sline]).clone()
+    let wp_hdr = ""
+    let wp_key = ""
+    let body_lo = sline + 1u64
+    let body_hi = eline - 1u64
+
+    let first_ne = body_lo
+    while first_ne < body_hi {
+        let tk = trim_s(lines[first_ne])
+        if tk.is_empty() || tk.starts_with("//") { first_ne += 1u64; continue }
+        break
+    }
+    if first_ne >= body_hi { return .None }
+    let tf = trim_s(lines[first_ne])
+    if tf.starts_with("work_plane") && tf.ends_with("{") {
+        let lp = find_sub_from(tf, "(", 0u64)
+        if lp < 0i64 { return .None }
+        let bd = brace_delta(lines[first_ne])
+        let wj = first_ne + 1u64
+        while wj < body_hi && bd > 0i64 {
+            bd += brace_delta(lines[wj])
+            wj += 1u64
+        }
+        if bd != 0i64 { return .None }
+        for tail in wj..body_hi {
+            let tt = trim_s(lines[tail])
+            if !tt.is_empty() && !tt.starts_with("//") { return .None }
+        }
+        wp_hdr = lines[first_ne].clone()
+        wp_key = tf[lp.to_u64()..tf.len()].clone()
+        body_lo = first_ne + 1u64
+        body_hi = wj - 1u64
+    }
+
+    let inner: Vec<str> = []
+    let sf_cnt: u32 = 0u32
+    let k = body_lo
+    while k < body_hi {
+        let tk = trim_s(lines[k])
+        if tk.is_empty() || tk.starts_with("//") { k += 1u64; continue }
+        if tk == "surface_finish {" {
+            let bd = brace_delta(lines[k])
+            let m = k + 1u64
+            while m < body_hi + 1u64 && bd > 0i64 {
+                bd += brace_delta(lines[m])
+                m += 1u64
+            }
+            if bd != 0i64 || m > body_hi { return .None }
+            for li in k..m { inner.push(lines[li].clone()) }
+            sf_cnt += 1u32
+            k = m
+            continue
+        }
+        return .None
+    }
+    if sf_cnt == 0u32 || inner.is_empty() { return .None }
+    .Some(AdjSfStep {
+        setup_id,
+        start_line: sline,
+        end_line: eline,
+        hdr_line: lines[sline].clone(),
+        indent: ind,
+        wp_hdr,
+        wp_key,
+        inner_lines: inner,
+    })
+}
+
+/// Consolidates directly adjacent pure `surface_finish` steps inside the same `setup` sharing
+/// the exact same optional `work_plane (...)` (both unwrapped Op1/5-axis and identical tilted
+/// `work_plane` blocks), preserving exact operation order and the first step's title verbatim.
+priv fn fold_adjacent_surface_finish_steps(lines: [str]) -> (Vec<str>, u32) {
+    let blks: Vec<AdjSfStep> = []
+    let n = lines.len()
+    let i: u64 = 0u64
+    let cur_setup_id: u32 = 0u32
+    let setup_depth: i64 = 0i64
+    while i < n {
+        let t = trim_s(lines[i])
+        if setup_depth == 0i64 && t.starts_with("setup ") && t.ends_with("{") {
+            cur_setup_id += 1u32
+            setup_depth = brace_delta(lines[i])
+            i += 1u64
+            continue
+        }
+        if setup_depth == 1i64 && t.starts_with("step ") && t.ends_with("{") {
+            let j = i + 1u64
+            let bd: i64 = brace_delta(lines[i])
+            while j < n && bd > 0i64 {
+                bd += brace_delta(lines[j])
+                j += 1u64
+            }
+            if bd == 0i64 {
+                if parse_adj_sf_step(lines, cur_setup_id, i, j) is .Some(b) {
+                    blks.push(b)
+                }
+                i = j
+                continue
+            }
+        }
+        if setup_depth > 0i64 {
+            setup_depth += brace_delta(lines[i])
+            if setup_depth < 0i64 { setup_depth = 0i64 }
+        }
+        i += 1u64
+    }
+    if blks.len() < 2u64 { return (copy_lines(lines), 0u32) }
+
+    let line_skip: Vec<bool> = []
+    for _ in 0..n { line_skip.push(false) }
+    let repl_lines: Vec<Vec<str>> = []
+    for _ in 0..blks.len() { repl_lines.push([]) }
+    let has_repl: Vec<bool> = []
+    for _ in 0..blks.len() { has_repl.push(false) }
+    let merged_cnt: u32 = 0u32
+
+    let a: u64 = 0u64
+    while a < blks.len() {
+        let ba = blks[a]
+        let run: Vec<u64> = [a]
+        let cur_end = ba.end_line
+        let b = a + 1u64
+        while b < blks.len() {
+            let bb = blks[b]
+            if bb.setup_id != ba.setup_id || bb.wp_key != ba.wp_key { break }
+            let adj_ok = true
+            for li in cur_end..bb.start_line {
+                let tl = trim_s(lines[li])
+                if !tl.is_empty() && !tl.starts_with("//") { adj_ok = false; break }
+            }
+            if !adj_ok { break }
+            run.push(b)
+            cur_end = bb.end_line
+            b += 1u64
+        }
+        if run.len() >= 2u64 {
+            let repl: Vec<str> = [ba.hdr_line.clone()]
+            if !ba.wp_hdr.is_empty() {
+                repl.push(ba.wp_hdr.clone())
+            }
+            for ri in run {
+                for il in blks[ri].inner_lines { repl.push(il.clone()) }
+            }
+            if !ba.wp_hdr.is_empty() {
+                repl.push("${ba.indent}  }")
             }
             repl.push("${ba.indent}}")
             repl_lines[a] = repl
