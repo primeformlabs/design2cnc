@@ -158,6 +158,11 @@ priv struct CliResidualCamJson {
     surface_tools: u64 = 0u64
     surface_patches: u64 = 0u64
     surface_covered_faces: u32 = 0u32
+    stock_kind: str = ""
+    stage1_cov: f64 = 0.0
+    stage1_ops: u64 = 0u64
+    total_faces: u64 = 0u64
+    ua_aborted: bool = false
     stock_frame_to_cnc: Vec<f64> = []
     clearnc_source: str = ""
 }
@@ -174,7 +179,7 @@ Usage:
   d2cnc_cli defeature-plan <file.step> [--radial-allowance <mm>] [--axial-allowance <mm>]
   d2cnc_cli defeature-cam <file.step> [--material <mat>] [--machine <auto|mill_turn|mill_5axis|mill_3axis|lathe>] [--radial-allowance <mm>] [--axial-allowance <mm>] [--cnc-only]
   d2cnc_cli audit-request <file.step> [--machine <auto|mill_turn|...>] [--axial-allowance <mm>] [--mesh-cache <file>]
-  d2cnc_cli residual-cam <file.step> [--audit <audit.json>] [--mesh-cache <file>] [--radial-allowance <mm>] [--axial-allowance <mm>] [--no-3p2] [--no-tilted] [--no-op2] [--no-surface] [--analytical-first] [--universal-analytical] [--cnc-only]
+  d2cnc_cli residual-cam <file.step> [--audit <audit.json>] [--mesh-cache <file>] [--radial-allowance <mm>] [--axial-allowance <mm>] [--no-3p2] [--no-tilted] [--no-op2] [--no-surface] [--analytical-first] [--analytical-only] [--universal-analytical] [--ua-min-stage1-cov <f>] [--cnc-only]
   d2cnc_cli compound-cam <file.step> --append-to <base.cnc> --audit <audit.json> [--req <req.json>] [--mesh-cache <file>] [--prefix <tag>] [--pillar-a-only] [--pillar-b-only] [--cyl-bores] [--allow-tilted] [--no-op2] [--cnc-only]
   d2cnc_cli compare-step <original.step> <machined.step> [--tol <mm>]
   d2cnc_cli compare-ipw <target.step> <ipw_dir> [--tol <mm>]
@@ -4078,8 +4083,30 @@ priv struct ResidualCamCliOpts {
     no_op2: bool
     no_surface: bool
     analytical_first: bool
+    analytical_only: bool
     universal_analytical: bool
+    ua_min_stage1_cov: f64
     cnc_only: bool
+}
+
+/// Counts exact analytical (`Plane` + `Cylinder` + `Cone`) faces in a B-Rep.
+/// Stage 1 PA can cover vertical extruded `NurbsSurf` walls (e.g. involute gear teeth) ONLY when
+/// at least one planar/cylindrical/conical anchor face exists; a 100% freeform solid with zero
+/// `Plane`/`Cylinder`/`Cone` faces is mathematically guaranteed to emit `stage1_ops == 0` and
+/// can abort before any fine NURBS tessellation runs.
+priv fn pa_coverable_face_count(snap: d2cnc_brep_core.topo.BrepSnapshot) -> u64 {
+    let n: u64 = 0u64
+    let n_surf = snap.surfaces.len()
+    for fi in 0..snap.faces.len() {
+        let .Some(frec) = snap.get_face(fi) else { continue }
+        let sid = frec.surf_id.to_u64()
+        if sid >= n_surf { continue }
+        match snap.surfaces[sid] {
+            .Plane { .. } | .Cylinder { .. } | .Cone { .. } => { n += 1u64 }
+            _ => {}
+        }
+    }
+    n
 }
 
 priv fn run_residual_cam(
@@ -4097,6 +4124,10 @@ priv fn run_residual_cam(
         return err_out(1u8, "STEP file contains no solid bodies")
     }
     let body = placed[0]
+    let total_faces_all: u64 = body.brep.snap.faces.len()
+    let pa_cov_ub_cnt: u64 = pa_coverable_face_count(body.brep.snap)
+    let probed_stage1_cov: f64 = 0.0
+    let probed_stage1_ops: u64 = 0u64
     let cached_stock_opt: Option<d2cnc_defeature_cam.surface_graph.StockEnvelope> = .None
     let shared_mesh_opt: Option<d2cnc_tess_core.mesh.MeshOutput> = .None
     if opts.universal_analytical && opts.audit_json.is_empty() {
@@ -4106,10 +4137,18 @@ priv fn run_residual_cam(
             .Err(_) => 0.0,
         }
         let ua_stock_opt: Option<d2cnc_defeature_cam.surface_graph.StockEnvelope> = .None
+        let ua_stock_kind = "block"
         if d2cnc_defeature_cam.surface_graph.detect_stock_envelope(body.brep, 0.0, 0.0, ua_stock_vol) is .Ok(ua_stock) {
             ua_frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(ua_stock)
+            ua_stock_kind = ua_stock.kind.clone()
             ua_stock_opt = .Some(ua_stock.clone())
             cached_stock_opt = .Some(ua_stock)
+        }
+        if total_faces_all == 0u64 || pa_cov_ub_cnt == 0u64 {
+            if opts.cnc_only {
+                return (0u8, "")
+            }
+            return (0u8, "${std.json.encode(CliResidualCamJson { ok: true, stock_kind: ua_stock_kind, stage1_cov: 0.0, stage1_ops: 0u64, total_faces: total_faces_all, ua_aborted: true, clearnc_source: "" })}\n")
         }
         let ua_cfg = d2cnc_defeature_cam.prismatic_analytical.AnalyticalPrismaticConfig {
             stock_margin_xy_mm: opts.radial_allow_mm,
@@ -4131,7 +4170,7 @@ priv fn run_residual_cam(
         // - On `nf <= 1000`, keep `synthesize_analytical_prismatic`'s exact `0.008mm`/`0.012mm`
         //   mesh so tight `0.005..0.02mm` pocket/bevel prism guards never false-reject cavities,
         //   while Stage 2A/2B still hits `--mesh-cache` directly without re-tessellating.
-        if body.brep.snap.faces.len() > 1000u64 {
+        if total_faces_all > 1000u64 {
             if get_or_tessellate_mesh(body.brep, ua_rs_cfg.tess_deflection_mm, 0.08, false, cached_mesh_raw, want_mesh_cache, mut out_mesh_cache, mut fuel) is .Ok(m) {
                 shared_mesh_opt = .Some(m)
             }
@@ -4140,6 +4179,14 @@ priv fn run_residual_cam(
             .Some(um_ref) => d2cnc_defeature_cam.prismatic_analytical.synthesize_analytical_prismatic_with_mesh(body.brep.snap, ua_frame, ua_cfg, um_ref),
             .None => d2cnc_defeature_cam.prismatic_analytical.synthesize_analytical_prismatic(body.brep.snap, ua_frame, ua_cfg),
         }
+        let ua_stage1_ops = ua_res.outer_tier_count + ua_res.hole_op_count + ua_res.pocket_op_count
+        let ua_stage1_cov = if ua_res.total_faces > 0u64 {
+            ua_res.covered_faces.to_f64() / ua_res.total_faces.to_f64()
+        } else {
+            0.0
+        }
+        probed_stage1_cov = ua_stage1_cov
+        probed_stage1_ops = ua_stage1_ops
         let ua_is_high_cov = ua_res.total_faces > 0u64
             && ua_res.outer_tier_count > 0u64
             && ua_res.covered_faces * 100u64 >= ua_res.total_faces * 80u64
@@ -4156,11 +4203,26 @@ priv fn run_residual_cam(
                 stock_dy_mm: ua_res.stock_dy_mm,
                 stock_dz_mm: ua_res.stock_dz_mm,
             }
-            return (0u8, "${std.json.encode(CliResidualCamJson { ok: true, slicer_summary: ua_sum, surface_covered_faces: ua_res.covered_faces.to_u32(), stock_frame_to_cnc: ua_res.stock_frame_to_cnc, clearnc_source: ua_dsl_folded })}\n")
+            return (0u8, "${std.json.encode(CliResidualCamJson { ok: true, slicer_summary: ua_sum, surface_covered_faces: ua_res.covered_faces.to_u32(), stock_kind: ua_stock_kind, stage1_cov: ua_stage1_cov, stage1_ops: ua_stage1_ops, total_faces: total_faces_all, ua_aborted: false, stock_frame_to_cnc: ua_res.stock_frame_to_cnc, clearnc_source: ua_dsl_folded })}\n")
+        }
+        // Wave 61 Smart Router Guard A (`#182`):
+        // - Zero-PA Abort: if Stage 1 PA emitted `0` ops (e.g. 100% B-Spline freeform), NEVER fall
+        //   through to monolithic `residual_slicer + residual_surface` without `--resume-csg`!
+        // - `--ua-min-stage1-cov <f>`: abort immediately when Stage 1 coverage is below threshold.
+        let ua_below_min_cov = opts.ua_min_stage1_cov > 0.0 && ua_stage1_cov + 1e-12 < opts.ua_min_stage1_cov
+        if ua_res.total_faces == 0u64
+            || ua_stage1_ops == 0u64
+            || ua_below_min_cov
+            || ua_res.covered_mask.len() != total_faces_all
+        {
+            if opts.cnc_only {
+                return (0u8, "")
+            }
+            return (0u8, "${std.json.encode(CliResidualCamJson { ok: true, stock_kind: ua_stock_kind, stage1_cov: ua_stage1_cov, stage1_ops: ua_stage1_ops, total_faces: total_faces_all, ua_aborted: true, clearnc_source: "" })}\n")
         }
         if ua_res.total_faces > 0u64
-            && (ua_res.outer_tier_count > 0u64 || ua_res.hole_op_count > 0u64 || ua_res.pocket_op_count > 0u64)
-            && ua_res.covered_mask.len() == body.brep.snap.faces.len()
+            && ua_stage1_ops > 0u64
+            && ua_res.covered_mask.len() == total_faces_all
         {
             let um = match shared_mesh_opt {
                 .Some(m) => m,
@@ -4597,7 +4659,7 @@ priv fn run_residual_cam(
                 stock_dy_mm: ua_res.stock_dy_mm,
                 stock_dz_mm: ua_res.stock_dz_mm,
             }
-            return (0u8, "${std.json.encode(CliResidualCamJson { ok: true, slicer_summary: u_sum, surface_tools: sf_tools_u, surface_patches: sf_patches_u, surface_covered_faces: sf_cov_u, stock_frame_to_cnc: u_xf_out, clearnc_source: u_dsl })}\n")
+            return (0u8, "${std.json.encode(CliResidualCamJson { ok: true, slicer_summary: u_sum, surface_tools: sf_tools_u, surface_patches: sf_patches_u, surface_covered_faces: sf_cov_u, stock_kind: ua_stock_kind, stage1_cov: ua_stage1_cov, stage1_ops: ua_stage1_ops, total_faces: total_faces_all, ua_aborted: false, stock_frame_to_cnc: u_xf_out, clearnc_source: u_dsl })}\n")
         }
     }
     if opts.analytical_first && opts.audit_json.is_empty() {
@@ -4606,10 +4668,20 @@ priv fn run_residual_cam(
             .Ok(mp) => mp.volume_mm3.abs(),
             .Err(_) => 0.0,
         }
+        let pa_stock_kind = "block"
         if d2cnc_defeature_cam.surface_graph.detect_stock_envelope(body.brep, 0.0, 0.0, pa_stock_vol) is .Ok(pa_stock) {
             pa_frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(pa_stock)
+            pa_stock_kind = pa_stock.kind.clone()
             cached_stock_opt = .Some(pa_stock)
         }
+        if pa_cov_ub_cnt == 0u64 {
+            if opts.analytical_only {
+                if opts.cnc_only {
+                    return (0u8, "")
+                }
+                return (0u8, "${std.json.encode(CliResidualCamJson { ok: true, stock_kind: pa_stock_kind, stage1_cov: 0.0, stage1_ops: 0u64, total_faces: total_faces_all, ua_aborted: true, clearnc_source: "" })}\n")
+            }
+        } else {
         let pa_cfg = d2cnc_defeature_cam.prismatic_analytical.AnalyticalPrismaticConfig {
             stock_margin_xy_mm: opts.radial_allow_mm,
             stock_margin_z_mm: opts.axial_allow_mm,
@@ -4617,7 +4689,23 @@ priv fn run_residual_cam(
             emit_op2_flip: !opts.no_op2,
             program_name: basename_stem(opts.path),
         }
-        let pa_res = d2cnc_defeature_cam.prismatic_analytical.synthesize_analytical_prismatic(body.brep.snap, pa_frame, pa_cfg)
+        if total_faces_all > 1000u64 {
+            if get_or_tessellate_mesh(body.brep, 0.015, 0.08, false, cached_mesh_raw, want_mesh_cache, mut out_mesh_cache, mut fuel) is .Ok(m) {
+                shared_mesh_opt = .Some(m)
+            }
+        }
+        let pa_res = match shared_mesh_opt {
+            .Some(pm_ref) => d2cnc_defeature_cam.prismatic_analytical.synthesize_analytical_prismatic_with_mesh(body.brep.snap, pa_frame, pa_cfg, pm_ref),
+            .None => d2cnc_defeature_cam.prismatic_analytical.synthesize_analytical_prismatic(body.brep.snap, pa_frame, pa_cfg),
+        }
+        let pa_stage1_ops = pa_res.outer_tier_count + pa_res.hole_op_count + pa_res.pocket_op_count
+        let pa_stage1_cov = if pa_res.total_faces > 0u64 {
+            pa_res.covered_faces.to_f64() / pa_res.total_faces.to_f64()
+        } else {
+            0.0
+        }
+        probed_stage1_cov = pa_stage1_cov
+        probed_stage1_ops = pa_stage1_ops
         let pa_is_high_cov = pa_res.total_faces > 0u64
             && pa_res.outer_tier_count > 0u64
             && pa_res.covered_faces * 100u64 >= pa_res.total_faces * 80u64
@@ -4804,8 +4892,15 @@ priv fn run_residual_cam(
                     stock_dy_mm: pa_res.stock_dy_mm,
                     stock_dz_mm: pa_res.stock_dz_mm,
                 }
-                return (0u8, "${std.json.encode(CliResidualCamJson { ok: true, slicer_summary: pa_sum, surface_tools: sf_tools_h, surface_patches: sf_patches_h, surface_covered_faces: sf_cov_h, stock_frame_to_cnc: pa_res.stock_frame_to_cnc, clearnc_source: hyb_dsl })}\n")
+                return (0u8, "${std.json.encode(CliResidualCamJson { ok: true, slicer_summary: pa_sum, surface_tools: sf_tools_h, surface_patches: sf_patches_h, surface_covered_faces: sf_cov_h, stock_kind: pa_stock_kind, stage1_cov: pa_stage1_cov, stage1_ops: pa_stage1_ops, total_faces: total_faces_all, ua_aborted: false, stock_frame_to_cnc: pa_res.stock_frame_to_cnc, clearnc_source: hyb_dsl })}\n")
             }
+        }
+        if opts.analytical_only {
+            if opts.cnc_only {
+                return (0u8, "")
+            }
+            return (0u8, "${std.json.encode(CliResidualCamJson { ok: true, stock_kind: pa_stock_kind, stage1_cov: pa_stage1_cov, stage1_ops: pa_stage1_ops, total_faces: total_faces_all, ua_aborted: true, clearnc_source: "" })}\n")
+        }
         }
     }
     let rs_stock = match cached_stock_opt {
@@ -5032,7 +5127,7 @@ priv fn run_residual_cam(
     if opts.cnc_only {
         return (0u8, "${cnc_src}")
     }
-    (0u8, "${std.json.encode(CliResidualCamJson { ok: true, slicer_summary: slicer_sum, surface_tools: sf_tools_cnt, surface_patches: sf_patches_cnt, surface_covered_faces: sf_covered, stock_frame_to_cnc: xf_exact, clearnc_source: cnc_src })}\n")
+    (0u8, "${std.json.encode(CliResidualCamJson { ok: true, slicer_summary: slicer_sum, surface_tools: sf_tools_cnt, surface_patches: sf_patches_cnt, surface_covered_faces: sf_covered, stock_kind: rs_stock.kind.clone(), stage1_cov: probed_stage1_cov, stage1_ops: probed_stage1_ops, total_faces: total_faces_all, ua_aborted: false, stock_frame_to_cnc: xf_exact, clearnc_source: cnc_src })}\n")
 }
 
 priv fn run_demo_boolean() -> (u8, str) {
@@ -5513,7 +5608,9 @@ pub fn dispatch_pure_with_cache(
             let no_op2 = false
             let no_surface = false
             let analytical_first = false
+            let analytical_only = false
             let universal_analytical = false
+            let ua_min_stage1_cov = 0.0
             let cnc_only = false
             let audit_json = ""
             let i: u64 = 2
@@ -5534,7 +5631,14 @@ pub fn dispatch_pure_with_cache(
                     "--no-op2" => { no_op2 = true; i += 1 }
                     "--no-surface" => { no_surface = true; i += 1 }
                     "--analytical-first" => { analytical_first = true; i += 1 }
+                    "--analytical-only" => { analytical_first = true; analytical_only = true; i += 1 }
                     "--universal-analytical" => { universal_analytical = true; i += 1 }
+                    "--ua-min-stage1-cov" => {
+                        if i + 1 >= args.len() { return err_out(2u8, "--ua-min-stage1-cov requires a numeric value") }
+                        let .Some(v) = parse_f64_flag(args[i + 1]) else { return err_out(2u8, "invalid --ua-min-stage1-cov value") }
+                        if !v.is_finite() || v < 0.0 || v > 1.0 { return err_out(2u8, "--ua-min-stage1-cov must be in [0.0, 1.0]") }
+                        ua_min_stage1_cov = v; i += 2
+                    }
                     "--cnc-only" => { cnc_only = true; i += 1 }
                     "--audit-json" => {
                         if i + 1 >= args.len() { return err_out(2u8, "--audit-json requires JSON text") }
@@ -5557,7 +5661,9 @@ pub fn dispatch_pure_with_cache(
                 no_op2,
                 no_surface,
                 analytical_first,
+                analytical_only,
                 universal_analytical,
+                ua_min_stage1_cov,
                 cnc_only,
             }, cached_mesh_raw, want_mesh_cache, mut out_mesh_cache)
         }
