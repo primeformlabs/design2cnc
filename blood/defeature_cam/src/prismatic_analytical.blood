@@ -7886,6 +7886,7 @@ priv fn pa_stage_universal_edge_breaks(
             let nw_u2 = 0.0
             let nw_v2 = 0.0
             let w_bot_val2 = 1e30
+            let e_bot_extra: Vec<u64> = []
 
             for ei_u32 in fe {
                 let efaces = d2cnc_brep_core.adjacency.edge_faces(adj, ei_u32)
@@ -7951,13 +7952,20 @@ priv fn pa_stage_universal_edge_breaks(
                                         let wb = pmo.x * ca.w.x + pmo.y * ca.w.y + pmo.z * ca.w.z
                                         let nw_w = pa_eval_face_normal_world(sj, frj.forward, pmw)
                                         let nw_o = pa_unit(pa_world_to_frame_vec(stock_to_op1, nw_w))
-                                        if !has_wall || wb < w_bot_val {
+                                        if !has_wall || wb < w_bot_val - 0.05 {
                                             has_wall = true
                                             e_bot_id = ei_u32.to_u64()
                                             w_fid = fj
                                             w_bot_val = wb
                                             nw_u = nw_o.dot(ca.u)
                                             nw_v = nw_o.dot(ca.v)
+                                            e_bot_extra = []
+                                        } else if fj == w_fid && (wb - w_bot_val).abs() <= 0.05 && ei_u32.to_u64() != e_bot_id {
+                                            let seen_ex = false
+                                            for ex_id in e_bot_extra {
+                                                if ex_id == ei_u32.to_u64() { seen_ex = true; break }
+                                            }
+                                            if !seen_ex { e_bot_extra.push(ei_u32.to_u64()) }
                                         }
                                     }
                                 }
@@ -7990,9 +7998,10 @@ priv fn pa_stage_universal_edge_breaks(
                     }
                 }
             }
-            // Spherical corner blends (`R == R_corner`) touch the planar top cap at a single
-            // north-pole vertex rather than a shared edge; accept them only when chained below
-            // to at least one planar-cap-backed edge round at matching `(z_face, radius)`!
+            // Spherical corner blends (`R == R_corner`) and apex conical corner chamfers
+            // (`size == R_corner`) touch the planar top cap at a single vertex rather than a
+            // shared edge; accept them only when chained below to at least one planar-cap-backed
+            // edge break at matching `(z_face, size, angle)`!
             let is_sph_corner = false
             if !has_cap && has_wall && (surf is .Sphere { .. }) {
                 if pa_face_top_edge_round_info(snap, stock_to_op1, cloud, fi, ca, cfg.axis_cos_tol) is .Some((rc_s, zf_s)) {
@@ -8000,6 +8009,45 @@ priv fn pa_stage_universal_edge_breaks(
                         has_cap = true
                         z_cap = zf_s
                         is_sph_corner = true
+                    }
+                }
+            }
+            if !has_cap && has_wall {
+                if surf is .Cone { frame: cfb, semi_angle_rad, .. } {
+                    let ax_b = pa_unit(pa_world_to_frame_vec(stock_to_op1, cfb.z_dir))
+                    let ha_a = semi_angle_rad.abs()
+                    if (ax_b.dot(ca.w)).abs() >= cfg.axis_cos_tol && ha_a >= 0.26 && ha_a <= 1.31 {
+                        if pa_extract_single_edge_2d(snap, stock_to_op1, e_bot_id, ca.u, ca.v, ca.w) is .Some((is_fc_a, cx_a, cy_a, cr_a, segs_a)) {
+                            let (r_bot_a, ax_cu, ax_cv) = if is_fc_a {
+                                (cr_a, cx_a, cy_a)
+                            } else if segs_a.len() == 1u64 && segs_a[0u64].is_arc {
+                                (segs_a[0u64].rad, segs_a[0u64].cx, segs_a[0u64].cy)
+                            } else {
+                                (0.0f64, 0.0f64, 0.0f64)
+                            }
+                            if r_bot_a >= 0.15 && r_bot_a <= 15.0 {
+                                let dz_a = r_bot_a / ha_a.tan()
+                                if dz_a >= 0.15 && dz_a <= 15.0 {
+                                    let z_apex = w_bot_val + dz_a
+                                    let max_w_a = -1e30
+                                    let r_at_hi = r_bot_a
+                                    for fp_a in cloud.face_pts_op1[fi] {
+                                        let fw_a = fp_a.x * ca.w.x + fp_a.y * ca.w.y + fp_a.z * ca.w.z
+                                        if fw_a > max_w_a {
+                                            max_w_a = fw_a
+                                            let du_a = fp_a.x * ca.u.x + fp_a.y * ca.u.y + fp_a.z * ca.u.z - ax_cu
+                                            let dv_a = fp_a.x * ca.v.x + fp_a.y * ca.v.y + fp_a.z * ca.v.z - ax_cv
+                                            r_at_hi = (du_a * du_a + dv_a * dv_a).sqrt()
+                                        }
+                                    }
+                                    if max_w_a > w_bot_val + 0.08 && max_w_a <= z_apex + 0.15 && r_at_hi < r_bot_a * 0.70 {
+                                        has_cap = true
+                                        z_cap = z_apex
+                                        is_sph_corner = true
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -8044,7 +8092,23 @@ priv fn pa_stage_universal_edge_breaks(
                             if (ax_b.dot(ca.w)).abs() >= cfg.axis_cos_tol {
                                 let fpts_w = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
                                 if !fpts_w.is_empty() {
-                                    let nb = pa_unit(pa_world_to_frame_vec(stock_to_op1, pa_eval_face_normal_world(surf, fr.forward, fpts_w[0])))
+                                    // Pick the sample point farthest from the cone axis so an apex vertex (`rl == 0`)
+                                    // never falls back to `cfb.z_dir` in `pa_eval_face_normal_world`.
+                                    let best_pt_c = fpts_w[0]
+                                    let best_r2_c = -1.0
+                                    for fp_c in fpts_w {
+                                        let rel_c = fp_c.sub_pt(cfb.origin)
+                                        let zc_c = rel_c.dot(cfb.z_dir)
+                                        let rx_c = rel_c.x - cfb.z_dir.x * zc_c
+                                        let ry_c = rel_c.y - cfb.z_dir.y * zc_c
+                                        let rz_c = rel_c.z - cfb.z_dir.z * zc_c
+                                        let r2_c = rx_c * rx_c + ry_c * ry_c + rz_c * rz_c
+                                        if r2_c > best_r2_c {
+                                            best_r2_c = r2_c
+                                            best_pt_c = fp_c
+                                        }
+                                    }
+                                    let nb = pa_unit(pa_world_to_frame_vec(stock_to_op1, pa_eval_face_normal_world(surf, fr.forward, best_pt_c)))
                                     let nw_dot = nb.dot(ca.w)
                                     let ha = semi_angle_rad.abs()
                                     if nw_dot >= 0.259 && nw_dot <= 0.966 && ha >= 0.26 && ha <= 1.31 {
@@ -8109,6 +8173,22 @@ priv fn pa_stage_universal_edge_breaks(
             n_nwu.push(nw_u); n_nwv.push(nw_v)
             n_wfid.push(w_fid); n_wbot.push(w_bot_val)
             n_issph.push(is_sph_corner)
+            // Seam-split cylindrical wall bottom edges (e.g. a corner cone split across the 0-deg seam)
+            for ex_eid in e_bot_extra {
+                if pa_extract_single_edge_2d(snap, stock_to_op1, ex_eid, ca.u, ca.v, ca.w) is .Some((fc_x, cx_x, cy_x, cr_x, segs_x)) {
+                    n_fid.push(fi)
+                    n_cham.push(is_ch)
+                    n_zf.push(zf_b)
+                    n_sz.push(sz_b)
+                    n_ang.push(ang_b)
+                    n_fullc.push(fc_x)
+                    n_cx.push(cx_x); n_cy.push(cy_x); n_cr.push(cr_x)
+                    n_segs.push(segs_x)
+                    n_nwu.push(nw_u); n_nwv.push(nw_v)
+                    n_wfid.push(w_fid); n_wbot.push(w_bot_val)
+                    n_issph.push(is_sph_corner)
+                }
+            }
             // 180-deg full-round convex cylinder spanning two opposing vertical planar walls
             // (`n1 · n2 <= -0.98` at the same `w_bot`): emit the opposing half-edge `e_bot_id2`
             // as well so both 90-deg corner-round halves of the nose are machined cleanly.
