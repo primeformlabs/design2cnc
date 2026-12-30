@@ -369,3 +369,40 @@ test "turned cylinder with 4x blind flat-bottom axial circular pockets emits pur
     assert cam.clearnc_source.contains("repeat 4 as i") || cam.clearnc_source.contains("count: 4")
     assert !cam.clearnc_source.contains("polygon points:")
 }
+
+test "extract_axial_poly_pockets detects arc-ended slot pockets on cylinder end face" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(f0) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    let .Ok(od_raw) = d2cnc_brep_core.build.make_cylinder(f0, 20.0, 12.0, std.f64.TAU) else { assert false; return }
+    let .Ok(cur) = validate_level0_rc(move od_raw) else { assert false; return }
+    // Cut 2 mirrored-pair / 4 uniform obround axial pockets (box + 2 end cylinders) at r=12, z=8..13.
+    let angs: [f64; 4] = [0.0, 90.0, 180.0, 270.0]
+    for a_deg in angs {
+        let ar = a_deg * (std.f64.PI / 180.0)
+        let ca = ar.cos(); let sa = ar.sin()
+        let xdir = d2cnc_brep_core.geom.Vec3.new(ca, sa, 0.0)
+        let zdir = d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)
+        // Center rectangle in local (u in [10, 14], v in [-1.5, 1.5]) -> corner at (10, -1.5)
+        let px = 10.0 * ca - (-1.5) * sa
+        let py = 10.0 * sa + (-1.5) * ca
+        let fb = d2cnc_brep_core.geom.Frame3 { origin: d2cnc_brep_core.geom.Pt3.new(px, py, 8.0), x_dir: xdir, y_dir: d2cnc_brep_core.geom.Vec3.new(-sa, ca, 0.0), z_dir: zdir }
+        let .Ok(b_raw) = d2cnc_brep_core.build.make_box(fb, 4.0, 3.0, 5.0) else { assert false; return }
+        let .Ok(b_snap) = validate_level0_rc(move b_raw) else { assert false; return }
+        let .Ok(c1_raw) = d2cnc_brep_core.boolean3d.boolean_3d(cur, b_snap, .Cut, mut fuel) else { assert false; return }
+        let .Ok(c1) = validate_level0_rc(move c1_raw) else { assert false; return }
+        cur = c1
+        let rs: [f64; 2] = [10.0, 14.0]
+        for rr in rs {
+            let fc = d2cnc_brep_core.geom.Frame3 { origin: d2cnc_brep_core.geom.Pt3.new(rr * ca, rr * sa, 8.0), x_dir: xdir, y_dir: d2cnc_brep_core.geom.Vec3.new(-sa, ca, 0.0), z_dir: zdir }
+            let .Ok(cyl_raw) = d2cnc_brep_core.build.make_cylinder(fc, 1.5, 5.0, std.f64.TAU) else { assert false; return }
+            let .Ok(cyl_s) = validate_level0_rc(move cyl_raw) else { assert false; return }
+            let .Ok(c2_raw) = d2cnc_brep_core.boolean3d.boolean_3d(cur, cyl_s, .Cut, mut fuel) else { assert false; return }
+            let .Ok(c2) = validate_level0_rc(move c2_raw) else { assert false; return }
+            cur = c2
+        }
+    }
+    let .Ok(plan) = d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(cur, 2.0, 1.5, mut fuel) else { assert false; return }
+    assert !plan.axial_poly_pockets.is_empty()
+    assert plan.axial_poly_pockets[0u64].repeat_count == 4u32
+    assert plan.axial_poly_pockets[0u64].poly_xy.len() > 6u64
+}

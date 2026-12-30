@@ -14687,38 +14687,69 @@ priv fn extract_axial_poly_pockets(
     let z_max_s = stock.z_max_mm
     let nf = snap.face_count()
 
-    // Collect vertical wall planes once for O(N) full-depth open-wall verification.
+    // Collect vertical wall planes AND vertical cylindrical walls once for O(N) full-depth
+    // open-wall verification (supports both sharp-cornered polygonal pockets and arc-filleted
+    // / obround / sector axial milled pockets).
     let wall_px: Vec<f64> = []
     let wall_py: Vec<f64> = []
     let wall_nx: Vec<f64> = []
     let wall_ny: Vec<f64> = []
     let wall_zlo: Vec<f64> = []
     let wall_zhi: Vec<f64> = []
+    let cw_cx: Vec<f64> = []
+    let cw_cy: Vec<f64> = []
+    let cw_r: Vec<f64> = []
+    let cw_sgn: Vec<f64> = []
+    let cw_zlo: Vec<f64> = []
+    let cw_zhi: Vec<f64> = []
     for fi in 0..nf {
         let .Some(fr) = snap.get_face(fi) else { continue }
         let sid = fr.surf_id.to_u64()
         if sid >= snap.surfaces.len() { continue }
-        let .Plane { frame: pf } = snap.surfaces[sid] else { continue }
-        let nw = if fr.forward { pf.z_dir } else { pf.z_dir.scale(-1.0) }
-        if nw.dot(frame.z_dir).abs() > 0.05 { continue }
-        let pts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
-        if pts.len() < 2u64 { continue }
-        let zlo = std.f64.INFINITY; let zhi = std.f64.NEG_INFINITY
-        for pw in pts {
-            let lz = pw.sub_pt(frame.origin).dot(frame.z_dir)
-            if lz < zlo { zlo = lz }
-            if lz > zhi { zhi = lz }
+        match snap.surfaces[sid] {
+            .Plane { frame: pf } => {
+                let nw = if fr.forward { pf.z_dir } else { pf.z_dir.scale(-1.0) }
+                if nw.dot(frame.z_dir).abs() > 0.05 { continue }
+                let pts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+                if pts.len() < 2u64 { continue }
+                let zlo = std.f64.INFINITY; let zhi = std.f64.NEG_INFINITY
+                for pw in pts {
+                    let lz = pw.sub_pt(frame.origin).dot(frame.z_dir)
+                    if lz < zlo { zlo = lz }
+                    if lz > zhi { zhi = lz }
+                }
+                if zhi - zlo < 0.8 { continue }
+                let pq = pf.origin.sub_pt(frame.origin)
+                wall_px.push(pq.dot(frame.x_dir))
+                wall_py.push(pq.dot(frame.y_dir))
+                wall_nx.push(nw.dot(frame.x_dir))
+                wall_ny.push(nw.dot(frame.y_dir))
+                wall_zlo.push(zlo)
+                wall_zhi.push(zhi)
+            }
+            .Cylinder { frame: cf, radius: cr } => {
+                if cf.z_dir.dot(frame.z_dir).abs() < 0.98 || cr < 0.25 { continue }
+                let pts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+                if pts.len() < 2u64 { continue }
+                let zlo = std.f64.INFINITY; let zhi = std.f64.NEG_INFINITY
+                for pw in pts {
+                    let lz = pw.sub_pt(frame.origin).dot(frame.z_dir)
+                    if lz < zlo { zlo = lz }
+                    if lz > zhi { zhi = lz }
+                }
+                if zhi - zlo < 0.8 { continue }
+                let cq = cf.origin.sub_pt(frame.origin)
+                cw_cx.push(cq.dot(frame.x_dir))
+                cw_cy.push(cq.dot(frame.y_dir))
+                cw_r.push(cr)
+                cw_sgn.push(if fr.forward { 1.0 } else { -1.0 })
+                cw_zlo.push(zlo)
+                cw_zhi.push(zhi)
+            }
+            _ => {}
         }
-        if zhi - zlo < 0.8 { continue }
-        let pq = pf.origin.sub_pt(frame.origin)
-        wall_px.push(pq.dot(frame.x_dir))
-        wall_py.push(pq.dot(frame.y_dir))
-        wall_nx.push(nw.dot(frame.x_dir))
-        wall_ny.push(nw.dot(frame.y_dir))
-        wall_zlo.push(zlo)
-        wall_zhi.push(zhi)
     }
-    if wall_px.is_empty() { return out }
+    if wall_px.is_empty() && cw_cx.is_empty() { return out }
 
     let singles: Vec<AxPolyOne> = []
     for fi in 0..nf {
@@ -14736,42 +14767,82 @@ priv fn extract_axial_poly_pockets(
         if depth < 1.0 || depth > 25.0 { continue }
         if z_seat <= z_min_s + 0.5 || z_seat >= z_max_s - 0.5 { continue }
 
-        // Extract the largest outer all-Line loop (4..16 sides).
+        // Extract the largest outer loop consisting of `.Line` and axial `.Circle` arcs
+        // (2..32 raw edges, exact <= 0.008mm chord sagitta on arcs).
         let l0 = fr.loop_start.to_u64()
         let lc = fr.loop_count.to_u64()
         let best_area = 0.0
         let best_poly: Vec<(f64, f64)> = []
+        let best_is_arc: Vec<bool> = []
+        let best_has_line = false
+        let best_raw_edges = 0u64
         for li in l0..(l0 + lc) {
             if li >= snap.loops.len() { break }
             let lp = snap.loops[li]
             if !lp.is_outer { continue }
             let u0 = lp.use_start.to_u64()
             let uc = lp.use_count.to_u64()
-            if uc < 4u64 || uc > 16u64 { continue }
-            let all_lines = true
+            if uc < 2u64 || uc > 32u64 { continue }
+            let loop_ok = true
+            let has_line = false
             let poly: Vec<(f64, f64)> = []
+            let is_arc: Vec<bool> = []
             for k in 0..uc {
-                if u0 + k >= snap.edge_uses.len() { all_lines = false; break }
+                if u0 + k >= snap.edge_uses.len() { loop_ok = false; break }
                 let eu = snap.edge_uses[u0 + k]
-                let .Some(er) = snap.get_edge(eu.edge_id.to_u64()) else { all_lines = false; break }
+                let .Some(er) = snap.get_edge(eu.edge_id.to_u64()) else { loop_ok = false; break }
                 if er.degenerated { continue }
                 let cid = er.curve3_id.to_u64()
-                if cid >= snap.curves3.len() { all_lines = false; break }
+                if cid >= snap.curves3.len() { loop_ok = false; break }
                 let c3 = snap.curves3[cid]
                 match c3 {
-                    .Line { .. } => {}
-                    _ => { all_lines = false; break }
+                    .Line { .. } => {
+                        has_line = true
+                        let t_start = if eu.forward { er.t_min } else { er.t_max }
+                        if d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, t_start) is .Ok(pw) {
+                            let q = pw.sub_pt(frame.origin)
+                            poly.push((q.dot(frame.x_dir), q.dot(frame.y_dir)))
+                            is_arc.push(false)
+                        } else {
+                            loop_ok = false
+                            break
+                        }
+                    }
+                    .Circle { frame: cf, radius: rad } => {
+                        if cf.z_dir.dot(frame.z_dir).abs() < 0.98 || rad < 0.25 {
+                            loop_ok = false
+                            break
+                        }
+                        let span = (er.t_max - er.t_min).abs()
+                        if span < 1e-4 { continue }
+                        let cos_a = d2cnc_defeature_cam.cam_common.clamp_f64(1.0 - 0.008 / rad, -1.0, 1.0)
+                        let d_max = 2.0 * cos_a.acos()
+                        let n_seg = if d_max > 1e-3 {
+                            let ns_f = (span / d_max).ceil()
+                            if ns_f < 2.0 { 2u64 } else if ns_f > 12.0 { 12u64 } else { ns_f.to_u64() }
+                        } else {
+                            6u64
+                        }
+                        let t0 = if eu.forward { er.t_min } else { er.t_max }
+                        let t1 = if eu.forward { er.t_max } else { er.t_min }
+                        for si in 0..n_seg {
+                            let t = t0 + (t1 - t0) * (si.to_f64() / n_seg.to_f64())
+                            if d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, t) is .Ok(pw) {
+                                let q = pw.sub_pt(frame.origin)
+                                poly.push((q.dot(frame.x_dir), q.dot(frame.y_dir)))
+                                is_arc.push(true)
+                            } else {
+                                loop_ok = false
+                                break
+                            }
+                        }
+                        if !loop_ok { break }
+                    }
+                    _ => { loop_ok = false; break }
                 }
-                let t_start = if eu.forward { er.t_min } else { er.t_max }
-                if d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, t_start) is .Ok(pw) {
-                    let q = pw.sub_pt(frame.origin)
-                    poly.push((q.dot(frame.x_dir), q.dot(frame.y_dir)))
-                } else {
-                    all_lines = false
-                    break
-                }
+                if poly.len() > 96u64 { loop_ok = false; break }
             }
-            if !all_lines || poly.len() < 4u64 { continue }
+            if !loop_ok || poly.len() < 4u64 { continue }
             let area2 = 0.0
             let np = poly.len()
             for pi in 0..np {
@@ -14782,16 +14853,24 @@ priv fn extract_axial_poly_pockets(
             let a_abs = 0.5 * area2.abs()
             if a_abs > best_area {
                 best_area = a_abs
-                best_poly = if area2 >= 0.0 {
-                    poly
+                best_has_line = has_line
+                best_raw_edges = uc
+                if area2 >= 0.0 {
+                    best_poly = poly
+                    best_is_arc = is_arc
                 } else {
                     let rev: Vec<(f64, f64)> = []
+                    let rev_a: Vec<bool> = []
                     let ri = np
                     while ri > 0u64 {
                         ri -= 1u64
                         rev.push(poly[ri])
+                        // Reversing vertex order shifts each edge flag to the new start vertex.
+                        let ei_orig = if ri > 0u64 { ri - 1u64 } else { np - 1u64 }
+                        rev_a.push(is_arc[ei_orig])
                     }
-                    rev
+                    best_poly = rev
+                    best_is_arc = rev_a
                 }
             }
         }
@@ -14806,13 +14885,24 @@ priv fn extract_axial_poly_pockets(
             if rr > max_r_od { max_r_od = rr }
         }
         cx /= np.to_f64(); cy /= np.to_f64()
+        // Skip pure circular pockets (handled natively by `axial_bolt_counterbores` / `drill`).
+        if !best_has_line {
+            let min_dc = std.f64.INFINITY; let max_dc = 0.0
+            for p in best_poly {
+                let dd = std.f64.hypot(p.0 - cx, p.1 - cy)
+                if dd < min_dc { min_dc = dd }
+                if dd > max_dc { max_dc = dd }
+            }
+            if max_dc - min_dc <= 0.15 { continue }
+        }
         let r_c = std.f64.hypot(cx, cy)
         if r_c < 0.25 * part_r || max_r_od > part_r - 0.1 { continue }
 
         // Measure inscribed diameter (2 * min distance from centroid to edge) and verify
-        // every edge is backed by an inward-facing vertical planar wall rising from z_seat,
+        // edges are backed by vertical planar or cylindrical walls rising from z_seat,
         // with at least 2 walls reaching z_open (allows stepped/sloped outer shoulders).
         let min_ed = std.f64.INFINITY
+        let checked_walls: u64 = 0u64
         let matched_walls: u64 = 0u64
         let top_walls: u64 = 0u64
         for ei in 0..np {
@@ -14820,7 +14910,8 @@ priv fn extract_axial_poly_pockets(
             let p1 = best_poly[(ei + 1u64) % np]
             let ex = p1.0 - p0.0; let ey = p1.1 - p0.1
             let el = std.f64.hypot(ex, ey)
-            if el < 0.2 { continue }
+            if el < 0.05 { continue }
+            checked_walls += 1u64
             let mx = 0.5 * (p0.0 + p1.0); let my = 0.5 * (p0.1 + p1.1)
             // Inward normal for CCW polygon is (-ey, ex)/el.
             let inx = -ey / el; let iny = ex / el
@@ -14828,24 +14919,48 @@ priv fn extract_axial_poly_pockets(
             if dist_c < min_ed { min_ed = dist_c }
             let ok_w = false
             let ok_top = false
-            for wi in 0..wall_px.len() {
-                let dp = (mx - wall_px[wi]) * wall_nx[wi] + (my - wall_py[wi]) * wall_ny[wi]
-                if dp.abs() > 0.15 { continue }
-                let ndot = wall_nx[wi] * inx + wall_ny[wi] * iny
-                if ndot < 0.95 { continue }
-                let z_base = if opens_at_z_max {
-                    wall_zlo[wi] <= z_seat + 0.8 && wall_zhi[wi] >= z_seat + 0.8
-                } else {
-                    wall_zhi[wi] >= z_seat - 0.8 && wall_zlo[wi] <= z_seat - 0.8
-                }
-                if z_base {
-                    ok_w = true
-                    let reaches_top = if opens_at_z_max {
-                        wall_zhi[wi] >= z_open - 0.8
+            if !best_is_arc[ei] {
+                for wi in 0..wall_px.len() {
+                    let dp = (mx - wall_px[wi]) * wall_nx[wi] + (my - wall_py[wi]) * wall_ny[wi]
+                    if dp.abs() > 0.15 { continue }
+                    let ndot = wall_nx[wi] * inx + wall_ny[wi] * iny
+                    if ndot < 0.95 { continue }
+                    let z_base = if opens_at_z_max {
+                        wall_zlo[wi] <= z_seat + 0.8 && wall_zhi[wi] >= z_seat + 0.8
                     } else {
-                        wall_zlo[wi] <= z_open + 0.8
+                        wall_zhi[wi] >= z_seat - 0.8 && wall_zlo[wi] <= z_seat - 0.8
                     }
-                    if reaches_top { ok_top = true; break }
+                    if z_base {
+                        ok_w = true
+                        let reaches_top = if opens_at_z_max {
+                            wall_zhi[wi] >= z_open - 0.8
+                        } else {
+                            wall_zlo[wi] <= z_open + 0.8
+                        }
+                        if reaches_top { ok_top = true; break }
+                    }
+                }
+            } else {
+                for wi in 0..cw_cx.len() {
+                    let rx = mx - cw_cx[wi]; let ry = my - cw_cy[wi]
+                    let dr = std.f64.hypot(rx, ry)
+                    if dr < 1e-4 || (dr - cw_r[wi]).abs() > 0.15 { continue }
+                    let cnx = cw_sgn[wi] * (rx / dr); let cny = cw_sgn[wi] * (ry / dr)
+                    if cnx * inx + cny * iny < 0.88 { continue }
+                    let z_base = if opens_at_z_max {
+                        cw_zlo[wi] <= z_seat + 0.8 && cw_zhi[wi] >= z_seat + 0.8
+                    } else {
+                        cw_zhi[wi] >= z_seat - 0.8 && cw_zlo[wi] <= z_seat - 0.8
+                    }
+                    if z_base {
+                        ok_w = true
+                        let reaches_top = if opens_at_z_max {
+                            cw_zhi[wi] >= z_open - 0.8
+                        } else {
+                            cw_zlo[wi] <= z_open + 0.8
+                        }
+                        if reaches_top { ok_top = true; break }
+                    }
                 }
             }
             if ok_w { matched_walls += 1u64 }
@@ -14853,7 +14968,7 @@ priv fn extract_axial_poly_pockets(
         }
         let insc_d = 2.0 * min_ed
         if !insc_d.is_finite() || insc_d < 1.2 || insc_d > 22.0 { continue }
-        if matched_walls + 1u64 < np || top_walls < 2u64 { continue }
+        if checked_walls < 2u64 || matched_walls * 10u64 < checked_walls * 8u64 || top_walls < 2u64 { continue }
 
         let ang_deg = std.f64.rem_euclid(std.f64.atan2(cy, cx) * (180.0 / std.f64.PI), 360.0)
         singles.push(AxPolyOne {
@@ -14862,7 +14977,7 @@ priv fn extract_axial_poly_pockets(
             z_seat,
             r_c,
             ang_deg,
-            n_edges: np,
+            n_edges: best_raw_edges,
             area: best_area,
             inscribed_dia: insc_d,
             poly_loc: best_poly,
@@ -14876,52 +14991,103 @@ priv fn extract_axial_poly_pockets(
         if used[i] { continue }
         used[i] = true
         let s0 = singles[i]
-        let angs: Vec<f64> = [s0.ang_deg]
+        let grp_idxs: Vec<u64> = [i]
         for j in (i + 1u64)..singles.len() {
             if used[j] { continue }
             let sj = singles[j]
             if sj.opens_at_z_max == s0.opens_at_z_max
-                && sj.n_edges == s0.n_edges
                 && (sj.z_seat - s0.z_seat).abs() <= 0.15
                 && (sj.r_c - s0.r_c).abs() <= 0.25
                 && (sj.area - s0.area).abs() <= 0.05 * s0.area
+                && (sj.inscribed_dia - s0.inscribed_dia).abs() <= 0.20
             {
                 used[j] = true
-                angs.push(sj.ang_deg)
+                grp_idxs.push(j)
             }
         }
-        let n_rep = angs.len()
+        let n_rep = grp_idxs.len()
         if n_rep < 2u64 { continue }
-        let sorted_a = d2cnc_defeature_cam.surface_graph.sort_f64_asc(mut angs)
+        // Sort group indices by `ang_deg` (small N <= 32, simple insertion sort).
+        let gi = 1u64
+        while gi < n_rep {
+            let key = grp_idxs[gi]
+            let key_a = singles[key].ang_deg
+            let gk = gi
+            while gk > 0u64 && singles[grp_idxs[gk - 1u64]].ang_deg > key_a {
+                grp_idxs[gk] = grp_idxs[gk - 1u64]
+                gk -= 1u64
+            }
+            grp_idxs[gk] = key
+            gi += 1u64
+        }
         let pitch = 360.0 / n_rep.to_f64()
         let uniform = true
         for k in 0..n_rep {
-            let dp = if k + 1u64 < n_rep {
-                sorted_a[k + 1u64] - sorted_a[k]
-            } else {
-                360.0 - sorted_a[k] + sorted_a[0u64]
-            }
-            if (dp - pitch).abs() > 1.5 {
+            let a_k = singles[grp_idxs[k]].ang_deg
+            let a_n = if k + 1u64 < n_rep { singles[grp_idxs[k + 1u64]].ang_deg } else { singles[grp_idxs[0u64]].ang_deg + 360.0 }
+            if ((a_n - a_k) - pitch).abs() > 1.5 {
                 uniform = false
                 break
             }
         }
-        if !uniform { continue }
-        let a0_rad = -s0.ang_deg * (std.f64.PI / 180.0)
-        let ca = a0_rad.cos(); let sa = a0_rad.sin()
-        let canon: Vec<Vec<f64>> = []
-        for p in s0.poly_loc {
-            canon.push([p.0 * ca - p.1 * sa, p.0 * sa + p.1 * ca])
+        if uniform {
+            let base_s = singles[grp_idxs[0u64]]
+            let a0_rad = -base_s.ang_deg * (std.f64.PI / 180.0)
+            let ca = a0_rad.cos(); let sa = a0_rad.sin()
+            let canon: Vec<Vec<f64>> = []
+            for p in base_s.poly_loc {
+                canon.push([p.0 * ca - p.1 * sa, p.0 * sa + p.1 * ca])
+            }
+            out.push(AxialPolyPocketSpec {
+                opens_at_z_max: base_s.opens_at_z_max,
+                z_open_mm: base_s.z_open,
+                z_floor_mm: base_s.z_seat,
+                repeat_count: n_rep.to_u32(),
+                start_angle_deg: std.f64.rem_euclid(base_s.ang_deg, pitch),
+                inscribed_dia_mm: base_s.inscribed_dia,
+                poly_xy: canon,
+            })
+        } else if n_rep >= 4u64 && n_rep % 2u64 == 0u64 {
+            // Mirrored polar pair (e.g. 2 interleaved uniform 4x patterns at ±theta + i*90°).
+            let half = n_rep / 2u64
+            let pitch_h = 360.0 / half.to_f64()
+            let ok_eo = true
+            for par in 0u64..2u64 {
+                for k in 0..half {
+                    let a_k = singles[grp_idxs[2u64 * k + par]].ang_deg
+                    let a_n = if k + 1u64 < half {
+                        singles[grp_idxs[2u64 * (k + 1u64) + par]].ang_deg
+                    } else {
+                        singles[grp_idxs[par]].ang_deg + 360.0
+                    }
+                    if ((a_n - a_k) - pitch_h).abs() > 1.5 {
+                        ok_eo = false
+                        break
+                    }
+                }
+                if !ok_eo { break }
+            }
+            if ok_eo {
+                for par in 0u64..2u64 {
+                    let base_p = singles[grp_idxs[par]]
+                    let a0_rad = -base_p.ang_deg * (std.f64.PI / 180.0)
+                    let ca = a0_rad.cos(); let sa = a0_rad.sin()
+                    let canon: Vec<Vec<f64>> = []
+                    for p in base_p.poly_loc {
+                        canon.push([p.0 * ca - p.1 * sa, p.0 * sa + p.1 * ca])
+                    }
+                    out.push(AxialPolyPocketSpec {
+                        opens_at_z_max: base_p.opens_at_z_max,
+                        z_open_mm: base_p.z_open,
+                        z_floor_mm: base_p.z_seat,
+                        repeat_count: half.to_u32(),
+                        start_angle_deg: std.f64.rem_euclid(base_p.ang_deg, pitch_h),
+                        inscribed_dia_mm: base_p.inscribed_dia,
+                        poly_xy: canon,
+                    })
+                }
+            }
         }
-        out.push(AxialPolyPocketSpec {
-            opens_at_z_max: s0.opens_at_z_max,
-            z_open_mm: s0.z_open,
-            z_floor_mm: s0.z_seat,
-            repeat_count: n_rep.to_u32(),
-            start_angle_deg: std.f64.rem_euclid(s0.ang_deg, pitch),
-            inscribed_dia_mm: s0.inscribed_dia,
-            poly_xy: canon,
-        })
     }
     out
 }
