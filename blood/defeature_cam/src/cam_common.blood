@@ -1477,13 +1477,16 @@ pub fn intersect_two_circles_near_cam(
 
 /// Closed-loop seam-wrap & adjacent-segment consolidation for analytical `Seg2Cam` loops:
 /// 1. Wraps `segs[last] -> segs[0..]` (and `segs[0] <- segs[..last]`) so leading/trailing chord
-///    lines lying squarely on a seam-split arc are absorbed back into that arc;
-/// 2. Merges consecutive same-circle arcs (within `<= 170 deg`) and consecutive collinear lines
-///    both inside the loop and across the `last -> 0` wrap seam.
+///    lines lying squarely on a seam-split arc are absorbed back into that arc (capped at `<= 150 deg`);
+/// 2. Merges consecutive same-circle arcs (within `<= 150 deg` and `chord <= 1.93 * rad` so
+///    ClearNC `arc to ... rad R` center reconstruction never approaches the `180 deg` singularity)
+///    both inside the loop and across the `last -> 0` wrap seam, while preserving collinear line
+///    vertices so 3+2 oblique CSG booleans do not receive giant single-edge coplanar walls.
 pub fn wrap_merge_analytical_segs(segs_in: [Seg2Cam]) -> Vec<Seg2Cam> {
     let segs: Vec<Seg2Cam> = Vec.with_capacity(segs_in.len())
     for s in segs_in { segs.push(s) }
     if segs.len() < 2u64 { return segs }
+    let max_merge_sw = 2.618 // 150 deg: keeps chord <= 1.932*R and center-shift amplification <= 3.7x
 
     // Pass 1: Absorb leading on-circle lines into trailing arc `segs[last]`.
     let n0 = segs.len()
@@ -1492,7 +1495,7 @@ pub fn wrap_merge_analytical_segs(segs_in: [Seg2Cam]) -> Vec<Seg2Cam> {
         let tol = clamp_f64(last_a.rad * 0.0015, 0.005, 0.015)
         let sw = seg2_arc_sweep_rad(last_a)
         let drop_head = 0u64
-        while drop_head + 1u64 < n0 && !segs[drop_head].is_arc && sw < 2.967 {
+        while drop_head + 1u64 < n0 && !segs[drop_head].is_arc && sw < max_merge_sw {
             let ln = segs[drop_head]
             let d1 = (((ln.x1 - last_a.cx) * (ln.x1 - last_a.cx) + (ln.y1 - last_a.cy) * (ln.y1 - last_a.cy)).sqrt() - last_a.rad).abs()
             let mx = 0.5 * (ln.x0 + ln.x1); let my = 0.5 * (ln.y0 + ln.y1)
@@ -1502,7 +1505,9 @@ pub fn wrap_merge_analytical_segs(segs_in: [Seg2Cam]) -> Vec<Seg2Cam> {
             let bx = ln.x1 - last_a.cx; let by = ln.y1 - last_a.cy
             let da = (ax * by - ay * bx).atan2(ax * bx + ay * by)
             if (last_a.cw && da > 1e-4) || (!last_a.cw && da < -1e-4) { break }
-            if sw + da.abs() > 2.967 { break }
+            if sw + da.abs() > max_merge_sw { break }
+            let ch_new = ((ln.x1 - last_a.x0) * (ln.x1 - last_a.x0) + (ln.y1 - last_a.y0) * (ln.y1 - last_a.y0)).sqrt()
+            if ch_new > 1.93 * last_a.rad { break }
             sw += da.abs()
             last_a.x1 = ln.x1
             last_a.y1 = ln.y1
@@ -1523,7 +1528,7 @@ pub fn wrap_merge_analytical_segs(segs_in: [Seg2Cam]) -> Vec<Seg2Cam> {
         let tol = clamp_f64(first_a.rad * 0.0015, 0.005, 0.015)
         let sw = seg2_arc_sweep_rad(first_a)
         let keep_end = n1
-        while keep_end > 2u64 && !segs[keep_end - 1u64].is_arc && sw < 2.967 {
+        while keep_end > 2u64 && !segs[keep_end - 1u64].is_arc && sw < max_merge_sw {
             let ln = segs[keep_end - 1u64]
             let d0 = (((ln.x0 - first_a.cx) * (ln.x0 - first_a.cx) + (ln.y0 - first_a.cy) * (ln.y0 - first_a.cy)).sqrt() - first_a.rad).abs()
             let mx = 0.5 * (ln.x0 + ln.x1); let my = 0.5 * (ln.y0 + ln.y1)
@@ -1533,7 +1538,9 @@ pub fn wrap_merge_analytical_segs(segs_in: [Seg2Cam]) -> Vec<Seg2Cam> {
             let bx = ln.x1 - first_a.cx; let by = ln.y1 - first_a.cy
             let da = (ax * by - ay * bx).atan2(ax * bx + ay * by)
             if (first_a.cw && da > 1e-4) || (!first_a.cw && da < -1e-4) { break }
-            if sw + da.abs() > 2.967 { break }
+            if sw + da.abs() > max_merge_sw { break }
+            let ch_new = ((first_a.x1 - ln.x0) * (first_a.x1 - ln.x0) + (first_a.y1 - ln.y0) * (first_a.y1 - ln.y0)).sqrt()
+            if ch_new > 1.93 * first_a.rad { break }
             sw += da.abs()
             first_a.x0 = ln.x0
             first_a.y0 = ln.y0
@@ -1547,38 +1554,27 @@ pub fn wrap_merge_analytical_segs(segs_in: [Seg2Cam]) -> Vec<Seg2Cam> {
         }
     }
 
-    // Pass 3: Merge consecutive same-circle arcs (<= 170 deg) and collinear lines (interior + wrap seam).
+    // Pass 3: Merge consecutive same-circle arcs (<= 150 deg, interior + wrap seam).
+    // Note: Keep collinear line vertices intact (do not collapse long multi-segment edges into
+    // single huge edges, which can create giant coplanar triangles during 3+2 oblique CSG booleans).
     let merged: Vec<Seg2Cam> = Vec.with_capacity(segs.len())
     for s in segs {
         if !merged.is_empty() {
             let prev = merged[merged.len() - 1u64]
             let did_merge = false
             if prev.is_arc && s.is_arc && prev.cw == s.cw
-                && ((prev.cx - s.cx) * (prev.cx - s.cx) + (prev.cy - s.cy) * (prev.cy - s.cy)) <= 0.015 * 0.015
-                && (prev.rad - s.rad).abs() <= 0.015
-                && ((prev.x1 - s.x0) * (prev.x1 - s.x0) + (prev.y1 - s.y0) * (prev.y1 - s.y0)) <= 0.015 * 0.015
+                && ((prev.cx - s.cx) * (prev.cx - s.cx) + (prev.cy - s.cy) * (prev.cy - s.cy)) <= 0.005 * 0.005
+                && (prev.rad - s.rad).abs() <= 0.005
+                && ((prev.x1 - s.x0) * (prev.x1 - s.x0) + (prev.y1 - s.y0) * (prev.y1 - s.y0)) <= 0.005 * 0.005
             {
                 let sw_tot = seg2_arc_sweep_rad(prev) + seg2_arc_sweep_rad(s)
-                if sw_tot <= 2.967 {
+                let end_err = (((s.x1 - prev.cx) * (s.x1 - prev.cx) + (s.y1 - prev.cy) * (s.y1 - prev.cy)).sqrt() - prev.rad).abs()
+                let ch_m = ((s.x1 - prev.x0) * (s.x1 - prev.x0) + (s.y1 - prev.y0) * (s.y1 - prev.y0)).sqrt()
+                if sw_tot <= max_merge_sw && end_err <= 0.003 && ch_m <= 1.93 * prev.rad {
                     prev.x1 = s.x1
                     prev.y1 = s.y1
                     merged[merged.len() - 1u64] = prev
                     did_merge = true
-                }
-            } else if !prev.is_arc && !s.is_arc {
-                let ax = prev.x1 - prev.x0; let ay = prev.y1 - prev.y0
-                let bx = s.x1 - s.x0; let by = s.y1 - s.y0
-                let la = (ax * ax + ay * ay).sqrt()
-                let lb = (bx * bx + by * by).sqrt()
-                if la > 1e-6 && lb > 1e-6 {
-                    let cr = (ax * by - ay * bx).abs() / (la * lb)
-                    let dt = (ax * bx + ay * by) / (la * lb)
-                    if cr <= 1e-4 && dt > 0.9999 {
-                        prev.x1 = s.x1
-                        prev.y1 = s.y1
-                        merged[merged.len() - 1u64] = prev
-                        did_merge = true
-                    }
                 }
             }
             if !did_merge { merged.push(s) }
@@ -1592,12 +1588,14 @@ pub fn wrap_merge_analytical_segs(segs_in: [Seg2Cam]) -> Vec<Seg2Cam> {
         let prev = merged[last_i]
         let s0 = merged[0u64]
         if prev.is_arc && s0.is_arc && prev.cw == s0.cw
-            && ((prev.cx - s0.cx) * (prev.cx - s0.cx) + (prev.cy - s0.cy) * (prev.cy - s0.cy)) <= 0.015 * 0.015
-            && (prev.rad - s0.rad).abs() <= 0.015
-            && ((prev.x1 - s0.x0) * (prev.x1 - s0.x0) + (prev.y1 - s0.y0) * (prev.y1 - s0.y0)) <= 0.015 * 0.015
+            && ((prev.cx - s0.cx) * (prev.cx - s0.cx) + (prev.cy - s0.cy) * (prev.cy - s0.cy)) <= 0.005 * 0.005
+            && (prev.rad - s0.rad).abs() <= 0.005
+            && ((prev.x1 - s0.x0) * (prev.x1 - s0.x0) + (prev.y1 - s0.y0) * (prev.y1 - s0.y0)) <= 0.005 * 0.005
         {
             let sw_tot = seg2_arc_sweep_rad(prev) + seg2_arc_sweep_rad(s0)
-            if sw_tot <= 2.967 {
+            let start_err = (((prev.x0 - s0.cx) * (prev.x0 - s0.cx) + (prev.y0 - s0.cy) * (prev.y0 - s0.cy)).sqrt() - s0.rad).abs()
+            let ch_w = ((s0.x1 - prev.x0) * (s0.x1 - prev.x0) + (s0.y1 - prev.y0) * (s0.y1 - prev.y0)).sqrt()
+            if sw_tot <= max_merge_sw && start_err <= 0.003 && ch_w <= 1.93 * s0.rad {
                 s0.x0 = prev.x0
                 s0.y0 = prev.y0
                 merged[0u64] = s0
