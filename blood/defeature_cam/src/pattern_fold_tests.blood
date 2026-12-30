@@ -902,3 +902,106 @@ test "pattern_fold Pass 4C preserves exact axis-aligned walls against micro-beve
     assert !out.contains("20mm")
     assert out.contains("60.504mm, 24.4933mm")
 }
+
+test "pattern_fold Pass 4C collapses exact axis-aligned 4-edge loops into rect primitive" {
+    let src = "clearnc v1\n"
+    src.push("contour c_rect_poly {\n")
+    src.push("  polygon points: [\n")
+    src.push("    (10.0000mm, -5.0000mm),\n")
+    src.push("    (30.0000mm, -5.0000mm),\n")
+    src.push("    (30.0000mm, 15.0000mm),\n")
+    src.push("    (10.0000mm, 15.0000mm)\n")
+    src.push("  ]\n")
+    src.push("}\n")
+    src.push("contour c_slant {\n")
+    src.push("  polygon points: [\n")
+    src.push("    (0.0000mm, 0.0000mm),\n")
+    src.push("    (10.0000mm, 0.0000mm),\n")
+    src.push("    (10.0000mm, 8.0000mm),\n")
+    src.push("    (0.0500mm, 8.0000mm)\n")
+    src.push("  ]\n")
+    src.push("}\n")
+    src.push("setup \"Op1\" {\n  step \"S1\" {\n    pocket {\n      tool: em4\n      boundary: c_rect_poly\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n    pocket {\n      tool: em4\n      boundary: c_slant\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n  }\n}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert out.contains("rect center: (20mm, 5mm), size: (20mm, 20mm)")
+    assert out.contains("0.0500mm")
+    let (out2, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+}
+
+test "pattern_fold Pass 4C compacts open polar_repeat sector chains preserving exact endpoints" {
+    let src = "clearnc v1\n"
+    src.push("contour c_pr (polar_repeat: 4, center: (0mm, 0mm)) {\n")
+    src.push("  start (10.0000mm, 0.0000mm);\n")
+    src.push("  line to (10.0000mm, 3.0000mm);\n")
+    src.push("  line to (10.0000mm, 6.0000mm);\n")
+    src.push("  line to (10.0000mm, 10.0000mm);\n")
+    src.push("  line to (5.0000mm, 10.0000mm);\n")
+    src.push("  line to (0.0000mm, 10.0000mm);\n")
+    src.push("}\n")
+    src.push("setup \"Op1\" {\n  step \"S1\" {\n    pocket {\n      tool: em4\n      boundary: c_pr\n      z_top: 0mm\n      z_bottom: -4mm\n    }\n  }\n}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert out.contains("contour c_pr (polar_repeat: 4, center: (0mm, 0mm)) {")
+    assert out.contains("start (10mm, 0mm);")
+    assert out.contains("line to (10mm, 10mm);")
+    assert out.contains("line to (0mm, 10mm);")
+    assert !out.contains("3mm")
+    assert !out.contains("6mm")
+    assert !out.contains("5mm")
+    assert out.len() < src.len()
+}
+
+test "pattern_fold Pass 2Z merges contiguous Z-slab pockets honoring Law-3 flute_len and draft_angle guards" {
+    let src = "clearnc v1\n"
+    src.push("tools {\n")
+    src.push("  tool em4 { type: flat_end_mill, dia: 4mm, flute_len: 12mm, reach: 20mm, holder_dia: 10mm }\n")
+    src.push("}\n")
+    src.push("contour p1 { rect center: (0mm, 0mm), size: (20mm, 20mm) }\n")
+    src.push("contour p2 { rect center: (40mm, 0mm), size: (20mm, 20mm) }\n")
+    src.push("contour p3 { rect center: (80mm, 0mm), size: (20mm, 20mm) }\n")
+    src.push("setup \"Op1\" {\n  step \"S1\" {\n")
+    // Contiguous within flute_len (10mm <= 12mm) -> MUST MERGE!
+    src.push("    pocket {\n      tool:      em4\n      boundary:  p1\n      z_top:     0.000mm\n      z_bottom:  -4.000mm\n    }\n")
+    src.push("    pocket {\n      tool:      em4\n      boundary:  p1\n      z_top:     -4.000mm\n      z_bottom:  -10.000mm\n    }\n")
+    // Contiguous EXCEEDING flute_len (15mm > 12mm) -> MUST NOT MERGE!
+    src.push("    pocket {\n      tool:      em4\n      boundary:  p2\n      z_top:     0.000mm\n      z_bottom:  -8.000mm\n    }\n")
+    src.push("    pocket {\n      tool:      em4\n      boundary:  p2\n      z_top:     -8.000mm\n      z_bottom:  -15.000mm\n    }\n")
+    // Contiguous with draft_angle -> MUST NOT MERGE!
+    src.push("    pocket {\n      tool:      em4\n      boundary:  p3\n      z_top:     0.000mm\n      z_bottom:  -3.000mm\n      draft_angle: 5deg\n    }\n")
+    src.push("    pocket {\n      tool:      em4\n      boundary:  p3\n      z_top:     -3.000mm\n      z_bottom:  -6.000mm\n      draft_angle: 5deg\n    }\n")
+    src.push("  }\n}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    // p1 merged into single 0 -> -10mm pocket (no -4mm split)
+    assert !out.contains("-4.000mm")
+    assert out.contains("-10.000mm")
+    // p2 preserved both slabs because 15mm > flute_len=12mm
+    assert out.contains("-8.000mm")
+    assert out.contains("-15.000mm")
+    // p3 preserved both slabs because draft_angle is present
+    assert out.contains("-3.000mm")
+    assert out.contains("-6.000mm")
+    let (out2, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+}
+
+test "pattern_fold Pass 3M consolidates consecutive identical apply transform blocks" {
+    let src = "clearnc v1\n"
+    src.push("contour c1 { rect center: (15mm, 0mm), size: (8mm, 8mm) }\n")
+    src.push("setup \"Op1\" {\n  step \"S1\" {\n")
+    src.push("    apply mirror_x {\n      pocket {\n        tool: em4\n        boundary: c1\n        z_top: 0mm\n        z_bottom: -4mm\n      }\n    }\n")
+    src.push("    apply mirror_x {\n      pocket {\n        tool: em2\n        boundary: c1\n        z_top: 0mm\n        z_bottom: -6mm\n      }\n    }\n")
+    src.push("  }\n}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    let first_idx = out.find("apply mirror_x {")?
+    let rest = out[first_idx + 16u64..out.len()]
+    assert !rest.contains("apply mirror_x {")
+    assert out.contains("tool: em4")
+    assert out.contains("tool: em2")
+    assert out.len() < src.len()
+    let (out2, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+}
