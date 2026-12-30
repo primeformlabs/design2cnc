@@ -89,13 +89,13 @@ priv struct MaterialData {
     max_rpm_turn: f64
 }
 
-priv struct ProfilePt {
-    dia_mm: f64
-    z_mm: f64
-    chamfer_mm: f64
-    fillet_mm: f64
-    arc_rad_mm: f64 = 0.0
-    arc_cw: bool = false
+pub struct ProfilePt {
+    pub dia_mm: f64
+    pub z_mm: f64
+    pub chamfer_mm: f64
+    pub fillet_mm: f64
+    pub arc_rad_mm: f64 = 0.0
+    pub arc_cw: bool = false
 }
 
 priv struct CavityCluster {
@@ -180,6 +180,9 @@ priv struct ChamferCluster {
     outer_dia_mm: f64
     size_mm: f64
     z_mach: f64
+    z_lo_mach: f64 = 0.0
+    z_hi_mach: f64 = 0.0
+    has_exact_span: bool = false
     repeat_count: u32
     volume_mm3: f64
     label: str
@@ -2836,6 +2839,124 @@ priv fn build_monotonic_od_profile_pts(
     arced
 }
 
+/// Replaces bin-quantized OD chamfer staircases with exact CAD `(d_in, d_out, z_lo, z_hi)`
+/// coaxial chamfer segments on both `part_od` (`ascending_z = false`) and `rear_od` (`ascending_z = true`).
+pub fn snap_profile_to_chamfer_ramps(
+    pts_in: [ProfilePt],
+    ramps: [(f64, f64, f64, f64)],
+    ascending_z: bool,
+    part_dia: f64,
+    z_limit_mm: f64,
+) -> Vec<ProfilePt> {
+    let pts: Vec<ProfilePt> = []
+    for p in pts_in { pts.push(p.clone()) }
+    if pts.len() < 2u64 || ramps.is_empty() { return pts }
+    for rp in ramps {
+        let d_in = rp.0
+        let d_out = rp.1
+        let z_lo = rp.2
+        let z_hi = rp.3
+        if d_out <= d_in + 0.25 || z_hi <= z_lo + 0.15 || z_hi - z_lo > 6.0 { continue }
+        if d_out > part_dia + 0.25 { continue }
+        let n = pts.len()
+        if n < 2u64 { break }
+        if ascending_z {
+            if z_lo < pts[0u64].z_mm - 0.15 || z_hi > z_limit_mm + 0.25 { continue }
+            let split_a: u64 = 0u64
+            while split_a < n {
+                let p = pts[split_a]
+                if p.z_mm < z_lo - 0.45 || (p.z_mm <= z_lo + 0.45 && p.dia_mm < d_in - 0.5) {
+                    split_a += 1u64
+                } else {
+                    break
+                }
+            }
+            let split_b: u64 = split_a
+            while split_b < n {
+                let p = pts[split_b]
+                if p.z_mm > z_hi + 0.45 || (p.z_mm >= z_hi - 0.05 && p.dia_mm > d_out + 0.15) {
+                    break
+                }
+                split_b += 1u64
+            }
+            if split_b <= split_a { continue }
+            // Guard: reject if any replaced vertex carries an arc or falls outside the chamfer band.
+            let ok = true
+            let has_hit = false
+            for k in split_a..split_b {
+                let pk = pts[k]
+                if pk.arc_rad_mm > 0.0 { ok = false; break }
+                if pk.dia_mm < d_in - 0.6 || pk.dia_mm > d_out + 0.6 { ok = false; break }
+                if pk.z_mm < z_lo - 0.45 || pk.z_mm > z_hi + 0.45 { ok = false; break }
+                has_hit = true
+            }
+            if !ok || !has_hit { continue }
+            if split_a > 0u64 {
+                let pv = pts[split_a - 1u64]
+                if pv.dia_mm > d_in + 0.25 || pv.z_mm > z_lo + 0.05 { continue }
+            }
+            if split_b < n {
+                let nx = pts[split_b]
+                if nx.dia_mm < d_out - 0.25 || nx.z_mm < z_hi - 0.05 { continue }
+            } else {
+                // End-truncated ramp: require it to actually be near the end of `pts` and at `d_in..d_out`.
+                if split_b - split_a < 2u64 && pts[split_a].dia_mm < d_in - 0.15 { continue }
+            }
+            let next_pts: Vec<ProfilePt> = []
+            for k in 0u64..split_a { next_pts.push(pts[k].clone()) }
+            next_pts.push(ProfilePt { dia_mm: d_in, z_mm: z_lo, chamfer_mm: 0.0, fillet_mm: 0.0 })
+            next_pts.push(ProfilePt { dia_mm: d_out, z_mm: z_hi, chamfer_mm: 0.0, fillet_mm: 0.0 })
+            for k in split_b..n { next_pts.push(pts[k].clone()) }
+            pts = next_pts
+        } else {
+            if z_hi > pts[0u64].z_mm + 0.15 || z_lo < z_limit_mm - 0.25 { continue }
+            let split_a: u64 = 0u64
+            while split_a < n {
+                let p = pts[split_a]
+                if p.z_mm > z_hi + 0.45 || (p.z_mm >= z_hi - 0.45 && p.dia_mm < d_in - 0.5) {
+                    split_a += 1u64
+                } else {
+                    break
+                }
+            }
+            let split_b: u64 = split_a
+            while split_b < n {
+                let p = pts[split_b]
+                if p.z_mm < z_lo - 0.45 || (p.z_mm <= z_lo + 0.05 && p.dia_mm > d_out + 0.15) {
+                    break
+                }
+                split_b += 1u64
+            }
+            if split_b <= split_a { continue }
+            let ok = true
+            let has_hit = false
+            for k in split_a..split_b {
+                let pk = pts[k]
+                if pk.arc_rad_mm > 0.0 { ok = false; break }
+                if pk.dia_mm < d_in - 0.6 || pk.dia_mm > d_out + 0.6 { ok = false; break }
+                if pk.z_mm < z_lo - 0.45 || pk.z_mm > z_hi + 0.45 { ok = false; break }
+                has_hit = true
+            }
+            if !ok || !has_hit { continue }
+            if split_a > 0u64 {
+                let pv = pts[split_a - 1u64]
+                if pv.dia_mm > d_in + 0.25 || pv.z_mm < z_hi - 0.05 { continue }
+            }
+            if split_b < n {
+                let nx = pts[split_b]
+                if nx.dia_mm < d_out - 0.25 || nx.z_mm > z_lo + 0.05 { continue }
+            }
+            let next_pts: Vec<ProfilePt> = []
+            for k in 0u64..split_a { next_pts.push(pts[k].clone()) }
+            next_pts.push(ProfilePt { dia_mm: d_in, z_mm: z_hi, chamfer_mm: 0.0, fillet_mm: 0.0 })
+            next_pts.push(ProfilePt { dia_mm: d_out, z_mm: z_lo, chamfer_mm: 0.0, fillet_mm: 0.0 })
+            for k in split_b..n { next_pts.push(pts[k].clone()) }
+            pts = next_pts
+        }
+    }
+    pts
+}
+
 /// Snaps binned 90-degree OD shoulder Z coordinates to exact B-Rep planar Z-normal levels
 /// reported by `od_step_turn_fill`, preserving strictly non-increasing Z ordering and leaving
 /// chamfers/arcs untouched.
@@ -4495,6 +4616,15 @@ priv fn rc_emit_mill_turn(
                 od_pts = new_od
             }
         }
+        let od_chamfer_ramps: Vec<(f64, f64, f64, f64)> = []
+        for ch_r in chamfers {
+            if ch_r.has_exact_span && ch_r.repeat_count < 4u32 && ch_r.outer_dia_mm > ch_r.dia_mm + 0.25 && ch_r.z_hi_mach > ch_r.z_lo_mach + 0.15 {
+                od_chamfer_ramps.push((ch_r.dia_mm, ch_r.outer_dia_mm, ch_r.z_lo_mach, ch_r.z_hi_mach))
+            }
+        }
+        if !od_chamfer_ramps.is_empty() && !cv_has_cone {
+            od_pts = snap_profile_to_chamfer_ramps(od_pts.view_of(), od_chamfer_ramps.view_of(), false, part_dia, -part_len)
+        }
         src.push(render_profile_block("part_od", "od", od_pts.view_of()))
         src.push("\n")
         if front_bore_opt is .Some(fb) {
@@ -4598,6 +4728,9 @@ priv fn rc_emit_mill_turn(
                             rear_od_pts[li_r].z_mm = bz_r
                         }
                     }
+                }
+                if !od_chamfer_ramps.is_empty() {
+                    rear_od_pts = snap_profile_to_chamfer_ramps(rear_od_pts.view_of(), od_chamfer_ramps.view_of(), true, part_dia, max_rear_od_z)
                 }
                 src.push("profile rear_od (side: od) {\n")
                 for bi in 0..rear_od_pts.len() {
@@ -7907,6 +8040,15 @@ priv fn rc_emit_lathe(
         )
         let od_snap_tol = std.f64.max(1.65 * part_len / N_STOCK_BINS.to_f64(), 0.30)
         snap_profile_shoulders_to_exact_zs(mut od_pts, exact_od_step_zs.view_of(), od_snap_tol)
+        let od_chamfer_ramps: Vec<(f64, f64, f64, f64)> = []
+        for ch_r in chamfers {
+            if ch_r.has_exact_span && ch_r.repeat_count < 4u32 && ch_r.outer_dia_mm > ch_r.dia_mm + 0.25 && ch_r.z_hi_mach > ch_r.z_lo_mach + 0.15 {
+                od_chamfer_ramps.push((ch_r.dia_mm, ch_r.outer_dia_mm, ch_r.z_lo_mach, ch_r.z_hi_mach))
+            }
+        }
+        if !od_chamfer_ramps.is_empty() {
+            od_pts = snap_profile_to_chamfer_ramps(od_pts.view_of(), od_chamfer_ramps.view_of(), false, part_dia, safe_turn_end_z_c)
+        }
         src.push(render_profile_block("part_od", "od", od_pts.view_of()))
         src.push("\n")
         if front_bore_opt is .Some(fb) {
@@ -11923,10 +12065,15 @@ pub fn synthesize_reverse_cam(
                 })
             }
         } else if opk == "chamfer_heal" {
-            let zm = stock_z_to_mach(0.5 * (g.z_start_mm + g.z_end_mm), z_min, z_max, flip_z)
+            let za_m = stock_z_to_mach(g.z_start_mm, z_min, z_max, flip_z)
+            let zb_m = stock_z_to_mach(g.z_end_mm, z_min, z_max, flip_z)
+            let z_lo_m = if za_m < zb_m { za_m } else { zb_m }
+            let z_hi_m = if za_m > zb_m { za_m } else { zb_m }
+            let zm = 0.5 * (z_lo_m + z_hi_m)
             let d_in = std.f64.max(g.dia_mm, 2.0)
             let d_out = std.f64.max(g.outer_dia_mm, d_in + 1.0)
             let sz = clamp_f(0.5 * (d_out - d_in), 0.5, 4.0)
+            let span_ok = g.outer_dia_mm > g.dia_mm + 0.25 && z_hi_m > z_lo_m + 0.15 && z_hi_m - z_lo_m <= 6.0
             let merged = false
             for ci in 0..chamfers.len() {
                 if (chamfers[ci].outer_dia_mm - d_out).abs() <= 2.0 && (chamfers[ci].z_mach - zm).abs() <= 3.0 {
@@ -11945,6 +12092,9 @@ pub fn synthesize_reverse_cam(
                     outer_dia_mm: d_out,
                     size_mm: sz,
                     z_mach: zm,
+                    z_lo_mach: z_lo_m,
+                    z_hi_mach: z_hi_m,
+                    has_exact_span: span_ok,
                     repeat_count: if st.repeat_count >= 1u32 { st.repeat_count } else { 1u32 },
                     volume_mm3: st.delta_volume_mm3,
                     label: st.label.clone(),
