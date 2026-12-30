@@ -2200,6 +2200,105 @@ priv fn pt2_in_planar_uses_loop(
     inside
 }
 
+priv fn nurbs_use_endpoints_uv(
+    b: d2cnc_brep_core.topo.BrepBuilder,
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    eu: d2cnc_brep_core.topo.EdgeUseEntry,
+) -> Option<(d2cnc_brep_core.geom.Pt2, d2cnc_brep_core.geom.Pt2, d2cnc_brep_core.geom.Pt2)> {
+    if eu.has_pcurve && eu.pcurve_id.to_u64() < b.curves2.len() {
+        let pc = b.curves2[eu.pcurve_id.to_u64()]
+        let ta = if eu.forward { eu.p_t_min } else { eu.p_t_max }
+        let tb = if eu.forward { eu.p_t_max } else { eu.p_t_min }
+        let tm = 0.5 * (ta + tb)
+        if d2cnc_brep_core.curves_surfs.eval_curve2_point(pc, ta) is .Ok(pa)
+            && d2cnc_brep_core.curves_surfs.eval_curve2_point(pc, tm) is .Ok(pm)
+            && d2cnc_brep_core.curves_surfs.eval_curve2_point(pc, tb) is .Ok(pb)
+        {
+            return .Some((pa, pm, pb))
+        }
+    }
+    let ei = eu.edge_id.to_u64()
+    let va = if eu.forward { b.edges.v_start[ei].to_u64() } else { b.edges.v_end[ei].to_u64() }
+    let vb = if eu.forward { b.edges.v_end[ei].to_u64() } else { b.edges.v_start[ei].to_u64() }
+    let p3a = d2cnc_brep_core.geom.Pt3.new(b.vertices.px[va], b.vertices.py[va], b.vertices.pz[va])
+    let p3b = d2cnc_brep_core.geom.Pt3.new(b.vertices.px[vb], b.vertices.py[vb], b.vertices.pz[vb])
+    let .Ok(pa) = d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves(surf, b.curves3.view_of(), p3a) else { return .None }
+    let .Ok(pb) = d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves(surf, b.curves3.view_of(), p3b) else { return .None }
+    .Some((pa, d2cnc_brep_core.geom.Pt2.lerp(pa, pb, 0.5), pb))
+}
+
+priv fn is_bridge_slit_pair(
+    b: d2cnc_brep_core.topo.BrepBuilder,
+    f_surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    ea: d2cnc_brep_core.topo.EdgeUseEntry,
+    eb: d2cnc_brep_core.topo.EdgeUseEntry,
+) -> bool {
+    match f_surf {
+        .Plane { .. } => true
+        .NurbsSurf { u_knots, v_knots, .. } => {
+            // Guard closed-pole NURBS tubes/sweeps whose axial seam sits at u_min vs u_max
+            // (opposite sense in 3D, distinct UV coordinates).
+            let du = if u_knots.len() >= 2u64 {
+                std.f64.max(1e-6, (u_knots[u_knots.len() - 1u64] - u_knots[0]).abs())
+            } else {
+                1.0
+            }
+            let dv = if v_knots.len() >= 2u64 {
+                std.f64.max(1e-6, (v_knots[v_knots.len() - 1u64] - v_knots[0]).abs())
+            } else {
+                1.0
+            }
+            let tol_uv = 1e-3 * (du * du + dv * dv).sqrt()
+            if nurbs_use_endpoints_uv(b, f_surf, ea) is .Some((pa0, _, pa1))
+                && nurbs_use_endpoints_uv(b, f_surf, eb) is .Some((pb0, _, pb1))
+            {
+                pa0.distance(pb1) <= tol_uv && pa1.distance(pb0) <= tol_uv
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn nurbs_edge_uses_signed_area(
+    b: d2cnc_brep_core.topo.BrepBuilder,
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    uses: [d2cnc_brep_core.topo.EdgeUseEntry],
+) -> f64 {
+    let n = uses.len()
+    if n == 0u64 { return 0.0 }
+    let area2 = 0.0
+    for k in 0..n {
+        if nurbs_use_endpoints_uv(b, surf, uses[k]) is .Some((pa, pm, pb)) {
+            area2 += (pa.x * pm.y - pm.x * pa.y) + (pm.x * pb.y - pb.x * pm.y)
+        }
+    }
+    0.5 * area2
+}
+
+priv fn pt2_in_nurbs_uses_loop(
+    b: d2cnc_brep_core.topo.BrepBuilder,
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    q: d2cnc_brep_core.geom.Pt2,
+    uses: [d2cnc_brep_core.topo.EdgeUseEntry],
+) -> bool {
+    let inside = false
+    for k in 0..uses.len() {
+        if nurbs_use_endpoints_uv(b, surf, uses[k]) is .Some((pa, pm, pb)) {
+            let segs: [(d2cnc_brep_core.geom.Pt2, d2cnc_brep_core.geom.Pt2); 2] = [(pa, pm), (pm, pb)]
+            for si in 0..2u64 {
+                let (s0, s1) = segs[si]
+                if (s0.y > q.y) != (s1.y > q.y) {
+                    let x_int = s0.x + (q.y - s0.y) * (s1.x - s0.x) / (s1.y - s0.y)
+                    if q.x < x_int { inside = !inside }
+                }
+            }
+        }
+    }
+    inside
+}
+
 priv fn sew_cell_coord(v: f64, inv_cell: f64) -> i64 {
     std.f64.clamp((v * inv_cell).floor(), -1e12, 1e12).to_i64()
 }
@@ -2587,12 +2686,17 @@ priv fn sew_append_active_parts(
                     spliced = true
                 }
             }
-            // Intra-loop non-adjacent opposite-sense bridge slit splitting on planar faces:
-            // if a single planar loop traverses the same canonical edge twice with opposite senses
-            // `(E, fwd)` and `(E, !fwd)` (a zero-width slit connecting outer & hole boundaries),
-            // split it cleanly into two closed loops! (Skipped on curved faces where axial seams
-            // legitimately repeat with opposite senses.)
-            if part.surfaces[f.surf_id.to_u64()] is .Plane { frame: pf_slit } {
+            // Intra-loop non-adjacent opposite-sense bridge slit splitting on non-periodic faces
+            // (`.Plane` and `.NurbsSurf`): if a single loop traverses the same canonical edge twice
+            // with opposite senses `(E, fwd)` and `(E, !fwd)` (a zero-width slit connecting outer
+            // & hole boundaries or two disconnected outer islands), split it cleanly into two
+            // closed loops! (Skipped on periodic surfaces where axial seams legitimately repeat.)
+            let f_surf = part.surfaces[f.surf_id.to_u64()]
+            let is_nonperiodic_slit = match f_surf {
+                .Plane { .. } | .NurbsSurf { .. } => true
+                _ => false
+            }
+            if is_nonperiodic_slit {
                 let slit_split = true
                 while slit_split {
                     slit_split = false
@@ -2605,7 +2709,9 @@ priv fn sew_append_active_parts(
                             for kb in (ka + 1u64)..m {
                                 if kb == ka + 1u64 || (ka == 0u64 && kb == m - 1u64) { continue }
                                 let eb = face_loop_uses[fli][kb]
-                                if ea.edge_id == eb.edge_id && ea.forward != eb.forward {
+                                if ea.edge_id == eb.edge_id && ea.forward != eb.forward
+                                    && is_bridge_slit_pair(b, f_surf, ea, eb)
+                                {
                                     pair_opt = .Some((ka, kb))
                                     break
                                 }
@@ -2619,8 +2725,16 @@ priv fn sew_append_active_parts(
                             for k in (kb + 1u64)..m { lp2.push(face_loop_uses[fli][k]) }
                             for k in 0..ka { lp2.push(face_loop_uses[fli][k]) }
                             let was_out = face_loop_outer[fli]
-                            let a1 = planar_edge_uses_signed_area(b, pf_slit, lp1.view_of())
-                            let a2 = planar_edge_uses_signed_area(b, pf_slit, lp2.view_of())
+                            let (a1, a2) = match f_surf {
+                                .Plane { frame: pf_slit } => (
+                                    planar_edge_uses_signed_area(b, pf_slit, lp1.view_of()),
+                                    planar_edge_uses_signed_area(b, pf_slit, lp2.view_of()),
+                                )
+                                _ => (
+                                    nurbs_edge_uses_signed_area(b, f_surf, lp1.view_of()),
+                                    nurbs_edge_uses_signed_area(b, f_surf, lp2.view_of()),
+                                )
+                            }
                             let tot_sgn = if (a1 + a2) >= 0.0 { 1.0 } else { -1.0 }
                             let s1 = a1 * tot_sgn
                             let s2 = a2 * tot_sgn
@@ -2694,7 +2808,7 @@ priv fn sew_append_active_parts(
                 red_outer.push(is_out_lp)
             }
             if n_out_loops > 1u64 {
-                if part.surfaces[f.surf_id.to_u64()] is .Plane { frame: pf_multi } {
+                if is_nonperiodic_slit {
                     let out_idxs: Vec<u64> = []
                     let hole_idxs: Vec<u64> = []
                     for ri in 0..red_uses.len() {
@@ -2703,14 +2817,28 @@ priv fn sew_append_active_parts(
                     let hole_owner: Vec<u64> = Vec.with_capacity(hole_idxs.len())
                     for hi in 0..hole_idxs.len() {
                         let hu = red_uses[hole_idxs[hi]].view_of()
-                        let v0 = b.edges.v_start[hu[0].edge_id.to_u64()].to_u64()
-                        let lp0 = pf_multi.to_local_point(d2cnc_brep_core.geom.Pt3.new(b.vertices.px[v0], b.vertices.py[v0], b.vertices.pz[v0]))
-                        let q = d2cnc_brep_core.geom.Pt2.new(lp0.x, lp0.y)
                         let own = 0u64
-                        for oi in 0..out_idxs.len() {
-                            if pt2_in_planar_uses_loop(b, pf_multi, q, red_uses[out_idxs[oi]].view_of()) {
-                                own = oi
-                                break
+                        match f_surf {
+                            .Plane { frame: pf_multi } => {
+                                let v0 = b.edges.v_start[hu[0].edge_id.to_u64()].to_u64()
+                                let lp0 = pf_multi.to_local_point(d2cnc_brep_core.geom.Pt3.new(b.vertices.px[v0], b.vertices.py[v0], b.vertices.pz[v0]))
+                                let q = d2cnc_brep_core.geom.Pt2.new(lp0.x, lp0.y)
+                                for oi in 0..out_idxs.len() {
+                                    if pt2_in_planar_uses_loop(b, pf_multi, q, red_uses[out_idxs[oi]].view_of()) {
+                                        own = oi
+                                        break
+                                    }
+                                }
+                            }
+                            _ => {
+                                if nurbs_use_endpoints_uv(b, f_surf, hu[0]) is .Some((_, q, _)) {
+                                    for oi in 0..out_idxs.len() {
+                                        if pt2_in_nurbs_uses_loop(b, f_surf, q, red_uses[out_idxs[oi]].view_of()) {
+                                            own = oi
+                                            break
+                                        }
+                                    }
+                                }
                             }
                         }
                         hole_owner.push(own)

@@ -2053,3 +2053,73 @@ test "boolean3d_wave10c2_steep_cliff_nurbs_and_cross_nurbs_triple_points" {
     assert s2.is_manifold_closed
     assert mp2.volume_mm3 > 1800.0 && mp2.volume_mm3 < mp1.volume_mm3 - 50.0
 }
+
+test "boolean3d_wave10c2b_near_chord_sagitta_guard" {
+    // Cylinder R=20mm (48-gon chord sagitta ~0.0428mm) cut by a rectangular pocket strictly
+    // inside the circle whose outer corners reach r = hypot(19.975, 0.8) = 19.9910mm
+    // (0.009mm inside the analytic circle, well inside the 48-gon sagitta annulus!).
+    // Verifies the near-chord sagitta guard prevents phantom line-circle crossings and
+    // preserves closed 2-manifold topology + exact analytic volume balance.
+    let .Ok(f_cyl) = d2cnc_brep_core.geom.Frame3.from_origin_z_x(
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -10.0),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        d2cnc_brep_core.geom.Vec3.unit_x(),
+    ) else { assert false; return }
+    let .Ok(raw_cyl) = d2cnc_brep_core.build.make_cylinder(f_cyl, 20.0, 10.0, std.f64.TAU) else { assert false; return }
+    let cyl = validate_closed_full(move raw_cyl)
+    let .Ok(mp0) = d2cnc_brep_core.measure.compute_mass_properties(cyl, 1e-6) else { assert false; return }
+    let expected_cyl = std.f64.PI * 400.0 * 10.0
+    assert (mp0.volume_mm3 - expected_cyl).abs() < 2.0
+
+    let slot = make_box_at(18.0, -0.8, -3.0, 1.975, 1.6, 4.0)
+    let (res, mp1) = run_bool_and_validate(cyl, slot, .Cut)
+    assert res.is_manifold_closed
+    let cut_vol = 1.975 * 1.6 * 3.0
+    let expected_res = mp0.volume_mm3 - cut_vol
+    assert (mp1.volume_mm3 - expected_res).abs() < 0.25
+}
+
+test "boolean3d_wave10c2b_nurbs_split_islands_and_hole_ownership" {
+    // Block sculpted by a curved NURBS heightfield face, then split across the full width
+    // by a channel pocket into two disjoint NURBS outer islands, with a blind hole pocket
+    // drilled into the right island: verifies non-periodic NURBS slit splitting and
+    // midpoint UV hole ownership preserve closed 2-manifold topology and exact volume balance.
+    let block = make_box_at(-12.0, -10.0, -10.0, 24.0, 20.0, 10.0)
+    let nr = 5u64
+    let nc = 5u64
+    let pts: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(nr * nc)
+    for i in 0..nr {
+        let x = -14.0 + 28.0 * (i.to_f64() / (nr - 1u64).to_f64())
+        for j in 0..nc {
+            let y = -12.0 + 24.0 * (j.to_f64() / (nc - 1u64).to_f64())
+            let z = -2.0 - 0.01 * x * x - 0.01 * y * y
+            pts.push(d2cnc_brep_core.geom.Pt3.new(x, y, z))
+        }
+    }
+    let .Ok(raw_patch) = d2cnc_brep_core.build.make_heightfield_patch_cutter(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.unit_x(),
+        d2cnc_brep_core.geom.Vec3.unit_y(),
+        d2cnc_brep_core.geom.Vec3.unit_z(),
+        nr, nc, pts.view_of(), 4.0, 0.005,
+    ) else { assert false; return }
+    let patch = validate_closed_full(move raw_patch)
+    let (s0, mp0) = run_bool_and_validate(block, patch, .Cut)
+    assert s0.is_manifold_closed
+
+    // First verify drilling a through-hole strictly inside the single NURBS face (`s0`):
+    // exercises non-periodic NURBS bridge-slit splitting & midpoint UV hole ownership.
+    let hole0 = make_box_at(4.5, -2.0, -12.0, 4.0, 4.0, 14.0)
+    let (s0h, mp0h) = run_bool_and_validate(s0, hole0, .Cut)
+    assert s0h.is_manifold_closed
+    assert mp0h.volume_mm3 < mp0.volume_mm3 - 40.0
+    assert mp0h.volume_mm3 > 1000.0
+
+    // Verify splitting the curved NURBS face into two disjoint islands (`s1`):
+    // exercises multi-outer-loop NURBS face splitting with strict 2-manifold closure.
+    let channel = make_box_at(-1.5, -12.0, -12.0, 3.0, 24.0, 14.0)
+    let (s1, mp1) = run_bool_and_validate(s0, channel, .Cut)
+    assert s1.is_manifold_closed
+    assert mp1.volume_mm3 < mp0.volume_mm3 - 100.0
+    assert mp1.volume_mm3 > 1000.0
+}

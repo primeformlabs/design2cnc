@@ -5045,6 +5045,7 @@ priv fn split_face_general_uv(
             for ci in 0..plane_circles.len() {
                 let c = plane_circles[ci].center
                 let r = plane_circles[ci].radius
+                let max_sag = 0.003 * r
                 for ls in plane_line_segs {
                     let (a, b) = ls
                     let dx = b.x - a.x; let dy = b.y - a.y
@@ -5054,14 +5055,74 @@ priv fn split_face_general_uv(
                     let bb = 2.0 * (fx * dx + fy * dy)
                     let cc = fx * fx + fy * fy - r * r
                     let disc = bb * bb - 4.0 * l2 * cc
-                    if disc < -1e-6 * l2 { continue }
-                    let sd = if disc > 0.0 { disc.sqrt() } else { 0.0 }
-                    let ts: [f64; 2] = [(-bb - sd) / (2.0 * l2), (-bb + sd) / (2.0 * l2)]
-                    for ti in 0..2u64 {
-                        let t = ts[ti]
-                        if t >= -1e-5 && t <= 1.0 + 1e-5 {
-                            let qx = a.x + t * dx; let qy = a.y + t * dy
-                            push_unique_angle(mut circle_special_angles[ci], std.f64.atan2(qy - c.y, qx - c.x))
+                    if disc >= -1e-6 * l2 {
+                        let sd = if disc > 0.0 { disc.sqrt() } else { 0.0 }
+                        let ts: [f64; 2] = [(-bb - sd) / (2.0 * l2), (-bb + sd) / (2.0 * l2)]
+                        for ti in 0..2u64 {
+                            let t = ts[ti]
+                            if t >= -1e-5 && t <= 1.0 + 1e-5 {
+                                let qx = a.x + t * dx; let qy = a.y + t * dy
+                                let ang_i = std.f64.atan2(qy - c.y, qx - c.x)
+                                push_unique_angle(mut circle_special_angles[ci], ang_i)
+                                push_unique_angle(mut circle_cc_angles[ci], ang_i)
+                            }
+                        }
+                    }
+                    // Near-chord sagitta guard: if a non-intersecting line segment enters the
+                    // 48-gon chord-sagitta annulus `[r - max_sag, r + 1e-4]`, refine the arc
+                    // across the segment's angular span so polygonalized chords stay strictly
+                    // outside the segment and never create phantom line-circle crossings.
+                    let t_cl = std.f64.clamp(-(fx * dx + fy * dy) / l2, 0.0, 1.0)
+                    let q_clx = a.x + t_cl * dx
+                    let q_cly = a.y + t_cl * dy
+                    let r_hi = r + 1e-4
+                    let dx_cl = q_clx - c.x
+                    let dy_cl = q_cly - c.y
+                    let d_cl_sq = dx_cl * dx_cl + dy_cl * dy_cl
+                    if d_cl_sq > r_hi * r_hi { continue }
+                    let r_lo = std.f64.max(0.0, r - max_sag)
+                    let d_ax = a.x - c.x; let d_ay = a.y - c.y
+                    let d_bx = b.x - c.x; let d_by = b.y - c.y
+                    let d_a_sq = d_ax * d_ax + d_ay * d_ay
+                    let d_b_sq = d_bx * d_bx + d_by * d_by
+                    if std.f64.max(d_a_sq, d_b_sq) < r_lo * r_lo { continue }
+                    let d_a = d_a_sq.sqrt()
+                    let d_b = d_b_sq.sqrt()
+                    let d_cl = d_cl_sq.sqrt()
+                    let d_max = std.f64.max(d_a, d_b)
+                    if d_max >= r - max_sag && d_cl <= r_hi {
+                        if d_a >= r - max_sag && d_a <= r_hi {
+                            let ang_a = std.f64.atan2(d_ay, d_ax)
+                            push_unique_angle(mut circle_special_angles[ci], ang_a)
+                            push_unique_angle(mut circle_cc_angles[ci], ang_a)
+                        }
+                        if d_b >= r - max_sag && d_b <= r_hi {
+                            let ang_b = std.f64.atan2(d_by, d_bx)
+                            push_unique_angle(mut circle_special_angles[ci], ang_b)
+                            push_unique_angle(mut circle_cc_angles[ci], ang_b)
+                        }
+                        if d_cl >= r - max_sag && d_cl <= r_hi {
+                            let ang_cl = std.f64.atan2(dy_cl, dx_cl)
+                            push_unique_angle(mut circle_special_angles[ci], ang_cl)
+                            push_unique_angle(mut circle_cc_angles[ci], ang_cl)
+                        }
+                        if d_max < r - 1e-7 {
+                            let gap = r - d_max
+                            let da_req = std.f64.clamp((4.0 * gap / r).sqrt(), 0.004, 0.06)
+                            let ang_a = std.f64.atan2(d_ay, d_ax)
+                            let ang_b = std.f64.atan2(d_by, d_bx)
+                            let span_ab = ang_b - ang_a
+                            while span_ab > std.f64.PI { span_ab -= std.f64.TAU }
+                            while span_ab <= -std.f64.PI { span_ab += std.f64.TAU }
+                            if span_ab.abs() > da_req && span_ab.abs() <= 0.8 {
+                                let ns_ab = (span_ab.abs() / da_req).ceil().to_u64()
+                                if ns_ab > 16u64 { ns_ab = 16u64 }
+                                for si in 1..ns_ab {
+                                    let f = si.to_f64() / ns_ab.to_f64()
+                                    let ang_s = ang_a + f * span_ab
+                                    push_unique_angle(mut circle_special_angles[ci], ang_s)
+                                }
+                            }
                         }
                     }
                 }
