@@ -176,7 +176,9 @@ test "residual_slicer hydraulic span and tool selection" {
 test "residual_slicer synthesize_residual_slicer_from_tris emits valid 5axis dsl" {
     let tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
     push_hollow_rect_prism(mut tris, -10.0, 10.0, -10.0, 10.0, -6.0, 6.0, -6.0, 6.0, -11.0, -1.0)
+    // Upper + lower side lugs forming a true Z-undercut slot at x in [10..14], z in [-8..-4]
     push_box_tris(mut tris, 10.0, 14.0, -4.0, 4.0, -4.0, -1.0)
+    push_box_tris(mut tris, 10.0, 14.0, -4.0, 4.0, -11.0, -8.0)
     let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {}
     let res = d2cnc_defeature_cam.residual_slicer.synthesize_residual_slicer_from_tris(
         tris.view_of(), 32.0, 24.0, 13.0, "test_part", cfg,
@@ -737,10 +739,10 @@ test "residual_slicer clears narrow open-sky oblique bevel with rigid flat endmi
     assert(ops.len() == 1u64)
     assert(ops[0].dia >= 2.0)
     assert(ops[0].boundary.len() == 4u64)
-    // Add a blocker triangle floating directly above the chamfer along +n: expanded prism must downsize/reject.
-    let bp0 = d2cnc_brep_core.geom.Pt3.new(-2.0, -0.8, 1.0)
-    let bp1 = d2cnc_brep_core.geom.Pt3.new(2.0, -0.8, 1.0)
-    let bp2 = d2cnc_brep_core.geom.Pt3.new(0.0, 0.8, 1.0)
+    // Add a blocker triangle floating directly above the chamfer along +n (straddling both -v and +v): expanded prism must reject.
+    let bp0 = d2cnc_brep_core.geom.Pt3.new(-2.0, -2.0, 0.2)
+    let bp1 = d2cnc_brep_core.geom.Pt3.new(2.0, -2.0, 0.2)
+    let bp2 = d2cnc_brep_core.geom.Pt3.new(0.0, 0.8, 1.8)
     let blk_tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = [
         tris[0],
         tris[1],
@@ -1102,4 +1104,347 @@ test "residual_slicer enforces Law 3 tool rigidity (flute <= 5xD, reach <= 8xD)"
     assert(!clamped.is_empty())
     let bot = clamped[clamped.len() - 1u64].1
     assert(-bot <= 2.0 * 8.0 && -bot >= 14.0)
+}
+
+test "residual_slicer extracts 5-deg drafted planar face in extract_oblique_planar_ops" {
+    // 5-deg drafted planar wall (`sin(5)=0.0871557, cos(5)=0.9961947`, previously rejected by 0.985).
+    let n = d2cnc_brep_core.geom.Vec3.new(0.08715574274765817, 0.0, 0.9961946980917455)
+    let p0 = d2cnc_brep_core.geom.Pt3.new(-10.0, -10.0, -2.0 + 0.8748866)
+    let p1 = d2cnc_brep_core.geom.Pt3.new(10.0, -10.0, -2.0 - 0.8748866)
+    let p2 = d2cnc_brep_core.geom.Pt3.new(10.0, 10.0, -2.0 - 0.8748866)
+    let p3 = d2cnc_brep_core.geom.Pt3.new(-10.0, 10.0, -2.0 + 0.8748866)
+    let tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = [
+        d2cnc_defeature_cam.residual_slicer.Tri3 { a: p0, b: p1, c: p2, normal: n, area: 200.8, is_planar: true },
+        d2cnc_defeature_cam.residual_slicer.Tri3 { a: p0, b: p2, c: p3, normal: n, area: 200.8, is_planar: true },
+    ]
+    let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {}
+    let org = d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -10.0)
+    let ops = d2cnc_defeature_cam.residual_slicer.extract_oblique_planar_ops(
+        tris.view_of(), org, 30.0, 30.0, 20.0, -18.0, false, cfg,
+    )
+    assert(ops.len() == 1u64)
+    assert(ops[0].dia >= 2.0)
+}
+
+test "residual_slicer extracts interior planar shelves past midplane without dummy floor" {
+    let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {}
+    // Solid box with NO interior shelves below w = 0 must return empty (zero bloat).
+    let no_shelf: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = [
+        d2cnc_defeature_cam.residual_slicer.Tri3 {
+            a: d2cnc_brep_core.geom.Pt3.new(-5.0, -5.0, 10.0),
+            b: d2cnc_brep_core.geom.Pt3.new(5.0, -5.0, 10.0),
+            c: d2cnc_brep_core.geom.Pt3.new(5.0, 5.0, 10.0),
+            normal: d2cnc_brep_core.geom.Vec3.unit_z(),
+            area: 50.0,
+            is_planar: true,
+        },
+    ]
+    assert(d2cnc_defeature_cam.residual_slicer.extract_interior_shelf_w_levels(no_shelf.view_of(), 0.0, -20.0, 6u64, cfg).is_empty())
+    // Far-side U-bracket interior wall at w = -12.0 (area 25mm^2) must be extracted cleanly.
+    let with_shelf: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = [
+        d2cnc_defeature_cam.residual_slicer.Tri3 {
+            a: d2cnc_brep_core.geom.Pt3.new(-5.0, -5.0, -12.0),
+            b: d2cnc_brep_core.geom.Pt3.new(5.0, -5.0, -12.0),
+            c: d2cnc_brep_core.geom.Pt3.new(5.0, 5.0, -12.0),
+            normal: d2cnc_brep_core.geom.Vec3.unit_z(),
+            area: 25.0,
+            is_planar: true,
+        },
+    ]
+    let ws = d2cnc_defeature_cam.residual_slicer.extract_interior_shelf_w_levels(with_shelf.view_of(), 0.0, -20.0, 6u64, cfg)
+    assert(ws.len() == 1u64)
+    assert((ws[0] - (-12.0)).abs() < 1e-6)
+}
+
+test "residual_slicer clips full-height oblique vertical wall above vise jaw instead of discarding" {
+    // 45-deg vertical wall (`n = (inv, inv, 0)`) spanning z = -1.0 .. -25.0mm, straddling vise_z = -20.0mm.
+    let inv = 0.7071067811865476
+    let n = d2cnc_brep_core.geom.Vec3.new(inv, inv, 0.0)
+    let p0 = d2cnc_brep_core.geom.Pt3.new(10.0, 0.0, -25.0)
+    let p1 = d2cnc_brep_core.geom.Pt3.new(0.0, 10.0, -25.0)
+    let p2 = d2cnc_brep_core.geom.Pt3.new(0.0, 10.0, -1.0)
+    let p3 = d2cnc_brep_core.geom.Pt3.new(10.0, 0.0, -1.0)
+    let tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = [
+        d2cnc_defeature_cam.residual_slicer.Tri3 { a: p0, b: p1, c: p2, normal: n, area: 170.0, is_planar: true },
+        d2cnc_defeature_cam.residual_slicer.Tri3 { a: p0, b: p2, c: p3, normal: n, area: 170.0, is_planar: true },
+    ]
+    let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {}
+    let org = d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -13.0)
+    let ops = d2cnc_defeature_cam.residual_slicer.extract_oblique_planar_ops(
+        tris.view_of(), org, 30.0, 30.0, 26.0, -20.0, false, cfg,
+    )
+    assert(ops.len() == 1u64)
+    // Clipped boundary must stay strictly above vise_z + 0.25 (-19.75mm).
+    for bp in ops[0].boundary {
+        let wz = org.z + bp.y * ops[0].axis.v_dir.z + ops[0].w_face * ops[0].axis.w_dir.z
+        assert(wz >= -19.76)
+    }
+}
+
+test "residual_slicer clears narrow oblique bevel next to shoulder wall via one-sided shifted half-space" {
+    // Narrow 45-deg bevel (`width=0.6mm`, `length=12mm`) with a tall vertical blocker wall
+    // sitting immediately to one side (`y < -0.5mm`) and open sky on the opposite side.
+    let inv = 0.7071067811865476
+    let n = d2cnc_brep_core.geom.Vec3.new(0.0, -inv, inv)
+    let p0 = d2cnc_brep_core.geom.Pt3.new(-6.0, -0.212, -1.0)
+    let p1 = d2cnc_brep_core.geom.Pt3.new(6.0, -0.212, -1.0)
+    let p2 = d2cnc_brep_core.geom.Pt3.new(6.0, 0.212, -0.576)
+    let p3 = d2cnc_brep_core.geom.Pt3.new(-6.0, 0.212, -0.576)
+    // Tall shoulder wall along the +v side (above p2..p3) at y = 0.35..2.0, z = 0..4.0
+    let w0 = d2cnc_brep_core.geom.Pt3.new(-7.0, 0.35, 0.0)
+    let w1 = d2cnc_brep_core.geom.Pt3.new(7.0, 0.35, 0.0)
+    let w2 = d2cnc_brep_core.geom.Pt3.new(7.0, 0.35, 4.0)
+    let tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = [
+        d2cnc_defeature_cam.residual_slicer.Tri3 { a: p0, b: p1, c: p2, normal: n, area: 3.6, is_planar: true },
+        d2cnc_defeature_cam.residual_slicer.Tri3 { a: p0, b: p2, c: p3, normal: n, area: 3.6, is_planar: true },
+        d2cnc_defeature_cam.residual_slicer.Tri3 { a: w0, b: w1, c: w2, normal: d2cnc_brep_core.geom.Vec3.new(0.0, -1.0, 0.0), area: 28.0, is_planar: false },
+    ]
+    let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {}
+    let org = d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -10.0)
+    let ops = d2cnc_defeature_cam.residual_slicer.extract_oblique_planar_ops(
+        tris.view_of(), org, 30.0, 30.0, 20.0, -18.0, false, cfg,
+    )
+    assert(ops.len() == 1u64)
+    assert(ops[0].dia >= 1.5)
+}
+
+test "residual_slicer sanitizes microscopic self-intersecting zigzag spike in 2D contour" {
+    // Reproduces the exact geometric pattern of a microscopic self-intersecting accordion
+    // hairpin whisker along an island wall: must unwind cleanly to a simple CCW polygon with
+    // zero crossings, zero 180-deg hairpins, and preserved main area!
+    let pts: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(12.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(11.9099, 34.0065),
+        d2cnc_brep_core.geom.Pt2.new(11.9093, 33.9966),
+        d2cnc_brep_core.geom.Pt2.new(11.9081, 33.9080),
+        d2cnc_brep_core.geom.Pt2.new(11.9055, 33.5782),
+        d2cnc_brep_core.geom.Pt2.new(11.9071, 33.7778),
+        d2cnc_brep_core.geom.Pt2.new(11.9036, 33.3992),
+        d2cnc_brep_core.geom.Pt2.new(11.9058, 33.7759),
+        d2cnc_brep_core.geom.Pt2.new(11.9051, 33.6992),
+        d2cnc_brep_core.geom.Pt2.new(11.9058, 33.7758),
+        d2cnc_brep_core.geom.Pt2.new(11.9068, 34.0141),
+        d2cnc_brep_core.geom.Pt2.new(11.9065, 33.9783),
+        d2cnc_brep_core.geom.Pt2.new(11.9067, 34.0207),
+        d2cnc_brep_core.geom.Pt2.new(11.9007, 34.0082),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 34.0),
+    ]
+    let san = d2cnc_defeature_cam.residual_slicer.rs_sanitize_loop_2d(pts.view_of(), true)
+    assert(san.len() >= 4u64 && san.len() <= 8u64)
+    let area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(san.view_of())
+    assert(area > 400.0 && area < 415.0)
+    // Verify strictly zero non-adjacent edge crossings and zero 180-deg hairpins.
+    let n = san.len()
+    for i in 0..n {
+        let p0 = san[(i + n - 1u64) % n]
+        let p1 = san[i]
+        let p2 = san[(i + 1u64) % n]
+        let u0 = p1.x - p0.x; let v0 = p1.y - p0.y
+        let u1 = p2.x - p1.x; let v1 = p2.y - p1.y
+        let l0 = std.f64.hypot(u0, v0)
+        let l1 = std.f64.hypot(u1, v1)
+        assert(l0 > 1e-4 && l1 > 1e-4)
+        let dot = (u0 * u1 + v0 * v1) / (l0 * l1)
+        assert(dot > -0.95)
+    }
+}
+
+test "residual_slicer far-side overhang gate skips redundant full-silhouette slabs and keeps flanges" {
+    // Case 1: Straight prismatic block [-10,10] x [-10,10] x [-20,20] with k_outer already covering
+    // [-10,10] x [-10,10] at w_bot = -10.0 -> K_below \ K_above is empty -> skip exterior slab!
+    let block_tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    push_box_tris(mut block_tris, -10.0, 10.0, -10.0, 10.0, -20.0, 20.0)
+    let k_full: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = [rect_region(-10.0, -10.0, 10.0, 10.0)]
+    assert(!d2cnc_defeature_cam.residual_slicer.rs_has_far_side_overhang(block_tris.view_of(), -10.0, k_full.view_of()))
+
+    // Case 2: U-bracket / flanged part: narrower neck [-10,10] x [-10,10] above w = -10, wider
+    // back flange [-18,18] x [-10,10] below w = -10 -> genuine far-side overhang -> KEEP slab!
+    let flange_tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    push_box_tris(mut flange_tris, -10.0, 10.0, -10.0, 10.0, -10.0, 20.0)
+    push_box_tris(mut flange_tris, -18.0, 18.0, -10.0, 10.0, -20.0, -10.0)
+    assert(d2cnc_defeature_cam.residual_slicer.rs_has_far_side_overhang(flange_tris.view_of(), -10.0, k_full.view_of()))
+}
+
+test "residual_slicer outward staircase simplify reduces sawtooth vertices with zero inward sag" {
+    // Build a CCW triangle whose hypotenuse is a 20-step 0.50mm x 0.25mm orthogonal staircase
+    // (42 vertices -> should collapse sawtooth steps while strictly enclosing the staircase!).
+    let pts: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 0.0),
+    ]
+    let k: i64 = 0i64
+    while k < 20i64 {
+        let x_cur = 10.0 - 0.5 * k.to_f64()
+        let y_cur = 0.25 * k.to_f64()
+        let y_nxt = 0.25 * (k + 1i64).to_f64()
+        let x_nxt = 10.0 - 0.5 * (k + 1i64).to_f64()
+        pts.push(d2cnc_brep_core.geom.Pt2.new(x_cur, y_nxt))
+        if k + 1i64 < 20i64 {
+            pts.push(d2cnc_brep_core.geom.Pt2.new(x_nxt, y_nxt))
+        }
+        k += 1i64
+    }
+    pts.push(d2cnc_brep_core.geom.Pt2.new(0.0, 5.0))
+    let raw_area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(pts.view_of())
+    let simp = d2cnc_defeature_cam.residual_slicer.rs_simplify_closed_outward_ccw(pts.view_of(), 0.26, 0.004)
+    assert(simp.len() >= 3u64 && simp.len() < pts.len())
+    let simp_area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of())
+    // Outward-safe guarantee: simplified CCW keep-out island area >= raw staircase area (zero inward gouge!).
+    assert(simp_area >= raw_area - 1e-4)
+}
+
+test "residual_slicer pure 2.5D side-axis necessity gate skips redundant side axes and keeps undercuts" {
+    // Pure 2.5D stepped boss (only horizontal + vertical faces, zero Z-undercut) -> pure 2.5D = true!
+    let p25: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    push_box_tris(mut p25, -10.0, 10.0, -10.0, 10.0, -10.0, -4.0)
+    push_box_tris(mut p25, -5.0, 5.0, -5.0, 5.0, -4.0, 0.0)
+    assert(d2cnc_defeature_cam.residual_slicer.rs_part_is_pure_2p5d_z(p25.view_of(), 10.0, true))
+
+    // T-shaped part with Z-undercut (wider top flange overhanging narrower middle waist) -> pure 2.5D = false!
+    let t_part: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    push_box_tris(mut t_part, -10.0, 10.0, -10.0, 10.0, -10.0, -7.0)
+    push_box_tris(mut t_part, -4.0, 4.0, -10.0, 10.0, -7.0, -3.0)
+    push_box_tris(mut t_part, -10.0, 10.0, -10.0, 10.0, -3.0, 0.0)
+    assert(!d2cnc_defeature_cam.residual_slicer.rs_part_is_pure_2p5d_z(t_part.view_of(), 10.0, true))
+
+    // Part with a 45-deg drafted bevel face -> pure 2.5D = false!
+    let inv = 0.7071067811865476
+    let sloped: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = [
+        d2cnc_defeature_cam.residual_slicer.Tri3 {
+            a: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0),
+            b: d2cnc_brep_core.geom.Pt3.new(10.0, 0.0, 0.0),
+            c: d2cnc_brep_core.geom.Pt3.new(10.0, 5.0, -5.0),
+            normal: d2cnc_brep_core.geom.Vec3.new(0.0, inv, inv),
+            area: 35.0,
+            is_planar: true,
+        },
+    ]
+    assert(!d2cnc_defeature_cam.residual_slicer.rs_part_is_pure_2p5d_z(sloped.view_of(), 10.0, true))
+}
+
+test "residual_slicer axis-aligned rect folding and canonical contour interning" {
+    let rect_pts: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(-10.0, -5.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, -5.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, -5.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 5.0),
+        d2cnc_brep_core.geom.Pt2.new(-10.0, 5.0),
+    ]
+    let dsl = ""
+    let folded = d2cnc_defeature_cam.residual_slicer.rs_try_emit_axis_rect(mut dsl, "rs_test_r", rect_pts.view_of())
+    assert(folded)
+    assert(dsl.contains("rect center: (0.0000mm, 0.0000mm), size: (20.0000mm, 10.0000mm)"))
+    assert(!dsl.contains("corner_rad"))
+
+    let diam_pts: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, -10.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 10.0),
+        d2cnc_brep_core.geom.Pt2.new(-10.0, 0.0),
+    ]
+    let dsl2 = ""
+    assert(!d2cnc_defeature_cam.residual_slicer.rs_try_emit_axis_rect(mut dsl2, "rs_diam", diam_pts.view_of()))
+
+    let c_in = "contour rs_bnd_1 {\n  rect center: (0.000mm, 0.000mm), size: (50.000mm, 40.000mm)\n}\n\ncontour rs_bnd_2 {\n  rect center: (0.000mm, 0.000mm), size: (50.000mm, 40.000mm)\n}\n\ncontour rs_isl_1 {\n  circle center: (0.0000mm, 0.0000mm), dia: 12.0000mm\n}\n\n"
+    let s1_in = "  step \"Op rs_bnd_2\" {\n    pocket {\n      boundary: rs_bnd_2\n      islands: [rs_isl_1, rs_bnd_2]\n    }\n  }\n"
+    let (c_out, s1_out, _s2_out) = d2cnc_defeature_cam.residual_slicer.rs_intern_contours_dsl(c_in, s1_in, "")
+    assert(c_out.contains("contour rs_bnd_1"))
+    assert(!c_out.contains("contour rs_bnd_2"))
+    assert(c_out.contains("contour rs_isl_1"))
+    assert(s1_out.contains("step \"Op rs_bnd_2\""))
+    assert(s1_out.contains("boundary: rs_bnd_1"))
+    assert(s1_out.contains("islands: [rs_isl_1, rs_bnd_1]"))
+}
+
+test "residual_slicer non-keepout sanitizer peels collinear needle hairpins" {
+    let needle: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(-36.573, 11.600),
+        d2cnc_brep_core.geom.Pt2.new(-22.573, 11.600),
+        d2cnc_brep_core.geom.Pt2.new(-43.573, 12.444),
+        d2cnc_brep_core.geom.Pt2.new(-43.573, -10.000),
+        d2cnc_brep_core.geom.Pt2.new(-36.573, -10.000),
+    ]
+    let clean = d2cnc_defeature_cam.residual_slicer.rs_sanitize_loop_2d(needle.view_of(), false)
+    assert(clean.len() == 4u64)
+}
+
+test "residual_slicer conditional rough-only tilted slabs gate by oblique area ratio" {
+    // 1. Pure cardinal box has 0.0 non-cardinal area ratio -> emits 0 tilted slabs even when enabled.
+    let cbox: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    push_box_tris(mut cbox, -10.0, 10.0, -10.0, 10.0, -12.0, -1.0)
+    assert(d2cnc_defeature_cam.residual_slicer.rs_upward_oblique_area_ratio(cbox.view_of()) < 0.01)
+
+    // 2. Hexagonal/sloped pyramid (>60% non-cardinal upward surface area) triggers rough-only TILT_
+    //    slabs with ZERO Rest Finish steps on tilted axes, and strictly 0 TILT_ when disabled.
+    let pyr: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    let apex = d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -1.0)
+    let base_z = -15.0
+    let r = 18.0
+    let sides: u64 = 6u64
+    let bot_c = d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, base_z)
+    for i in 0..sides {
+        let a0 = (i.to_f64() * 2.0 * std.f64.PI) / sides.to_f64() + 0.35
+        let a1 = ((i + 1u64).to_f64() * 2.0 * std.f64.PI) / sides.to_f64() + 0.35
+        let p0 = d2cnc_brep_core.geom.Pt3.new(r * a0.cos(), r * a0.sin(), base_z)
+        let p1 = d2cnc_brep_core.geom.Pt3.new(r * a1.cos(), r * a1.sin(), base_z)
+        let cr = p1.sub_pt(p0).cross(apex.sub_pt(p0))
+        let ln = cr.norm()
+        pyr.push(d2cnc_defeature_cam.residual_slicer.Tri3 {
+            a: p0, b: p1, c: apex, normal: cr.scale(1.0 / ln), area: 0.5 * ln, is_planar: true,
+        })
+        let crb = p0.sub_pt(bot_c).cross(p1.sub_pt(bot_c))
+        let lnb = crb.norm()
+        pyr.push(d2cnc_defeature_cam.residual_slicer.Tri3 {
+            a: bot_c, b: p0, c: p1, normal: crb.scale(1.0 / lnb), area: 0.5 * lnb, is_planar: true,
+        })
+    }
+    let ratio = d2cnc_defeature_cam.residual_slicer.rs_upward_oblique_area_ratio(pyr.view_of())
+    assert(ratio >= 0.55)
+
+    let cfg_on = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {
+        enable_3p2_cardinal: true,
+        enable_3p2_tilted: true,
+        enable_op2_flip: false,
+        max_tilted_axes: 2u64,
+        max_slabs_per_axis: 6u64,
+    }
+    let .Ok((dsl_on, sum_on)) = d2cnc_defeature_cam.residual_slicer.synthesize_residual_slicer_from_tris(
+        pyr.view_of(), 40.0, 40.0, 16.0, "sloped_hex", cfg_on,
+    ) else { assert(false); return }
+    assert(sum_on.tilted_slabs > 0u64)
+    assert(dsl_on.contains("Residual 3+2 TILT_1 Slab"))
+    assert(!dsl_on.contains("Residual 3+2 TILT_1 Slab 1 Rest"))
+    assert(!dsl_on.contains("Residual 3+2 TILT_1 Hole"))
+
+    let cfg_off = cfg_on
+    cfg_off.enable_3p2_tilted = false
+    let .Ok((dsl_off, _sum_off)) = d2cnc_defeature_cam.residual_slicer.synthesize_residual_slicer_from_tris(
+        pyr.view_of(), 40.0, 40.0, 16.0, "sloped_hex", cfg_off,
+    ) else { assert(false); return }
+    assert(!dsl_off.contains("TILT_"))
+}
+
+test "residual_slicer compound fragment skips pure-2.5D side axes and respects uncut-W bounds" {
+    let p25: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    push_box_tris(mut p25, -12.0, 12.0, -12.0, 12.0, -10.0, -4.0)
+    push_box_tris(mut p25, -6.0, 6.0, -6.0, 6.0, -4.0, 0.0)
+    let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {
+        enable_3p2_cardinal: true,
+        enable_3p2_tilted: true,
+        enable_op2_flip: true,
+    }
+    let opts = d2cnc_defeature_cam.residual_slicer.CompoundSlicerOptions {
+        prefix: "cmp_t",
+        stock_dx_mm: 28.0,
+        stock_dy_mm: 28.0,
+        stock_dz_mm: 12.0,
+        uncut_face_bboxes_cnc: [(-6.0, 6.0, -6.0, 6.0, -4.0, 0.0)],
+    }
+    let .Ok(frag) = d2cnc_defeature_cam.residual_slicer.extract_compound_fragment_from_tris(
+        p25.view_of(), 28.0, 28.0, 12.0, cfg, opts,
+    ) else { assert(false); return }
+    assert(frag.summary.side_slabs == 0u64)
+    assert(frag.summary.tilted_slabs == 0u64)
+    assert(frag.summary.op1_slabs > 0u64)
 }

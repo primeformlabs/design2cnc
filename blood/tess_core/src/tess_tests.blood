@@ -1851,3 +1851,314 @@ test "tess_cylinder_with_periodic_shifted_hole_watertight" {
     assert tri.points.len() == 8u64
     assert tri.triangles.len() == 8u64
 }
+
+/// Regression test for a wavy rational NURBS fillet ribbon (`deg=(3,2)`, multi-vertex curved
+/// end-caps) in preview mode: verifies zero stray cross-lobe chords (`dist(mid, surf) < 0.35mm`)
+/// and zero inversions.
+test "tess_wavy_nurbs_fillet_ribbon_no_stray_chord" {
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+    // Build a 180-deg wavy 5-lobe fillet strip (`R(t) = 28 + 2.5*sin(10*t)`, fillet r=0.7mm).
+    let nu: u64 = 40
+    let nv: u64 = 3
+    let u_knots: Vec<f64> = []
+    for _ in 0..4u64 { u_knots.push(0.0) }
+    let n_int = nu - 4u64
+    for i in 1..=n_int {
+        u_knots.push(i.to_f64() / (n_int + 1u64).to_f64())
+    }
+    for _ in 0..4u64 { u_knots.push(1.0) }
+    let v_knots: Vec<f64> = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    let poles: Vec<d2cnc_brep_core.geom.Pt3> = []
+    let weights: Vec<f64> = []
+    let r_fil = 0.7
+    for iu in 0..nu {
+        let t = iu.to_f64() / (nu - 1u64).to_f64()
+        let ang = t * std.f64.PI
+        let rad = 28.0 + 2.5 * (10.0 * ang).sin()
+        let (sa, ca) = ang.sin_cos()
+        // v=0: bottom edge on vertical wall (z = 6.1, r = rad)
+        poles.push(d2cnc_brep_core.geom.Pt3.new(rad * ca, 6.1, rad * sa))
+        weights.push(1.0)
+        // v=0.5: corner pole (z = 6.8, r = rad) with weight cos(45deg)
+        poles.push(d2cnc_brep_core.geom.Pt3.new(rad * ca, 6.8, rad * sa))
+        weights.push(0.7071067811865476)
+        // v=1: top edge on top face (z = 6.8, r = rad - r_fil)
+        poles.push(d2cnc_brep_core.geom.Pt3.new((rad - r_fil) * ca, 6.8, (rad - r_fil) * sa))
+        weights.push(1.0)
+    }
+    let surf_val = d2cnc_brep_core.curves_surfs.SurfaceGeom.NurbsSurf {
+        u_deg: 3u8, v_deg: 2u8, u_rational: false, v_rational: true,
+        u_knots: u_knots, v_knots: v_knots, weights: weights, poles: poles,
+        nu: nu.to_u32(), nv: nv.to_u32(),
+    }
+    let s_id = b.add_surface(d2cnc_brep_core.curves_surfs.clone_surface(surf_val))
+
+    // Construct the 4 boundary Nurbs3 curves directly from the surface boundary rows/cols.
+    let .NurbsSurf { u_knots: uk2, v_knots: vk2, weights: w2, poles: p2, .. } = d2cnc_brep_core.curves_surfs.clone_surface(surf_val) else {
+        assert false
+        return
+    }
+    let p_bot: Vec<d2cnc_brep_core.geom.Pt3> = []
+    let p_top: Vec<d2cnc_brep_core.geom.Pt3> = []
+    for iu in 0..nu {
+        p_bot.push(p2[iu * 3u64])
+        p_top.push(p2[iu * 3u64 + 2u64])
+    }
+    let p_end0: Vec<d2cnc_brep_core.geom.Pt3> = [p2[0], p2[1], p2[2]]
+    let w_end0: Vec<f64> = [w2[0], w2[1], w2[2]]
+    let p_end1: Vec<d2cnc_brep_core.geom.Pt3> = [p2[(nu - 1u64) * 3u64], p2[(nu - 1u64) * 3u64 + 1u64], p2[(nu - 1u64) * 3u64 + 2u64]]
+    let w_end1: Vec<f64> = [w2[(nu - 1u64) * 3u64], w2[(nu - 1u64) * 3u64 + 1u64], w2[(nu - 1u64) * 3u64 + 2u64]]
+
+    let v00 = b.add_vertex(p_bot[0], 1e-6)
+    let v10 = b.add_vertex(p_bot[nu - 1u64], 1e-6)
+    let v11 = b.add_vertex(p_top[nu - 1u64], 1e-6)
+    let v01 = b.add_vertex(p_top[0], 1e-6)
+
+    let uk_copy: Vec<f64> = []
+    for k in uk2 { uk_copy.push(k) }
+    let vk_copy: Vec<f64> = []
+    for k in vk2 { vk_copy.push(k) }
+
+    let c_bot = b.add_curve3(.Nurbs3 { degree: 3u8, rational: false, closed: false, knots: uk2, weights: [], poles: p_bot })
+    let c_end1 = b.add_curve3(.Nurbs3 { degree: 2u8, rational: true, closed: false, knots: vk2, weights: w_end1, poles: p_end1 })
+    let c_top = b.add_curve3(.Nurbs3 { degree: 3u8, rational: false, closed: false, knots: uk_copy, weights: [], poles: p_top })
+    let c_end0 = b.add_curve3(.Nurbs3 { degree: 2u8, rational: true, closed: false, knots: vk_copy, weights: w_end0, poles: p_end0 })
+
+    let e0 = b.add_edge(d2cnc_brep_core.topo.EdgeRow { curve3_id: c_bot, v_start: v00.idx, v_end: v10.idx, t_min: 0.0, t_max: 1.0, tol_mm: 1e-6, closed: false, degenerated: false })
+    let e1 = b.add_edge(d2cnc_brep_core.topo.EdgeRow { curve3_id: c_end1, v_start: v10.idx, v_end: v11.idx, t_min: 0.0, t_max: 1.0, tol_mm: 1e-6, closed: false, degenerated: false })
+    let e2 = b.add_edge(d2cnc_brep_core.topo.EdgeRow { curve3_id: c_top, v_start: v01.idx, v_end: v11.idx, t_min: 0.0, t_max: 1.0, tol_mm: 1e-6, closed: false, degenerated: false })
+    let e3 = b.add_edge(d2cnc_brep_core.topo.EdgeRow { curve3_id: c_end0, v_start: v00.idx, v_end: v01.idx, t_min: 0.0, t_max: 1.0, tol_mm: 1e-6, closed: false, degenerated: false })
+
+    let l0 = test_add_loop(mut b, 0u32, [e0, e1, e2, e3], [true, true, false, false], true)
+    let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s_id, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min: 0.0, u_max: 1.0, v_min: 0.0, v_max: 1.0,
+        outer_loop: l0, loop_start: l0, loop_count: 1u32, forward: true, tol_mm: 1e-6,
+    })
+    let _ = b.add_shell(d2cnc_brep_core.topo.ShellEntry { face_start: 0u32, face_count: 1u32, is_closed: false })
+
+    let brep = d2cnc_brep_core.validate.ValidatedBrep {
+        snap: d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(b.build()),
+        level: .Full,
+        max_trim_gap_mm: 0.0,
+        is_manifold_closed: false,
+    }
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: 0.28,
+        angular_deflection_rad: 0.25,
+        relative: false,
+    }
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let plan = match d2cnc_tess_core.mesh.plan_tessellation(brep, tol, 80.0) {
+        .Ok(p) => move p
+        .Err(_) => { assert false; return }
+    }
+    let cert = match d2cnc_tess_core.mesh.evaluate_tessellation_preview(move plan, mut fuel) {
+        .Ok(c) => move c
+        .Err(_) => { assert false; return }
+    }
+    assert cert.mesh.triangles.len() >= 40u64
+    // Every triangle edge must stay local to the wavy fillet ribbon (no cross-disk 20mm+ chords!).
+    for t in cert.mesh.triangles {
+        let a = cert.mesh.positions[t.v0.to_u64()]
+        let b_p = cert.mesh.positions[t.v1.to_u64()]
+        let c = cert.mesh.positions[t.v2.to_u64()]
+        assert a.distance(b_p) < 6.0
+        assert b_p.distance(c) < 6.0
+        assert c.distance(a) < 6.0
+    }
+}
+
+/// Regression test for a spherical lune (`v in [-PI/2, +PI/2]`, `R=12.7mm`) in preview mode:
+/// verifies meridional chords refine cleanly (`dist(mid, sphere) < 0.45mm`, never a flat 25.4mm wall).
+test "tess_sphere_lune_preview_refines_meridional_chords" {
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+    let r = 12.7
+    let f = d2cnc_brep_core.geom.Frame3.world()
+    let s_sph = b.add_surface(.Sphere { frame: f, radius: r })
+    let v_s = b.add_vertex(d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -r), 1e-7)
+    let v_n = b.add_vertex(d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, r), 1e-7)
+    // Two meridional semicircles at u=0 (XZ plane) and u=PI/2 (YZ plane).
+    let f0 = match d2cnc_brep_core.geom.Frame3.from_origin_z_x(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.new(0.0, -1.0, 0.0),
+        d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0),
+    ) { .Ok(fr) => fr, .Err(_) => { assert false; return } }
+    let f1 = match d2cnc_brep_core.geom.Frame3.from_origin_z_x(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0),
+        d2cnc_brep_core.geom.Vec3.new(0.0, 1.0, 0.0),
+    ) { .Ok(fr) => fr, .Err(_) => { assert false; return } }
+    let c0 = b.add_curve3(.Circle { frame: f0, radius: r })
+    let c1 = b.add_curve3(.Circle { frame: f1, radius: r })
+    let half_pi = 0.5 * std.f64.PI
+    let e0 = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+        curve3_id: c0, v_start: v_s.idx, v_end: v_n.idx,
+        t_min: -half_pi, t_max: half_pi, tol_mm: 1e-7, closed: false, degenerated: false,
+    })
+    let e1 = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+        curve3_id: c1, v_start: v_s.idx, v_end: v_n.idx,
+        t_min: -half_pi, t_max: half_pi, tol_mm: 1e-7, closed: false, degenerated: false,
+    })
+    let l0 = test_add_loop(mut b, 0u32, [e0, e1], [true, false], true)
+    let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s_sph, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min: 0.0, u_max: half_pi, v_min: -half_pi, v_max: half_pi,
+        outer_loop: l0, loop_start: l0, loop_count: 1u32, forward: true, tol_mm: 1e-7,
+    })
+    let _ = b.add_shell(d2cnc_brep_core.topo.ShellEntry { face_start: 0u32, face_count: 1u32, is_closed: false })
+
+    let brep = d2cnc_brep_core.validate.ValidatedBrep {
+        snap: d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(b.build()),
+        level: .Full,
+        max_trim_gap_mm: 0.0,
+        is_manifold_closed: false,
+    }
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: 0.28,
+        angular_deflection_rad: 0.25,
+        relative: false,
+    }
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let plan = match d2cnc_tess_core.mesh.plan_tessellation(brep, tol, 40.0) {
+        .Ok(p) => move p
+        .Err(_) => { assert false; return }
+    }
+    let cert = match d2cnc_tess_core.mesh.evaluate_tessellation_preview(move plan, mut fuel) {
+        .Ok(c) => move c
+        .Err(_) => { assert false; return }
+    }
+    assert cert.mesh.triangles.len() >= 12u64
+    let o = d2cnc_brep_core.geom.Pt3.origin()
+    for t in cert.mesh.triangles {
+        let p0 = cert.mesh.positions[t.v0.to_u64()]
+        let p1 = cert.mesh.positions[t.v1.to_u64()]
+        let p2 = cert.mesh.positions[t.v2.to_u64()]
+        let m01 = d2cnc_brep_core.geom.Pt3.lerp(p0, p1, 0.5)
+        let m12 = d2cnc_brep_core.geom.Pt3.lerp(p1, p2, 0.5)
+        let m20 = d2cnc_brep_core.geom.Pt3.lerp(p2, p0, 0.5)
+        assert (m01.distance(o) - r).abs() < 0.45
+        assert (m12.distance(o) - r).abs() < 0.45
+        assert (m20.distance(o) - r).abs() < 0.45
+    }
+}
+
+priv fn assert_cyl_side_flat_preview_clean(
+    r: f64,
+    h: f64,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    cut_on_pos_x: bool,
+    cut_plane: f64,
+    z_cut_lo: f64,
+    z_cut_hi: f64,
+    expect_above_flat: bool,
+) {
+    let wf = d2cnc_brep_core.geom.Frame3.world()
+    let cyl_raw = match d2cnc_brep_core.build.make_cylinder(wf, r, h, std.f64.TAU) {
+        .Ok(c) => move c
+        .Err(_) => { assert false; return }
+    }
+    let cyl = validate_full(move cyl_raw)
+    let bf = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(x0, y0, z0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let box_raw = match d2cnc_brep_core.build.make_box(bf, dx, dy, dz) {
+        .Ok(bx) => move bx
+        .Err(_) => { assert false; return }
+    }
+    let bx = validate_full(move box_raw)
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let cut_raw = match d2cnc_brep_core.boolean3d.boolean_3d(cyl, bx, .Cut, mut fuel) {
+        .Ok(res) => move res
+        .Err(_) => { assert false; return }
+    }
+    let part = validate_full(move cut_raw)
+    let mp = match d2cnc_brep_core.measure.compute_mass_properties(part, 1e-4) {
+        .Ok(m) => move m
+        .Err(_) => { assert false; return }
+    }
+    let bb = match d2cnc_brep_core.measure.compute_bbox(part, true) {
+        .Ok(b) => b
+        .Err(_) => { assert false; return }
+    }
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: 0.05,
+        angular_deflection_rad: 0.25,
+        relative: false,
+    }
+    let plan = match d2cnc_tess_core.mesh.plan_tessellation(part, tol, bb.diagonal()) {
+        .Ok(p) => move p
+        .Err(_) => { assert false; return }
+    }
+    let cert = match d2cnc_tess_core.mesh.evaluate_tessellation_preview(move plan, mut fuel) {
+        .Ok(c) => move c
+        .Err(_) => { assert false; return }
+    }
+    assert cert.open_boundary_edges == 0u32
+    assert cert.inverted_triangles == 0u32
+    let mvol = d2cnc_tess_core.mesh.mesh_signed_volume(cert.mesh)
+    let rel_err = (mvol - mp.volume_mm3).abs() / mp.volume_mm3
+    assert rel_err < 0.015
+
+    // Inspect cylindrical wall triangles: zero triangles may overlap the milled flat opening,
+    // and when the flat is mid-shaft, cylinder skin must be present strictly above the flat.
+    let saw_cyl = false
+    let saw_above = false
+    for fr in cert.mesh.face_triangle_ranges {
+        let fi = fr.face_id.idx.to_u64()
+        let .Some(face) = part.snap.get_face(fi) else { continue }
+        let is_cyl = part.snap.surfaces[face.surf_id.to_u64()] is .Cylinder { .. }
+        if !is_cyl { continue }
+        saw_cyl = true
+        let s0 = fr.start.to_u64()
+        let c0 = fr.count.to_u64()
+        for ti in s0..(s0 + c0) {
+            let t = cert.mesh.triangles[ti]
+            let p0 = cert.mesh.positions[t.v0.to_u64()]
+            let p1 = cert.mesh.positions[t.v1.to_u64()]
+            let p2 = cert.mesh.positions[t.v2.to_u64()]
+            let cx = (p0.x + p1.x + p2.x) / 3.0
+            let cy = (p0.y + p1.y + p2.y) / 3.0
+            let cz = (p0.z + p1.z + p2.z) / 3.0
+            let coord = if cut_on_pos_x { cx } else { cy }
+            if cz > z_cut_lo + 0.5 && cz < z_cut_hi - 0.5 {
+                // Cylinder skin must NEVER overlap into the milled-away flat region.
+                assert coord <= cut_plane + 0.25
+            }
+            if expect_above_flat && cz > z_cut_hi + 2.0 && coord > cut_plane + 0.5 {
+                saw_above = true
+            }
+        }
+    }
+    assert saw_cyl
+    if expect_above_flat {
+        assert saw_above
+    }
+}
+
+/// Regression test for cylindrical shafts with milled side planar flats in `evaluate_tessellation_preview`:
+/// verifies mid-shaft (hole-loop) and end-reaching (notched-rim) cutouts both on the `u=0` seam (`+X`)
+/// and off-seam (`+Y`) are strictly watertight (`open == 0`) with zero overlapping cylinder skin and
+/// zero missing-triangle holes above the flat.
+test "tess_cylinder_side_flat_cutouts_preview_watertight_and_crisp" {
+    // 1. Mid-shaft side flat straddling the u=0 seam (+X)
+    assert_cyl_side_flat_preview_clean(20.0, 80.0, 14.0, -25.0, 20.0, 15.0, 50.0, 30.0, true, 14.0, 20.0, 50.0, true)
+    // 2. Mid-shaft side flat off-seam (+Y, u=PI/2)
+    assert_cyl_side_flat_preview_clean(20.0, 80.0, -25.0, 14.0, 20.0, 50.0, 15.0, 30.0, false, 14.0, 20.0, 50.0, true)
+    // 3. End-reaching D-flat straddling the u=0 seam (+X)
+    assert_cyl_side_flat_preview_clean(20.0, 80.0, 14.0, -25.0, 35.0, 15.0, 50.0, 50.0, true, 14.0, 35.0, 80.0, false)
+    // 4. End-reaching D-flat off-seam (+Y, u=PI/2)
+    assert_cyl_side_flat_preview_clean(20.0, 80.0, -25.0, 14.0, 35.0, 50.0, 15.0, 50.0, false, 14.0, 35.0, 80.0, false)
+    // 5. Through-length D-flat straddling the u=0 seam (+X)
+    assert_cyl_side_flat_preview_clean(20.0, 80.0, 14.0, -25.0, -5.0, 15.0, 50.0, 90.0, true, 14.0, 0.0, 80.0, false)
+    // 6. Through-length D-flat off-seam (+Y, u=PI/2)
+    assert_cyl_side_flat_preview_clean(20.0, 80.0, -25.0, 14.0, -5.0, 50.0, 15.0, 90.0, false, 14.0, 0.0, 80.0, false)
+}

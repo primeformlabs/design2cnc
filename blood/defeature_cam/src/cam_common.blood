@@ -1277,3 +1277,473 @@ pub fn extend_open_edges_clear_sky(
         applied_pad_mm: pad_mm,
     }
 }
+
+// ===========================================================================
+// Analytical 2D Contour Cleanup, Seam-Rotation, Seam-Wrap & Arc-Bridge Collapse
+// ===========================================================================
+
+/// Computes the exact unsigned forward sweep angle (radians, `[0, 2*pi)`) of an arc `Seg2Cam`.
+pub fn seg2_arc_sweep_rad(s: Seg2Cam) -> f64 {
+    if !s.is_arc || s.rad <= 1e-6 { return 0.0 }
+    let dx = s.x1 - s.x0
+    let dy = s.y1 - s.y0
+    if dx * dx + dy * dy < 1e-12 { return 0.0 }
+    let a0 = (s.y0 - s.cy).atan2(s.x0 - s.cx)
+    let a1 = (s.y1 - s.cy).atan2(s.x1 - s.cx)
+    let da = if s.cw { a0 - a1 } else { a1 - a0 }
+    while da <= 0.0 { da += std.f64.TAU }
+    if da >= std.f64.TAU - 1e-9 { 0.0 } else { da }
+}
+
+/// Removes artificial micro-zigzag / radial-step sawtooth spikes from a closed 2D contour
+/// (e.g. `boolean_2d` or convex-cylinder projection boundary artifacts) without touching real
+/// corners, bevels, or walls. A vertex is removed only when BOTH incident edges are short
+/// (`< 0.20mm`, or span `<= 0.35mm` with one edge `< 0.16mm`), the turn is sharp
+/// (`dot(u_prev, u_next) < 0.25`, `> 75.5 deg`), and removing it shifts the boundary `<= 0.065mm`.
+pub fn clean_contour_micro_zigzags(
+    pts_in: [d2cnc_brep_core.geom.Pt2],
+) -> Vec<d2cnc_brep_core.geom.Pt2> {
+    let cur: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(pts_in.len())
+    for p in pts_in { cur.push(p) }
+    if cur.len() < 8u64 { return cur }
+
+    for _pass in 0..4u64 {
+        let n = cur.len()
+        if n < 8u64 { break }
+        let next_pts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+        let removed_any = false
+        let removed_prev = false
+        let removed_first = false
+        for i in 0..n {
+            let p_prev = cur[(i + n - 1u64) % n]
+            let p = cur[i]
+            let p_next = cur[(i + 1u64) % n]
+            let can_drop = !removed_prev && !(i + 1u64 == n && removed_first) && (n - next_pts.len() + (n - i) > 4u64)
+            let is_spike = false
+            if can_drop {
+                let ax = p.x - p_prev.x; let ay = p.y - p_prev.y
+                let bx = p_next.x - p.x; let by = p_next.y - p.y
+                let la = (ax * ax + ay * ay).sqrt()
+                let lb = (bx * bx + by * by).sqrt()
+                let sx = p_next.x - p_prev.x; let sy = p_next.y - p_prev.y
+                let ls = (sx * sx + sy * sy).sqrt()
+                let short_ok = (la < 0.20 && lb < 0.20) || ((la < 0.16 || lb < 0.16) && ls <= 0.35)
+                if short_ok && la > 1e-9 && lb > 1e-9 {
+                    let dot_u = (ax * bx + ay * by) / (la * lb)
+                    if dot_u < 0.25 {
+                        // Perpendicular distance from `p` to segment `p_prev -> p_next`.
+                        let dist_seg = if ls > 1e-9 {
+                            let t = clamp_f64(((p.x - p_prev.x) * sx + (p.y - p_prev.y) * sy) / (ls * ls), 0.0, 1.0)
+                            let qx = p_prev.x + t * sx
+                            let qy = p_prev.y + t * sy
+                            ((p.x - qx) * (p.x - qx) + (p.y - qy) * (p.y - qy)).sqrt()
+                        } else {
+                            la
+                        }
+                        if dist_seg <= 0.065 {
+                            is_spike = true
+                        }
+                    }
+                }
+            }
+            if is_spike {
+                removed_any = true
+                removed_prev = true
+                if i == 0u64 { removed_first = true }
+            } else {
+                next_pts.push(p)
+                removed_prev = false
+            }
+        }
+        if !removed_any || next_pts.len() < 4u64 { break }
+        cur = next_pts
+    }
+    cur
+}
+
+/// Picks the optimal seam start vertex index on a closed 2D polygon so analytical arc fitting
+/// NEVER splits a smooth circular arc across index `0`:
+/// 1. Sharpest real corner (`dot < 0.92`, both incident edges `>= 0.10mm`);
+/// 2. Inflection point (signed curvature reversal between `cw` and `ccw` arcs);
+/// 3. Largest signed curvature jump `|kappa[i] - kappa[i-1]|` (e.g. tangent `R27 <-> R2` break);
+/// 4. Fallback `0` for uniform circles.
+pub fn pick_contour_seam_start_idx(pts: [d2cnc_brep_core.geom.Pt2]) -> u64 {
+    let n = pts.len()
+    if n < 6u64 { return 0u64 }
+
+    // Pass 1: sharpest real corner (`dot < 0.92`, both incident edges >= 0.10mm).
+    let best_corner_i = 0u64
+    let min_dot = 0.92
+    let found_corner = false
+    let kappa: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let pp = pts[(i + n - 1u64) % n]
+        let pc = pts[i]
+        let pn = pts[(i + 1u64) % n]
+        let ax = pc.x - pp.x; let ay = pc.y - pp.y
+        let bx = pn.x - pc.x; let by = pn.y - pc.y
+        let la = (ax * ax + ay * ay).sqrt()
+        let lb = (bx * bx + by * by).sqrt()
+        let cx_v = pn.x - pp.x; let cy_v = pn.y - pp.y
+        let lc = (cx_v * cx_v + cy_v * cy_v).sqrt()
+        if la > 1e-6 && lb > 1e-6 {
+            let d = (ax * bx + ay * by) / (la * lb)
+            if la >= 0.10 && lb >= 0.10 && d < min_dot {
+                min_dot = d
+                best_corner_i = i
+                found_corner = true
+            }
+            let cr = ax * by - ay * bx
+            let k_val = if lc > 1e-6 { (2.0 * cr) / (la * lb * lc) } else { 0.0 }
+            kappa.push(k_val)
+        } else {
+            kappa.push(0.0)
+        }
+    }
+    if found_corner { return best_corner_i }
+
+    // Pass 2: inflection point (curvature sign flip) with largest curvature jump.
+    let best_infl_i = 0u64
+    let best_infl_dk = 0.02
+    let found_infl = false
+    let best_jump_i = 0u64
+    let best_jump_dk = 0.02
+    let found_jump = false
+    for i in 0..n {
+        let kp = kappa[(i + n - 1u64) % n]
+        let kc = kappa[i]
+        let dk = (kc - kp).abs()
+        if kp * kc < -1e-5 && dk > best_infl_dk {
+            best_infl_dk = dk
+            best_infl_i = i
+            found_infl = true
+        }
+        if dk > best_jump_dk {
+            best_jump_dk = dk
+            best_jump_i = i
+            found_jump = true
+        }
+    }
+    if found_infl { return best_infl_i }
+    if found_jump { return best_jump_i }
+    0u64
+}
+
+/// Computes the exact intersection or tangency point of two circles `(c1, r1)` and `(c2, r2)`
+/// closest to seed point `(px, py)` (allows up to `0.85mm` tangency drift when `|d - (r1±r2)| <= 0.05`).
+pub fn intersect_two_circles_near_cam(
+    c1x: f64, c1y: f64, r1: f64,
+    c2x: f64, c2y: f64, r2: f64,
+    px: f64, py: f64,
+    max_shift: f64,
+) -> (f64, f64, bool) {
+    let dx = c2x - c1x
+    let dy = c2y - c1y
+    let d = (dx * dx + dy * dy).sqrt()
+    if d < 1e-6 { return (px, py, false) }
+    let ux = dx / d
+    let uy = dy / d
+    let tan_shift = if (d - (r1 + r2)).abs() <= 0.05 { 0.85 } else { max_shift }
+    if (d - (r1 + r2)).abs() <= 0.15 {
+        let tx = c1x + ux * (r1 + (d - (r1 + r2)) * 0.5)
+        let ty = c1y + uy * (r1 + (d - (r1 + r2)) * 0.5)
+        if ((tx - px) * (tx - px) + (ty - py) * (ty - py)).sqrt() <= tan_shift {
+            return (tx, ty, true)
+        }
+    }
+    let dr = (r1 - r2).abs()
+    let itan_shift = if (d - dr).abs() <= 0.05 { 0.85 } else { max_shift }
+    if (d - dr).abs() <= 0.15 {
+        let sgn = if r1 >= r2 { 1.0 } else { -1.0 }
+        let tx = c1x + ux * (sgn * r1)
+        let ty = c1y + uy * (sgn * r1)
+        if ((tx - px) * (tx - px) + (ty - py) * (ty - py)).sqrt() <= itan_shift {
+            return (tx, ty, true)
+        }
+    }
+    if d > r1 + r2 || d < dr { return (px, py, false) }
+    let a = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d)
+    let h2 = r1 * r1 - a * a
+    let h = if h2 > 0.0 { h2.sqrt() } else { 0.0 }
+    let mx = c1x + a * ux
+    let my = c1y + a * uy
+    let p1x = mx - h * uy; let p1y = my + h * ux
+    let p2x = mx + h * uy; let p2y = my - h * ux
+    let d1 = (p1x - px) * (p1x - px) + (p1y - py) * (p1y - py)
+    let d2 = (p2x - px) * (p2x - px) + (p2y - py) * (p2y - py)
+    let (bx, by, bd) = if d1 <= d2 { (p1x, p1y, d1.sqrt()) } else { (p2x, p2y, d2.sqrt()) }
+    if bd <= max_shift { (bx, by, true) } else { (px, py, false) }
+}
+
+/// Closed-loop seam-wrap & adjacent-segment consolidation for analytical `Seg2Cam` loops:
+/// 1. Wraps `segs[last] -> segs[0..]` (and `segs[0] <- segs[..last]`) so leading/trailing chord
+///    lines lying squarely on a seam-split arc are absorbed back into that arc (capped at `<= 150 deg`);
+/// 2. Merges consecutive same-circle arcs (within `<= 150 deg` and `chord <= 1.93 * rad` so
+///    ClearNC `arc to ... rad R` center reconstruction never approaches the `180 deg` singularity)
+///    both inside the loop and across the `last -> 0` wrap seam, while preserving collinear line
+///    vertices so 3+2 oblique CSG booleans do not receive giant single-edge coplanar walls.
+pub fn wrap_merge_analytical_segs(segs_in: [Seg2Cam]) -> Vec<Seg2Cam> {
+    let segs: Vec<Seg2Cam> = Vec.with_capacity(segs_in.len())
+    for s in segs_in { segs.push(s) }
+    if segs.len() < 2u64 { return segs }
+    let max_merge_sw = 2.618 // 150 deg: keeps chord <= 1.932*R and center-shift amplification <= 3.7x
+
+    // Pass 1: Absorb leading on-circle lines into trailing arc `segs[last]`.
+    let n0 = segs.len()
+    if segs[n0 - 1u64].is_arc {
+        let last_a = segs[n0 - 1u64]
+        let tol = clamp_f64(last_a.rad * 0.0015, 0.005, 0.015)
+        let sw = seg2_arc_sweep_rad(last_a)
+        let drop_head = 0u64
+        while drop_head + 1u64 < n0 && !segs[drop_head].is_arc && sw < max_merge_sw {
+            let ln = segs[drop_head]
+            let d1 = (((ln.x1 - last_a.cx) * (ln.x1 - last_a.cx) + (ln.y1 - last_a.cy) * (ln.y1 - last_a.cy)).sqrt() - last_a.rad).abs()
+            let mx = 0.5 * (ln.x0 + ln.x1); let my = 0.5 * (ln.y0 + ln.y1)
+            let dm = (((mx - last_a.cx) * (mx - last_a.cx) + (my - last_a.cy) * (my - last_a.cy)).sqrt() - last_a.rad).abs()
+            if d1 > tol || dm > tol + 0.005 { break }
+            let ax = ln.x0 - last_a.cx; let ay = ln.y0 - last_a.cy
+            let bx = ln.x1 - last_a.cx; let by = ln.y1 - last_a.cy
+            let da = (ax * by - ay * bx).atan2(ax * bx + ay * by)
+            if (last_a.cw && da > 1e-4) || (!last_a.cw && da < -1e-4) { break }
+            if sw + da.abs() > max_merge_sw { break }
+            let ch_new = ((ln.x1 - last_a.x0) * (ln.x1 - last_a.x0) + (ln.y1 - last_a.y0) * (ln.y1 - last_a.y0)).sqrt()
+            if ch_new > 1.93 * last_a.rad { break }
+            sw += da.abs()
+            last_a.x1 = ln.x1
+            last_a.y1 = ln.y1
+            drop_head += 1u64
+        }
+        if drop_head > 0u64 && drop_head + 1u64 < n0 {
+            let rebuilt: Vec<Seg2Cam> = Vec.with_capacity(n0 - drop_head)
+            for k in drop_head..(n0 - 1u64) { rebuilt.push(segs[k]) }
+            rebuilt.push(last_a)
+            segs = rebuilt
+        }
+    }
+
+    // Pass 2: Absorb trailing on-circle lines into leading arc `segs[0]`.
+    let n1 = segs.len()
+    if n1 >= 2u64 && segs[0u64].is_arc {
+        let first_a = segs[0u64]
+        let tol = clamp_f64(first_a.rad * 0.0015, 0.005, 0.015)
+        let sw = seg2_arc_sweep_rad(first_a)
+        let keep_end = n1
+        while keep_end > 2u64 && !segs[keep_end - 1u64].is_arc && sw < max_merge_sw {
+            let ln = segs[keep_end - 1u64]
+            let d0 = (((ln.x0 - first_a.cx) * (ln.x0 - first_a.cx) + (ln.y0 - first_a.cy) * (ln.y0 - first_a.cy)).sqrt() - first_a.rad).abs()
+            let mx = 0.5 * (ln.x0 + ln.x1); let my = 0.5 * (ln.y0 + ln.y1)
+            let dm = (((mx - first_a.cx) * (mx - first_a.cx) + (my - first_a.cy) * (my - first_a.cy)).sqrt() - first_a.rad).abs()
+            if d0 > tol || dm > tol + 0.005 { break }
+            let ax = ln.x0 - first_a.cx; let ay = ln.y0 - first_a.cy
+            let bx = ln.x1 - first_a.cx; let by = ln.y1 - first_a.cy
+            let da = (ax * by - ay * bx).atan2(ax * bx + ay * by)
+            if (first_a.cw && da > 1e-4) || (!first_a.cw && da < -1e-4) { break }
+            if sw + da.abs() > max_merge_sw { break }
+            let ch_new = ((first_a.x1 - ln.x0) * (first_a.x1 - ln.x0) + (first_a.y1 - ln.y0) * (first_a.y1 - ln.y0)).sqrt()
+            if ch_new > 1.93 * first_a.rad { break }
+            sw += da.abs()
+            first_a.x0 = ln.x0
+            first_a.y0 = ln.y0
+            keep_end -= 1u64
+        }
+        if keep_end < n1 {
+            let rebuilt: Vec<Seg2Cam> = Vec.with_capacity(keep_end)
+            rebuilt.push(first_a)
+            for k in 1u64..keep_end { rebuilt.push(segs[k]) }
+            segs = rebuilt
+        }
+    }
+
+    // Pass 3: Merge consecutive same-circle arcs (<= 150 deg, interior + wrap seam).
+    // Note: Keep collinear line vertices intact (do not collapse long multi-segment edges into
+    // single huge edges, which can create giant coplanar triangles during 3+2 oblique CSG booleans).
+    let merged: Vec<Seg2Cam> = Vec.with_capacity(segs.len())
+    for s in segs {
+        if !merged.is_empty() {
+            let prev = merged[merged.len() - 1u64]
+            let did_merge = false
+            if prev.is_arc && s.is_arc && prev.cw == s.cw
+                && ((prev.cx - s.cx) * (prev.cx - s.cx) + (prev.cy - s.cy) * (prev.cy - s.cy)) <= 0.005 * 0.005
+                && (prev.rad - s.rad).abs() <= 0.005
+                && ((prev.x1 - s.x0) * (prev.x1 - s.x0) + (prev.y1 - s.y0) * (prev.y1 - s.y0)) <= 0.005 * 0.005
+            {
+                let sw_tot = seg2_arc_sweep_rad(prev) + seg2_arc_sweep_rad(s)
+                let end_err = (((s.x1 - prev.cx) * (s.x1 - prev.cx) + (s.y1 - prev.cy) * (s.y1 - prev.cy)).sqrt() - prev.rad).abs()
+                let ch_m = ((s.x1 - prev.x0) * (s.x1 - prev.x0) + (s.y1 - prev.y0) * (s.y1 - prev.y0)).sqrt()
+                if sw_tot <= max_merge_sw && end_err <= 0.003 && ch_m <= 1.93 * prev.rad {
+                    prev.x1 = s.x1
+                    prev.y1 = s.y1
+                    merged[merged.len() - 1u64] = prev
+                    did_merge = true
+                }
+            }
+            if !did_merge { merged.push(s) }
+        } else {
+            merged.push(s)
+        }
+    }
+    // Check wrap seam `merged[last] -> merged[0]`.
+    if merged.len() >= 3u64 {
+        let last_i = merged.len() - 1u64
+        let prev = merged[last_i]
+        let s0 = merged[0u64]
+        if prev.is_arc && s0.is_arc && prev.cw == s0.cw
+            && ((prev.cx - s0.cx) * (prev.cx - s0.cx) + (prev.cy - s0.cy) * (prev.cy - s0.cy)) <= 0.005 * 0.005
+            && (prev.rad - s0.rad).abs() <= 0.005
+            && ((prev.x1 - s0.x0) * (prev.x1 - s0.x0) + (prev.y1 - s0.y0) * (prev.y1 - s0.y0)) <= 0.005 * 0.005
+        {
+            let sw_tot = seg2_arc_sweep_rad(prev) + seg2_arc_sweep_rad(s0)
+            let start_err = (((prev.x0 - s0.cx) * (prev.x0 - s0.cx) + (prev.y0 - s0.cy) * (prev.y0 - s0.cy)).sqrt() - s0.rad).abs()
+            let ch_w = ((s0.x1 - prev.x0) * (s0.x1 - prev.x0) + (s0.y1 - prev.y0) * (s0.y1 - prev.y0)).sqrt()
+            if sw_tot <= max_merge_sw && start_err <= 0.003 && ch_w <= 1.93 * s0.rad {
+                s0.x0 = prev.x0
+                s0.y0 = prev.y0
+                merged[0u64] = s0
+                let trimmed: Vec<Seg2Cam> = Vec.with_capacity(last_i)
+                for k in 0u64..last_i { trimmed.push(merged[k]) }
+                merged = trimmed
+            }
+        }
+    }
+    merged
+}
+
+/// Collapses tiny `1..=6`-segment unsnapped micro-bridges (short lines or short unsnapped Kåsa
+/// transition arcs, total length `<= 1.05mm`) separating two B-Rep-snapped arcs `A` and `B` when
+/// `A` and `B` have an exact circle-circle intersection or tangency point `(ix, iy)` and every
+/// intermediate bridge endpoint (and arc midpoint) stays within `0.065mm` of `A` or `B`.
+pub fn collapse_snapped_arc_micro_bridges(
+    segs_in: [Seg2Cam],
+    snapped_in: [bool],
+) -> (Vec<Seg2Cam>, Vec<bool>) {
+    let n = segs_in.len()
+    let segs: Vec<Seg2Cam> = Vec.with_capacity(n)
+    let sn: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        segs.push(segs_in[i])
+        sn.push(if i < snapped_in.len() { snapped_in[i] } else { false })
+    }
+    if n < 3u64 { return (segs, sn) }
+
+    // Rotate so index 0 is a snapped arc (avoids splitting a micro-bridge across the loop wrap).
+    let first_arc = n
+    for i in 0..n {
+        if sn[i] && segs[i].is_arc { first_arc = i; break }
+    }
+    if first_arc == n { return (segs, sn) }
+
+    let r_segs: Vec<Seg2Cam> = Vec.with_capacity(n)
+    let r_sn: Vec<bool> = Vec.with_capacity(n)
+    for k in 0..n {
+        let idx = (first_arc + k) % n
+        r_segs.push(segs[idx])
+        r_sn.push(sn[idx])
+    }
+
+    let out_s: Vec<Seg2Cam> = Vec.with_capacity(n)
+    let out_n: Vec<bool> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        if r_sn[i] && r_segs[i].is_arc {
+            out_s.push(r_segs[i])
+            out_n.push(true)
+            // Look ahead for 1..=6 consecutive unsnapped short bridge segments (lines or tiny
+            // unsnapped Kåsa bridge arcs) leading to another snapped arc.
+            let j = i + 1u64
+            let tot_len = 0.0
+            let cnt = 0u64
+            let has_unsnapped_arc = false
+            let bridge_shape_ok = true
+            while j < n && !r_sn[j] && cnt < 6u64 {
+                let sj = r_segs[j]
+                let lx = sj.x1 - sj.x0
+                let ly = sj.y1 - sj.y0
+                let ch = (lx * lx + ly * ly).sqrt()
+                let seg_len = if sj.is_arc {
+                    has_unsnapped_arc = true
+                    let swj = seg2_arc_sweep_rad(sj)
+                    let al = if swj > 0.0 && sj.rad > 1e-6 { sj.rad * swj } else { ch }
+                    if ch > 1.05 || al > 1.15 { bridge_shape_ok = false }
+                    al
+                } else {
+                    ch
+                }
+                tot_len += seg_len
+                cnt += 1u64
+                j += 1u64
+            }
+            let next_arc_i = if j < n { j } else { 0u64 }
+            let len_lim = if has_unsnapped_arc { 1.05 } else { 0.65 }
+            let collapsed = false
+            if bridge_shape_ok && cnt >= 1u64 && cnt <= 6u64 && tot_len <= len_lim && r_sn[next_arc_i] && r_segs[next_arc_i].is_arc && next_arc_i != i {
+                let sa = out_s[out_s.len() - 1u64]
+                let sb = if next_arc_i == 0u64 { out_s[0u64] } else { r_segs[next_arc_i] }
+                let same_c = (sa.cx - sb.cx) * (sa.cx - sb.cx) + (sa.cy - sb.cy) * (sa.cy - sb.cy) <= 1e-4
+                    && (sa.rad - sb.rad).abs() <= 1e-3
+                let sense_ok = !has_unsnapped_arc || sa.cw == sb.cw
+                if !same_c && sense_ok {
+                    let seed_x = 0.5 * (r_segs[i + 1u64].x0 + r_segs[j - 1u64].x1)
+                    let seed_y = 0.5 * (r_segs[i + 1u64].y0 + r_segs[j - 1u64].y1)
+                    let (ix, iy, ok_int) = intersect_two_circles_near_cam(
+                        sa.cx, sa.cy, sa.rad,
+                        sb.cx, sb.cy, sb.rad,
+                        seed_x, seed_y, 0.25,
+                    )
+                    // Require `(ix, iy)` to lie accurately on BOTH circles (`<= 0.0025mm`) so we
+                    // never fabricate a midpoint across a real straight-wall gap between non-touching
+                    // circles (which would shift near-180deg arc centers when ClearNC reconstructs them).
+                    let da_ix = (((ix - sa.cx) * (ix - sa.cx) + (iy - sa.cy) * (iy - sa.cy)).sqrt() - sa.rad).abs()
+                    let db_ix = (((ix - sb.cx) * (ix - sb.cx) + (iy - sb.cy) * (iy - sb.cy)).sqrt() - sb.rad).abs()
+                    if ok_int && da_ix <= 0.0025 && db_ix <= 0.0025 {
+                        let pts_ok = true
+                        for bk in (i + 1u64)..j {
+                            let sbk = r_segs[bk]
+                            let px = sbk.x0; let py = sbk.y0
+                            let da = (((px - sa.cx) * (px - sa.cx) + (py - sa.cy) * (py - sa.cy)).sqrt() - sa.rad).abs()
+                            let db = (((px - sb.cx) * (px - sb.cx) + (py - sb.cy) * (py - sb.cy)).sqrt() - sb.rad).abs()
+                            if da > 0.065 && db > 0.065 { pts_ok = false; break }
+                            let qx = sbk.x1; let qy = sbk.y1
+                            let da1 = (((qx - sa.cx) * (qx - sa.cx) + (qy - sa.cy) * (qy - sa.cy)).sqrt() - sa.rad).abs()
+                            let db1 = (((qx - sb.cx) * (qx - sb.cx) + (qy - sb.cy) * (qy - sb.cy)).sqrt() - sb.rad).abs()
+                            if da1 > 0.065 && db1 > 0.065 { pts_ok = false; break }
+                            if sbk.is_arc && sbk.rad > 1e-6 {
+                                let swm = seg2_arc_sweep_rad(sbk)
+                                let a0m = (sbk.y0 - sbk.cy).atan2(sbk.x0 - sbk.cx)
+                                let am = if sbk.cw { a0m - 0.5 * swm } else { a0m + 0.5 * swm }
+                                let mx = sbk.cx + sbk.rad * am.cos()
+                                let my = sbk.cy + sbk.rad * am.sin()
+                                let dam = (((mx - sa.cx) * (mx - sa.cx) + (my - sa.cy) * (my - sa.cy)).sqrt() - sa.rad).abs()
+                                let dbm = (((mx - sb.cx) * (mx - sb.cx) + (my - sb.cy) * (my - sb.cy)).sqrt() - sb.rad).abs()
+                                if dam > 0.065 && dbm > 0.065 { pts_ok = false; break }
+                            }
+                        }
+                        if pts_ok {
+                            let sa_new = sa; sa_new.x1 = ix; sa_new.y1 = iy
+                            let sb_new = sb; sb_new.x0 = ix; sb_new.y0 = iy
+                            let sw_a = seg2_arc_sweep_rad(sa_new)
+                            let sw_b = seg2_arc_sweep_rad(sb_new)
+                            if sw_a >= 0.01 && sw_a <= 3.10 && sw_b >= 0.01 && sw_b <= 3.10 {
+                                out_s[out_s.len() - 1u64] = sa_new
+                                if next_arc_i == 0u64 {
+                                    out_s[0u64] = sb_new
+                                } else {
+                                    r_segs[next_arc_i] = sb_new
+                                }
+                                i = j
+                                collapsed = true
+                            }
+                        }
+                    }
+                }
+            }
+            if !collapsed {
+                i += 1u64
+            }
+        } else {
+            out_s.push(r_segs[i])
+            out_n.push(r_sn[i])
+            i += 1u64
+        }
+    }
+    (out_s, out_n)
+}

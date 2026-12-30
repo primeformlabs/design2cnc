@@ -70,6 +70,37 @@ priv struct CliMeshJson {
 }
 
 @derive(Default, Eq, Show, std.Json)
+priv struct CliChordFaceAudit {
+    body_idx: u64 = 0
+    face_idx: u64 = 0
+    surf_kind: str = ""
+    loop_count: u32 = 0
+    tri_count: u32 = 0
+    bad_tri_count: u32 = 0
+    max_edge_mm: f64 = 0.0
+    max_cent_err_mm: f64 = 0.0
+    max_mid_err_mm: f64 = 0.0
+    max_err_mm: f64 = 0.0
+    worst_detail: str = ""
+}
+
+@derive(Default, Eq, Show, std.Json)
+priv struct CliAuditMeshJson {
+    ok: bool = true
+    preview: bool = false
+    deflection_mm: f64 = 0.28
+    tol_mm: f64 = 0.5
+    body_count: u64 = 0
+    total_faces: u64 = 0
+    total_tris: u64 = 0
+    open_boundary_edges: u32 = 0
+    inverted_triangles: u32 = 0
+    max_surf_err_mm: f64 = 0.0
+    bad_face_count: u64 = 0
+    bad_faces: Vec<CliChordFaceAudit> = []
+}
+
+@derive(Default, Eq, Show, std.Json)
 priv struct CliSectionLoop {
     closed: bool = false
     point_count: u64 = 0
@@ -127,6 +158,11 @@ priv struct CliResidualCamJson {
     surface_tools: u64 = 0u64
     surface_patches: u64 = 0u64
     surface_covered_faces: u32 = 0u32
+    stock_kind: str = ""
+    stage1_cov: f64 = 0.0
+    stage1_ops: u64 = 0u64
+    total_faces: u64 = 0u64
+    ua_aborted: bool = false
     stock_frame_to_cnc: Vec<f64> = []
     clearnc_source: str = ""
 }
@@ -145,8 +181,9 @@ Usage:
   d2cnc_cli compile <file.step> [--material <aluminum|steel|...>] [--controller <id>] [--process <auto|lathe|mill_3axis>] [--body-index <n>] [--cnc-only]
   d2cnc_cli defeature-plan <file.step> [--radial-allowance <mm>] [--axial-allowance <mm>]
   d2cnc_cli defeature-cam <file.step> [--material <mat>] [--machine <auto|mill_turn|mill_5axis|mill_3axis|lathe>] [--radial-allowance <mm>] [--axial-allowance <mm>] [--cnc-only]
-  d2cnc_cli residual-cam <file.step> [--audit <audit.json>] [--radial-allowance <mm>] [--axial-allowance <mm>] [--no-3p2] [--no-tilted] [--no-op2] [--no-surface] [--analytical-first] [--cnc-only]
-  d2cnc_cli compound-cam <file.step> --append-to <base.cnc> --audit <audit.json> [--req <req.json>] [--prefix <tag>] [--pillar-a-only] [--pillar-b-only] [--allow-tilted] [--no-op2] [--cnc-only]
+  d2cnc_cli audit-request <file.step> [--machine <auto|mill_turn|...>] [--axial-allowance <mm>] [--mesh-cache <file>]
+  d2cnc_cli residual-cam <file.step> [--audit <audit.json>] [--mesh-cache <file>] [--radial-allowance <mm>] [--axial-allowance <mm>] [--no-3p2] [--no-tilted] [--no-op2] [--no-surface] [--analytical-first] [--analytical-only] [--universal-analytical] [--ua-min-stage1-cov <f>] [--cnc-only]
+  d2cnc_cli compound-cam <file.step> --append-to <base.cnc> --audit <audit.json> [--req <req.json>] [--mesh-cache <file>] [--prefix <tag>] [--pillar-a-only] [--pillar-b-only] [--cyl-bores] [--allow-tilted] [--no-op2] [--cnc-only]
   d2cnc_cli compare-step <original.step> <machined.step> [--tol <mm>]
   d2cnc_cli compare-ipw <target.step> <ipw_dir> [--tol <mm>]
   d2cnc_cli demo-boolean
@@ -378,6 +415,180 @@ priv fn run_mesh(step_src: str, deflection_mm: f64) -> (u8, str) {
     }
     let body_count = bodies.len()
     (0u8, "${std.json.encode(CliMeshJson { ok: true, deflection_mm, body_count, open_boundary_edges: total_open, inverted_triangles: total_inv, mesh_volume_mm3: total_vol, bodies })}\n")
+}
+
+priv fn surf_kind_tag(surf: d2cnc_brep_core.curves_surfs.SurfaceGeom) -> str {
+    match surf {
+        .Plane { .. } => "Plane",
+        .Cylinder { .. } => "Cylinder",
+        .Cone { .. } => "Cone",
+        .Sphere { .. } => "Sphere",
+        .Torus { .. } => "Torus",
+        .Extrusion { .. } => "Extrusion",
+        .Revolution { .. } => "Revolution",
+        .NurbsSurf { .. } => "NurbsSurf",
+    }
+}
+
+priv fn point_dist_to_surface(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    curves3: [d2cnc_brep_core.curves_surfs.Curve3Geom],
+    p: d2cnc_brep_core.geom.Pt3,
+) -> f64 {
+    match surf {
+        .Plane { frame } => p.sub_pt(frame.origin).dot(frame.z_dir).abs(),
+        .Cylinder { frame, radius } => {
+            let v = p.sub_pt(frame.origin)
+            let z = v.dot(frame.z_dir)
+            let r = std.f64.max(0.0, v.dot(v) - z * z).sqrt()
+            (r - radius).abs()
+        }
+        .Sphere { frame, radius } => (p.distance(frame.origin) - radius).abs(),
+        .Torus { frame, major_r, minor_r } => {
+            let v = p.sub_pt(frame.origin)
+            let z = v.dot(frame.z_dir)
+            let r = std.f64.max(0.0, v.dot(v) - z * z).sqrt()
+            let dr = r - major_r
+            ((dr * dr + z * z).sqrt() - minor_r).abs()
+        }
+        _ => {
+            if d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves(surf, curves3, p) is .Ok(uv) {
+                if d2cnc_brep_core.curves_surfs.eval_surface_point(surf, uv.x, uv.y, curves3) is .Ok(q) {
+                    return p.distance(q)
+                }
+            }
+            0.0
+        }
+    }
+}
+
+priv fn run_audit_mesh(step_src: str, deflection_mm: f64, preview: bool, tol_mm: f64) -> (u8, str) {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let (placed, _, _) = match d2cnc_step_core.step_brep.import_step_bodies(step_src, mut fuel) {
+        .Ok(res) => move res,
+        .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+    }
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: deflection_mm,
+        angular_deflection_rad: 0.25,
+        relative: false,
+    }
+    let total_faces: u64 = 0
+    let total_tris: u64 = 0
+    let total_open: u32 = 0u32
+    let total_inv: u32 = 0u32
+    let max_surf_err: f64 = 0.0
+    let bad_faces: Vec<CliChordFaceAudit> = []
+    for bi in 0..placed.len() {
+        let body = placed[bi]
+        let snap = body.brep.snap
+        let bb = match d2cnc_brep_core.measure.compute_bbox(body.brep, true) {
+            .Ok(b) => b,
+            .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+        }
+        let plan = match d2cnc_tess_core.mesh.plan_tessellation(body.brep, tol, bb.diagonal()) {
+            .Ok(p) => move p,
+            .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+        }
+        let cert = if preview {
+            match d2cnc_tess_core.mesh.evaluate_tessellation_preview(move plan, mut fuel) {
+                .Ok(c) => move c,
+                .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+            }
+        } else {
+            match d2cnc_tess_core.mesh.evaluate_tessellation(move plan, mut fuel) {
+                .Ok(c) => move c,
+                .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+            }
+        }
+        total_open += cert.open_boundary_edges
+        total_inv += cert.inverted_triangles
+        total_tris += cert.mesh.triangles.len()
+        total_faces += snap.face_count()
+
+        let curves3 = snap.curves3.view_of()
+        let pos = cert.mesh.positions.view_of()
+        let tris = cert.mesh.triangles.view_of()
+        for fr in cert.mesh.face_triangle_ranges {
+            let fi = fr.face_id.idx.to_u64()
+            let .Some(frow) = snap.get_face(fi) else { continue }
+            let si = frow.surf_id.to_u64()
+            if si >= snap.surfaces.len() { continue }
+            let surf = snap.surfaces[si]
+            let is_plane = surf is .Plane { .. }
+            let is_slow = (surf is .NurbsSurf { .. }) || (surf is .Extrusion { .. }) || (surf is .Revolution { .. })
+            let f_max_e: f64 = 0.0
+            let f_max_c: f64 = 0.0
+            let f_max_m: f64 = 0.0
+            let f_bad: u32 = 0u32
+            let f_worst_err: f64 = 0.0
+            let f_worst_str = ""
+            let s0 = fr.start.to_u64()
+            let c0 = fr.count.to_u64()
+            for ti in s0..(s0 + c0) {
+                let t = tris[ti]
+                let p0 = pos[t.v0.to_u64()]
+                let p1 = pos[t.v1.to_u64()]
+                let p2 = pos[t.v2.to_u64()]
+                let d01 = p0.distance(p1)
+                let d12 = p1.distance(p2)
+                let d20 = p2.distance(p0)
+                let me = std.f64.max(d01, std.f64.max(d12, d20))
+                if me > f_max_e { f_max_e = me }
+                if is_plane { continue }
+                // For NURBS/Extrusion/Revolution, skip tiny sub-tolerance edges (`me <= tol_mm * 0.75`).
+                if is_slow && me <= tol_mm * 0.75 { continue }
+                let cent = d2cnc_brep_core.geom.Pt3.new(
+                    (p0.x + p1.x + p2.x) / 3.0,
+                    (p0.y + p1.y + p2.y) / 3.0,
+                    (p0.z + p1.z + p2.z) / 3.0,
+                )
+                let ec = point_dist_to_surface(surf, curves3, cent)
+                let (ma, mb) = if d01 >= d12 && d01 >= d20 {
+                    (p0, p1)
+                } else if d12 >= d20 {
+                    (p1, p2)
+                } else {
+                    (p2, p0)
+                }
+                let mid = d2cnc_brep_core.geom.Pt3.lerp(ma, mb, 0.5)
+                let em = point_dist_to_surface(surf, curves3, mid)
+                if ec > f_max_c { f_max_c = ec }
+                if em > f_max_m { f_max_m = em }
+                let te = std.f64.max(ec, em)
+                if te > tol_mm {
+                    f_bad += 1u32
+                    if te > f_worst_err {
+                        f_worst_err = te
+                        let dv0 = point_dist_to_surface(surf, curves3, p0)
+                        let dv1 = point_dist_to_surface(surf, curves3, p1)
+                        let dv2 = point_dist_to_surface(surf, curves3, p2)
+                        f_worst_str = "v=(${t.v0},${t.v1},${t.v2}) e=(${d01},${d12},${d20}) vErr=(${dv0},${dv1},${dv2})"
+                    }
+                }
+            }
+            let f_err = std.f64.max(f_max_c, f_max_m)
+            if f_err > max_surf_err { max_surf_err = f_err }
+            if f_bad > 0u32 {
+                bad_faces.push(CliChordFaceAudit {
+                    body_idx: bi,
+                    face_idx: fi,
+                    surf_kind: surf_kind_tag(surf),
+                    loop_count: frow.loop_count,
+                    tri_count: fr.count,
+                    bad_tri_count: f_bad,
+                    max_edge_mm: f_max_e,
+                    max_cent_err_mm: f_max_c,
+                    max_mid_err_mm: f_max_m,
+                    max_err_mm: f_err,
+                    worst_detail: f_worst_str,
+                })
+            }
+        }
+    }
+    let body_count = placed.len()
+    let bad_face_count = bad_faces.len()
+    (0u8, "${std.json.encode(CliAuditMeshJson { ok: true, preview, deflection_mm, tol_mm, body_count, total_faces, total_tris, open_boundary_edges: total_open, inverted_triangles: total_inv, max_surf_err_mm: max_surf_err, bad_face_count, bad_faces })}\n")
 }
 
 priv fn run_section(step_src: str, z_mm: f64, body_index_opt: Option<u64>) -> (u8, str) {
@@ -898,7 +1109,204 @@ priv fn build_mesh_audit_request(
     }
 }
 
-priv fn run_audit_request(step_src: str, only_face_ids: [u32], ax_allow_mm: f64) -> (u8, str) {
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u64_le(b: [u8], off: u64) -> u64 {
+    let lo = read_u32_le(b, off).to_u64()
+    let hi = read_u32_le(b, off + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn hash_mix_u64(h: u64, x: u64) -> u64 {
+    let v = h ^ x ^ (h >> 12u64) ^ (h << 25u64) ^ (h >> 27u64)
+    v ^ (v >> 31u64) ^ (x << 7u64) ^ (x >> 17u64)
+}
+
+/// Fast pure-bitwise 64-bit B-Rep identity fingerprint (topology counts + exact vertex coordinates)
+/// so a reused `--mesh-cache` path can never collide across different STEP parts.
+priv fn compute_brep_fingerprint(snap: d2cnc_brep_core.topo.BrepSnapshot) -> u64 {
+    let h: u64 = 0x9E3779B97F4A7C15u64
+    h = hash_mix_u64(h, snap.faces.len())
+    h = hash_mix_u64(h, snap.edges.len())
+    h = hash_mix_u64(h, snap.vertices.len())
+    h = hash_mix_u64(h, snap.surfaces.len())
+    let nv = snap.vertices.len()
+    for vi in 0..nv {
+        if snap.get_vertex(vi) is .Some(vr) {
+            h = hash_mix_u64(h, std.f64.to_bits(vr.px))
+            h = hash_mix_u64(h, std.f64.to_bits(vr.py))
+            h = hash_mix_u64(h, std.f64.to_bits(vr.pz))
+        }
+    }
+    h
+}
+
+/// Bit-exact little-endian `DMCH` v1 binary mesh cache encoder (zero host caps).
+/// Header (52 bytes): magic="DMCH", ver=1, flags(bit0=forced_preview), face_count,
+/// geom_hash(u64), defl_bits(u64), ang_bits(u64), n_pos(u32), n_tri(u32), n_ranges(u32).
+priv fn encode_mesh_cache_v1(
+    mesh: d2cnc_tess_core.mesh.MeshOutput,
+    face_count: u64,
+    geom_hash: u64,
+    defl_mm: f64,
+    ang_rad: f64,
+    forced_preview: bool,
+) -> Vec<u8> {
+    let n_pos = mesh.positions.len()
+    let n_tri = mesh.triangles.len()
+    let n_rng = mesh.face_triangle_ranges.len()
+    let total_bytes = 52u64 + n_pos * 24u64 + n_tri * 12u64 + n_rng * 12u64
+    let buf = std.bytes.Bytes.with_capacity(total_bytes)
+    buf.push_u32_le(0x48434D44u32) // "DMCH"
+    buf.push_u32_le(1u32)          // version
+    buf.push_u32_le(if forced_preview { 1u32 } else { 0u32 })
+    buf.push_u32_le(face_count.to_u32())
+    buf.push_u64_le(geom_hash)
+    buf.push_u64_le(std.f64.to_bits(defl_mm))
+    buf.push_u64_le(std.f64.to_bits(ang_rad))
+    buf.push_u32_le(n_pos.to_u32())
+    buf.push_u32_le(n_tri.to_u32())
+    buf.push_u32_le(n_rng.to_u32())
+    for p in mesh.positions {
+        buf.push_u64_le(std.f64.to_bits(p.x))
+        buf.push_u64_le(std.f64.to_bits(p.y))
+        buf.push_u64_le(std.f64.to_bits(p.z))
+    }
+    for t in mesh.triangles {
+        buf.push_u32_le(t.v0)
+        buf.push_u32_le(t.v1)
+        buf.push_u32_le(t.v2)
+    }
+    for fr in mesh.face_triangle_ranges {
+        buf.push_u32_le(fr.face_id.idx)
+        buf.push_u32_le(fr.start)
+        buf.push_u32_le(fr.count)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Bit-exact `DMCH` v1 binary mesh cache decoder (validates magic, face_count, geom_hash, tolerances & length).
+priv fn decode_mesh_cache_v1(
+    raw: [u8],
+    expected_face_count: u64,
+    expected_geom_hash: u64,
+    expected_defl_mm: f64,
+    expected_ang_rad: f64,
+    allow_preview: bool,
+) -> Option<d2cnc_tess_core.mesh.MeshOutput> {
+    if raw.len() < 52u64 { return .None }
+    if read_u32_le(raw, 0u64) != 0x48434D44u32 { return .None }
+    if read_u32_le(raw, 4u64) != 1u32 { return .None }
+    let flags = read_u32_le(raw, 8u64)
+    if (flags & 1u32) != 0u32 && !allow_preview { return .None }
+    if read_u32_le(raw, 12u64).to_u64() != expected_face_count { return .None }
+    if read_u64_le(raw, 16u64) != expected_geom_hash { return .None }
+    let c_defl = std.f64.from_bits(read_u64_le(raw, 24u64))
+    let c_ang = std.f64.from_bits(read_u64_le(raw, 32u64))
+    if (c_defl - expected_defl_mm).abs() > 1e-6 || (c_ang - expected_ang_rad).abs() > 1e-4 {
+        return .None
+    }
+    let n_pos = read_u32_le(raw, 40u64).to_u64()
+    let n_tri = read_u32_le(raw, 44u64).to_u64()
+    let n_rng = read_u32_le(raw, 48u64).to_u64()
+    let expected_len = 52u64 + n_pos * 24u64 + n_tri * 12u64 + n_rng * 12u64
+    if raw.len() != expected_len { return .None }
+    let off = 52u64
+    let positions: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(n_pos)
+    for _ in 0..n_pos {
+        let px = std.f64.from_bits(read_u64_le(raw, off))
+        let py = std.f64.from_bits(read_u64_le(raw, off + 8u64))
+        let pz = std.f64.from_bits(read_u64_le(raw, off + 16u64))
+        positions.push(d2cnc_brep_core.geom.Pt3.new(px, py, pz))
+        off += 24u64
+    }
+    let triangles: Vec<d2cnc_tess_core.mesh.MeshTri> = Vec.with_capacity(n_tri)
+    for _ in 0..n_tri {
+        let v0 = read_u32_le(raw, off)
+        let v1 = read_u32_le(raw, off + 4u64)
+        let v2 = read_u32_le(raw, off + 8u64)
+        triangles.push(d2cnc_tess_core.mesh.MeshTri { v0, v1, v2 })
+        off += 12u64
+    }
+    let face_triangle_ranges: Vec<d2cnc_tess_core.mesh.TriangleRange> = Vec.with_capacity(n_rng)
+    for _ in 0..n_rng {
+        let fid = read_u32_le(raw, off)
+        let start = read_u32_le(raw, off + 4u64)
+        let count = read_u32_le(raw, off + 8u64)
+        face_triangle_ranges.push(d2cnc_tess_core.mesh.TriangleRange {
+            face_id: d2cnc_brep_core.topo.FaceId { idx: fid },
+            start,
+            count,
+        })
+        off += 12u64
+    }
+    .Some(d2cnc_tess_core.mesh.MeshOutput {
+        positions,
+        normals: [],
+        triangles,
+        tri_face: [],
+        face_triangle_ranges,
+        edge_polylines: [],
+    })
+}
+
+/// Returns a decoded cached mesh if valid, otherwise tessellates once and populates
+/// `out_cache_bytes` when `want_cache_out` is true.
+priv fn get_or_tessellate_mesh(
+    brep: d2cnc_brep_core.validate.ValidatedBrep,
+    defl_mm: f64,
+    ang_rad: f64,
+    prefer_preview: bool,
+    cached_raw: [u8],
+    want_cache_out: bool,
+    mut out_cache_bytes: Vec<u8>,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Result<d2cnc_tess_core.mesh.MeshOutput, d2cnc_brep_core.error.CadError> {
+    let nf = brep.snap.faces.len()
+    let geom_hash = if !cached_raw.is_empty() || want_cache_out {
+        compute_brep_fingerprint(brep.snap)
+    } else {
+        0u64
+    }
+    if !cached_raw.is_empty() {
+        if decode_mesh_cache_v1(cached_raw, nf, geom_hash, defl_mm, ang_rad, prefer_preview) is .Some(cm) {
+            return .Ok(cm)
+        }
+    }
+    let bb = d2cnc_brep_core.measure.compute_bbox(brep, true)?
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: defl_mm,
+        angular_deflection_rad: ang_rad,
+        relative: false,
+    }
+    let tp = d2cnc_tess_core.mesh.plan_tessellation(brep, tol, bb.diagonal())?
+    let use_preview = prefer_preview || tp.planned_positions.len() > 75000u64 || nf > 1500u64
+    let cert = if use_preview {
+        d2cnc_tess_core.mesh.evaluate_tessellation_preview(move tp, mut fuel)?
+    } else {
+        d2cnc_tess_core.mesh.evaluate_tessellation(move tp, mut fuel)?
+    }
+    if want_cache_out && out_cache_bytes.is_empty() && !prefer_preview {
+        let enc = encode_mesh_cache_v1(cert.mesh, nf, geom_hash, defl_mm, ang_rad, false)
+        for b in enc { out_cache_bytes.push(b) }
+    }
+    .Ok(cert.mesh)
+}
+
+priv fn run_audit_request(
+    step_src: str,
+    only_face_ids: [u32],
+    ax_allow_mm: f64,
+    machine: str,
+    cached_mesh_raw: [u8],
+    want_mesh_cache: bool,
+    mut out_mesh_cache: Vec<u8>,
+) -> (u8, str) {
     let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
     let (placed, _, _) = match d2cnc_step_core.step_brep.import_step_bodies(step_src, mut fuel) {
         .Ok(res) => move res,
@@ -908,44 +1316,35 @@ priv fn run_audit_request(step_src: str, only_face_ids: [u32], ax_allow_mm: f64)
         return err_out(1u8, "STEP file contains no solid bodies")
     }
     let body = placed[0]
-    let plan = match d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(
-        body.brep,
-        0.0,
-        0.0,
-        mut fuel,
-    ) {
-        .Ok(p) => move p,
+    let eff_ax_allow = if machine == "mill_turn" || machine == "lathe" { 0.0 } else { ax_allow_mm }
+    let stock_vol = match d2cnc_brep_core.measure.compute_mass_properties_snap(body.brep.snap, 1e-2) {
+        .Ok(mp) => mp.volume_mm3.abs(),
+        .Err(_) => 0.0,
+    }
+    let fast_stock = match d2cnc_defeature_cam.surface_graph.detect_stock_envelope(body.brep, 0.0, 0.0, stock_vol) {
+        .Ok(s) => s,
         .Err(err) => { return err_out(1u8, format_cad_error(err)) },
     }
-    let frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(plan.stock)
-    let xf = build_plan_stock_to_cnc_4x4(plan, ax_allow_mm)
-    let pol = d2cnc_defeature_cam.closed_loop.ClosedLoopPolicy {}
-    let n_faces = body.brep.snap.face_count()
-    let req = match d2cnc_brep_core.measure.compute_bbox(body.brep, true) {
-        .Ok(bb) => {
-            let tol = d2cnc_tess_core.mesh.MeshTolerance {
-                linear_deflection_mm: 0.015,
-                angular_deflection_rad: 0.08,
-                relative: false,
-            }
-            match d2cnc_tess_core.mesh.plan_tessellation(body.brep, tol, bb.diagonal()) {
-                .Ok(tp) => {
-                    // Keep fast preview mode only for mega-meshes (>~150k tris, V > 75k or > 2000 faces)
-                    // so audit chord sag matches CAM precision on all normal/complex parts.
-                    let use_preview = tp.planned_positions.len() > 75000u64 || n_faces > 2000u64
-                    let cert_res = if use_preview {
-                        d2cnc_tess_core.mesh.evaluate_tessellation_preview(move tp, mut fuel)
-                    } else {
-                        d2cnc_tess_core.mesh.evaluate_tessellation(move tp, mut fuel)
-                    }
-                    match cert_res {
-                        .Ok(cert) => build_mesh_audit_request(body.brep.snap, cert.mesh, frame, pol, only_face_ids, xf.view_of()),
-                        .Err(_) => d2cnc_defeature_cam.closed_loop.build_face_audit_request(body.brep.snap, frame, pol, only_face_ids, xf.view_of()),
-                    }
-                }
-                .Err(_) => d2cnc_defeature_cam.closed_loop.build_face_audit_request(body.brep.snap, frame, pol, only_face_ids, xf.view_of()),
-            }
+    let (stock_env, xf) = if fast_stock.kind == "cylinder" {
+        let plan = match d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(
+            body.brep,
+            0.0,
+            0.0,
+            mut fuel,
+        ) {
+            .Ok(p) => move p,
+            .Err(err) => { return err_out(1u8, format_cad_error(err)) },
         }
+        (plan.stock, build_plan_stock_to_cnc_4x4(plan, eff_ax_allow))
+    } else {
+        (fast_stock, build_stock_to_cnc_4x4(fast_stock, eff_ax_allow))
+    }
+    let frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(stock_env)
+    let pol = d2cnc_defeature_cam.closed_loop.ClosedLoopPolicy {}
+    // Keep lossless `0.08 rad` angular deflection (exact Wave 58 parity; `#87` proved `0.25 rad`
+    // coarsens curved collision meshes) while `--mesh-cache` eliminates repeated tessellation.
+    let req = match get_or_tessellate_mesh(body.brep, 0.015, 0.08, false, cached_mesh_raw, want_mesh_cache, mut out_mesh_cache, mut fuel) {
+        .Ok(m) => build_mesh_audit_request(body.brep.snap, m, frame, pol, only_face_ids, xf.view_of()),
         .Err(_) => d2cnc_defeature_cam.closed_loop.build_face_audit_request(body.brep.snap, frame, pol, only_face_ids, xf.view_of()),
     }
     (0u8, "${std.json.encode(req)}\n")
@@ -1228,9 +1627,6 @@ priv fn upgrade_mill_turn_to_sub_spindle(cnc: str) -> str {
     let in_stock = false
     let po_tool = "cutoff"
     let po_at_z = "-10mm"
-    let po_speed = "160 m/min"
-    let po_feed = "0.08 mm/rev"
-    let po_coolant = "flood"
     let in_po = false
     let found_po = false
     for raw_ln in cnc.split("\n") {
@@ -1252,9 +1648,6 @@ priv fn upgrade_mill_turn_to_sub_spindle(cnc: str) -> str {
             if tr == "}" { in_po = false; continue }
             if tr.starts_with("tool:") { po_tool = field_val_after_colon(tr).clone() }
             else if tr.starts_with("at_z:") { po_at_z = field_val_after_colon(tr).clone() }
-            else if tr.starts_with("speed:") { po_speed = field_val_after_colon(tr).clone() }
-            else if tr.starts_with("feed:") { po_feed = field_val_after_colon(tr).clone() }
-            else if tr.starts_with("coolant:") { po_coolant = field_val_after_colon(tr).clone() }
         }
     }
     if !found_po { return cnc.clone() }
@@ -1273,9 +1666,6 @@ priv fn upgrade_mill_turn_to_sub_spindle(cnc: str) -> str {
                 out.push("      sync_rpm:      600 rpm")
                 out.push("      part_off_tool: ${po_tool}")
                 out.push("      at_z:          ${po_at_z}")
-                out.push("      speed:         ${po_speed}")
-                out.push("      feed:          ${po_feed}")
-                out.push("      coolant:       ${po_coolant}")
                 out.push("    }")
             }
             continue
@@ -2107,9 +2497,7 @@ priv fn synthesize_missed_cyl_bores_dsl(
         let max_cut_d: f64 = 0.0
         let hd = std.f64.max(t_dia + 2.0, 8.0)
         let t_type = if is_pocket { "flat_end_mill" } else { "twist_drill" }
-        let extra = if is_pocket {
-            ", flutes: 3, center_cutting: true"
-        } else if has_tip_cone {
+        let extra = if !is_pocket && has_tip_cone {
             ", point_angle: ${fmt_cb_fixed(tip_pa_deg, 1u32)}deg"
         } else {
             ""
@@ -2219,18 +2607,18 @@ priv fn synthesize_missed_cyl_bores_dsl(
                 } else {
                     "dr_cb_${d_tag}_r${r_bucket}"
                 }
-                let gl = rc + 50.0
-                let tool_line = "  tool ${t_name} { type: ${t_type}, dia: ${fmt_cb_fixed(t_dia, 2u32)}mm${extra}, flute_len: ${fmt_cb_fixed(fl, 2u32)}mm, reach: ${fmt_cb_fixed(rc, 2u32)}mm, shank_dia: ${fmt_cb_fixed(t_dia, 2u32)}mm, holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm, holder_len: 40mm, gauge_len: ${fmt_cb_fixed(gl, 2u32)}mm }\n"
+                let hd_s = if hd < 32.0 { ", holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm" } else { "" }
+                let gl_s = if is_round_bar { ", gauge_len: ${fmt_cb_fixed(rc + 50.0, 2u32)}mm" } else { "" }
+                let tool_line = "  tool ${t_name} { type: ${t_type}, dia: ${fmt_cb_fixed(t_dia, 2u32)}mm${extra}, flute_len: ${fmt_cb_fixed(fl, 2u32)}mm, reach: ${fmt_cb_fixed(rc, 2u32)}mm${hd_s}${gl_s} }\n"
                 tools_dsl.push(tool_line)
                 if emit_op1 {
                     emitted += 1u64
                     if is_pocket {
                         let cnm = "cb_c_${emitted}"
                         contours_dsl.push("contour ${cnm} {\n  circle center: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
-                        op1_dsl.push("\n  step \"Compound Cyl Bore ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    pocket {\n      tool:      ${t_name}\n      boundary:  ${cnm}\n      z_top:     ${fmt_cb_fixed(op1_zt, 3u32)}mm\n      z_bottom:  ${fmt_cb_fixed(op1_zb, 3u32)}mm\n      step_down: ${fmt_cb_fixed(std.f64.clamp(std.f64.min(t_dia * 0.6, op1_dc), 0.5, op1_dc), 3u32)}mm\n      step_over: 50%\n      speed:     6000 rpm\n      feed:      600 mm/min\n      coolant:   flood\n    }\n  }\n")
+                        op1_dsl.push("\n  step \"Compound Cyl Bore ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    pocket {\n      tool:      ${t_name}\n      boundary:  ${cnm}\n      z_top:     ${fmt_cb_fixed(op1_zt, 3u32)}mm\n      z_bottom:  ${fmt_cb_fixed(op1_zb, 3u32)}mm\n    }\n  }\n")
                     } else {
-                        let peck = std.f64.clamp(t_dia * 1.5, 1.0, 6.0)
-                        op1_dsl.push("\n  step \"Compound Cyl Drill ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    drill {\n      tool:      ${t_name}\n      at:        [(${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm)]\n      z_top:     ${fmt_cb_fixed(op1_zt, 3u32)}mm\n      depth:     ${fmt_cb_fixed(op1_dc, 3u32)}mm\n      depth_ref: ${op1_dref}\n      peck:      ${fmt_cb_fixed(peck, 2u32)}mm\n      speed:     6000 rpm\n      feed:      400 mm/min\n      coolant:   flood\n    }\n  }\n")
+                        op1_dsl.push("\n  step \"Compound Cyl Drill ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    drill {\n      tool:      ${t_name}\n      at:        [(${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm)]\n      z_top:     ${fmt_cb_fixed(op1_zt, 3u32)}mm\n      depth:     ${fmt_cb_fixed(op1_dc, 3u32)}mm\n      depth_ref: ${op1_dref}\n    }\n  }\n")
                     }
                 }
                 if emit_op2 {
@@ -2240,10 +2628,9 @@ priv fn synthesize_missed_cyl_bores_dsl(
                     if is_pocket {
                         let cnm = "cb_c2_${emitted}"
                         contours_dsl.push("contour ${cnm} {\n  circle center: (${fmt_cb_fixed(x2, 3u32)}mm, ${fmt_cb_fixed(y2, 3u32)}mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
-                        op2_dsl.push("\n  step \"Compound Op2 Cyl Bore ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    pocket {\n      tool:      ${t_name}\n      boundary:  ${cnm}\n      z_top:     ${fmt_cb_fixed(op2_zt, 3u32)}mm\n      z_bottom:  ${fmt_cb_fixed(op2_zb, 3u32)}mm\n      step_down: ${fmt_cb_fixed(std.f64.clamp(std.f64.min(t_dia * 0.6, op2_dc), 0.5, op2_dc), 3u32)}mm\n      step_over: 50%\n      speed:     6000 rpm\n      feed:      600 mm/min\n      coolant:   flood\n    }\n  }\n")
+                        op2_dsl.push("\n  step \"Compound Op2 Cyl Bore ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    pocket {\n      tool:      ${t_name}\n      boundary:  ${cnm}\n      z_top:     ${fmt_cb_fixed(op2_zt, 3u32)}mm\n      z_bottom:  ${fmt_cb_fixed(op2_zb, 3u32)}mm\n    }\n  }\n")
                     } else {
-                        let peck = std.f64.clamp(t_dia * 1.5, 1.0, 6.0)
-                        op2_dsl.push("\n  step \"Compound Op2 Cyl Drill ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    drill {\n      tool:      ${t_name}\n      at:        [(${fmt_cb_fixed(x2, 3u32)}mm, ${fmt_cb_fixed(y2, 3u32)}mm)]\n      z_top:     ${fmt_cb_fixed(op2_zt, 3u32)}mm\n      depth:     ${fmt_cb_fixed(op2_dc, 3u32)}mm\n      depth_ref: ${op2_dref}\n      peck:      ${fmt_cb_fixed(peck, 2u32)}mm\n      speed:     6000 rpm\n      feed:      400 mm/min\n      coolant:   flood\n    }\n  }\n")
+                        op2_dsl.push("\n  step \"Compound Op2 Cyl Drill ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    drill {\n      tool:      ${t_name}\n      at:        [(${fmt_cb_fixed(x2, 3u32)}mm, ${fmt_cb_fixed(y2, 3u32)}mm)]\n      z_top:     ${fmt_cb_fixed(op2_zt, 3u32)}mm\n      depth:     ${fmt_cb_fixed(op2_dc, 3u32)}mm\n      depth_ref: ${op2_dref}\n    }\n  }\n")
                     }
                 }
                 if emit_mt2 {
@@ -2251,11 +2638,10 @@ priv fn synthesize_missed_cyl_bores_dsl(
                     if is_pocket {
                         let cnm = "cb_mt2_${emitted}"
                         contours_dsl.push("contour ${cnm} {\n  circle center: (0mm, 0mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
-                        op2_dsl.push("\n  step \"Op 2 Sub-Spindle Cyl Bore ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CB_MT2_${emitted}\" (tilt_b: 180deg, rotate_c: 0deg, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      pocket {\n        tool:      ${t_name}\n        boundary:  ${cnm}\n        z_top:     0.05mm\n        z_bottom:  -${fmt_cb_fixed(mt2_dc, 3u32)}mm\n        step_down: ${fmt_cb_fixed(std.f64.clamp(std.f64.min(t_dia * 0.6, mt2_dc), 0.5, mt2_dc), 3u32)}mm\n        step_over: 50%\n        speed:     6000 rpm\n        feed:      600 mm/min\n        coolant:   flood\n      }\n    }\n  }\n")
+                        op2_dsl.push("\n  step \"Op 2 Sub-Spindle Cyl Bore ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CB_MT2_${emitted}\" (tilt_b: 180deg, rotate_c: 0deg, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      pocket {\n        tool:      ${t_name}\n        boundary:  ${cnm}\n        z_top:     0.05mm\n        z_bottom:  -${fmt_cb_fixed(mt2_dc, 3u32)}mm\n      }\n    }\n  }\n")
                     } else {
                         let d_ref = if is_through { "full_dia" } else { "tip" }
-                        let peck = std.f64.clamp(t_dia * 1.5, 1.0, 6.0)
-                        op2_dsl.push("\n  step \"Op 2 Sub-Spindle Cyl Drill ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CB_MT2_${emitted}\" (tilt_b: 180deg, rotate_c: 0deg, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      drill {\n        tool:      ${t_name}\n        at:        [(0mm, 0mm)]\n        z_top:     0.05mm\n        depth:     ${fmt_cb_fixed(mt2_dc + 0.05, 3u32)}mm\n        depth_ref: ${d_ref}\n        peck:      ${fmt_cb_fixed(peck, 2u32)}mm\n        speed:     6000 rpm\n        feed:      400 mm/min\n        coolant:   flood\n      }\n    }\n  }\n")
+                        op2_dsl.push("\n  step \"Op 2 Sub-Spindle Cyl Drill ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CB_MT2_${emitted}\" (tilt_b: 180deg, rotate_c: 0deg, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      drill {\n        tool:      ${t_name}\n        at:        [(0mm, 0mm)]\n        z_top:     0.05mm\n        depth:     ${fmt_cb_fixed(mt2_dc + 0.05, 3u32)}mm\n        depth_ref: ${d_ref}\n      }\n    }\n  }\n")
                     }
                 }
             }
@@ -2284,8 +2670,9 @@ priv fn synthesize_missed_cyl_bores_dsl(
             } else {
                 "dr_cb_${d_tag}_r${r_bucket}"
             }
-            let gl = rc + 50.0
-            let tool_line = "  tool ${t_name} { type: ${t_type}, dia: ${fmt_cb_fixed(t_dia, 2u32)}mm${extra}, flute_len: ${fmt_cb_fixed(fl, 2u32)}mm, reach: ${fmt_cb_fixed(rc, 2u32)}mm, shank_dia: ${fmt_cb_fixed(t_dia, 2u32)}mm, holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm, holder_len: 40mm, gauge_len: ${fmt_cb_fixed(gl, 2u32)}mm }\n"
+            let hd_s = if hd < 32.0 { ", holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm" } else { "" }
+            let gl_s = if is_round_bar { ", gauge_len: ${fmt_cb_fixed(rc + 50.0, 2u32)}mm" } else { "" }
+            let tool_line = "  tool ${t_name} { type: ${t_type}, dia: ${fmt_cb_fixed(t_dia, 2u32)}mm${extra}, flute_len: ${fmt_cb_fixed(fl, 2u32)}mm, reach: ${fmt_cb_fixed(rc, 2u32)}mm${hd_s}${gl_s} }\n"
             emitted += 1u64
             tools_dsl.push(tool_line)
             let a_deg = std.f64.acos(std.f64.clamp(app_dir.z, -1.0, 1.0)) * (180.0 / std.f64.PI)
@@ -2299,11 +2686,10 @@ priv fn synthesize_missed_cyl_bores_dsl(
             if is_pocket {
                 let cnm = "cb_c_${emitted}"
                 contours_dsl.push("contour ${cnm} {\n  circle center: (0mm, 0mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
-                op1_dsl.push("\n  step \"Compound 3+2 Cyl Bore ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CB_WP_${emitted}\" (${wp_ang_s}, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      pocket {\n        tool:      ${t_name}\n        boundary:  ${cnm}\n        z_top:     0.05mm\n        z_bottom:  -${fmt_cb_fixed(dep, 3u32)}mm\n        step_down: ${fmt_cb_fixed(std.f64.clamp(std.f64.min(t_dia * 0.6, dep), 0.5, dep), 3u32)}mm\n        step_over: 50%\n        speed:     6000 rpm\n        feed:      600 mm/min\n        coolant:   flood\n      }\n    }\n  }\n")
+                op1_dsl.push("\n  step \"Compound 3+2 Cyl Bore ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CB_WP_${emitted}\" (${wp_ang_s}, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      pocket {\n        tool:      ${t_name}\n        boundary:  ${cnm}\n        z_top:     0.05mm\n        z_bottom:  -${fmt_cb_fixed(dep, 3u32)}mm\n      }\n    }\n  }\n")
             } else {
                 let d_ref = if !has_tip_cone && is_through { "full_dia" } else { "tip" }
-                let peck = std.f64.clamp(t_dia * 1.5, 1.0, 6.0)
-                op1_dsl.push("\n  step \"Compound 3+2 Cyl Drill ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CB_WP_${emitted}\" (${wp_ang_s}, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      drill {\n        tool:      ${t_name}\n        at:        [(0mm, 0mm)]\n        z_top:     0.05mm\n        depth:     ${fmt_cb_fixed(dep + tip_cone_h + 0.05, 3u32)}mm\n        depth_ref: ${d_ref}\n        peck:      ${fmt_cb_fixed(peck, 2u32)}mm\n        speed:     6000 rpm\n        feed:      400 mm/min\n        coolant:   flood\n      }\n    }\n  }\n")
+                op1_dsl.push("\n  step \"Compound 3+2 Cyl Drill ${emitted} (D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CB_WP_${emitted}\" (${wp_ang_s}, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      drill {\n        tool:      ${t_name}\n        at:        [(0mm, 0mm)]\n        z_top:     0.05mm\n        depth:     ${fmt_cb_fixed(dep + tip_cone_h + 0.05, 3u32)}mm\n        depth_ref: ${d_ref}\n      }\n    }\n  }\n")
             }
         }
     }
@@ -2701,9 +3087,11 @@ priv fn synthesize_missed_cone_chamfers_dsl(
         let max_ch_rc = ((8.0 * t_dia) * 100.0).floor() / 100.0
         if dz_clr + 1.0 > max_ch_rc { continue }
         let rc = std.f64.min(std.f64.max(dz_clr + 15.0, 25.0), max_ch_rc)
-        let gl = rc + 50.0
         let ang_s = if is_45 { "90" } else { fmt_cb_fixed(inc_deg, 1u32) }
-        let tool_line = "  tool ${t_name} { type: chamfer_mill, dia: ${fmt_cb_fixed(t_dia, 2u32)}mm, angle: ${ang_s}deg, tip_rad: 0mm, reach: ${fmt_cb_fixed(rc, 2u32)}mm, shank_dia: ${fmt_cb_fixed(shank, 2u32)}mm, holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm, holder_len: 40mm, gauge_len: ${fmt_cb_fixed(gl, 2u32)}mm }\n"
+        let shank_s = if (shank - t_dia).abs() > 0.01 { ", shank_dia: ${fmt_cb_fixed(shank, 2u32)}mm" } else { "" }
+        let hd_s = if hd < 32.0 { ", holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm" } else { "" }
+        let gl_s = if is_round_bar { ", gauge_len: ${fmt_cb_fixed(rc + 50.0, 2u32)}mm" } else { "" }
+        let tool_line = "  tool ${t_name} { type: chamfer_mill, dia: ${fmt_cb_fixed(t_dia, 2u32)}mm, angle: ${ang_s}deg, tip_rad: 0mm, reach: ${fmt_cb_fixed(rc, 2u32)}mm${shank_s}${hd_s}${gl_s} }\n"
 
         let sin_tilt_ch = std.f64.sqrt(std.f64.max(0.0, 1.0 - app_dir.z * app_dir.z))
         let ch_is_vert = app_dir.z.abs() > 0.999 && r_max * sin_tilt_ch <= 0.02
@@ -2720,7 +3108,7 @@ priv fn synthesize_missed_cone_chamfers_dsl(
             tools_dsl.push(tool_line)
             let cnm = "ch_c_${emitted}"
             contours_dsl.push("contour ${cnm} {\n  circle center: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
-            op1_dsl.push("\n  step \"Compound ${inc_tag}deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    edge_break {\n      tool:    ${t_name}\n      contour: ${cnm}\n      side:    ${side_s}\n      z_face:  ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm\n      size:    ${fmt_cb_fixed(size, 3u32)}mm\n      speed:   8000 rpm\n      feed:    1200 mm/min\n      coolant: flood\n    }\n  }\n")
+            op1_dsl.push("\n  step \"Compound ${inc_tag}deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    edge_break {\n      tool:    ${t_name}\n      contour: ${cnm}\n      side:    ${side_s}\n      z_face:  ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm\n      size:    ${fmt_cb_fixed(size, 3u32)}mm\n    }\n  }\n")
         } else if ch_is_vert && app_dir.z < 0.0 {
             if has_op2 || can_create_op2 {
                 let z2 = -mouth_pt.z - sdz
@@ -2736,19 +3124,19 @@ priv fn synthesize_missed_cone_chamfers_dsl(
                 tools_dsl.push(tool_line)
                 let cnm = "ch_c2_${emitted}"
                 contours_dsl.push("contour ${cnm} {\n  circle center: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(-mouth_pt.y, 3u32)}mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
-                op2_dsl.push("\n  step \"Compound Op2 ${inc_tag}deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    edge_break {\n      tool:    ${t_name}\n      contour: ${cnm}\n      side:    ${side_s}\n      z_face:  ${fmt_cb_fixed(z2, 3u32)}mm\n      size:    ${fmt_cb_fixed(size, 3u32)}mm\n      speed:   8000 rpm\n      feed:    1200 mm/min\n      coolant: flood\n    }\n  }\n")
+                op2_dsl.push("\n  step \"Compound Op2 ${inc_tag}deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    edge_break {\n      tool:    ${t_name}\n      contour: ${cnm}\n      side:    ${side_s}\n      z_face:  ${fmt_cb_fixed(z2, 3u32)}mm\n      size:    ${fmt_cb_fixed(size, 3u32)}mm\n    }\n  }\n")
             } else if has_mt_sub {
                 emitted += 1u64
                 tools_dsl.push(tool_line)
                 let cnm = "ch_mt2_${emitted}"
                 contours_dsl.push("contour ${cnm} {\n  circle center: (0mm, 0mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
-                op2_dsl.push("\n  step \"Op 2 Sub-Spindle ${inc_tag}deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CH_MT2_${emitted}\" (tilt_b: 180deg, rotate_c: 0deg, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      edge_break {\n        tool:    ${t_name}\n        contour: ${cnm}\n        side:    ${side_s}\n        z_face:  0mm\n        size:    ${fmt_cb_fixed(size, 3u32)}mm\n        speed:   8000 rpm\n        feed:    1200 mm/min\n        coolant: flood\n      }\n    }\n  }\n")
+                op2_dsl.push("\n  step \"Op 2 Sub-Spindle ${inc_tag}deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CH_MT2_${emitted}\" (tilt_b: 180deg, rotate_c: 0deg, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      edge_break {\n        tool:    ${t_name}\n        contour: ${cnm}\n        side:    ${side_s}\n        z_face:  0mm\n        size:    ${fmt_cb_fixed(size, 3u32)}mm\n      }\n    }\n  }\n")
             } else if is_round_bar {
                 emitted += 1u64
                 tools_dsl.push(tool_line)
                 let cnm = "ch_c_${emitted}"
                 contours_dsl.push("contour ${cnm} {\n  circle center: (0mm, 0mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
-                op1_dsl.push("\n  step \"Compound 3+2 ${inc_tag}deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CH_WP_${emitted}\" (tilt_b: 180deg, rotate_c: 0deg, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      edge_break {\n        tool:    ${t_name}\n        contour: ${cnm}\n        side:    ${side_s}\n        z_face:  0mm\n        size:    ${fmt_cb_fixed(size, 3u32)}mm\n        speed:   8000 rpm\n        feed:    1200 mm/min\n        coolant: flood\n      }\n    }\n  }\n")
+                op1_dsl.push("\n  step \"Compound 3+2 ${inc_tag}deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CH_WP_${emitted}\" (tilt_b: 180deg, rotate_c: 0deg, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      edge_break {\n        tool:    ${t_name}\n        contour: ${cnm}\n        side:    ${side_s}\n        z_face:  0mm\n        size:    ${fmt_cb_fixed(size, 3u32)}mm\n      }\n    }\n  }\n")
             }
         } else {
             emitted += 1u64
@@ -2763,7 +3151,7 @@ priv fn synthesize_missed_cone_chamfers_dsl(
                 "tilt_a: ${fmt_cb_fixed(a_deg, 3u32)}deg, rotate_c: ${fmt_cb_fixed(c_deg, 3u32)}deg"
             }
             contours_dsl.push("contour ${cnm} {\n  circle center: (0mm, 0mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
-            op1_dsl.push("\n  step \"Compound 3+2 ${inc_tag}deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CH_WP_${emitted}\" (${wp_ang_s}, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      edge_break {\n        tool:    ${t_name}\n        contour: ${cnm}\n        side:    ${side_s}\n        z_face:  0mm\n        size:    ${fmt_cb_fixed(size, 3u32)}mm\n        speed:   8000 rpm\n        feed:    1200 mm/min\n        coolant: flood\n      }\n    }\n  }\n")
+            op1_dsl.push("\n  step \"Compound 3+2 ${inc_tag}deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CH_WP_${emitted}\" (${wp_ang_s}, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      edge_break {\n        tool:    ${t_name}\n        contour: ${cnm}\n        side:    ${side_s}\n        z_face:  0mm\n        size:    ${fmt_cb_fixed(size, 3u32)}mm\n      }\n    }\n  }\n")
         }
     }
     (tools_dsl, contours_dsl, op1_dsl, op2_dsl, emitted, eff_op1_vz, eff_op2_vz)
@@ -3214,14 +3602,14 @@ priv fn synthesize_missed_vgrooves_dsl(
             let d_tag: i64 = (t_dia * 100.0 + 0.5).floor().to_i64()
             let r_bucket: i64 = (rc * 100.0 + 0.5).floor().to_i64()
             let t_name = "em_vg_${d_tag}_r${r_bucket}"
-            let gl = rc + 50.0
             let dup_vg_t = false
             for stn in seen_vg_tools {
                 if stn == t_name { dup_vg_t = true; break }
             }
             if !dup_vg_t {
                 seen_vg_tools.push(t_name.clone())
-                tools_dsl.push("  tool ${t_name} { type: flat_end_mill, dia: ${fmt_cb_fixed(t_dia, 2u32)}mm, flutes: 2, center_cutting: true, flute_len: ${fmt_cb_fixed(fl, 2u32)}mm, reach: ${fmt_cb_fixed(rc, 2u32)}mm, shank_dia: 3.00mm, holder_dia: 10.00mm, holder_len: 40mm, gauge_len: ${fmt_cb_fixed(gl, 2u32)}mm }\n")
+                let gl_s = if is_round_bar { ", gauge_len: ${fmt_cb_fixed(rc + 50.0, 2u32)}mm" } else { "" }
+                tools_dsl.push("  tool ${t_name} { type: flat_end_mill, dia: ${fmt_cb_fixed(t_dia, 2u32)}mm, flute_len: ${fmt_cb_fixed(fl, 2u32)}mm, reach: ${fmt_cb_fixed(rc, 2u32)}mm, shank_dia: 3.00mm, holder_dia: 10.00mm${gl_s} }\n")
             }
 
             let use_op2 = app_d.z < -0.41 && has_op2
@@ -3259,8 +3647,7 @@ priv fn synthesize_missed_vgrooves_dsl(
             let cnm = if use_op2 { "vg_c2_${emitted}" } else { "vg_c_${emitted}" }
             contours_dsl.push("contour ${cnm} {\n  polygon points: [ (0.000mm, 0.000mm), (${fmt_cb_fixed(p1_out.0, 3u32)}mm, ${fmt_cb_fixed(p1_out.1, 3u32)}mm), (${fmt_cb_fixed(p2_out.0, 3u32)}mm, ${fmt_cb_fixed(p2_out.1, 3u32)}mm) ]\n}\n\n")
             let wp_nm = if use_op2 { "VG_WP2_${emitted}" } else { "VG_WP_${emitted}" }
-            let sd_cut = std.f64.min(std.f64.min(z_top - z_bot, fl), std.f64.max(t_dia * 1.5, 0.15))
-            let step_dsl = "\n  step \"Compound V-Groove ${emitted} (F${ca.face_idx}+F${cb.face_idx})\" {\n    work_plane \"${wp_nm}\" (tilt_a: ${fmt_cb_fixed(a_deg, 3u32)}deg, rotate_c: ${fmt_cb_fixed(c_deg, 3u32)}deg, origin: (${fmt_cb_fixed(w0_f.x, 3u32)}mm, ${fmt_cb_fixed(w0_f.y, 3u32)}mm, ${fmt_cb_fixed(w0_f.z, 3u32)}mm)) {\n      pocket {\n        tool:      ${t_name}\n        boundary:  ${cnm}\n        z_top:     ${fmt_cb_fixed(z_top, 3u32)}mm\n        z_bottom:  ${fmt_cb_fixed(z_bot, 3u32)}mm\n        step_down: ${fmt_cb_fixed(sd_cut, 3u32)}mm\n        step_over: 50%\n        speed:     12000 rpm\n        feed:      400 mm/min\n        coolant:   flood\n      }\n    }\n  }\n"
+            let step_dsl = "\n  step \"Compound V-Groove ${emitted} (F${ca.face_idx}+F${cb.face_idx})\" {\n    work_plane \"${wp_nm}\" (tilt_a: ${fmt_cb_fixed(a_deg, 3u32)}deg, rotate_c: ${fmt_cb_fixed(c_deg, 3u32)}deg, origin: (${fmt_cb_fixed(w0_f.x, 3u32)}mm, ${fmt_cb_fixed(w0_f.y, 3u32)}mm, ${fmt_cb_fixed(w0_f.z, 3u32)}mm)) {\n      pocket {\n        tool:      ${t_name}\n        boundary:  ${cnm}\n        z_top:     ${fmt_cb_fixed(z_top, 3u32)}mm\n        z_bottom:  ${fmt_cb_fixed(z_bot, 3u32)}mm\n      }\n    }\n  }\n"
             if use_op2 { op2_dsl.push(step_dsl) } else { op1_dsl.push(step_dsl) }
         }
     }
@@ -3335,7 +3722,12 @@ priv fn upgrade_gantry_for_work_planes_dsl(cnc: str, sdx: f64, sdy: f64, sdz: f6
     out
 }
 
-priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
+priv fn run_compound_cam(
+    opts: CompoundCamCliOpts,
+    cached_mesh_raw: [u8],
+    want_mesh_cache: bool,
+    mut out_mesh_cache: Vec<u8>,
+) -> (u8, str) {
     let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
     let (placed, _, _) = match d2cnc_step_core.step_brep.import_step_bodies(opts.step_src, mut fuel) {
         .Ok(res) => move res,
@@ -3345,8 +3737,12 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
         return err_out(1u8, "STEP file contains no solid bodies")
     }
     let body = placed[0]
-    let plan = match d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(body.brep, 0.0, 0.0, mut fuel) {
-        .Ok(p) => move p,
+    let cmp_stock_vol = match d2cnc_brep_core.measure.compute_mass_properties_snap(body.brep.snap, 1e-2) {
+        .Ok(mp) => mp.volume_mm3.abs(),
+        .Err(_) => 0.0,
+    }
+    let cmp_stock = match d2cnc_defeature_cam.surface_graph.detect_stock_envelope(body.brep, 0.0, 0.0, cmp_stock_vol) {
+        .Ok(s) => s,
         .Err(err) => { return err_out(1u8, format_cad_error(err)) },
     }
     let dec_aud: Result<d2cnc_defeature_cam.closed_loop.FaceAuditResponse, str> = try {
@@ -3379,9 +3775,9 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
     let (sdx, sdy, sdz) = match parse_stock_dims_from_cnc(opts.base_cnc) {
         .Some(t) => t,
         .None => (
-            if plan.stock.dims_mm.len() >= 1u64 { plan.stock.dims_mm[0u64] } else { 10.0 },
-            if plan.stock.dims_mm.len() >= 2u64 { plan.stock.dims_mm[1u64] } else { 10.0 },
-            if plan.stock.dims_mm.len() >= 3u64 { plan.stock.dims_mm[2u64] } else { 10.0 },
+            if cmp_stock.dims_mm.len() >= 1u64 { cmp_stock.dims_mm[0u64] } else { 10.0 },
+            if cmp_stock.dims_mm.len() >= 2u64 { cmp_stock.dims_mm[1u64] } else { 10.0 },
+            if cmp_stock.dims_mm.len() >= 3u64 { cmp_stock.dims_mm[2u64] } else { 10.0 },
         ),
     }
     let has_op2 = opts.base_cnc.contains("flip_front_to_back")
@@ -3397,7 +3793,7 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
             .Err(msg) => { return err_out(2u8, msg) },
         }
     } else {
-        build_stock_to_cnc_4x4(plan.stock, 2.0)
+        build_stock_to_cnc_4x4(cmp_stock, 2.0)
     }
     if xf_vec.len() < 16u64 {
         return err_out(2u8, "stock_frame_to_cnc requires 16 elements")
@@ -3432,30 +3828,16 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
         -sdz + 2.0
     }
 
-    // Tessellate in exact Op 1 CNC frame for uncut face bboxes & Pillar B packets.
-    let frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(plan.stock)
-    let bb = match d2cnc_brep_core.measure.compute_bbox(body.brep, true) {
-        .Ok(b) => b,
-        .Err(err) => { return err_out(1u8, format_cad_error(err)) },
-    }
+    // Tessellate (or load `--mesh-cache`) in exact Op 1 CNC frame for uncut face bboxes & Pillar B packets.
+    let frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(cmp_stock)
     let slicer_cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {
         enable_3p2_tilted: opts.allow_tilted,
         enable_op2_flip: !opts.no_op2,
     }
-    let tol = d2cnc_tess_core.mesh.MeshTolerance {
-        linear_deflection_mm: slicer_cfg.tess_deflection_mm,
-        angular_deflection_rad: slicer_cfg.tess_angle_rad,
-        relative: false,
-    }
-    let tp = match d2cnc_tess_core.mesh.plan_tessellation(body.brep, tol, bb.diagonal()) {
-        .Ok(p) => move p,
+    let mesh = match get_or_tessellate_mesh(body.brep, slicer_cfg.tess_deflection_mm, 0.08, false, cached_mesh_raw, want_mesh_cache, mut out_mesh_cache, mut fuel) {
+        .Ok(m) => m,
         .Err(err) => { return err_out(1u8, format_cad_error(err)) },
     }
-    let cert = match d2cnc_tess_core.mesh.evaluate_tessellation(move tp, mut fuel) {
-        .Ok(c) => move c,
-        .Err(err) => { return err_out(1u8, format_cad_error(err)) },
-    }
-    let mesh = cert.mesh
     let n_pos = mesh.positions.len()
     let n_tri = mesh.triangles.len()
     let cpos: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(n_pos)
@@ -3546,7 +3928,7 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
             op2_vise_top_z_mm: op2_vz,
             uncut_face_bboxes_cnc: uncut_bbs,
         }
-        match d2cnc_defeature_cam.residual_slicer.synthesize_residual_slicer_for_targets(body.brep, plan.stock, slicer_cfg, comp_opts, mut fuel) {
+        match d2cnc_defeature_cam.residual_slicer.synthesize_residual_slicer_for_targets(body.brep, cmp_stock, slicer_cfg, comp_opts, mut fuel) {
             .Ok(frag) => {
                 slicer_sum = frag.summary
                 if !frag.tools_dsl.is_empty() {
@@ -3563,7 +3945,7 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
                         cnc_out = splice_before_last_brace(cnc_out, frag.op2_steps_dsl)
                     } else if !opts.no_op2 {
                         let clr_rad = (0.5 * std.f64.hypot(sdx, sdy) + sdz + 25.0).ceil()
-                        let op2_blk = "\nsetup \"Op 2 — Residual Underside (Flipped)\" (axis: +Z) {\n  workholding {\n    type:         five_axis_vise\n    from_setup:   1\n    flip:         \"flip_front_to_back\"\n    vise_top_z:   ${op2_vz}mm\n    riser_height: 25mm\n  }\n  datum {\n    work_offset: \"G55\"\n    x_zero:      stock_center\n    y_zero:      stock_center\n    z_zero:      stock_top\n  }\n  safety {\n    retract_z:            25mm\n    clearance_z:          3mm\n    clearance_sphere_rad: ${clr_rad}mm\n  }\n${frag.op2_steps_dsl}}\n"
+                        let op2_blk = "\nsetup \"Op 2 — Residual Underside (Flipped)\" (axis: +Z) {\n  workholding {\n    type:         five_axis_vise\n    from_setup:   1\n    flip:         \"flip_front_to_back\"\n    vise_top_z:   ${op2_vz}mm\n    riser_height: 25mm\n  }\n  datum {\n    x_zero:      stock_center\n    y_zero:      stock_center\n    z_zero:      stock_top\n  }\n  safety {\n    retract_z:            25mm\n    clearance_z:          3mm\n    clearance_sphere_rad: ${clr_rad}mm\n  }\n${frag.op2_steps_dsl}}\n"
                         cnc_out.push(op2_blk)
                         has_op2 = true
                     }
@@ -3619,7 +4001,7 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
                     cnc_out = splice_before_last_brace(cnc_out, op2_sf)
                 } else if !opts.no_op2 && cnc_out.contains("five_axis_vise") {
                     let clr_rad = (0.5 * std.f64.hypot(sdx, sdy) + sdz + 25.0).ceil()
-                    let op2_blk = "\nsetup \"Op 2 — Residual Underside (Flipped)\" (axis: +Z) {\n  workholding {\n    type:         five_axis_vise\n    from_setup:   1\n    flip:         \"flip_front_to_back\"\n    vise_top_z:   ${op2_vz}mm\n    riser_height: 25mm\n  }\n  datum {\n    work_offset: \"G55\"\n    x_zero:      stock_center\n    y_zero:      stock_center\n    z_zero:      stock_top\n  }\n  safety {\n    retract_z:            25mm\n    clearance_z:          3mm\n    clearance_sphere_rad: ${clr_rad}mm\n  }\n${op2_sf}}\n"
+                    let op2_blk = "\nsetup \"Op 2 — Residual Underside (Flipped)\" (axis: +Z) {\n  workholding {\n    type:         five_axis_vise\n    from_setup:   1\n    flip:         \"flip_front_to_back\"\n    vise_top_z:   ${op2_vz}mm\n    riser_height: 25mm\n  }\n  datum {\n    x_zero:      stock_center\n    y_zero:      stock_center\n    z_zero:      stock_top\n  }\n  safety {\n    retract_z:            25mm\n    clearance_z:          3mm\n    clearance_sphere_rad: ${clr_rad}mm\n  }\n${op2_sf}}\n"
                     cnc_out.push(op2_blk)
                 }
             }
@@ -3697,7 +4079,7 @@ priv fn run_compound_cam(opts: CompoundCamCliOpts) -> (u8, str) {
                     cnc_out = splice_raw_before_first_setup_close(cnc_out, ch_op2)
                 } else if can_create_op2 {
                     let clr_rad = (0.5 * std.f64.hypot(sdx, sdy) + sdz + 25.0).ceil()
-                    let op2_blk = "\nsetup \"Op 2 — Residual Underside (Flipped)\" (axis: +Z) {\n  workholding {\n    type:         five_axis_vise\n    from_setup:   1\n    flip:         \"flip_front_to_back\"\n    vise_top_z:   ${op2_vz}mm\n    riser_height: 25mm\n  }\n  datum {\n    work_offset: \"G55\"\n    x_zero:      stock_center\n    y_zero:      stock_center\n    z_zero:      stock_top\n  }\n  safety {\n    retract_z:            25mm\n    clearance_z:          3mm\n    clearance_sphere_rad: ${clr_rad}mm\n  }\n${ch_op2}}\n"
+                    let op2_blk = "\nsetup \"Op 2 — Residual Underside (Flipped)\" (axis: +Z) {\n  workholding {\n    type:         five_axis_vise\n    from_setup:   1\n    flip:         \"flip_front_to_back\"\n    vise_top_z:   ${op2_vz}mm\n    riser_height: 25mm\n  }\n  datum {\n    x_zero:      stock_center\n    y_zero:      stock_center\n    z_zero:      stock_top\n  }\n  safety {\n    retract_z:            25mm\n    clearance_z:          3mm\n    clearance_sphere_rad: ${clr_rad}mm\n  }\n${ch_op2}}\n"
                     cnc_out.push(op2_blk)
                     has_op2 = true
                 }
@@ -3738,11 +4120,38 @@ priv struct ResidualCamCliOpts {
     no_op2: bool
     no_surface: bool
     analytical_first: bool
+    analytical_only: bool
     universal_analytical: bool
+    ua_min_stage1_cov: f64
     cnc_only: bool
 }
 
-priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
+/// Counts exact analytical (`Plane` + `Cylinder` + `Cone`) faces in a B-Rep.
+/// Stage 1 PA can cover vertical extruded `NurbsSurf` walls (e.g. involute gear teeth) ONLY when
+/// at least one planar/cylindrical/conical anchor face exists; a 100% freeform solid with zero
+/// `Plane`/`Cylinder`/`Cone` faces is mathematically guaranteed to emit `stage1_ops == 0` and
+/// can abort before any fine NURBS tessellation runs.
+priv fn pa_coverable_face_count(snap: d2cnc_brep_core.topo.BrepSnapshot) -> u64 {
+    let n: u64 = 0u64
+    let n_surf = snap.surfaces.len()
+    for fi in 0..snap.faces.len() {
+        let .Some(frec) = snap.get_face(fi) else { continue }
+        let sid = frec.surf_id.to_u64()
+        if sid >= n_surf { continue }
+        match snap.surfaces[sid] {
+            .Plane { .. } | .Cylinder { .. } | .Cone { .. } => { n += 1u64 }
+            _ => {}
+        }
+    }
+    n
+}
+
+priv fn run_residual_cam(
+    opts: ResidualCamCliOpts,
+    cached_mesh_raw: [u8],
+    want_mesh_cache: bool,
+    mut out_mesh_cache: Vec<u8>,
+) -> (u8, str) {
     let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
     let (placed, _, _) = match d2cnc_step_core.step_brep.import_step_bodies(opts.step_src, mut fuel) {
         .Ok(res) => move res,
@@ -3752,16 +4161,31 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
         return err_out(1u8, "STEP file contains no solid bodies")
     }
     let body = placed[0]
+    let total_faces_all: u64 = body.brep.snap.faces.len()
+    let pa_cov_ub_cnt: u64 = pa_coverable_face_count(body.brep.snap)
+    let probed_stage1_cov: f64 = 0.0
+    let probed_stage1_ops: u64 = 0u64
+    let cached_stock_opt: Option<d2cnc_defeature_cam.surface_graph.StockEnvelope> = .None
+    let shared_mesh_opt: Option<d2cnc_tess_core.mesh.MeshOutput> = .None
     if opts.universal_analytical && opts.audit_json.is_empty() {
         let ua_frame = d2cnc_defeature_cam.prismatic_analytical.choose_prismatic_frame(body.brep.snap)
-        let ua_stock_vol = match d2cnc_brep_core.measure.compute_mass_properties_snap(body.brep.snap, 1e-4) {
+        let ua_stock_vol = match d2cnc_brep_core.measure.compute_mass_properties_snap(body.brep.snap, 1e-2) {
             .Ok(mp) => mp.volume_mm3.abs(),
             .Err(_) => 0.0,
         }
         let ua_stock_opt: Option<d2cnc_defeature_cam.surface_graph.StockEnvelope> = .None
+        let ua_stock_kind = "block"
         if d2cnc_defeature_cam.surface_graph.detect_stock_envelope(body.brep, 0.0, 0.0, ua_stock_vol) is .Ok(ua_stock) {
             ua_frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(ua_stock)
-            ua_stock_opt = .Some(ua_stock)
+            ua_stock_kind = ua_stock.kind.clone()
+            ua_stock_opt = .Some(ua_stock.clone())
+            cached_stock_opt = .Some(ua_stock)
+        }
+        if total_faces_all == 0u64 || pa_cov_ub_cnt == 0u64 {
+            if opts.cnc_only {
+                return (0u8, "")
+            }
+            return (0u8, "${std.json.encode(CliResidualCamJson { ok: true, stock_kind: ua_stock_kind, stage1_cov: 0.0, stage1_ops: 0u64, total_faces: total_faces_all, ua_aborted: true, clearnc_source: "" })}\n")
         }
         let ua_cfg = d2cnc_defeature_cam.prismatic_analytical.AnalyticalPrismaticConfig {
             stock_margin_xy_mm: opts.radial_allow_mm,
@@ -3770,7 +4194,36 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
             emit_op2_flip: !opts.no_op2,
             program_name: basename_stem(opts.path),
         }
-        let ua_res = d2cnc_defeature_cam.prismatic_analytical.synthesize_analytical_prismatic(body.brep.snap, ua_frame, ua_cfg)
+        let ua_rs_cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {
+            stock_margin_xy_mm: opts.radial_allow_mm,
+            stock_margin_z_mm: opts.axial_allow_mm,
+            enable_3p2_cardinal: !opts.no_3p2,
+            enable_3p2_tilted: !opts.no_3p2 && !opts.no_tilted,
+            enable_op2_flip: !opts.no_op2,
+        }
+        // Single-pass in-process mesh reuse for UA (`#46` P3):
+        // - On mega-parts (`nf > 1000`), `prismatic_analytical`'s own `op1_defl` is already
+        //   `0.015mm`, so reuse `shared_mesh_opt` (`--mesh-cache`) directly across Stage 1 and 2A/2B.
+        // - On `nf <= 1000`, keep `synthesize_analytical_prismatic`'s exact `0.008mm`/`0.012mm`
+        //   mesh so tight `0.005..0.02mm` pocket/bevel prism guards never false-reject cavities,
+        //   while Stage 2A/2B still hits `--mesh-cache` directly without re-tessellating.
+        if total_faces_all > 1000u64 {
+            if get_or_tessellate_mesh(body.brep, ua_rs_cfg.tess_deflection_mm, 0.08, false, cached_mesh_raw, want_mesh_cache, mut out_mesh_cache, mut fuel) is .Ok(m) {
+                shared_mesh_opt = .Some(m)
+            }
+        }
+        let ua_res = match shared_mesh_opt {
+            .Some(um_ref) => d2cnc_defeature_cam.prismatic_analytical.synthesize_analytical_prismatic_with_mesh(body.brep.snap, ua_frame, ua_cfg, um_ref),
+            .None => d2cnc_defeature_cam.prismatic_analytical.synthesize_analytical_prismatic(body.brep.snap, ua_frame, ua_cfg),
+        }
+        let ua_stage1_ops = ua_res.outer_tier_count + ua_res.hole_op_count + ua_res.pocket_op_count
+        let ua_stage1_cov = if ua_res.total_faces > 0u64 {
+            ua_res.covered_faces.to_f64() / ua_res.total_faces.to_f64()
+        } else {
+            0.0
+        }
+        probed_stage1_cov = ua_stage1_cov
+        probed_stage1_ops = ua_stage1_ops
         let ua_is_high_cov = ua_res.total_faces > 0u64
             && ua_res.outer_tier_count > 0u64
             && ua_res.covered_faces * 100u64 >= ua_res.total_faces * 80u64
@@ -3787,37 +4240,36 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                 stock_dy_mm: ua_res.stock_dy_mm,
                 stock_dz_mm: ua_res.stock_dz_mm,
             }
-            return (0u8, "${std.json.encode(CliResidualCamJson { ok: true, slicer_summary: ua_sum, surface_covered_faces: ua_res.covered_faces.to_u32(), stock_frame_to_cnc: ua_res.stock_frame_to_cnc, clearnc_source: ua_dsl_folded })}\n")
+            return (0u8, "${std.json.encode(CliResidualCamJson { ok: true, slicer_summary: ua_sum, surface_covered_faces: ua_res.covered_faces.to_u32(), stock_kind: ua_stock_kind, stage1_cov: ua_stage1_cov, stage1_ops: ua_stage1_ops, total_faces: total_faces_all, ua_aborted: false, stock_frame_to_cnc: ua_res.stock_frame_to_cnc, clearnc_source: ua_dsl_folded })}\n")
+        }
+        // Wave 61 Smart Router Guard A (`#182`):
+        // - Zero-PA Abort: if Stage 1 PA emitted `0` ops (e.g. 100% B-Spline freeform), NEVER fall
+        //   through to monolithic `residual_slicer + residual_surface` without `--resume-csg`!
+        // - `--ua-min-stage1-cov <f>`: abort immediately when Stage 1 coverage is below threshold.
+        let ua_below_min_cov = opts.ua_min_stage1_cov > 0.0 && ua_stage1_cov + 1e-12 < opts.ua_min_stage1_cov
+        if ua_res.total_faces == 0u64
+            || ua_stage1_ops == 0u64
+            || ua_below_min_cov
+            || ua_res.covered_mask.len() != total_faces_all
+        {
+            if opts.cnc_only {
+                return (0u8, "")
+            }
+            return (0u8, "${std.json.encode(CliResidualCamJson { ok: true, stock_kind: ua_stock_kind, stage1_cov: ua_stage1_cov, stage1_ops: ua_stage1_ops, total_faces: total_faces_all, ua_aborted: true, clearnc_source: "" })}\n")
         }
         if ua_res.total_faces > 0u64
-            && (ua_res.outer_tier_count > 0u64 || ua_res.hole_op_count > 0u64 || ua_res.pocket_op_count > 0u64)
-            && ua_res.covered_mask.len() == body.brep.snap.faces.len()
+            && ua_stage1_ops > 0u64
+            && ua_res.covered_mask.len() == total_faces_all
         {
-            let ubb = match d2cnc_brep_core.measure.compute_bbox(body.brep, true) {
-                .Ok(b) => b,
-                .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+            let um = match shared_mesh_opt {
+                .Some(m) => m,
+                .None => {
+                    match get_or_tessellate_mesh(body.brep, ua_rs_cfg.tess_deflection_mm, 0.08, false, cached_mesh_raw, want_mesh_cache, mut out_mesh_cache, mut fuel) {
+                        .Ok(m2) => m2,
+                        .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+                    }
+                }
             }
-            let ua_rs_cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {
-                stock_margin_xy_mm: opts.radial_allow_mm,
-                stock_margin_z_mm: opts.axial_allow_mm,
-                enable_3p2_cardinal: !opts.no_3p2,
-                enable_3p2_tilted: !opts.no_3p2 && !opts.no_tilted,
-                enable_op2_flip: !opts.no_op2,
-            }
-            let utol = d2cnc_tess_core.mesh.MeshTolerance {
-                linear_deflection_mm: ua_rs_cfg.tess_deflection_mm,
-                angular_deflection_rad: ua_rs_cfg.tess_angle_rad,
-                relative: false,
-            }
-            let utp = match d2cnc_tess_core.mesh.plan_tessellation(body.brep, utol, ubb.diagonal()) {
-                .Ok(p) => move p,
-                .Err(err) => { return err_out(1u8, format_cad_error(err)) },
-            }
-            let ucert = match d2cnc_tess_core.mesh.evaluate_tessellation(move utp, mut fuel) {
-                .Ok(c) => move c,
-                .Err(err) => { return err_out(1u8, format_cad_error(err)) },
-            }
-            let um = ucert.mesh
             let ufx = ua_frame.x_dir
             let ufy = ua_frame.y_dir
             let ufz = ua_frame.z_dir
@@ -3849,18 +4301,28 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                 ucpos.push(d2cnc_brep_core.geom.Pt3.new(pf.x - ucx, pf.y - ucy, (pf.z - uz1) - utop))
             }
             let tri_is_planar: Vec<bool> = Vec.with_capacity(un_tri)
-            for _ in 0..un_tri { tri_is_planar.push(false) }
+            let tri_face_ids: Vec<u32> = Vec.with_capacity(un_tri)
+            for _ in 0..un_tri {
+                tri_is_planar.push(false)
+                tri_face_ids.push(4294967295u32)
+            }
             for fr_p in um.face_triangle_ranges {
-                let fi_p = fr_p.face_id.idx.to_u64()
+                let fi_u_p = fr_p.face_id.idx
+                let fi_p = fi_u_p.to_u64()
                 if fi_p >= unf { continue }
-                let .Some(frec_p) = usnap.get_face(fi_p) else { continue }
-                let sid_p = frec_p.surf_id.to_u64()
-                if sid_p >= usnap.surfaces.len() { continue }
-                if usnap.surfaces[sid_p] is .Plane { .. } {
-                    let s0_p = fr_p.start.to_u64(); let c0_p = fr_p.count.to_u64()
-                    for kp in 0..c0_p {
-                        let tip = s0_p + kp
-                        if tip < un_tri { tri_is_planar[tip] = true }
+                let s0_p = fr_p.start.to_u64(); let c0_p = fr_p.count.to_u64()
+                let is_pl_f = false
+                if usnap.get_face(fi_p) is .Some(frec_p) {
+                    let sid_p = frec_p.surf_id.to_u64()
+                    if sid_p < usnap.surfaces.len() && (usnap.surfaces[sid_p] is .Plane { .. }) {
+                        is_pl_f = true
+                    }
+                }
+                for kp in 0..c0_p {
+                    let tip = s0_p + kp
+                    if tip < un_tri {
+                        tri_face_ids[tip] = fi_u_p
+                        if is_pl_f { tri_is_planar[tip] = true }
                     }
                 }
             }
@@ -3885,7 +4347,7 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                     ax: a.x, ay: a.y, az: a.z,
                     bx: b.x, by: b.y, bz: b.z,
                     cx: c.x, cy: c.y, cz: c.z,
-                    face_id: 4294967295u32,
+                    face_id: tri_face_ids[ti_m],
                 })
             }
             let uncut_bbs: Vec<(f64, f64, f64, f64, f64, f64)> = []
@@ -3992,23 +4454,26 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                     op2_vise_top_z_mm: -(opts.axial_allow_mm + ua_res.part_dz_mm),
                     uncut_face_bboxes_cnc: uncut_bbs,
                 }
-                let s2a_res = match ua_stock_opt {
-                    .Some(ua_stk) => d2cnc_defeature_cam.residual_slicer.synthesize_residual_slicer_for_targets(
-                        body.brep,
-                        ua_stk,
-                        ua_rs_cfg,
-                        s2a_opts,
-                        mut fuel,
+                let s2a_op1_frame = d2cnc_brep_core.geom.Frame3 {
+                    origin: d2cnc_brep_core.geom.Pt3.new(
+                        ufo.x + ufx.x * ucx + ufy.x * ucy + ufz.x * (uz1 + utop),
+                        ufo.y + ufx.y * ucx + ufy.y * ucy + ufz.y * (uz1 + utop),
+                        ufo.z + ufx.z * ucx + ufy.z * ucy + ufz.z * (uz1 + utop),
                     ),
-                    .None => d2cnc_defeature_cam.residual_slicer.extract_compound_fragment_from_tris(
-                        utris_rs.view_of(),
-                        ua_res.stock_dx_mm,
-                        ua_res.stock_dy_mm,
-                        ua_res.stock_dz_mm,
-                        ua_rs_cfg,
-                        s2a_opts,
-                    ),
+                    x_dir: ufx,
+                    y_dir: ufy,
+                    z_dir: ufz,
                 }
+                let s2a_res = d2cnc_defeature_cam.residual_slicer.extract_compound_fragment_from_tris_with_brep(
+                    utris_rs.view_of(),
+                    ua_res.stock_dx_mm,
+                    ua_res.stock_dy_mm,
+                    ua_res.stock_dz_mm,
+                    usnap,
+                    s2a_op1_frame,
+                    ua_rs_cfg,
+                    s2a_opts,
+                )
                 if s2a_res is .Ok(frag) {
                     s2a_tools = frag.tools_dsl
                     s2a_contours = frag.contours_dsl
@@ -4068,7 +4533,8 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                     if !dup_ot {
                         seen_obl_t.push(tn.clone())
                         let hd = std.f64.max(td + 2.0, 6.0)
-                        obl_tools.push("  tool ${tn} { type: flat_end_mill, dia: ${fmt_cb_fixed(td, 2u32)}mm, flutes: 3, flute_len: ${fmt_cb_fixed(flf, 2u32)}mm, reach: ${fmt_cb_fixed(rcf, 2u32)}mm, shank_dia: ${fmt_cb_fixed(td, 2u32)}mm, holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm, holder_len: 40mm, gauge_len: ${fmt_cb_fixed(rcf + 50.0, 2u32)}mm, center_cutting: true }\n")
+                        let hd_s = if hd < 32.0 { ", holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm" } else { "" }
+                        obl_tools.push("  tool ${tn} { type: flat_end_mill, dia: ${fmt_cb_fixed(td, 2u32)}mm, flute_len: ${fmt_cb_fixed(flf, 2u32)}mm, reach: ${fmt_cb_fixed(rcf, 2u32)}mm${hd_s} }\n")
                     }
                     let bnm = "ua_obl1_f${oi + 1}"
                     obl_contours.push(d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(bnm.clone(), op.boundary.view_of(), empty_cyls.view_of()))
@@ -4079,14 +4545,11 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                         if ii > 0u64 { isl_s.push(", ") }
                         isl_s.push(inm)
                     }
-                    let sd = std.f64.clamp(std.f64.min(td * 0.65, cut_d), 0.2, cut_d)
-                    let rpm: i64 = if td <= 3.0 { 12000 } else if td <= 6.0 { 8000 } else { 5000 }
-                    let feed: i64 = if td <= 3.0 { 600 } else { 1000 }
                     obl_op1.push("\n  step \"Universal Oblique OP1 Face ${oi + 1} (A${fmt_cb_fixed(op.axis.tilt_a_deg, 3u32)} C${fmt_cb_fixed(op.axis.rotate_c_deg, 3u32)})\" {\n")
                     obl_op1.push("    work_plane \"UA_OBL1_${oi + 1}\" (tilt_a: ${fmt_cb_fixed(op.axis.tilt_a_deg, 3u32)}deg, rotate_c: ${fmt_cb_fixed(op.axis.rotate_c_deg, 3u32)}deg, origin: (0.000mm, 0.000mm, ${fmt_cb_fixed(obl_wp_orig.z, 3u32)}mm)) {\n")
                     obl_op1.push("      pocket {\n        tool:      ${tn}\n        boundary:  ${bnm}\n")
                     if !isl_s.is_empty() { obl_op1.push("        islands:   [${isl_s}]\n") }
-                    obl_op1.push("        z_top:     ${fmt_cb_fixed(op.w_top, 3u32)}mm\n        z_bottom:  ${fmt_cb_fixed(op.w_face, 3u32)}mm\n        step_down: ${fmt_cb_fixed(sd, 3u32)}mm\n        step_over: 55%\n        speed:     ${rpm} rpm\n        feed:      ${feed} mm/min\n        coolant:   flood\n      }\n    }\n  }\n")
+                    obl_op1.push("        z_top:     ${fmt_cb_fixed(op.w_top, 3u32)}mm\n        z_bottom:  ${fmt_cb_fixed(op.w_face, 3u32)}mm\n      }\n    }\n  }\n")
                     obl_cnt += 1u64
                 }
                 if !opts.no_op2 {
@@ -4128,7 +4591,8 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                         if !dup_ot {
                             seen_obl_t.push(tn.clone())
                             let hd = std.f64.max(td + 2.0, 6.0)
-                            obl_tools.push("  tool ${tn} { type: flat_end_mill, dia: ${fmt_cb_fixed(td, 2u32)}mm, flutes: 3, flute_len: ${fmt_cb_fixed(flf, 2u32)}mm, reach: ${fmt_cb_fixed(rcf, 2u32)}mm, shank_dia: ${fmt_cb_fixed(td, 2u32)}mm, holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm, holder_len: 40mm, gauge_len: ${fmt_cb_fixed(rcf + 50.0, 2u32)}mm, center_cutting: true }\n")
+                            let hd_s = if hd < 32.0 { ", holder_dia: ${fmt_cb_fixed(hd, 2u32)}mm" } else { "" }
+                            obl_tools.push("  tool ${tn} { type: flat_end_mill, dia: ${fmt_cb_fixed(td, 2u32)}mm, flute_len: ${fmt_cb_fixed(flf, 2u32)}mm, reach: ${fmt_cb_fixed(rcf, 2u32)}mm${hd_s} }\n")
                         }
                         let bnm = "ua_obl2_f${oi + 1}"
                         obl_contours.push(d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(bnm.clone(), op.boundary.view_of(), empty_cyls.view_of()))
@@ -4139,14 +4603,11 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                             if ii > 0u64 { isl_s.push(", ") }
                             isl_s.push(inm)
                         }
-                        let sd = std.f64.clamp(std.f64.min(td * 0.65, cut_d), 0.2, cut_d)
-                        let rpm: i64 = if td <= 3.0 { 12000 } else if td <= 6.0 { 8000 } else { 5000 }
-                        let feed: i64 = if td <= 3.0 { 600 } else { 1000 }
                         obl_op2.push("\n  step \"Universal Oblique OP2 Face ${oi + 1} (A${fmt_cb_fixed(op.axis.tilt_a_deg, 3u32)} C${fmt_cb_fixed(op.axis.rotate_c_deg, 3u32)})\" {\n")
                         obl_op2.push("    work_plane \"UA_OBL2_${oi + 1}\" (tilt_a: ${fmt_cb_fixed(op.axis.tilt_a_deg, 3u32)}deg, rotate_c: ${fmt_cb_fixed(op.axis.rotate_c_deg, 3u32)}deg, origin: (0.000mm, 0.000mm, ${fmt_cb_fixed(obl_wp_orig.z, 3u32)}mm)) {\n")
                         obl_op2.push("      pocket {\n        tool:      ${tn}\n        boundary:  ${bnm}\n")
                         if !isl_s.is_empty() { obl_op2.push("        islands:   [${isl_s}]\n") }
-                        obl_op2.push("        z_top:     ${fmt_cb_fixed(op.w_top, 3u32)}mm\n        z_bottom:  ${fmt_cb_fixed(op.w_face, 3u32)}mm\n        step_down: ${fmt_cb_fixed(sd, 3u32)}mm\n        step_over: 55%\n        speed:     ${rpm} rpm\n        feed:      ${feed} mm/min\n        coolant:   flood\n      }\n    }\n  }\n")
+                        obl_op2.push("        z_top:     ${fmt_cb_fixed(op.w_top, 3u32)}mm\n        z_bottom:  ${fmt_cb_fixed(op.w_face, 3u32)}mm\n      }\n    }\n  }\n")
                         obl_cnt += 1u64
                     }
                 }
@@ -4198,20 +4659,20 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
             let u_dsl = "clearnc v1\n"
             u_dsl.push("// Synthesized by Design2CNC Universal Analytical Mode (caps: [])\n")
             u_dsl.push("// UNIVERSAL_STAGE1: covered=${ua_res.covered_faces}/${ua_res.total_faces} outer=${ua_res.outer_tier_count} holes=${ua_res.hole_op_count} pockets=${ua_res.pocket_op_count} s2a_slabs=${s2a_slabs} obl=${obl_cnt} vg=${vg_cnt} s2b_patches=${sf_patches_u}\n\n")
-            u_dsl.push("program \"${basename_stem(opts.path)}\" {\n  flavor:   mill_5axis\n  units:    metric\n  material: \"6061-T6\" (95 HB)\n  author:   design2cnc\n}\n\n")
+            u_dsl.push("program \"${basename_stem(opts.path)}\" {\n  flavor:   mill_5axis\n  material: \"6061-T6\"\n}\n\n")
             u_dsl.push("stock {\n  form: block\n  size: (${d2cnc_defeature_cam.cam_common.fmt_4(ua_res.stock_dx_mm)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(ua_res.stock_dy_mm)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(ua_res.stock_dz_mm)}mm)\n}\n\n")
             u_dsl.push("tools {\n${ua_res.tools_dsl}${s2a_tools}${obl_tools}${vg_tools}${s2b_tools}}\n\n")
             u_dsl.push("${ua_res.contours_dsl}${s2a_contours}${obl_contours}${vg_contours}")
             u_dsl.push("setup \"Op 1 - Analytical Prismatic Features\" (axis: +Z) {\n")
             u_dsl.push("  workholding {\n    type:         five_axis_vise\n    vise_top_z:   ${d2cnc_defeature_cam.cam_common.fmt_3(-(opts.axial_allow_mm + ua_res.part_dz_mm))}mm\n    riser_height: 25mm\n  }\n")
-            u_dsl.push("  datum {\n    work_offset: \"G54\"\n    x_zero:      stock_center\n    y_zero:      stock_center\n    z_zero:      stock_top\n  }\n")
+            u_dsl.push("  datum {\n    x_zero:      stock_center\n    y_zero:      stock_center\n    z_zero:      stock_top\n  }\n")
             u_dsl.push("  safety {\n    retract_z:            25mm\n    clearance_z:          3mm\n    clearance_sphere_rad: ${d2cnc_defeature_cam.cam_common.fmt_3(safe_sphere)}mm\n  }\n\n")
             u_dsl.push("${ua_res.op1_steps_dsl}${s2a_op1}${obl_op1}${vg_op1}${s2b_op1}}\n")
             let emit_op2 = ua_res.has_op2 || (!opts.no_op2 && (!s2a_op2.is_empty() || !obl_op2.is_empty() || !vg_op2.is_empty() || !s2b_op2.is_empty()))
             if emit_op2 {
                 u_dsl.push("\nsetup \"Op 2 - Bottom Datum & Underside (Flipped)\" (axis: +Z) {\n")
                 u_dsl.push("  workholding {\n    type:         five_axis_vise\n    from_setup:   1\n    flip:         \"flip_front_to_back\"\n    vise_top_z:   ${d2cnc_defeature_cam.cam_common.fmt_3(-(opts.axial_allow_mm + ua_res.part_dz_mm))}mm\n    riser_height: 25mm\n  }\n")
-                u_dsl.push("  datum {\n    work_offset: \"G55\"\n    x_zero:      stock_center\n    y_zero:      stock_center\n    z_zero:      stock_top\n  }\n")
+                u_dsl.push("  datum {\n    x_zero:      stock_center\n    y_zero:      stock_center\n    z_zero:      stock_top\n  }\n")
                 u_dsl.push("  safety {\n    retract_z:            25mm\n    clearance_z:          3mm\n    clearance_sphere_rad: ${d2cnc_defeature_cam.cam_common.fmt_3(safe_sphere)}mm\n  }\n\n")
                 u_dsl.push("${ua_res.op2_steps_dsl}${s2a_op2}${obl_op2}${vg_op2}${s2b_op2}}\n")
             }
@@ -4238,18 +4699,29 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                 stock_dy_mm: ua_res.stock_dy_mm,
                 stock_dz_mm: ua_res.stock_dz_mm,
             }
-            return (0u8, "${std.json.encode(CliResidualCamJson { ok: true, slicer_summary: u_sum, surface_tools: sf_tools_u, surface_patches: sf_patches_u, surface_covered_faces: sf_cov_u, stock_frame_to_cnc: u_xf_out, clearnc_source: u_dsl })}\n")
+            return (0u8, "${std.json.encode(CliResidualCamJson { ok: true, slicer_summary: u_sum, surface_tools: sf_tools_u, surface_patches: sf_patches_u, surface_covered_faces: sf_cov_u, stock_kind: ua_stock_kind, stage1_cov: ua_stage1_cov, stage1_ops: ua_stage1_ops, total_faces: total_faces_all, ua_aborted: false, stock_frame_to_cnc: u_xf_out, clearnc_source: u_dsl })}\n")
         }
     }
     if opts.analytical_first && opts.audit_json.is_empty() {
         let pa_frame = d2cnc_defeature_cam.prismatic_analytical.choose_prismatic_frame(body.brep.snap)
-        let pa_stock_vol = match d2cnc_brep_core.measure.compute_mass_properties_snap(body.brep.snap, 1e-4) {
+        let pa_stock_vol = match d2cnc_brep_core.measure.compute_mass_properties_snap(body.brep.snap, 1e-2) {
             .Ok(mp) => mp.volume_mm3.abs(),
             .Err(_) => 0.0,
         }
+        let pa_stock_kind = "block"
         if d2cnc_defeature_cam.surface_graph.detect_stock_envelope(body.brep, 0.0, 0.0, pa_stock_vol) is .Ok(pa_stock) {
             pa_frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(pa_stock)
+            pa_stock_kind = pa_stock.kind.clone()
+            cached_stock_opt = .Some(pa_stock)
         }
+        if pa_cov_ub_cnt == 0u64 {
+            if opts.analytical_only {
+                if opts.cnc_only {
+                    return (0u8, "")
+                }
+                return (0u8, "${std.json.encode(CliResidualCamJson { ok: true, stock_kind: pa_stock_kind, stage1_cov: 0.0, stage1_ops: 0u64, total_faces: total_faces_all, ua_aborted: true, clearnc_source: "" })}\n")
+            }
+        } else {
         let pa_cfg = d2cnc_defeature_cam.prismatic_analytical.AnalyticalPrismaticConfig {
             stock_margin_xy_mm: opts.radial_allow_mm,
             stock_margin_z_mm: opts.axial_allow_mm,
@@ -4257,7 +4729,23 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
             emit_op2_flip: !opts.no_op2,
             program_name: basename_stem(opts.path),
         }
-        let pa_res = d2cnc_defeature_cam.prismatic_analytical.synthesize_analytical_prismatic(body.brep.snap, pa_frame, pa_cfg)
+        if total_faces_all > 1000u64 {
+            if get_or_tessellate_mesh(body.brep, 0.015, 0.08, false, cached_mesh_raw, want_mesh_cache, mut out_mesh_cache, mut fuel) is .Ok(m) {
+                shared_mesh_opt = .Some(m)
+            }
+        }
+        let pa_res = match shared_mesh_opt {
+            .Some(pm_ref) => d2cnc_defeature_cam.prismatic_analytical.synthesize_analytical_prismatic_with_mesh(body.brep.snap, pa_frame, pa_cfg, pm_ref),
+            .None => d2cnc_defeature_cam.prismatic_analytical.synthesize_analytical_prismatic(body.brep.snap, pa_frame, pa_cfg),
+        }
+        let pa_stage1_ops = pa_res.outer_tier_count + pa_res.hole_op_count + pa_res.pocket_op_count
+        let pa_stage1_cov = if pa_res.total_faces > 0u64 {
+            pa_res.covered_faces.to_f64() / pa_res.total_faces.to_f64()
+        } else {
+            0.0
+        }
+        probed_stage1_cov = pa_stage1_cov
+        probed_stage1_ops = pa_stage1_ops
         let pa_is_high_cov = pa_res.total_faces > 0u64
             && pa_res.outer_tier_count > 0u64
             && pa_res.covered_faces * 100u64 >= pa_res.total_faces * 80u64
@@ -4284,7 +4772,13 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                     relative: false,
                 }
                 if d2cnc_tess_core.mesh.plan_tessellation(body.brep, htol, hbb.diagonal()) is .Ok(htp) {
-                    if d2cnc_tess_core.mesh.evaluate_tessellation(move htp, mut fuel) is .Ok(hcert) {
+                    let h_use_preview = htp.planned_positions.len() > 75000u64 || body.brep.snap.faces.len() > 1500u64
+                    let hcert_res = if h_use_preview {
+                        d2cnc_tess_core.mesh.evaluate_tessellation_preview(move htp, mut fuel)
+                    } else {
+                        d2cnc_tess_core.mesh.evaluate_tessellation(move htp, mut fuel)
+                    }
+                    if hcert_res is .Ok(hcert) {
                         let hm = hcert.mesh
                         let hfx = pa_frame.x_dir
                         let hfy = pa_frame.y_dir
@@ -4308,9 +4802,21 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                         let hcx = 0.5 * (hx0 + hx1)
                         let hcy = 0.5 * (hy0 + hy1)
                         let htop = opts.axial_allow_mm
-                        let htris: Vec<d2cnc_defeature_cam.residual_surface.TriCnc> = Vec.with_capacity(hm.triangles.len())
+                        let hn_tri_h = hm.triangles.len()
+                        let htri_fids: Vec<u32> = Vec.with_capacity(hn_tri_h)
+                        for _ in 0..hn_tri_h { htri_fids.push(4294967295u32) }
+                        for fr_h in hm.face_triangle_ranges {
+                            let fi_uh = fr_h.face_id.idx
+                            let s0_h = fr_h.start.to_u64(); let c0_h = fr_h.count.to_u64()
+                            for kh in 0..c0_h {
+                                let tih = s0_h + kh
+                                if tih < hn_tri_h { htri_fids[tih] = fi_uh }
+                            }
+                        }
+                        let htris: Vec<d2cnc_defeature_cam.residual_surface.TriCnc> = Vec.with_capacity(hn_tri_h)
                         let hn_pos = hfpos.len()
-                        for tri in hm.triangles {
+                        for ti_h in 0..hn_tri_h {
+                            let tri = hm.triangles[ti_h]
                             let i0 = tri.v0.to_u64(); let i1 = tri.v1.to_u64(); let i2 = tri.v2.to_u64()
                             if i0 >= hn_pos || i1 >= hn_pos || i2 >= hn_pos { continue }
                             let pa = hfpos[i0]; let pb = hfpos[i1]; let pc = hfpos[i2]
@@ -4318,7 +4824,7 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                                 ax: pa.x - hcx, ay: pa.y - hcy, az: (pa.z - hz1) - htop,
                                 bx: pb.x - hcx, by: pb.y - hcy, bz: (pb.z - hz1) - htop,
                                 cx: pc.x - hcx, cy: pc.y - hcy, cz: (pc.z - hz1) - htop,
-                                face_id: 4294967295u32,
+                                face_id: htri_fids[ti_h],
                             })
                         }
                         let hpkts: Vec<d2cnc_defeature_cam.residual_surface.UncutFacePacket> = []
@@ -4426,18 +4932,29 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                     stock_dy_mm: pa_res.stock_dy_mm,
                     stock_dz_mm: pa_res.stock_dz_mm,
                 }
-                return (0u8, "${std.json.encode(CliResidualCamJson { ok: true, slicer_summary: pa_sum, surface_tools: sf_tools_h, surface_patches: sf_patches_h, surface_covered_faces: sf_cov_h, stock_frame_to_cnc: pa_res.stock_frame_to_cnc, clearnc_source: hyb_dsl })}\n")
+                return (0u8, "${std.json.encode(CliResidualCamJson { ok: true, slicer_summary: pa_sum, surface_tools: sf_tools_h, surface_patches: sf_patches_h, surface_covered_faces: sf_cov_h, stock_kind: pa_stock_kind, stage1_cov: pa_stage1_cov, stage1_ops: pa_stage1_ops, total_faces: total_faces_all, ua_aborted: false, stock_frame_to_cnc: pa_res.stock_frame_to_cnc, clearnc_source: hyb_dsl })}\n")
             }
         }
+        if opts.analytical_only {
+            if opts.cnc_only {
+                return (0u8, "")
+            }
+            return (0u8, "${std.json.encode(CliResidualCamJson { ok: true, stock_kind: pa_stock_kind, stage1_cov: pa_stage1_cov, stage1_ops: pa_stage1_ops, total_faces: total_faces_all, ua_aborted: true, clearnc_source: "" })}\n")
+        }
+        }
     }
-    let plan = match d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(
-        body.brep,
-        0.0,
-        0.0,
-        mut fuel,
-    ) {
-        .Ok(p) => move p,
-        .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+    let rs_stock = match cached_stock_opt {
+        .Some(s) => s,
+        .None => {
+            let rs_vol = match d2cnc_brep_core.measure.compute_mass_properties_snap(body.brep.snap, 1e-2) {
+                .Ok(mp) => mp.volume_mm3.abs(),
+                .Err(_) => 0.0,
+            }
+            match d2cnc_defeature_cam.surface_graph.detect_stock_envelope(body.brep, 0.0, 0.0, rs_vol) {
+                .Ok(s) => s,
+                .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+            }
+        }
     }
     let slicer_cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {
         stock_margin_xy_mm: opts.radial_allow_mm,
@@ -4448,7 +4965,7 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
     }
     let (cnc_src, slicer_sum) = match d2cnc_defeature_cam.residual_slicer.synthesize_residual_slicer_cnc(
         body.brep,
-        plan.stock,
+        rs_stock,
         basename_stem(opts.path),
         slicer_cfg,
         mut fuel,
@@ -4458,28 +4975,20 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
     }
 
     // Recompute exact stock-frame -> CNC 4x4 matching `residual_slicer.blood:1084..1122`.
-    let frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(plan.stock)
+    // Reuses `shared_mesh_opt` or `--mesh-cache` directly with zero extra tessellation!
+    let frame = d2cnc_defeature_cam.surface_graph.stock_frame_of(rs_stock)
     let x0 = std.f64.INFINITY; let x1 = std.f64.NEG_INFINITY
     let y0 = std.f64.INFINITY; let y1 = std.f64.NEG_INFINITY
     let z0 = std.f64.INFINITY; let z1 = std.f64.NEG_INFINITY
-    let bb = match d2cnc_brep_core.measure.compute_bbox(body.brep, true) {
-        .Ok(b) => b,
-        .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+    let mesh = match shared_mesh_opt {
+        .Some(m) => m,
+        .None => {
+            match get_or_tessellate_mesh(body.brep, slicer_cfg.tess_deflection_mm, 0.08, opts.no_surface, cached_mesh_raw, want_mesh_cache, mut out_mesh_cache, mut fuel) {
+                .Ok(m2) => m2,
+                .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+            }
+        }
     }
-    let tol = d2cnc_tess_core.mesh.MeshTolerance {
-        linear_deflection_mm: slicer_cfg.tess_deflection_mm,
-        angular_deflection_rad: slicer_cfg.tess_angle_rad,
-        relative: false,
-    }
-    let tp = match d2cnc_tess_core.mesh.plan_tessellation(body.brep, tol, bb.diagonal()) {
-        .Ok(p) => move p,
-        .Err(err) => { return err_out(1u8, format_cad_error(err)) },
-    }
-    let cert = match d2cnc_tess_core.mesh.evaluate_tessellation(move tp, mut fuel) {
-        .Ok(c) => move c,
-        .Err(err) => { return err_out(1u8, format_cad_error(err)) },
-    }
-    let mesh = cert.mesh
     let fpos: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(mesh.positions.len())
     for pw in mesh.positions {
         let d = pw.sub_pt(frame.origin)
@@ -4658,7 +5167,7 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
     if opts.cnc_only {
         return (0u8, "${cnc_src}")
     }
-    (0u8, "${std.json.encode(CliResidualCamJson { ok: true, slicer_summary: slicer_sum, surface_tools: sf_tools_cnt, surface_patches: sf_patches_cnt, surface_covered_faces: sf_covered, stock_frame_to_cnc: xf_exact, clearnc_source: cnc_src })}\n")
+    (0u8, "${std.json.encode(CliResidualCamJson { ok: true, slicer_summary: slicer_sum, surface_tools: sf_tools_cnt, surface_patches: sf_patches_cnt, surface_covered_faces: sf_covered, stock_kind: rs_stock.kind.clone(), stage1_cov: probed_stage1_cov, stage1_ops: probed_stage1_ops, total_faces: total_faces_all, ua_aborted: false, stock_frame_to_cnc: xf_exact, clearnc_source: cnc_src })}\n")
 }
 
 priv fn run_demo_boolean() -> (u8, str) {
@@ -4802,6 +5311,20 @@ priv fn run_compare_step(orig_src: str, mach_src: str, tol_mm: f64) -> (u8, str)
 
 /// Pure deterministic CLI command dispatcher requiring zero host capabilities.
 pub fn dispatch_pure(args: Vec<str>, step_source: Option<str>) -> (u8, str) {
+    let empty_in: Vec<u8> = []
+    let empty_out: Vec<u8> = []
+    dispatch_pure_with_cache(args, step_source, empty_in.view_of(), false, mut empty_out)
+}
+
+/// Pure deterministic CLI dispatcher accepting an optional pre-read binary `DMCH` v1
+/// mesh cache buffer and emitting newly encoded cache bytes on miss (zero host caps).
+pub fn dispatch_pure_with_cache(
+    args: Vec<str>,
+    step_source: Option<str>,
+    cached_mesh_raw: [u8],
+    want_mesh_cache: bool,
+    mut out_mesh_cache: Vec<u8>,
+) -> (u8, str) {
     if args.is_empty() {
         return (2u8, usage_text())
     }
@@ -4872,6 +5395,51 @@ pub fn dispatch_pure(args: Vec<str>, step_source: Option<str>) -> (u8, str) {
                 return err_out(1u8, "missing STEP source for mesh")
             }
             run_mesh(src, defl)
+        }
+        "audit-mesh" => {
+            if args.len() < 2 {
+                return err_out(2u8, "audit-mesh requires <file.step> [--deflection <mm>] [--preview] [--tol <mm>]")
+            }
+            let defl = 0.28
+            let preview = false
+            let tol_mm = 0.5
+            let i: u64 = 2
+            while i < args.len() {
+                if args[i] == "--deflection" {
+                    if i + 1 >= args.len() {
+                        return err_out(2u8, "--deflection requires a numeric value")
+                    }
+                    let .Some(v) = parse_f64_flag(args[i + 1]) else {
+                        return err_out(2u8, "invalid --deflection value")
+                    }
+                    if v <= 0.0 {
+                        return err_out(2u8, "--deflection must be positive")
+                    }
+                    defl = v
+                    i += 2
+                } else if args[i] == "--tol" {
+                    if i + 1 >= args.len() {
+                        return err_out(2u8, "--tol requires a numeric value")
+                    }
+                    let .Some(v) = parse_f64_flag(args[i + 1]) else {
+                        return err_out(2u8, "invalid --tol value")
+                    }
+                    if v <= 0.0 {
+                        return err_out(2u8, "--tol must be positive")
+                    }
+                    tol_mm = v
+                    i += 2
+                } else if args[i] == "--preview" {
+                    preview = true
+                    i += 1
+                } else {
+                    return err_out(2u8, "unknown flag '${args[i]}'")
+                }
+            }
+            let .Some(src) = step_source else {
+                return err_out(1u8, "missing STEP source for audit-mesh")
+            }
+            run_audit_mesh(src, defl, preview, tol_mm)
         }
         "section" => {
             if args.len() < 2 {
@@ -5014,9 +5582,10 @@ pub fn dispatch_pure(args: Vec<str>, step_source: Option<str>) -> (u8, str) {
         }
         "audit-request" => {
             if args.len() < 2 {
-                return err_out(2u8, "audit-request requires <file.step> [--axial-allowance <mm>]")
+                return err_out(2u8, "audit-request requires <file.step> [--axial-allowance <mm>] [--machine <auto|mill_turn|mill_5axis|mill_3axis|lathe>]")
             }
             let ax_allow = 2.0
+            let machine = "auto"
             let i: u64 = 2
             while i < args.len() {
                 match args[i] {
@@ -5030,6 +5599,13 @@ pub fn dispatch_pure(args: Vec<str>, step_source: Option<str>) -> (u8, str) {
                         ax_allow = v
                         i += 2
                     }
+                    "--machine" => {
+                        if i + 1 >= args.len() {
+                            return err_out(2u8, "--machine requires a value")
+                        }
+                        machine = args[i + 1].clone()
+                        i += 2
+                    }
                     other => {
                         return err_out(2u8, "unknown flag '${other}'")
                     }
@@ -5038,7 +5614,7 @@ pub fn dispatch_pure(args: Vec<str>, step_source: Option<str>) -> (u8, str) {
             let .Some(src) = step_source else {
                 return err_out(1u8, "missing STEP source for audit-request")
             }
-            run_audit_request(src, [], ax_allow)
+            run_audit_request(src, [], ax_allow, machine, cached_mesh_raw, want_mesh_cache, mut out_mesh_cache)
         }
         "defeature-cam" => {
             if args.len() < 2 {
@@ -5119,7 +5695,9 @@ pub fn dispatch_pure(args: Vec<str>, step_source: Option<str>) -> (u8, str) {
             let no_op2 = false
             let no_surface = false
             let analytical_first = false
+            let analytical_only = false
             let universal_analytical = false
+            let ua_min_stage1_cov = 0.0
             let cnc_only = false
             let audit_json = ""
             let i: u64 = 2
@@ -5140,7 +5718,14 @@ pub fn dispatch_pure(args: Vec<str>, step_source: Option<str>) -> (u8, str) {
                     "--no-op2" => { no_op2 = true; i += 1 }
                     "--no-surface" => { no_surface = true; i += 1 }
                     "--analytical-first" => { analytical_first = true; i += 1 }
+                    "--analytical-only" => { analytical_first = true; analytical_only = true; i += 1 }
                     "--universal-analytical" => { universal_analytical = true; i += 1 }
+                    "--ua-min-stage1-cov" => {
+                        if i + 1 >= args.len() { return err_out(2u8, "--ua-min-stage1-cov requires a numeric value") }
+                        let .Some(v) = parse_f64_flag(args[i + 1]) else { return err_out(2u8, "invalid --ua-min-stage1-cov value") }
+                        if !v.is_finite() || v < 0.0 || v > 1.0 { return err_out(2u8, "--ua-min-stage1-cov must be in [0.0, 1.0]") }
+                        ua_min_stage1_cov = v; i += 2
+                    }
                     "--cnc-only" => { cnc_only = true; i += 1 }
                     "--audit-json" => {
                         if i + 1 >= args.len() { return err_out(2u8, "--audit-json requires JSON text") }
@@ -5163,9 +5748,11 @@ pub fn dispatch_pure(args: Vec<str>, step_source: Option<str>) -> (u8, str) {
                 no_op2,
                 no_surface,
                 analytical_first,
+                analytical_only,
                 universal_analytical,
+                ua_min_stage1_cov,
                 cnc_only,
-            })
+            }, cached_mesh_raw, want_mesh_cache, mut out_mesh_cache)
         }
         "demo-boolean" => run_demo_boolean(),
         other => (2u8, "unknown command '${other}'\n${usage_text()}"),
@@ -5191,7 +5778,34 @@ priv fn read_optional_step_src(path: str) -> Option<str> needs { std.sys.Fs } {
 
 /// Thin effectful native CLI entrypoint bridging `Host` I/O into `dispatch_pure`.
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
-    let args = std.os.args()
+    let raw_args = std.os.args()
+    let mesh_cache_path = ""
+    let args: Vec<str> = Vec.with_capacity(raw_args.len())
+    let mci: u64 = 0u64
+    while mci < raw_args.len() {
+        if raw_args[mci] == "--mesh-cache" {
+            if mci + 1u64 >= raw_args.len() {
+                std.sys.Stdio.eprintln("error: --mesh-cache requires a file path")
+                return 2u8
+            }
+            mesh_cache_path = raw_args[mci + 1u64].clone()
+            mci += 2u64
+        } else {
+            args.push(raw_args[mci].clone())
+            mci += 1u64
+        }
+    }
+    let want_mesh_cache = !mesh_cache_path.is_empty()
+    let cached_mesh_raw: Vec<u8> = if want_mesh_cache {
+        try {
+            std.sys.Fs.read(mesh_cache_path)?
+        } catch {
+            std.sys.IoError { .. } => [],
+        }
+    } else {
+        []
+    }
+    let out_mesh_cache: Vec<u8> = []
     if !args.is_empty() && args[0] == "compare-step" {
         if args.len() < 3 {
             let (code, text) = err_out(2u8, "compare-step requires <original.step> <machined.step> [--tol <mm>]")
@@ -5520,7 +6134,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
             allow_tilted,
             no_op2,
             cnc_only,
-        })
+        }, cached_mesh_raw.view_of(), want_mesh_cache, mut out_mesh_cache)
+        if code == 0u8 && want_mesh_cache && !out_mesh_cache.is_empty() {
+            let _: i32 = try { std.sys.Fs.write(mesh_cache_path, out_mesh_cache)?; 0 } catch { std.sys.IoError { .. } => 1 }
+        }
         let _: i32 = try { std.sys.Stdio.write_out(text)?; 0 } catch { std.sys.IoError { .. } => 1 }
         return code
     }
@@ -5561,7 +6178,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
                             fi += 1u64
                         }
                     }
-                    let (code, text) = dispatch_pure(forwarded, .Some(ss))
+                    let (code, text) = dispatch_pure_with_cache(forwarded, .Some(ss), cached_mesh_raw.view_of(), want_mesh_cache, mut out_mesh_cache)
+                    if code == 0u8 && want_mesh_cache && !out_mesh_cache.is_empty() {
+                        let _: i32 = try { std.sys.Fs.write(mesh_cache_path, out_mesh_cache)?; 0 } catch { std.sys.IoError { .. } => 1 }
+                    }
                     let _: i32 = try { std.sys.Stdio.write_out(text)?; 0 } catch { std.sys.IoError { .. } => 1 }
                     return code
                 }
@@ -5640,7 +6260,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let step_src: Option<str> = .None
     if args.len() >= 2 {
         let cmd = args[0]
-        if cmd == "inspect" || cmd == "classify" || cmd == "mesh" || cmd == "section" || cmd == "compile" || cmd == "defeature-plan" || cmd == "defeature-cam" || cmd == "residual-cam" || cmd == "audit-request" {
+        if cmd == "inspect" || cmd == "classify" || cmd == "mesh" || cmd == "audit-mesh" || cmd == "section" || cmd == "compile" || cmd == "defeature-plan" || cmd == "defeature-cam" || cmd == "residual-cam" || cmd == "audit-request" {
             let path = args[1]
             let read_res: Result<str, str> = try {
                 let raw = std.sys.Fs.read(path)?
@@ -5657,7 +6277,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
             }
         }
     }
-    let (code, text) = dispatch_pure(args, step_src)
+    let (code, text) = dispatch_pure_with_cache(args, step_src, cached_mesh_raw.view_of(), want_mesh_cache, mut out_mesh_cache)
+    if code == 0u8 && want_mesh_cache && !out_mesh_cache.is_empty() {
+        let _: i32 = try { std.sys.Fs.write(mesh_cache_path, out_mesh_cache)?; 0 } catch { std.sys.IoError { .. } => 1 }
+    }
     let _: i32 = try {
         std.sys.Stdio.write_out(text)?
         0
