@@ -4426,6 +4426,20 @@ priv fn rc_emit_mill_turn(
             let gl_fg = std.f64.max(rc_fg + 48.0, 90.0)
             src.push("  tool em_fg_${fg_i + 1} { type: flat_end_mill, dia: ${fmt_num(td_fg)}mm, flute_len: ${fmt_2(fl_fg)}mm, reach: ${fmt_2(rc_fg)}mm, holder_dia: ${fmt_2(hd_fg)}mm, gauge_len: ${fmt_2(gl_fg)}mm }\n")
         }
+        for df_i in 0..plan.axial_od_flats.len() {
+            let df = plan.axial_od_flats[df_i]
+            let is_front_df = (df.opens_at_z_max && !flip_z) || (!df.opens_at_z_max && flip_z)
+            if !is_front_df && !use_sub_spindle { continue }
+            let df_d = (df.z_open_mm - df.z_floor_mm).abs()
+            let df_w = df.r_out_mm - df.d_mm
+            if df_d < 0.8 || df_w < 1.0 { continue }
+            let td_df = clamp_f(pick_standard_end_mill_dia(std.f64.min(df_w - 0.1, 10.0), true), 1.5, 10.0)
+            let (fl_df, rc_df) = law3_clamp_flute_reach(td_df, std.f64.min(df_d + 2.0, 5.0 * td_df), std.f64.min(df_d + 4.0, 8.0 * td_df))
+            if rc_df < df_d + 0.5 { continue }
+            let hd_df = std.f64.max(td_df + 4.0, 8.0)
+            let gl_df = std.f64.max(rc_df + 48.0, 90.0)
+            src.push("  tool em_df_${df_i + 1} { type: flat_end_mill, dia: ${fmt_num(td_df)}mm, flute_len: ${fmt_2(fl_df)}mm, reach: ${fmt_2(rc_df)}mm, holder_dia: ${fmt_2(hd_df)}mm, gauge_len: ${fmt_2(gl_df)}mm }\n")
+        }
         src.push("}\n\n")
 
         // Profiles (with real tapers & matched chamfer attributes!)
@@ -4996,6 +5010,20 @@ priv fn rc_emit_mill_turn(
             if td_fg <= 0.0 || td_fg > fg_w + 0.01 { continue }
             src.push("contour fg_out_${fg_i + 1} {\n  circle center: (0mm, 0mm), dia: ${fmt_4(2.0 * fg.r_out_mm)}mm\n}\n\n")
             src.push("contour fg_in_${fg_i + 1} {\n  circle center: (0mm, 0mm), dia: ${fmt_4(2.0 * fg.r_in_mm)}mm\n}\n\n")
+        }
+        for df_i in 0..plan.axial_od_flats.len() {
+            let df = plan.axial_od_flats[df_i]
+            let is_front_df = (df.opens_at_z_max && !flip_z) || (!df.opens_at_z_max && flip_z)
+            if !is_front_df && !use_sub_spindle { continue }
+            let df_d = (df.z_open_mm - df.z_floor_mm).abs()
+            let df_w = df.r_out_mm - df.d_mm
+            if df_d < 0.8 || df_w < 1.0 { continue }
+            let td_df = clamp_f(pick_standard_end_mill_dia(std.f64.min(df_w - 0.1, 10.0), true), 1.5, 10.0)
+            let (_, rc_df) = law3_clamp_flute_reach(td_df, std.f64.min(df_d + 2.0, 5.0 * td_df), std.f64.min(df_d + 4.0, 8.0 * td_df))
+            if rc_df < df_d + 0.5 { continue }
+            let cx_df = 0.5 * (df.d_mm + df.r_out_mm)
+            let sy_df = 2.0 * df.half_w_mm
+            src.push("contour od_flat_${df_i + 1} {\n  rect center: (${fmt_4(cx_df)}mm, 0mm), size: (${fmt_4(df_w)}mm, ${fmt_4(sy_df)}mm)\n}\n\n")
         }
         for ob_i in 0..plan.radial_obround_slots.len() {
             let rs_o = plan.radial_obround_slots[ob_i]
@@ -6848,6 +6876,39 @@ priv fn rc_emit_mill_turn(
                 "B0 concentric face groove D${fmt_num(2.0 * fg.r_in_mm)}..D${fmt_num(2.0 * fg.r_out_mm)} depth=${fmt_2(fg_d)}", "Concentric annular face groove (circles only)",
             )
         }
+        // Pure B-Rep axial OD D-flats / chord-cutouts (Op 1 B0, pure rect rotated by `rotate_c`).
+        for df_i in 0..plan.axial_od_flats.len() {
+            let df = plan.axial_od_flats[df_i]
+            let is_front_df = (df.opens_at_z_max && !flip_z) || (!df.opens_at_z_max && flip_z)
+            if !is_front_df { continue }
+            let df_d = (df.z_open_mm - df.z_floor_mm).abs()
+            let df_w = df.r_out_mm - df.d_mm
+            if df_d < 0.8 || df_w < 1.0 { continue }
+            let td_df = clamp_f(pick_standard_end_mill_dia(std.f64.min(df_w - 0.1, 10.0), true), 1.5, 10.0)
+            let (_, rc_df) = law3_clamp_flute_reach(td_df, std.f64.min(df_d + 2.0, 5.0 * td_df), std.f64.min(df_d + 4.0, 8.0 * td_df))
+            if rc_df < df_d + 0.5 { continue }
+            let ny_m = if flip_z { -df.ny } else { df.ny }
+            let ang_df = std.f64.atan2(ny_m, df.nx) * 180.0 / std.f64.PI
+            src.push("\n  step \"B0 Axial OD D-Flat ${df_i + 1} (d=${fmt_2(df.d_mm)}mm, depth=${fmt_2(df_d)}mm)\" {\n")
+            src.push("    work_plane (\n")
+            src.push("      tilt_b:   0deg,\n")
+            src.push("      rotate_c: ${fmt_4(ang_df)}deg,\n")
+            src.push("      origin:   (0mm, 0mm, 0mm)\n")
+            src.push("    ) {\n")
+            src.push("      pocket {\n")
+            src.push("        tool:     em_df_${df_i + 1}\n")
+            src.push("        boundary: od_flat_${df_i + 1}\n")
+            src.push("        z_top:    1mm\n")
+            src.push("        z_bottom: ${fmt_4(-df_d)}mm\n")
+            src.push("      }\n")
+            src.push("    }\n")
+            src.push("  }\n")
+            cum_vol = push_cam_step(
+                mut cam_steps, cum_vol, total_vol_removed,
+                0u32, "axial_od_flat", "em_df_${df_i + 1}", 1u32, 0.0,
+                "B0 axial OD D-flat d=${fmt_2(df.d_mm)} depth=${fmt_2(df_d)}", "Live-tooling OD D-flat (pure rect)",
+            )
+        }
         for pp_i in 0..plan.axial_poly_pockets.len() {
             let pp = plan.axial_poly_pockets[pp_i]
             let is_front_pp = (pp.opens_at_z_max && !flip_z) || (!pp.opens_at_z_max && flip_z)
@@ -7845,6 +7906,39 @@ priv fn rc_emit_mill_turn(
                     mut cam_steps, cum_vol, total_vol_removed,
                     0u32, "op2_axial_face_groove", "em_fg_${fg_i + 1}", 1u32, 0.0,
                     "Op 2 B180 concentric face groove D${fmt_num(2.0 * fg.r_in_mm)}..D${fmt_num(2.0 * fg.r_out_mm)} depth=${fmt_2(fg_d)}", "Op 2 concentric annular face groove (circles only)",
+                )
+            }
+            // Pure B-Rep axial OD D-flats / chord-cutouts (Op 2 B180).
+            for df_i in 0..plan.axial_od_flats.len() {
+                let df = plan.axial_od_flats[df_i]
+                let is_front_df = (df.opens_at_z_max && !flip_z) || (!df.opens_at_z_max && flip_z)
+                if is_front_df { continue }
+                let df_d = (df.z_open_mm - df.z_floor_mm).abs()
+                let df_w = df.r_out_mm - df.d_mm
+                if df_d < 0.8 || df_w < 1.0 { continue }
+                let td_df = clamp_f(pick_standard_end_mill_dia(std.f64.min(df_w - 0.1, 10.0), true), 1.5, 10.0)
+                let (_, rc_df) = law3_clamp_flute_reach(td_df, std.f64.min(df_d + 2.0, 5.0 * td_df), std.f64.min(df_d + 4.0, 8.0 * td_df))
+                if rc_df < df_d + 0.5 { continue }
+                let ny_m = if flip_z { -df.ny } else { df.ny }
+                let ang_df = std.f64.rem_euclid(180.0 + std.f64.atan2(ny_m, df.nx) * 180.0 / std.f64.PI, 360.0)
+                src.push("\n  step \"Op 2 Rear OD D-Flat ${df_i + 1} (d=${fmt_2(df.d_mm)}mm, depth=${fmt_2(df_d)}mm)\" {\n")
+                src.push("    work_plane (\n")
+                src.push("      tilt_b:   180deg,\n")
+                src.push("      rotate_c: ${fmt_4(ang_df)}deg,\n")
+                src.push("      origin:   (0mm, 0mm, ${fmt_5(-part_len)}mm)\n")
+                src.push("    ) {\n")
+                src.push("      pocket {\n")
+                src.push("        tool:     em_df_${df_i + 1}\n")
+                src.push("        boundary: od_flat_${df_i + 1}\n")
+                src.push("        z_top:    1mm\n")
+                src.push("        z_bottom: ${fmt_4(-df_d)}mm\n")
+                src.push("      }\n")
+                src.push("    }\n")
+                src.push("  }\n")
+                cum_vol = push_cam_step(
+                    mut cam_steps, cum_vol, total_vol_removed,
+                    0u32, "op2_axial_od_flat", "em_df_${df_i + 1}", 1u32, 0.0,
+                    "Op 2 B180 axial OD D-flat d=${fmt_2(df.d_mm)} depth=${fmt_2(df_d)}", "Op 2 live-tooling OD D-flat (pure rect)",
                 )
             }
             // Pure B-Rep closed-wall axial polygonal pockets (Op 2 B180).
@@ -13091,7 +13185,18 @@ pub fn synthesize_reverse_cam(
             }
         }
     }
-    let use_sub_spindle = flavor == "mill_turn" && (!rear_bores.is_empty() || has_rear_internal_notch || has_rear_csk || has_rear_od_crown || has_rear_rcb || has_rear_poly_pkt || has_rear_acb || has_rear_ars || has_rear_fg) && part_len <= 400.0
+    let has_rear_df = false
+    for df_s in plan.axial_od_flats {
+        let is_front_df_s = (df_s.opens_at_z_max && !flip_z) || (!df_s.opens_at_z_max && flip_z)
+        if !is_front_df_s {
+            let df_d_s = (df_s.z_open_mm - df_s.z_floor_mm).abs()
+            let df_w_s = df_s.r_out_mm - df_s.d_mm
+            if df_d_s >= 0.8 && df_w_s >= 1.0 {
+                has_rear_df = true
+            }
+        }
+    }
+    let use_sub_spindle = flavor == "mill_turn" && (!rear_bores.is_empty() || has_rear_internal_notch || has_rear_csk || has_rear_od_crown || has_rear_rcb || has_rear_poly_pkt || has_rear_acb || has_rear_ars || has_rear_fg || has_rear_df) && part_len <= 400.0
 
     // Bridge axial gaps between deep coaxial front_bore and Op 2 rear_bore (<= 12mm generally,
     // or <= 35mm when matching diameters indicate a split through-bore truncated by a rear shelf)
