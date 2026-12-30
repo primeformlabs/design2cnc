@@ -6313,6 +6313,96 @@ priv fn nurbs_cell_is_clear(
     true
 }
 
+priv fn format_bspline_analytic_expr(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    xf16: [f64; 16],
+    is_op2: bool,
+    op2_z_offset_mm: f64,
+    u0: f64, u1: f64,
+    v0: f64, v1: f64,
+    nu: u64, nv: u64,
+    target_n_mid: d2cnc_brep_core.geom.Vec3,
+    clr_mm: f64,
+    off_bot: f64,
+) -> str {
+    let .NurbsSurf { u_deg, v_deg, u_rational, v_rational, u_knots, v_knots, weights, poles, nu: npu_u32, nv: npv_u32 } = surf else {
+        return ""
+    }
+    let ud = u_deg.to_u64()
+    let vd = v_deg.to_u64()
+    let npu = npu_u32.to_u64()
+    let npv = npv_u32.to_u64()
+    if ud < 1u64 || ud > 12u64 || vd < 1u64 || vd > 12u64 { return "" }
+    if npu <= ud || npv <= vd || npu * npv > 64u64 { return "" }
+    if poles.len() != npu * npv { return "" }
+    if u_knots.len() != npu + ud + 1u64 || v_knots.len() != npv + vd + 1u64 { return "" }
+    if nu < 2u64 || nu > 128u64 || nv < 2u64 || nv > 128u64 || clr_mm < 0.0 { return "" }
+
+    // Match ClearNC's `n_sign = if convex { +1 } else { -1 }` against `target_n_mid` (reflection-safe for Op 2!).
+    let um = 0.5 * (u0 + u1); let vm = 0.5 * (v0 + v1)
+    let .Ok((_, duw, dvw)) = d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf, um, vm) else { return "" }
+    let du1 = xf16_apply_vec(xf16, duw)
+    let dv1 = xf16_apply_vec(xf16, dvw)
+    let (du_s, dv_s) = if is_op2 {
+        (d2cnc_brep_core.geom.Vec3.new(du1.x, -du1.y, -du1.z), d2cnc_brep_core.geom.Vec3.new(dv1.x, -dv1.y, -dv1.z))
+    } else {
+        (du1, dv1)
+    }
+    let cr_s = du_s.cross(dv_s)
+    if cr_s.norm() < 1e-7 { return "" }
+    let cv = if cr_s.dot(target_n_mid) >= 0.0 { "true" } else { "false" }
+
+    let has_w = (u_rational || v_rational) && weights.len() == npu * npv
+    if has_w {
+        for wv in weights {
+            if !wv.is_finite() || wv <= 0.0 { return "" }
+        }
+    }
+
+    let s = "bspline(u_deg: ${ud}, v_deg: ${vd}, u_knots: ["
+    for ki in 0..u_knots.len() {
+        if ki > 0u64 { s.push(", ") }
+        s.push(rs_f5(u_knots[ki]))
+    }
+    s.push("], v_knots: [")
+    for ki in 0..v_knots.len() {
+        if ki > 0u64 { s.push(", ") }
+        s.push(rs_f5(v_knots[ki]))
+    }
+    s.push("], poles: [")
+    for ri in 0..npu {
+        if ri > 0u64 { s.push(", ") }
+        s.push("[")
+        for ci in 0..npv {
+            if ci > 0u64 { s.push(", ") }
+            let p1 = xf16_apply_pt(xf16, poles[ri * npv + ci])
+            let ps = if is_op2 {
+                d2cnc_brep_core.geom.Vec3.new(p1.x, -p1.y, op2_z_offset_mm - p1.z)
+            } else {
+                p1
+            }
+            s.push("(${rs_f5(ps.x)}mm, ${rs_f5(ps.y)}mm, ${rs_f5(ps.z)}mm)")
+        }
+        s.push("]")
+    }
+    s.push("]")
+    if has_w {
+        s.push(", weights: [")
+        for ri in 0..npu {
+            if ri > 0u64 { s.push(", ") }
+            s.push("[")
+            for ci in 0..npv {
+                if ci > 0u64 { s.push(", ") }
+                s.push(rs_f5(weights[ri * npv + ci]))
+            }
+            s.push("]")
+        }
+        s.push("]")
+    }
+    s.push(", u: [${rs_f5(u0)}, ${rs_f5(u1)}], v: [${rs_f5(v0)}, ${rs_f5(v1)}], nu: ${nu}, nv: ${nv}, convex: ${cv}, clearance: ${rs_f5(clr_mm)}mm, off_bot: ${rs_f5(off_bot)}mm)")
+    s
+}
+
 /// Stage 0D: Normal-aligned 5-axis UV flowline strip emitter (`NURBS5X`) for `.NurbsSurf` faces.
 /// Eliminates 3-axis `1/cos(theta)` slope blowup on sculpted freeform patches by evaluating exact
 /// B-Rep `(pt, du, dv)` via `eval_nurbs_surf_d1_geom`, offsetting strictly along the surface normal,
@@ -6601,6 +6691,17 @@ priv fn build_nurbs_flowline_patches_for_face(
             if z_hi - z_lo > 254.0 { continue }
             let nr_b = h_end - r0 + 1u64
             let nc_b = w_end - c0 + 1u64
+            let bu0 = u_lo + r0.to_f64() * du_g
+            let bu1 = u_lo + h_end.to_f64() * du_g
+            let bv0 = v_lo + c0.to_f64() * dv_g
+            let bv1 = v_lo + w_end.to_f64() * dv_g
+            let mid_r = (r0 + h_end) / 2u64
+            let mid_c = (c0 + w_end) / 2u64
+            let target_nm = g_nms[mid_r * nv + mid_c]
+            let a_expr_bs = format_bspline_analytic_expr(
+                surf, xf16, is_op2, op2_z_offset_mm,
+                bu0, bu1, bv0, bv1, nr_b, nc_b, target_nm, blk_clr, off_bot,
+            )
             out_patches.push(ResidualSurfacePatch {
                 face_ids: [face_raw.face_id],
                 axis_label: "NURBS5X",
@@ -6620,6 +6721,7 @@ priv fn build_nurbs_flowline_patches_for_face(
                 nv: nc_b.to_u32(),
                 rows: bot_rows,
                 top_rows,
+                analytic_surf_expr: a_expr_bs,
                 occluded_cells: 0u32,
                 total_cells: ((h_end - r0) * (w_end - c0)).to_u32(),
             })
@@ -10390,6 +10492,9 @@ test "residual_surface NURBS5X emits normal-aligned 5-axis lofted patch on curve
     assert !plan.patches.is_empty()
     assert plan.patches[0u64].axis_label == "NURBS5X"
     assert !plan.patches[0u64].top_rows.is_empty()
+    let dsl = render_residual_surface_steps_dsl(plan, false)
+    assert dsl.contains("surface: bspline(u_deg: 2, v_deg: 2,")
+    assert !dsl.contains("patch_rows:")
     for t in plan.tools {
         assert t.flute_len_mm <= 5.0 * t.dia_mm + 1e-6
         assert t.reach_mm <= 8.0 * t.dia_mm + 1e-6
