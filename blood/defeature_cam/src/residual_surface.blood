@@ -7764,6 +7764,94 @@ pub fn render_residual_ball_tools_dsl(tools: [ResidualBallTool]) -> str {
     out
 }
 
+priv fn try_format_heightfield_expr(rows: [Vec<[f64; 3]>], indent: str) -> str {
+    let nu = rows.len()
+    if nu < 2u64 || nu > 256u64 { return "" }
+    let nv = rows[0u64].len()
+    if nv < 2u64 || nv > 256u64 { return "" }
+    for ri in 1..nu {
+        if rows[ri].len() != nv { return "" }
+    }
+    let p00 = rows[0u64][0u64]
+    let p10 = rows[nu - 1u64][0u64]
+    let p01 = rows[0u64][nv - 1u64]
+    let inv_nu = 1.0 / (nu - 1u64).to_f64()
+    let inv_nv = 1.0 / (nv - 1u64).to_f64()
+
+    let use_ok = false
+    let transpose = false
+    let x0 = 0.0; let x1 = 0.0; let y0 = 0.0; let y1 = 0.0
+
+    // Case 1: row i varies x, col j varies y (`transpose: false`).
+    if (p10[0] - p00[0]).abs() > 1e-4 && (p01[1] - p00[1]).abs() > 1e-4 {
+        let ok = true
+        let dx = p10[0] - p00[0]
+        let dy = p01[1] - p00[1]
+        for ri in 0..nu {
+            let ex = p00[0] + dx * (ri.to_f64() * inv_nu)
+            let row = rows[ri]
+            for ci in 0..nv {
+                let ey = p00[1] + dy * (ci.to_f64() * inv_nv)
+                let pt = row[ci]
+                if (pt[0] - ex).abs() > 0.001 || (pt[1] - ey).abs() > 0.001 {
+                    ok = false
+                    break
+                }
+            }
+            if !ok { break }
+        }
+        if ok {
+            use_ok = true
+            transpose = false
+            x0 = p00[0]; x1 = p10[0]; y0 = p00[1]; y1 = p01[1]
+        }
+    }
+    // Case 2: row i varies y, col j varies x (`transpose: true`).
+    if !use_ok && (p01[0] - p00[0]).abs() > 1e-4 && (p10[1] - p00[1]).abs() > 1e-4 {
+        let ok = true
+        let dx = p01[0] - p00[0]
+        let dy = p10[1] - p00[1]
+        for ri in 0..nu {
+            let ey = p00[1] + dy * (ri.to_f64() * inv_nu)
+            let row = rows[ri]
+            for ci in 0..nv {
+                let ex = p00[0] + dx * (ci.to_f64() * inv_nv)
+                let pt = row[ci]
+                if (pt[0] - ex).abs() > 0.001 || (pt[1] - ey).abs() > 0.001 {
+                    ok = false
+                    break
+                }
+            }
+            if !ok { break }
+        }
+        if ok {
+            use_ok = true
+            transpose = true
+            x0 = p00[0]; x1 = p01[0]; y0 = p00[1]; y1 = p10[1]
+        }
+    }
+    if !use_ok { return "" }
+
+    let s = "heightfield(x: [${rs_f5(x0)}mm, ${rs_f5(x1)}mm], y: [${rs_f5(y0)}mm, ${rs_f5(y1)}mm], nu: ${nu}, nv: ${nv}"
+    if transpose { s.push(", transpose: true") }
+    s.push(", z: [\n")
+    let k: u64 = 0u64
+    let tot = nu * nv
+    for ri in 0..nu {
+        let row = rows[ri]
+        for ci in 0..nv {
+            if k % 16u64 == 0u64 { s.push("${indent}    ") }
+            s.push(d2cnc_defeature_cam.cam_common.fmt_3(row[ci][2]))
+            k += 1u64
+            if k < tot {
+                if k % 16u64 == 0u64 { s.push(",\n") } else { s.push(", ") }
+            }
+        }
+    }
+    s.push("\n${indent}  ])")
+    s
+}
+
 /// Emits ClearNC `step` blocks for all Pillar B patches assigned to `Op 1` (`for_op2 = false`)
 /// or `Op 2` (`for_op2 = true`), wrapping non-`+Z` patches in their exact `work_plane`.
 pub fn render_residual_surface_steps_dsl(plan: ResidualSurfacePlan, for_op2: bool) -> str {
@@ -7794,6 +7882,17 @@ pub fn render_residual_surface_steps_dsl(plan: ResidualSurfacePlan, for_op2: boo
             continue
         }
         out.push("${indent}  tool:       ${p.tool_name}\n")
+        if !is_loft {
+            let hf_expr = try_format_heightfield_expr(p.rows.view_of(), indent)
+            if !hf_expr.is_empty() {
+                out.push("${indent}  surface:    ${hf_expr}\n")
+                out.push("${indent}  scallop:    ${d2cnc_defeature_cam.cam_common.fmt_3(p.scallop_mm)}mm\n")
+                out.push("${if needs_wp { "      " } else { "    " }}}\n")
+                if needs_wp { out.push("    }\n") }
+                out.push("  }\n")
+                continue
+            }
+        }
         out.push("${indent}  z_top:      ${d2cnc_defeature_cam.cam_common.fmt_3(p.z_top_mm)}mm\n")
         out.push("${indent}  z_bottom:   ${d2cnc_defeature_cam.cam_common.fmt_3(p.z_bottom_mm)}mm\n")
         out.push("${indent}  patch_rows: [\n")
@@ -9721,4 +9820,34 @@ test "residual_surface SPH5X emits exact analytic surface sphere descriptor on c
             }
         }
     }
+}
+
+test "render_residual_surface_steps_dsl emits compact P2C-1 heightfield for uniform rectilinear patches" {
+    let rows: Vec<Vec<[f64; 3]>> = []
+    for i in 0..4u64 {
+        let x = 10.0 + i.to_f64() * 2.0
+        let r: Vec<[f64; 3]> = []
+        for j in 0..5u64 {
+            let y = -4.0 + j.to_f64() * 1.5
+            r.push([x, y, -5.0 - 0.1 * i.to_f64() + 0.05 * j.to_f64()])
+        }
+        rows.push(r)
+    }
+    let patch = ResidualSurfacePatch {
+        face_ids: [10u32],
+        axis_label: "+Z",
+        tool_name: "bm_sf_2",
+        tool_dia_mm: 2.0,
+        z_top_mm: -4.8,
+        z_bottom_mm: -5.3,
+        scallop_mm: 0.05,
+        nu: 4u32,
+        nv: 5u32,
+        rows,
+    }
+    let plan = ResidualSurfacePlan { patches: [patch] }
+    let dsl = render_residual_surface_steps_dsl(plan, false)
+    assert dsl.contains("surface:    heightfield(x: [10.00000mm, 16.00000mm], y: [-4.00000mm, 2.00000mm], nu: 4, nv: 5, z: [")
+    assert !dsl.contains("patch_rows:")
+    assert !dsl.contains("transpose:")
 }
