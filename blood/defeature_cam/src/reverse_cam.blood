@@ -798,6 +798,164 @@ pub fn rc_pick_rigid_axial_gear_dia(
     base_dia
 }
 
+pub fn rc_pick_radial_corner_finish_dia(rough_dia: f64, cut_d: f64) -> f64 {
+    if rough_dia >= 1.5 && cut_d >= 0.5 && cut_d <= 3.8 {
+        0.5
+    } else {
+        0.0
+    }
+}
+
+pub fn rc_match_rcb_edge_break(
+    rcb: d2cnc_defeature_cam.fill_engine.AxialRimCounterboreSpec,
+    ebs: [d2cnc_defeature_cam.fill_engine.EdgeBreakSpec],
+) -> f64 {
+    if rcb.repeat_count < 3u32 || ebs.is_empty() {
+        return 0.0
+    }
+    let sc_d = (rcb.z_open_mm - rcb.z_scallop_floor_mm).abs()
+    if sc_d < 1.5 {
+        return 0.0
+    }
+    let n_u = rcb.repeat_count.to_u64()
+    let pitch_deg = 360.0 / n_u.to_f64()
+    let cand_sizes: Vec<f64> = []
+    let cand_bins: Vec<u64> = []
+    for eb in ebs {
+        if eb.is_coaxial || eb.kind != "fillet_convex" { continue }
+        if eb.size_mm < 0.25 || eb.size_mm > 2.0 || eb.size_mm > 0.35 * sc_d { continue }
+        if eb.approach_dir.len() < 3u64 || eb.approach_dir[2u64].abs() < 0.90 { continue }
+        if (eb.z_face_mm - rcb.z_open_mm).abs() > eb.size_mm + 0.35 { continue }
+        if eb.spine_segments.len() < 12u64 { continue }
+        let r_lo = std.f64.INFINITY
+        let r_hi = 0.0
+        let sx = 0.0
+        let sy = 0.0
+        let npts: u64 = 0u64
+        for seg in eb.spine_segments {
+            match seg {
+                .Start { x, y } => {
+                    let r = std.f64.hypot(x, y)
+                    if r < r_lo { r_lo = r }
+                    if r > r_hi { r_hi = r }
+                    sx += x; sy += y; npts += 1u64
+                }
+                .Line { x, y } => {
+                    let r = std.f64.hypot(x, y)
+                    if r < r_lo { r_lo = r }
+                    if r > r_hi { r_hi = r }
+                    sx += x; sy += y; npts += 1u64
+                }
+                .Arc { x, y, radius_mm: _, cw: _ } => {
+                    let r = std.f64.hypot(x, y)
+                    if r < r_lo { r_lo = r }
+                    if r > r_hi { r_hi = r }
+                    sx += x; sy += y; npts += 1u64
+                }
+                _ => {}
+            }
+        }
+        if npts < 6u64 || !r_lo.is_finite() { continue }
+        if r_lo > rcb.r_bcd_mm + rcb.cb_rad_mm + 1.0 || r_hi < rcb.local_od_r_mm - 2.0 || (r_hi - r_lo) < 3.0 {
+            continue
+        }
+        let ang = std.f64.rem_euclid(std.f64.atan2(sy / npts.to_f64(), sx / npts.to_f64()) * RAD_TO_DEG - rcb.start_angle_deg + 0.5 * pitch_deg, 360.0)
+        let b_idx = (ang / pitch_deg).floor().to_u64() % n_u
+        let q_sz = ((eb.size_mm * 20.0).round()) * 0.05
+        cand_sizes.push(q_sz)
+        cand_bins.push(b_idx)
+    }
+    if cand_sizes.len() < n_u {
+        return 0.0
+    }
+    for ci in 0..cand_sizes.len() {
+        let target_sz = cand_sizes[ci]
+        let seen_bins: Vec<bool> = []
+        for _ in 0..n_u { seen_bins.push(false) }
+        for cj in 0..cand_sizes.len() {
+            if (cand_sizes[cj] - target_sz).abs() <= 0.06 {
+                seen_bins[cand_bins[cj]] = true
+            }
+        }
+        let covered: u64 = 0u64
+        for sb in seen_bins {
+            if sb { covered += 1u64 }
+        }
+        if covered == n_u {
+            return target_sz
+        }
+    }
+    0.0
+}
+
+pub fn rc_prune_unused_contours(src: str) -> str {
+    let lines: Vec<str> = []
+    let start: u64 = 0u64
+    let n = src.len()
+    for i in 0..n {
+        if src.byte(i) == 10u8 {
+            lines.push(src[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    if start < n {
+        lines.push(src[start..n].clone())
+    }
+    let setup_idx = lines.len()
+    for li in 0..lines.len() {
+        if lines[li].starts_with("setup \"") {
+            setup_idx = li
+            break
+        }
+    }
+    if setup_idx >= lines.len() {
+        return src.clone()
+    }
+    let setup_body = ""
+    for li in setup_idx..lines.len() {
+        setup_body.push(lines[li])
+        setup_body.push("\n")
+    }
+    let out = ""
+    let li: u64 = 0u64
+    while li < setup_idx {
+        let ln = lines[li]
+        if ln.starts_with("contour ") {
+            let name_end: u64 = 8u64
+            while name_end < ln.len() {
+                let b = ln.byte(name_end)
+                if b == 32u8 || b == 40u8 || b == 123u8 { break }
+                name_end += 1u64
+            }
+            let cname = ln[8u64..name_end].clone()
+            let end_j = li
+            while end_j < setup_idx && lines[end_j] != "}" {
+                end_j += 1u64
+            }
+            let is_used = cname.is_empty()
+                || setup_body.contains(" ${cname}\n")
+                || setup_body.contains(" ${cname} ")
+                || setup_body.contains(" ${cname},")
+                || setup_body.contains("[${cname}]")
+                || setup_body.contains("[${cname},")
+                || setup_body.contains(", ${cname}]")
+                || setup_body.contains(", ${cname},")
+            if !is_used && end_j < setup_idx {
+                li = end_j + 1u64
+                if li < setup_idx && lines[li].is_empty() {
+                    li += 1u64
+                }
+                continue
+            }
+        }
+        out.push(ln)
+        out.push("\n")
+        li += 1u64
+    }
+    out.push(setup_body)
+    out
+}
+
 priv fn render_tool_decl(t: PlannedTool) -> str {
     let hd_opt = if t.holder_dia_mm < 32.0 {
         ", holder_dia: ${fmt_num(t.holder_dia_mm)}mm"
@@ -4224,6 +4382,28 @@ priv fn rc_emit_mill_turn(
             }
         }
         for t in tools { src.push(render_tool_decl(t)) }
+        let need_rc_fin_0_5 = false
+        for ci_rf in 0..cavities.len() {
+            let c_rf = cavities[ci_rf]
+            if c_rf.is_helical || c_rf.is_axial_prismatic_od || c_rf.is_internal_axial_gear || c_rf.is_cylindrical_floor || c_rf.contour_name.is_empty() { continue }
+            if c_rf.parent_floor_r > 0.0 || c_rf.min_corner_r_mm > 0.1 || c_rf.repeat_count > 1u32 || c_rf.contour_segs.len() < 4u64 { continue }
+            let is_rear_rf = false
+            for rci_rf in rear_cavities {
+                if rci_rf == ci_rf { is_rear_rf = true; break }
+            }
+            if is_rear_rf { continue }
+            let td_rf = 0.0
+            for t_rf in tools {
+                if t_rf.dsl_name == c_rf.tool_name { td_rf = t_rf.dia_mm; break }
+            }
+            if rc_pick_radial_corner_finish_dia(td_rf, c_rf.depth_mm) > 0.0 {
+                need_rc_fin_0_5 = true
+                break
+            }
+        }
+        if need_rc_fin_0_5 {
+            src.push("  tool em_rc_fin_0_5 { type: flat_end_mill, dia: 0.5mm, flute_len: 2.5mm, reach: 4mm, holder_dia: 6mm, gauge_len: 90mm }\n")
+        }
         if !ob_tp_indices.is_empty() {
             let (ob_fl, ob_rc) = law3_clamp_flute_reach(1.5, std.f64.max(ob_max_zt + 4.0, 6.0), std.f64.max(ob_max_zt + 8.0, 10.0))
             let ob_gl = ob_rc + 50.0
@@ -4391,6 +4571,13 @@ priv fn rc_emit_mill_turn(
             let hd_rcb = std.f64.max(td_rcb + 4.0, 8.0)
             let gl_rcb = std.f64.max(rc_rcb + 48.0, 90.0)
             src.push("  tool em_rcb_${rcb_i + 1} { type: flat_end_mill, dia: ${fmt_num(td_rcb)}mm, flute_len: ${fmt_2(fl_rcb)}mm, reach: ${fmt_2(rc_rcb)}mm, holder_dia: ${fmt_2(hd_rcb)}mm, gauge_len: ${fmt_2(gl_rcb)}mm }\n")
+            let rcb_eb_sz_t = rc_match_rcb_edge_break(rcb, plan.edge_breaks.view_of())
+            if rcb_eb_sz_t > 0.0 {
+                let cr_d_rcb = std.f64.max(4.0, 2.0 * rcb_eb_sz_t + 2.0)
+                let cr_rc_rcb = std.f64.min(std.f64.max(12.0, 2.0 * rcb_eb_sz_t + 8.0), 8.0 * cr_d_rcb)
+                let cr_hd_rcb = std.f64.max(cr_d_rcb + 6.0, 12.0)
+                src.push("  tool cr_rcb_${rcb_i + 1} { type: corner_round, dia: ${fmt_2(cr_d_rcb)}mm, reach: ${fmt_2(cr_rc_rcb)}mm, holder_dia: ${fmt_2(cr_hd_rcb)}mm, gauge_len: 90mm }\n")
+            }
             if dr_d > sc_d + 0.25 {
                 let d_dia_rcb = 2.0 * rcb.cb_rad_mm
                 let fl_d_rcb = std.f64.max(dr_d + 7.0, 15.0)
@@ -5971,6 +6158,23 @@ priv fn rc_emit_mill_turn(
                 src.push("        z_bottom:  ${fmt_2(-cut_d)}mm\n")
                 src.push("        entry:     ${entry_mode}\n")
                 src.push("      }\n")
+                if need_rc_fin_0_5
+                    && !emit_cyl_wrap
+                    && !is_circ_cav
+                    && pocket_tilt_b >= 85.0
+                    && c.parent_floor_r <= 0.0
+                    && c.min_corner_r_mm <= 0.1
+                    && c.repeat_count <= 1u32
+                    && c.contour_segs.len() >= 4u64
+                    && rc_pick_radial_corner_finish_dia(t_dia, cut_d) > 0.0
+                {
+                    src.push("      profile_inside {\n")
+                    src.push("        tool:     em_rc_fin_0_5\n")
+                    src.push("        contour:  ${c.contour_name}\n")
+                    src.push("        z_top:    0mm\n")
+                    src.push("        z_bottom: ${fmt_2(-cut_d)}mm\n")
+                    src.push("      }\n")
+                }
                 if c.has_chamfer && !ch_tool_name.is_empty() && !emit_cyl_wrap && c.parent_floor_r <= 0.0 && z_top_emit <= 0.0 {
                     src.push("      edge_break {\n")
                     src.push("        tool:    ${ch_tool_name}\n")
@@ -7012,6 +7216,18 @@ priv fn rc_emit_mill_turn(
             src.push("          z_bottom:  ${fmt_5(-sc_d)}mm\n")
             src.push("          entry:     ramp\n")
             src.push("        }\n")
+            let rcb_eb_sz_1 = rc_match_rcb_edge_break(rcb, plan.edge_breaks.view_of())
+            if rcb_eb_sz_1 > 0.0 {
+                src.push("        edge_break {\n")
+                src.push("          tool:     cr_rcb_${rcb_i + 1}\n")
+                src.push("          contour:  rcb_slot_${rcb_i + 1}\n")
+                src.push("          side:     inside\n")
+                src.push("          kind:     fillet\n")
+                src.push("          segments: 6\n")
+                src.push("          z_face:   0mm\n")
+                src.push("          size:     ${fmt_2(rcb_eb_sz_1)}mm\n")
+                src.push("        }\n")
+            }
             src.push("      }\n")
             src.push("    }\n")
             src.push("  }\n")
@@ -8041,6 +8257,18 @@ priv fn rc_emit_mill_turn(
                 src.push("          z_bottom:  ${fmt_5(-sc_d)}mm\n")
                 src.push("          entry:     ramp\n")
                 src.push("        }\n")
+                let rcb_eb_sz_2 = rc_match_rcb_edge_break(rcb, plan.edge_breaks.view_of())
+                if rcb_eb_sz_2 > 0.0 {
+                    src.push("        edge_break {\n")
+                    src.push("          tool:     cr_rcb_${rcb_i + 1}\n")
+                    src.push("          contour:  rcb_slot_${rcb_i + 1}\n")
+                    src.push("          side:     inside\n")
+                    src.push("          kind:     fillet\n")
+                    src.push("          segments: 6\n")
+                    src.push("          z_face:   0mm\n")
+                    src.push("          size:     ${fmt_2(rcb_eb_sz_2)}mm\n")
+                    src.push("        }\n")
+                }
                 src.push("      }\n")
                 src.push("    }\n")
                 src.push("  }\n")
@@ -8099,6 +8327,7 @@ priv fn rc_emit_mill_turn(
             )
         }
         src.push("}\n")
+        src = rc_prune_unused_contours(src)
     cum_vol
 }
 
