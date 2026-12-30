@@ -7880,6 +7880,12 @@ priv fn pa_stage_universal_edge_breaks(
             let nw_u = 0.0
             let nw_v = 0.0
             let w_bot_val = 1e30
+            let has_wall2 = false
+            let e_bot_id2 = 0u64
+            let w_fid2 = 0u64
+            let nw_u2 = 0.0
+            let nw_v2 = 0.0
+            let w_bot_val2 = 1e30
 
             for ei_u32 in fe {
                 let efaces = d2cnc_brep_core.adjacency.edge_faces(adj, ei_u32)
@@ -7908,13 +7914,28 @@ priv fn pa_stage_universal_edge_breaks(
                                         let pmw = pa_eval_curve3_pt(snap.curves3[er_w.curve3_id.to_u64()], 0.5 * (er_w.t_min + er_w.t_max))
                                         let pmo = pa_world_to_frame_pt(stock_to_op1, pmw)
                                         let wb = pmo.x * ca.w.x + pmo.y * ca.w.y + pmo.z * ca.w.z
-                                        if !has_wall || wb < w_bot_val {
+                                        let nu_c = nc.dot(ca.u)
+                                        let nv_c = nc.dot(ca.v)
+                                        if !has_wall {
                                             has_wall = true
                                             e_bot_id = ei_u32.to_u64()
                                             w_fid = fj
                                             w_bot_val = wb
-                                            nw_u = nc.dot(ca.u)
-                                            nw_v = nc.dot(ca.v)
+                                            nw_u = nu_c
+                                            nw_v = nv_c
+                                        } else if !has_wall2 && (nw_u * nu_c + nw_v * nv_c) <= -0.98 && (wb - w_bot_val).abs() <= 0.15 {
+                                            has_wall2 = true
+                                            e_bot_id2 = ei_u32.to_u64()
+                                            w_fid2 = fj
+                                            w_bot_val2 = wb
+                                            nw_u2 = nu_c
+                                            nw_v2 = nv_c
+                                        } else if wb < w_bot_val {
+                                            e_bot_id = ei_u32.to_u64()
+                                            w_fid = fj
+                                            w_bot_val = wb
+                                            nw_u = nu_c
+                                            nw_v = nv_c
                                         }
                                     }
                                 }
@@ -8088,6 +8109,24 @@ priv fn pa_stage_universal_edge_breaks(
             n_nwu.push(nw_u); n_nwv.push(nw_v)
             n_wfid.push(w_fid); n_wbot.push(w_bot_val)
             n_issph.push(is_sph_corner)
+            // 180-deg full-round convex cylinder spanning two opposing vertical planar walls
+            // (`n1 · n2 <= -0.98` at the same `w_bot`): emit the opposing half-edge `e_bot_id2`
+            // as well so both 90-deg corner-round halves of the nose are machined cleanly.
+            if !is_ch && has_wall2 && (surf is .Cylinder { .. }) && (z_cap - w_bot_val2 - sz_b).abs() <= 0.25 {
+                if pa_extract_single_edge_2d(snap, stock_to_op1, e_bot_id2, ca.u, ca.v, ca.w) is .Some((is_fc2, cx_e2, cy_e2, cr_e2, segs_e2)) {
+                    n_fid.push(fi)
+                    n_cham.push(false)
+                    n_zf.push(zf_b)
+                    n_sz.push(sz_b)
+                    n_ang.push(ang_b)
+                    n_fullc.push(is_fc2)
+                    n_cx.push(cx_e2); n_cy.push(cy_e2); n_cr.push(cr_e2)
+                    n_segs.push(segs_e2)
+                    n_nwu.push(nw_u2); n_nwv.push(nw_v2)
+                    n_wfid.push(w_fid2); n_wbot.push(w_bot_val2)
+                    n_issph.push(false)
+                }
+            }
         }
 
         let nn = n_fid.len()
