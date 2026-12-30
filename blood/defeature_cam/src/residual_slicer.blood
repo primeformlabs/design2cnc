@@ -5033,6 +5033,83 @@ pub fn compute_upper_envelope_shadow_band(
     prev_k_outer: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
     cfg: ResidualSlicerConfig,
 ) -> (Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D>, Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D>) {
+    compute_upper_envelope_shadow_band_ex(tris, w_bot, w_prev_hi, prev_k_outer, [], cfg)
+}
+
+/// Computes the fraction of `lp`'s perimeter that lies within `tol_mm` of any boundary edge
+/// of `base_regs` (outer or hole walls). Used to distinguish genuine side-breached pockets
+/// (which retain solid bounding walls at `w_slice`) from through-holes opening into empty air.
+priv fn rs_loop_wall_contact_frac(
+    lp: [d2cnc_brep_core.geom.Pt2],
+    base_regs: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
+    base_bbs: [(f64, f64, f64, f64)],
+    tol_mm: f64,
+) -> f64 {
+    let n = lp.len()
+    if n < 3u64 || base_regs.is_empty() { return 0.0 }
+    let lbb = rs_pt2_bbox(lp)
+    let ov_idxs: Vec<u64> = []
+    for bi in 0..base_regs.len() {
+        if rs_bbox_overlaps(lbb, base_bbs[bi], tol_mm + 0.05) {
+            ov_idxs.push(bi)
+        }
+    }
+    if ov_idxs.is_empty() { return 0.0 }
+    let total_len: f64 = 0.0
+    let hit_len: f64 = 0.0
+    for i in 0..n {
+        let p0 = lp[i]
+        let p1 = lp[(i + 1u64) % n]
+        let elen = p0.distance(p1)
+        if elen <= 1e-6 { continue }
+        total_len += elen
+        let nsub: u64 = rs_clamp((elen / 1.5).ceil(), 1.0, 24.0).to_u64()
+        let seg_w = elen / nsub.to_f64()
+        for si in 0..nsub {
+            let t = (si.to_f64() + 0.5) / nsub.to_f64()
+            let pm = d2cnc_brep_core.geom.Pt2.new(p0.x + t * (p1.x - p0.x), p0.y + t * (p1.y - p0.y))
+            let touched = false
+            for oi in 0..ov_idxs.len() {
+                let br = base_regs[ov_idxs[oi]]
+                let on = br.outer.len()
+                for k in 0..on {
+                    if rs_point_to_seg_dist(pm, br.outer[k], br.outer[(k + 1u64) % on]) <= tol_mm {
+                        touched = true
+                        break
+                    }
+                }
+                if touched { break }
+                for hi in 0..br.holes.len() {
+                    let hlp = br.holes[hi].view_of()
+                    let hn = hlp.len()
+                    for k in 0..hn {
+                        if rs_point_to_seg_dist(pm, hlp[k], hlp[(k + 1u64) % hn]) <= tol_mm {
+                            touched = true
+                            break
+                        }
+                    }
+                    if touched { break }
+                }
+                if touched { break }
+            }
+            if touched { hit_len += seg_w }
+        }
+    }
+    if total_len > 1e-9 { hit_len / total_len } else { 0.0 }
+}
+
+/// Extended cumulative slab-band shadow computation carrying forward open upper pockets
+/// (`prev_free_holes`) that become breached by a lower side-slot / notch beneath an
+/// overhanging upper rim (`prev_k_outer`), subtracting exact solid `S(w_slice)` and all
+/// upper triangles above `w_slice` (`0`-gouge invariant).
+pub fn compute_upper_envelope_shadow_band_ex(
+    tris: [Tri3],
+    w_bot: f64,
+    w_prev_hi: f64,
+    prev_k_outer: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
+    prev_free_holes: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
+    cfg: ResidualSlicerConfig,
+) -> (Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D>, Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D>) {
     let w_slice = w_bot + cfg.slice_offset_mm
     let is_shallow = (w_prev_hi - w_bot) <= 0.85
     let eff_min_hole_area = if is_shallow {
@@ -5043,6 +5120,7 @@ pub fn compute_upper_envelope_shadow_band(
     let base_regs = slice_tris_at_w(tris, w_slice)
     let outer_regs: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = rs_clone_regions(prev_k_outer)
     let raw_holes: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+    let raw_hole_seed_shadows: Vec<Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D>> = []
     for i in 0..base_regs.len() {
         let oa = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(base_regs[i].outer.view_of()).abs()
         if oa >= cfg.min_island_area_mm2 {
@@ -5056,6 +5134,124 @@ pub fn compute_upper_envelope_shadow_band(
             let ha = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(hp).abs()
             if ha >= eff_min_hole_area {
                 raw_holes.push(rs_ensure_winding(hp, true))
+                raw_hole_seed_shadows.push([])
+            }
+        }
+    }
+
+    // Carry forward any upper open pocket (`prev_free_holes`) that was breached by a lower
+    // side-slot/cutout at `w_slice` (so `S(w_slice)` no longer closes it into `base_regs.holes`,
+    // while `prev_k_outer` still bridges over the side-slot). Subtract exact solid `base_regs`
+    // and existing `raw_holes`, then let the full `hole_shadows` + `vwall_segs` + `roof_blocked`
+    // pipeline subtract every triangle above `w_slice` (`0`-gouge!).
+    if !prev_free_holes.is_empty() && !base_regs.is_empty() && !prev_k_outer.is_empty() {
+        let base_bbs: Vec<(f64, f64, f64, f64)> = Vec.with_capacity(base_regs.len())
+        let b_x0 = std.f64.INFINITY; let b_x1 = std.f64.NEG_INFINITY
+        let b_y0 = std.f64.INFINITY; let b_y1 = std.f64.NEG_INFINITY
+        for bi in 0..base_regs.len() {
+            let bb = rs_pt2_bbox(base_regs[bi].outer.view_of())
+            if bb.0 < b_x0 { b_x0 = bb.0 }
+            if bb.1 > b_x1 { b_x1 = bb.1 }
+            if bb.2 < b_y0 { b_y0 = bb.2 }
+            if bb.3 > b_y1 { b_y1 = bb.3 }
+            base_bbs.push(bb)
+        }
+        let base_all_bb = (b_x0, b_x1, b_y0, b_y1)
+        let n_base_raw = raw_holes.len()
+        let base_raw_bbs: Vec<(f64, f64, f64, f64)> = Vec.with_capacity(n_base_raw)
+        for ri in 0..n_base_raw {
+            base_raw_bbs.push(rs_pt2_bbox(raw_holes[ri].view_of()))
+        }
+        let min_carry_area = std.f64.max(eff_min_hole_area, 0.25)
+        for pi in 0..prev_free_holes.len() {
+            let ph = prev_free_holes[pi]
+            if ph.outer.len() < 3u64 { continue }
+            let ph_area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(ph.outer.view_of()).abs()
+            if ph_area < min_carry_area { continue }
+            let ph_bb = rs_pt2_bbox(ph.outer.view_of())
+            if !rs_bbox_overlaps(ph_bb, base_all_bb, 0.05) { continue }
+            // Fast path: if already covered by closed `raw_holes` of `S(w_slice)`, skip.
+            if n_base_raw > 0u64 && rs_loop_contained_in_union(ph.outer.view_of(), raw_holes.view_of(), base_raw_bbs.view_of(), 0.02) {
+                continue
+            }
+            let cur_carry: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = [rs_clone_region(ph)]
+            let carry_ok = true
+            for bi in 0..base_regs.len() {
+                if cur_carry.is_empty() { break }
+                if !rs_bbox_overlaps(ph_bb, base_bbs[bi], 0.02) { continue }
+                let clip_loops = region_to_loop_vec(base_regs[bi])
+                let subj_loops = regions_to_loop_vec(cur_carry.view_of())
+                match d2cnc_brep_core.section_bool2d.boolean_2d(subj_loops, clip_loops, .Difference) {
+                    .Ok(diffs) => {
+                        let nxt: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+                        for dr in diffs {
+                            if dr.outer.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(dr.outer.view_of()).abs() >= min_carry_area {
+                                nxt.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                                    outer: rs_ensure_winding(dr.outer.view_of(), true),
+                                    holes: rs_clone_holes(dr.holes.view_of()),
+                                })
+                            }
+                        }
+                        cur_carry = nxt
+                    }
+                    .Err(_) => {
+                        carry_ok = false
+                        break
+                    }
+                }
+            }
+            if !carry_ok || cur_carry.is_empty() { continue }
+            for ri in 0..n_base_raw {
+                if cur_carry.is_empty() { break }
+                if !rs_bbox_overlaps(ph_bb, base_raw_bbs[ri], 0.02) { continue }
+                let clip_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_ensure_winding(raw_holes[ri].view_of(), true)]
+                let subj_loops = regions_to_loop_vec(cur_carry.view_of())
+                match d2cnc_brep_core.section_bool2d.boolean_2d(subj_loops, clip_loops, .Difference) {
+                    .Ok(diffs) => {
+                        let nxt: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+                        for dr in diffs {
+                            if dr.outer.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(dr.outer.view_of()).abs() >= min_carry_area {
+                                nxt.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                                    outer: rs_ensure_winding(dr.outer.view_of(), true),
+                                    holes: rs_clone_holes(dr.holes.view_of()),
+                                })
+                            }
+                        }
+                        cur_carry = nxt
+                    }
+                    .Err(_) => {
+                        carry_ok = false
+                        break
+                    }
+                }
+            }
+            if !carry_ok || cur_carry.is_empty() { continue }
+            for cr in cur_carry {
+                let san = rs_sanitize_loop_2d(cr.outer.view_of(), false)
+                if san.len() < 3u64 { continue }
+                let ccw = rs_ensure_winding(san.view_of(), true)
+                let ca = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(ccw.view_of()).abs()
+                if ca < min_carry_area || loop_hydraulic_span(ccw.view_of()) < 0.40 { continue }
+                if !rs_is_simple_loop_strict(ccw.view_of(), 4096u64) { continue }
+                // Require at least 58% of the carried pocket's perimeter to contact solid
+                // walls of `S(w_slice)`: keeps 3-wall side-slotted pockets while rejecting
+                // through-holes exiting into empty air or open 2-wall U-channel corners (<=50%).
+                if rs_loop_wall_contact_frac(ccw.view_of(), base_regs.view_of(), base_bbs.view_of(), 0.15) < 0.58 {
+                    continue
+                }
+                let seeds: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+                for chi in 0..cr.holes.len() {
+                    let hlp = cr.holes[chi].view_of()
+                    if hlp.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(hlp).abs() >= 0.04 {
+                        seeds.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                            outer: rs_ensure_winding(hlp, true),
+                            holes: [],
+                        })
+                    }
+                }
+                raw_holes.push(ccw.clone())
+                base_raw_bbs.push(rs_pt2_bbox(ccw.view_of()))
+                raw_hole_seed_shadows.push(seeds)
             }
         }
     }
@@ -5098,8 +5294,8 @@ pub fn compute_upper_envelope_shadow_band(
     let overhang_outer: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
     let hole_shadows: Vec<Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D>> = []
     let vwall_segs: Vec<(d2cnc_brep_core.geom.Pt2, d2cnc_brep_core.geom.Pt2)> = []
-    for _ in 0..raw_holes.len() {
-        hole_shadows.push([])
+    for hi in 0..raw_holes.len() {
+        hole_shadows.push(rs_clone_regions(raw_hole_seed_shadows[hi].view_of()))
     }
 
     for t in tris {
@@ -5914,17 +6110,20 @@ priv fn build_slabs_for_axis(
     let slabs: Vec<SlabPlan> = []
     let prev_w = w_top_stock
     let prev_k: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+    let prev_h: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
     for w_bot in levels {
         let depth = prev_w - w_bot
         if depth < 0.08 { continue }
-        let (k_outer, free_holes) = compute_upper_envelope_shadow_band(
+        let (k_outer, free_holes) = compute_upper_envelope_shadow_band_ex(
             axis_tris,
             w_bot,
             prev_w + cfg.slice_offset_mm,
             prev_k.view_of(),
+            prev_h.view_of(),
             cfg,
         )
         prev_k = rs_clone_regions(k_outer.view_of())
+        prev_h = rs_clone_regions(free_holes.view_of())
         let kept_outer = keep_largest_regions(k_outer.view_of(), cfg.max_islands_per_slab)
         slabs.push(SlabPlan {
             w_top: prev_w,
@@ -7421,8 +7620,7 @@ pub fn extract_concave_corner_rest_windows(
             if is_smooth_arc {
                 // Multi-chord concave fillet arc: compare discrete circumradius against cutter radius.
                 // Skip if the roughing cutter already fits (`R_curv >= 1.05 * r_rough`); otherwise
-                // preserve the true radial clearance deficit (`r_rough - R_curv`) without truncating
-                // to a single-chord sagitta.
+                // preserve the corner cusp without truncating to a single-chord sagitta.
                 let r_curv = (l0 * l1 * d02) / (2.0 * cr.abs())
                 if r_curv >= 1.05 * r_rough { continue }
                 cusp = r_rough * (1.0 / sin_a - 1.0)
@@ -8371,6 +8569,7 @@ priv fn synthesize_residual_slicer_from_tris_impl(
         let slabs: Vec<SlabPlan> = []
         let prev_w = bb.5
         let prev_k: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+        let prev_h: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
         for w_bot in ax_levels {
             let depth = prev_w - w_bot
             if depth < 0.08 { continue }
@@ -8380,14 +8579,16 @@ priv fn synthesize_residual_slicer_from_tris_impl(
             if w_bot < -0.05 && band_cfg.hole_chord_guard_mm < 0.032 {
                 band_cfg.hole_chord_guard_mm = 0.032
             }
-            let (k_outer, free_holes) = compute_upper_envelope_shadow_band(
+            let (k_outer, free_holes) = compute_upper_envelope_shadow_band_ex(
                 ax_tris.view_of(),
                 w_bot,
                 prev_w + cfg.slice_offset_mm,
                 prev_k.view_of(),
+                prev_h.view_of(),
                 band_cfg,
             )
             prev_k = rs_clone_regions(k_outer.view_of())
+            prev_h = rs_clone_regions(free_holes.view_of())
             let kept_outer = keep_largest_regions(k_outer.view_of(), cfg.max_islands_per_slab)
             // Exact far-side usefulness gate: skip redundant far-side exterior slabs whenever
             // `K_below(w_bot) \ K_above(w_bot)` is empty (prevents near-coplanar drafted-wall
@@ -8458,17 +8659,20 @@ priv fn synthesize_residual_slicer_from_tris_impl(
         }
         let prev_w = 0.0
         let prev_k: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+        let prev_h: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
         for w_bot in op2_levels {
             let depth = prev_w - w_bot
             if depth < 0.08 { continue }
-            let (k_outer, free_holes) = compute_upper_envelope_shadow_band(
+            let (k_outer, free_holes) = compute_upper_envelope_shadow_band_ex(
                 op2_tris.view_of(),
                 w_bot,
                 prev_w + cfg.slice_offset_mm,
                 prev_k.view_of(),
+                prev_h.view_of(),
                 cfg,
             )
             prev_k = rs_clone_regions(k_outer.view_of())
+            prev_h = rs_clone_regions(free_holes.view_of())
             let kept_outer = keep_largest_regions(k_outer.view_of(), cfg.max_islands_per_slab)
             op2_slabs.push(SlabPlan {
                 w_top: prev_w,
@@ -9171,18 +9375,21 @@ priv fn build_slabs_for_axis_until(
     let slabs: Vec<SlabPlan> = []
     let prev_w = w_top_stock
     let prev_k: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+    let prev_h: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
     for w_bot in levels {
         if prev_w < stop_below_w { break }
         let depth = prev_w - w_bot
         if depth < 0.08 { continue }
-        let (k_outer, free_holes) = compute_upper_envelope_shadow_band(
+        let (k_outer, free_holes) = compute_upper_envelope_shadow_band_ex(
             axis_tris,
             w_bot,
             prev_w + cfg.slice_offset_mm,
             prev_k.view_of(),
+            prev_h.view_of(),
             cfg,
         )
         prev_k = rs_clone_regions(k_outer.view_of())
+        prev_h = rs_clone_regions(free_holes.view_of())
         let kept_outer = keep_largest_regions(k_outer.view_of(), cfg.max_islands_per_slab)
         slabs.push(SlabPlan {
             w_top: prev_w,

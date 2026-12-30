@@ -2080,3 +2080,61 @@ test "extract_concave_corner_rest_windows skips finite-leg micro-jags and smooth
     assert(clipped.len() == 1u64)
     assert(clipped[0].len() == 8u64)
 }
+
+test "compute_upper_envelope_shadow_band_ex carries breached internal pockets below side-slot overhangs without gouging floor" {
+    let tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    // Upper closed hollow ring (Z in [-4, 0]) enclosing 14x14mm pocket [8,22]x[8,22].
+    push_hollow_rect_prism(mut tris, 0.0, 30.0, 0.0, 30.0, 8.0, 22.0, 8.0, 22.0, -4.0, 0.0)
+    // Lower walls (Z in [-8, -4]) with a 4mm side slot (y in [13,17]) breaching the +X wall.
+    push_box_tris(mut tris, 0.0, 8.0, 0.0, 30.0, -8.0, -4.0)
+    push_box_tris(mut tris, 8.0, 22.0, 0.0, 8.0, -8.0, -4.0)
+    push_box_tris(mut tris, 8.0, 22.0, 22.0, 30.0, -8.0, -4.0)
+    push_box_tris(mut tris, 22.0, 30.0, 0.0, 13.0, -8.0, -4.0)
+    push_box_tris(mut tris, 22.0, 30.0, 17.0, 30.0, -8.0, -4.0)
+    // Solid floor (Z in [-10, -8]).
+    push_box_tris(mut tris, 0.0, 30.0, 0.0, 30.0, -10.0, -8.0)
+
+    let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {}
+    let (k1, h1) = d2cnc_defeature_cam.residual_slicer.compute_upper_envelope_shadow_band_ex(
+        tris.view_of(), -4.0, 0.02, [], [], cfg,
+    )
+    assert(h1.len() == 1u64)
+    let a1 = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(h1[0].outer.view_of()).abs()
+    assert(a1 > 190.0 && a1 < 200.0)
+
+    // Without prev_free_holes carry-through, the lower breached pocket disappears.
+    let (_, h2_no_carry) = d2cnc_defeature_cam.residual_slicer.compute_upper_envelope_shadow_band(
+        tris.view_of(), -8.0, -3.98, k1.view_of(), cfg,
+    )
+    assert(h2_no_carry.is_empty())
+
+    // With prev_free_holes carry-through, the lower 14x14mm pocket is cleanly recovered!
+    let (k2, h2) = d2cnc_defeature_cam.residual_slicer.compute_upper_envelope_shadow_band_ex(
+        tris.view_of(), -8.0, -3.98, k1.view_of(), h1.view_of(), cfg,
+    )
+    assert(h2.len() == 1u64)
+    let a2 = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(h2[0].outer.view_of()).abs()
+    assert(a2 > 190.0 && a2 < 200.0)
+
+    // Below the solid floor at Z=-8, carry-through MUST emit 0 holes (0-gouge!).
+    let (_, h3) = d2cnc_defeature_cam.residual_slicer.compute_upper_envelope_shadow_band_ex(
+        tris.view_of(), -10.0, -7.98, k2.view_of(), h2.view_of(), cfg,
+    )
+    assert(h3.is_empty())
+
+    // Through-hole exiting a thin top flange into a 2-wall corner (<= 50% solid wall contact):
+    // carry-through MUST NOT extend it into the open channel!
+    let flange_tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    push_hollow_rect_prism(mut flange_tris, 0.0, 30.0, 0.0, 30.0, 6.0, 16.0, 6.0, 16.0, -4.0, 0.0)
+    // Only -X wall [0, 6] and -Y wall [0, 6] below Z=-4 (exact 50% contact with [6,16]x[6,16]).
+    push_box_tris(mut flange_tris, 0.0, 6.0, 0.0, 30.0, -12.0, -4.0)
+    push_box_tris(mut flange_tris, 6.0, 30.0, 0.0, 6.0, -12.0, -4.0)
+    let (fk1, fh1) = d2cnc_defeature_cam.residual_slicer.compute_upper_envelope_shadow_band_ex(
+        flange_tris.view_of(), -4.0, 0.02, [], [], cfg,
+    )
+    assert(fh1.len() == 1u64)
+    let (_, fh2) = d2cnc_defeature_cam.residual_slicer.compute_upper_envelope_shadow_band_ex(
+        flange_tris.view_of(), -12.0, -3.98, fk1.view_of(), fh1.view_of(), cfg,
+    )
+    assert(fh2.is_empty())
+}
