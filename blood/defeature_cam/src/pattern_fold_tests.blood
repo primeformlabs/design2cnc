@@ -231,3 +231,46 @@ test "fold_derived_offsets folds concentric circles and rects honoring declarati
     assert st.bytes_after == e2e.len()
     assert e2e.contains("offset pa_outer_1, 2.5mm")
 }
+
+test "pattern_fold P1D folds mirrored asymmetric start/line/arc pockets and edge_breaks via mirror_x" {
+    let src = "clearnc v1\ncontour lobe_pos {\n  start (15mm, -10mm);\n  line to (35mm, -10mm);\n  arc to (40mm, -5mm) rad 5mm ccw;\n  line to (40mm, 15mm);\n  line to (20mm, 15mm);\n  arc to (15mm, 10mm) rad 5mm ccw;\n  line to (15mm, -10mm);\n}\ncontour lobe_neg {\n  start (-15mm, -10mm);\n  line to (-15mm, 10mm);\n  arc to (-20mm, 15mm) rad 5mm ccw;\n  line to (-40mm, 15mm);\n  line to (-40mm, -5mm);\n  arc to (-35mm, -10mm) rad 5mm ccw;\n  line to (-15mm, -10mm);\n}\nsetup \"Op1\" {\n  step \"P1\" {\n    pocket {\n      tool: em6\n      boundary: lobe_pos\n      z_top: 0mm\n      z_bottom: -8mm\n    }\n  }\n  step \"P2\" {\n    pocket {\n      tool: em6\n      boundary: lobe_neg\n      z_top: 0mm\n      z_bottom: -8mm\n    }\n  }\n  step \"E1\" {\n    edge_break {\n      tool: cr2\n      contour: lobe_pos\n      z_face: 0mm\n      size: 2mm\n      side: inside\n      kind: fillet\n    }\n  }\n  step \"E2\" {\n    edge_break {\n      tool: cr2\n      contour: lobe_neg\n      z_face: 0mm\n      size: 2mm\n      side: inside\n      kind: fillet\n    }\n  }\n}\n"
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert st.mirrors_folded == 2u32
+    assert st.ops_collapsed == 2u32
+    assert out.contains("apply mirror_x {")
+    assert out.contains("contour lobe_pos {")
+    assert !out.contains("contour lobe_neg {")
+    assert out.contains("contour: lobe_pos")
+    assert out.len() < src.len()
+}
+
+test "pattern_fold P1D folds single-point drill steps into 2D grid plus mirrored singles and preserves op ordering" {
+    // 2x3 grid at x in {-20, 0, 20}, y in {-15, 15} PLUS 2 mirrored singles at (-45, 0) and (45, 0)!
+    let src = "clearnc v1\nsetup \"Op1\" {\n  step \"D1\" {\n    drill {\n      tool: td5\n      at: (-20mm, -15mm)\n      z_top: 0mm\n      depth: 10mm\n      depth_ref: full_dia\n    }\n  }\n  step \"D2\" {\n    drill {\n      tool: td5\n      at: (0mm, -15mm)\n      z_top: 0mm\n      depth: 10mm\n      depth_ref: full_dia\n    }\n  }\n  step \"D3\" {\n    drill {\n      tool: td5\n      at: (20mm, -15mm)\n      z_top: 0mm\n      depth: 10mm\n      depth_ref: full_dia\n    }\n  }\n  step \"D4\" {\n    drill {\n      tool: td5\n      at: (-20mm, 15mm)\n      z_top: 0mm\n      depth: 10mm\n      depth_ref: full_dia\n    }\n  }\n  step \"D5\" {\n    drill {\n      tool: td5\n      at: (0mm, 15mm)\n      z_top: 0mm\n      depth: 10mm\n      depth_ref: full_dia\n    }\n  }\n  step \"D6\" {\n    drill {\n      tool: td5\n      at: (20mm, 15mm)\n      z_top: 0mm\n      depth: 10mm\n      depth_ref: full_dia\n    }\n  }\n  step \"D7\" {\n    drill {\n      tool: td5\n      at: (-45mm, 0mm)\n      z_top: 0mm\n      depth: 10mm\n      depth_ref: full_dia\n    }\n  }\n  step \"D8\" {\n    drill {\n      tool: td5\n      at: (45mm, 0mm)\n      z_top: 0mm\n      depth: 10mm\n      depth_ref: full_dia\n    }\n  }\n}\n"
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert st.grids_folded == 1u32
+    assert st.mirrors_folded == 1u32
+    assert st.ops_collapsed == 6u32
+    assert out.contains("apply grid(origin: (-20mm, -15mm), nx: 3, ny: 2, dx: 20mm, dy: 30mm)")
+    assert out.contains("at: (0mm, 0mm)")
+    assert out.contains("apply mirror_x {")
+    assert out.contains("at: (45mm, 0mm)")
+    assert out.len() < src.len()
+
+    // Ordering safety check: pocket(A) -> edge_break(A) -> pocket(B) -> edge_break(B) MUST NOT
+    // reorder edge_break(B) ahead of pocket(B)!
+    let ord = "clearnc v1\ncontour r1 {\n  rect center: (20mm, 0mm), size: (10mm, 8mm)\n}\ncontour r2 {\n  rect center: (-20mm, 0mm), size: (10mm, 8mm)\n}\nsetup \"Op1\" {\n  step \"P1\" {\n    pocket {\n      tool: em6\n      boundary: r1\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n  }\n  step \"E1\" {\n    edge_break {\n      tool: cr2\n      contour: r1\n      z_face: 0mm\n      size: 1mm\n      side: inside\n    }\n  }\n  step \"P2\" {\n    pocket {\n      tool: em6\n      boundary: r2\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n  }\n  step \"E2\" {\n    edge_break {\n      tool: cr2\n      contour: r2\n      z_face: 0mm\n      size: 1mm\n      side: inside\n    }\n  }\n}\n"
+    let (ord_out, ord_st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(ord)
+    assert ord_st.mirrors_folded == 0u32
+    assert ord_out == ord
+}
+
+test "pattern_fold P1D folds linear row of rect pockets and 3+2 work_plane oblique drill bank" {
+    let src = "clearnc v1\ncontour r1 {\n  rect center: (-30mm, 10mm), size: (12mm, 8mm), corner_rad: 2mm\n}\ncontour r2 {\n  rect center: (0mm, 10mm), size: (12mm, 8mm), corner_rad: 2mm\n}\ncontour r3 {\n  rect center: (30mm, 10mm), size: (12mm, 8mm), corner_rad: 2mm\n}\nsetup \"Op1\" {\n  step \"R1\" {\n    pocket {\n      tool: em4\n      boundary: r1\n      z_top: 0mm\n      z_bottom: -4mm\n    }\n  }\n  step \"R2\" {\n    pocket {\n      tool: em4\n      boundary: r2\n      z_top: 0mm\n      z_bottom: -4mm\n    }\n  }\n  step \"R3\" {\n    pocket {\n      tool: em4\n      boundary: r3\n      z_top: 0mm\n      z_bottom: -4mm\n    }\n  }\n  step \"Oblique Bank\" {\n    work_plane \"OBL1\" (tilt_a: 30deg, rotate_c: 0deg, origin: (0mm, 0mm, 0mm)) {\n      drill {\n        tool: td6\n        at: (-15mm, 0mm)\n        z_top: 0mm\n        depth: 12mm\n        depth_ref: full_dia\n      }\n      drill {\n        tool: td6\n        at: (0mm, 0mm)\n        z_top: 0mm\n        depth: 12mm\n        depth_ref: full_dia\n      }\n      drill {\n        tool: td6\n        at: (15mm, 0mm)\n        z_top: 0mm\n        depth: 12mm\n        depth_ref: full_dia\n      }\n    }\n  }\n}\n"
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert st.linear_rows_folded == 2u32
+    assert out.contains("rect center: (0mm, 0mm), size: (12mm, 8mm), corner_rad: 2mm")
+    assert out.contains("apply grid(origin: (-30mm, 10mm), nx: 3, ny: 1, dx: 30mm, dy: 0mm)")
+    assert out.contains("apply grid(origin: (-15mm, 0mm), nx: 3, ny: 1, dx: 15mm, dy: 0mm)")
+    assert out.len() < src.len()
+}
