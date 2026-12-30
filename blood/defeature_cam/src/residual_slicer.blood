@@ -3116,19 +3116,44 @@ pub fn extract_oblique_planar_ops(
                     // coverage of every original shadow vertex + strictly inside `bnd_out`).
                     if obl_raster_cell > 0.0 && hp_ccw.len() >= 24u64 {
                         let obl_tooth_cap = std.f64.max(0.32, std.f64.min(0.85 * obl_raster_cell, 2.0))
-                        let simp_h = rs_simplify_raster_staircase_outward_ccw_ex(hp_ccw.view_of(), obl_raster_cell, obl_tooth_cap)
-                        if simp_h.len() >= 3u64 && simp_h.len() < hp_ccw.len() && rs_is_clean_simple_island(simp_h.view_of()) {
-                            let s_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(simp_h.view_of())]
-                            let s_bbs: Vec<(f64, f64, f64, f64)> = [rs_pt2_bbox(simp_h.view_of())]
-                            if rs_loop_contained_in_union(hp_ccw.view_of(), s_loops.view_of(), s_bbs.view_of(), 0.002) {
-                                let in_bnd = true
-                                for sp in simp_h {
-                                    if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(sp, bnd_set.clone(), 1e-4) is .Outside {
-                                        in_bnd = false
+                        let simp_base = rs_simplify_raster_staircase_outward_ccw_ex(hp_ccw.view_of(), obl_raster_cell, obl_tooth_cap)
+                        // Second-order coarse-raster sawtooth compaction (`obl_raster_cell > 0.08mm`):
+                        // collapse residual ~0.7*cell sawteeth strictly outward (`d_left >= -0.0002`),
+                        // falling back to 1st-pass `simp_base` if the coarser envelope ever touches `bnd_out`.
+                        let cands: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+                        if obl_raster_cell > 0.08 && simp_base.len() >= 32u64 {
+                            let obl_env_tol = std.f64.min(0.85 * obl_raster_cell, 0.65)
+                            let simp_c = rs_clone_pt2_vec(simp_base.view_of())
+                            for _ in 0..3u64 {
+                                let nxt_c = rs_simplify_closed_outward_ccw(simp_c.view_of(), obl_env_tol, 0.004)
+                                if nxt_c.len() >= 3u64 && nxt_c.len() < simp_c.len() && rs_is_clean_simple_island(nxt_c.view_of()) {
+                                    simp_c = nxt_c
+                                } else {
+                                    break
+                                }
+                            }
+                            if simp_c.len() < simp_base.len() {
+                                cands.push(simp_c)
+                            }
+                        }
+                        cands.push(simp_base)
+                        for simp_h in cands {
+                            if simp_h.len() >= 3u64 && simp_h.len() < hp_ccw.len() && rs_is_clean_simple_island(simp_h.view_of()) {
+                                let s_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(simp_h.view_of())]
+                                let s_bbs: Vec<(f64, f64, f64, f64)> = [rs_pt2_bbox(simp_h.view_of())]
+                                if rs_loop_contained_in_union(hp_ccw.view_of(), s_loops.view_of(), s_bbs.view_of(), 0.002) {
+                                    let in_bnd = true
+                                    for sp in simp_h {
+                                        if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(sp, bnd_set.clone(), 1e-4) is .Outside {
+                                            in_bnd = false
+                                            break
+                                        }
+                                    }
+                                    if in_bnd {
+                                        hp_ccw = simp_h.clone()
                                         break
                                     }
                                 }
-                                if in_bnd { hp_ccw = simp_h }
                             }
                         }
                     }
