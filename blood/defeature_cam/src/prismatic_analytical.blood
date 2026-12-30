@@ -3837,6 +3837,27 @@ priv fn pa_stage_cyl_holes(
             continue
         }
 
+        // Watertight through-hole detection for filleted/chamfered rims (`#597`):
+        // a through-hole whose cylinder was trimmed by top/bottom fillets or countersinks stops
+        // short of `op1_z_top`/`op1_z_bot` by `R_fillet`, yet has 100% open air end-to-end!
+        // Verify with strict `0.02mm` 3D cylinder clearance before promoting `ext_lo`/`ext_hi`!
+        if ca.is_op1_z && !op1_tris.is_empty() {
+            if !ext_lo && !bot_capped && w_orig_lo > op1_z_bot + 0.15 {
+                let bot_open = !d2cnc_defeature_cam.cam_common.tris_block_cylinder(
+                    op1_tris, ca.u, ca.v, ca.w, uc_in, vc_in, rad, op1_z_bot, w_orig_lo,
+                    d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.02 },
+                ) && !pa_tris_hit_cyl_shaft(op1_tris, ca.u, ca.v, ca.w, uc_in, vc_in, rad, op1_z_bot + 0.03, w_orig_lo - 0.03, 0.02, [])
+                if bot_open { ext_lo = true }
+            }
+            if !ext_hi && !top_capped && w_orig_hi < op1_z_top - 0.15 {
+                let top_open = !d2cnc_defeature_cam.cam_common.tris_block_cylinder(
+                    op1_tris, ca.u, ca.v, ca.w, uc_in, vc_in, rad, w_orig_hi, op1_z_top,
+                    d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.02 },
+                ) && !pa_tris_hit_cyl_shaft(op1_tris, ca.u, ca.v, ca.w, uc_in, vc_in, rad, w_orig_hi + 0.03, op1_z_top - 0.03, 0.02, [])
+                if top_open { ext_hi = true }
+            }
+        }
+
         // If this hole has NO flat bottom cap and breaks transversely into a larger bore,
         // extend `z_bot_c` slightly inside the larger bore void so the curved saddle stays 100% open
         // without gouging the opposite wall of the larger bore!
@@ -7063,12 +7084,18 @@ priv fn pa_stage_universal_edge_breaks(
                 clp_opt = .Some(d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam {
                     is_full_circle: true, circ_cx: n_cx[ni], circ_cy: n_cy[ni], circ_rad: n_cr[ni],
                 }))
-                // Sample a point on `n_fid[ni]` to check radial normal sign vs circle center!
-                let fp0 = cloud.face_pts_op1[n_fid[ni]][0u64]
-                let pu0 = fp0.x * ca.u.x + fp0.y * ca.u.y + fp0.z * ca.u.z
-                let pv0 = fp0.x * ca.v.x + fp0.y * ca.v.y + fp0.z * ca.v.z
-                let rad_dot = (pu0 - n_cx[ni]) * n_nwu[ni] + (pv0 - n_cy[ni]) * n_nwv[ni]
-                is_in_c = rad_dot < 0.0
+                // Exact full-circle `is_inside` from radial distribution of blend face points vs `e_bot` radius:
+                // an INSIDE hole/cavity fillet/chamfer flares OUTWARD (`mean_r > n_cr`), whereas an OUTSIDE
+                // boss/pin fillet/chamfer curves INWARD (`mean_r < n_cr`). Immune to single-point normal phase mismatch!
+                let r_sum_fc = 0.0
+                let r_cnt_fc = 0u64
+                for fp_fc in cloud.face_pts_op1[n_fid[ni]] {
+                    let pu_fc = fp_fc.x * ca.u.x + fp_fc.y * ca.u.y + fp_fc.z * ca.u.z
+                    let pv_fc = fp_fc.x * ca.v.x + fp_fc.y * ca.v.y + fp_fc.z * ca.v.z
+                    r_sum_fc += ((pu_fc - n_cx[ni]) * (pu_fc - n_cx[ni]) + (pv_fc - n_cy[ni]) * (pv_fc - n_cy[ni])).sqrt()
+                    r_cnt_fc += 1u64
+                }
+                is_in_c = if r_cnt_fc > 0u64 { (r_sum_fc / r_cnt_fc.to_f64()) > n_cr[ni] } else { false }
             } else {
                 // Flatten segments and chain head-to-tail BOTH forward (tail) AND backward (head)
                 // so both closed loops AND open chains (`ns >= 1`) order 100% of their segments cleanly!
@@ -7765,7 +7792,7 @@ priv fn pa_stage_top_edge_rounds(
             is_full_circle: true, circ_cx: hu, circ_cy: hv, circ_rad: h.radius,
         })
         pa_push_unique_cand_loop(mut cand_ax, mut cand_in, mut cand_lp, h.chosen_axis, true, h_lp.clone())
-        if cfg.emit_op2_flip && h.chosen_axis == 0u8 && h.is_through {
+        if cfg.emit_op2_flip && h.chosen_axis == 0u8 && (h.is_through || h.cut_z_bot <= op1_z_bot + 0.15) {
             pa_push_unique_cand_loop(mut cand_ax, mut cand_in, mut cand_lp, 1u8, true, pa_flip_loop_y_ccw(h_lp))
         }
     }
