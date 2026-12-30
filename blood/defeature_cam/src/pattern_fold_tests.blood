@@ -717,3 +717,36 @@ test "pattern_fold Pass 2R folds rotational multi-op work_plane steps with islan
     let (out2, _st2) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
     assert out2 == out
 }
+
+test "pattern_fold Pass 2W2 consolidates adjacent same-stage work_plane steps without crossing Stage A/B boundary" {
+    let stage_a = "clearnc v1\n"
+    stage_a.push("contour c1 { rect center: (0.000mm, 0.000mm), size: (10.000mm, 8.000mm) }\n")
+    stage_a.push("contour c2 { rect center: (0.000mm, 0.000mm), size: (12.000mm, 6.000mm) }\n")
+    stage_a.push("contour c3 { rect center: (0.000mm, 0.000mm), size: (14.000mm, 7.000mm) }\n")
+    stage_a.push("setup \"Op1\" {\n")
+    stage_a.push("  step \"3+2 Indexed Face 1\" {\n    work_plane (tilt_a: 45.000deg, rotate_c: 0.000deg, origin: (0.000mm, 0.000mm, -2.000mm)) {\n      pocket {\n        tool:      em_rs_6\n        boundary:  c1\n        z_top:     5.000mm\n        z_bottom:  0.000mm\n      }\n    }\n  }\n")
+    stage_a.push("  step \"3+2 Indexed Face 2\" {\n    work_plane (tilt_a: 60.000deg, rotate_c: 120.000deg, origin: (0.000mm, 0.000mm, -3.000mm)) {\n      pocket {\n        tool:      em_rs_6\n        boundary:  c2\n        z_top:     6.000mm\n        z_bottom:  0.000mm\n      }\n    }\n  }\n")
+    let combined = stage_a.clone()
+    stage_a.push("}\n")
+    combined.push("  step \"Pillar B Residual Surface 1\" {\n    work_plane (tilt_a: 35.000deg, rotate_c: 45.000deg, origin: (0.000mm, 0.000mm, -1.000mm)) {\n      pocket {\n        tool:      em_sf_4\n        boundary:  c3\n        z_top:     4.000mm\n        z_bottom:  0.000mm\n      }\n    }\n  }\n")
+    combined.push("  step \"Pillar B Residual Surface 2\" {\n    work_plane (tilt_a: 50.000deg, rotate_c: 210.000deg, origin: (0.000mm, 0.000mm, -1.000mm)) {\n      pocket {\n        tool:      em_sf_4\n        boundary:  c1\n        z_top:     4.000mm\n        z_bottom:  0.000mm\n      }\n    }\n  }\n")
+    combined.push("}\n")
+
+    let (fa, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(stage_a)
+    let (fc, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(combined)
+    // Stage A merged its 2 "3+2 Indexed" work_plane steps into 1 step
+    assert fa.contains("step \"3+2 Indexed Face 1\" {")
+    assert !fa.contains("step \"3+2 Indexed Face 2\" {")
+    assert fa.contains("tilt_a: 45.000deg")
+    assert fa.contains("tilt_a: 60.000deg")
+    // Combined kept Stage A's merged step SEPARATE from Pillar B's merged step (`--resume-from` safe!)
+    assert fc.contains("step \"3+2 Indexed Face 1\" {")
+    assert !fc.contains("step \"3+2 Indexed Face 2\" {")
+    assert fc.contains("step \"Pillar B Residual Surface 1\" {")
+    assert !fc.contains("step \"Pillar B Residual Surface 2\" {")
+    assert fc.contains("tilt_a: 35.000deg")
+    assert fc.contains("tilt_a: 50.000deg")
+    // Strict idempotency
+    let (fc2, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(fc.clone())
+    assert fc2 == fc
+}
