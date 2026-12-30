@@ -2725,42 +2725,71 @@ priv fn pa_stage_outer_tiers(
                         if need_bot { tri_blocked_bot = true }
                     }
                 }
-                // Check triangle edges crossing `z_chk_lo` (top-down `+Z`) or `z_chk_hi` (bottom-up `-Z`)
-                // so sloped walls whose wider endpoint sits below `z_chk_lo` (or above `z_chk_hi`) can
-                // never slip past the vertex-only test!
-                if (!tri_blocked_top && tz_min < z_chk_lo && tz_max >= z_chk_lo)
-                    || (!tri_blocked_bot && tz_max > z_chk_hi && tz_min <= z_chk_hi)
-                {
+                // Check triangle edges crossing `z_chk_lo` / `z_chk_hi` AND interior samples along
+                // long edges (`len > 0.30mm`) clipped to `z >= z_chk_lo` (top) / `z <= z_chk_hi` (bot),
+                // so a flat/slanted wall whose endpoints both lie inside a non-convex tier silhouette
+                // can never bridge across a concave notch in `blist`!
+                if !tri_blocked_top || !tri_blocked_bot {
                     let edges_g = [(tr_g.a, tr_g.b), (tr_g.b, tr_g.c), (tr_g.c, tr_g.a)]
                     for eg in edges_g {
                         let pa = eg.0; let pb = eg.1
                         let dz_e = pb.z - pa.z
-                        if dz_e.abs() <= 1e-9 { continue }
-                        if !tri_blocked_top && ((pa.z <= z_chk_lo && pb.z >= z_chk_lo) || (pb.z <= z_chk_lo && pa.z >= z_chk_lo)) {
-                            let f = (z_chk_lo - pa.z) / dz_e
-                            let hx = pa.x + (pb.x - pa.x) * f
-                            let hy = pa.y + (pb.y - pa.y) * f
-                            let ok_h = false
-                            for gr in tris_grids {
-                                if pa_loop_grid_covers_pt(gr, hx, hy, guard_tol) {
-                                    ok_h = true
-                                    break
+                        let dxy2_e = (pb.x - pa.x) * (pb.x - pa.x) + (pb.y - pa.y) * (pb.y - pa.y)
+                        if !tri_blocked_top && (pa.z >= z_chk_lo || pb.z >= z_chk_lo) {
+                            let (qa_x, qa_y, qb_x, qb_y) = if pa.z >= z_chk_lo && pb.z >= z_chk_lo {
+                                (pa.x, pa.y, pb.x, pb.y)
+                            } else if dz_e.abs() > 1e-9 {
+                                let f = (z_chk_lo - pa.z) / dz_e
+                                let hx = pa.x + (pb.x - pa.x) * f
+                                let hy = pa.y + (pb.y - pa.y) * f
+                                let ok_h = false
+                                for gr in tris_grids {
+                                    if pa_loop_grid_covers_pt(gr, hx, hy, guard_tol) { ok_h = true; break }
+                                }
+                                if !ok_h { tri_blocked_top = true }
+                                if pa.z >= z_chk_lo { (pa.x, pa.y, hx, hy) } else { (hx, hy, pb.x, pb.y) }
+                            } else {
+                                (pa.x, pa.y, pb.x, pb.y)
+                            }
+                            if !tri_blocked_top && dxy2_e > 0.09 {
+                                for s_f in [0.20f64, 0.40, 0.50, 0.60, 0.80] {
+                                    let sx = qa_x + (qb_x - qa_x) * s_f
+                                    let sy = qa_y + (qb_y - qa_y) * s_f
+                                    let ok_s = false
+                                    for gr in tris_grids {
+                                        if pa_loop_grid_covers_pt(gr, sx, sy, guard_tol) { ok_s = true; break }
+                                    }
+                                    if !ok_s { tri_blocked_top = true; break }
                                 }
                             }
-                            if !ok_h { tri_blocked_top = true }
                         }
-                        if !tri_blocked_bot && ((pa.z <= z_chk_hi && pb.z >= z_chk_hi) || (pb.z <= z_chk_hi && pa.z >= z_chk_hi)) {
-                            let f = (z_chk_hi - pa.z) / dz_e
-                            let hx = pa.x + (pb.x - pa.x) * f
-                            let hy = pa.y + (pb.y - pa.y) * f
-                            let ok_h = false
-                            for gr in tris_grids {
-                                if pa_loop_grid_covers_pt(gr, hx, hy, guard_tol) {
-                                    ok_h = true
-                                    break
+                        if !tri_blocked_bot && (pa.z <= z_chk_hi || pb.z <= z_chk_hi) {
+                            let (qa_x, qa_y, qb_x, qb_y) = if pa.z <= z_chk_hi && pb.z <= z_chk_hi {
+                                (pa.x, pa.y, pb.x, pb.y)
+                            } else if dz_e.abs() > 1e-9 {
+                                let f = (z_chk_hi - pa.z) / dz_e
+                                let hx = pa.x + (pb.x - pa.x) * f
+                                let hy = pa.y + (pb.y - pa.y) * f
+                                let ok_h = false
+                                for gr in tris_grids {
+                                    if pa_loop_grid_covers_pt(gr, hx, hy, guard_tol) { ok_h = true; break }
+                                }
+                                if !ok_h { tri_blocked_bot = true }
+                                if pa.z <= z_chk_hi { (pa.x, pa.y, hx, hy) } else { (hx, hy, pb.x, pb.y) }
+                            } else {
+                                (pa.x, pa.y, pb.x, pb.y)
+                            }
+                            if !tri_blocked_bot && dxy2_e > 0.09 {
+                                for s_f in [0.20f64, 0.40, 0.50, 0.60, 0.80] {
+                                    let sx = qa_x + (qb_x - qa_x) * s_f
+                                    let sy = qa_y + (qb_y - qa_y) * s_f
+                                    let ok_s = false
+                                    for gr in tris_grids {
+                                        if pa_loop_grid_covers_pt(gr, sx, sy, guard_tol) { ok_s = true; break }
+                                    }
+                                    if !ok_s { tri_blocked_bot = true; break }
                                 }
                             }
-                            if !ok_h { tri_blocked_bot = true }
                         }
                     }
                 }
