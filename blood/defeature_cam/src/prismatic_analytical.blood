@@ -4986,6 +4986,11 @@ priv fn pa_face_top_edge_round_info(
             let to = pa_world_to_frame_pt(stock_to_op1, tf.origin)
             (minor_r, to.x * ca.w.x + to.y * ca.w.y + to.z * ca.w.z)
         }
+        .Sphere { frame: sf, radius } => {
+            if radius < 0.40 || radius > 15.0 { return .None }
+            let so = pa_world_to_frame_pt(stock_to_op1, sf.origin)
+            (radius, so.x * ca.w.x + so.y * ca.w.y + so.z * ca.w.z)
+        }
         _ => { return .None }
     }
     let z_face = w_ctr + r_cand
@@ -5032,6 +5037,10 @@ priv fn pa_face_top_edge_round_info(
                     let m_full = d2cnc_brep_core.geom.Vec3.new(mv.x + tf.z_dir.x * zc, mv.y + tf.z_dir.y * zc, mv.z + tf.z_dir.z * zc)
                     (m_full).dot(nw)
                 } else { 0.0 }
+            }
+            .Sphere { frame: sf, .. } => {
+                let rel = (pw_f).sub_pt(sf.origin)
+                (rel).dot(nw)
             }
             _ => 0.0,
         }
@@ -7150,6 +7159,7 @@ priv fn pa_stage_universal_edge_breaks(
         let n_nwv: Vec<f64> = []
         let n_wfid: Vec<u64> = []
         let n_wbot: Vec<f64> = []
+        let n_issph: Vec<bool> = []
 
         for fi in 0..nf {
             if covered[fi] || fi >= cloud.face_pts_op1.len() || cloud.face_pts_op1[fi].is_empty() { continue }
@@ -7259,6 +7269,19 @@ priv fn pa_stage_universal_edge_breaks(
                     }
                 }
             }
+            // Spherical corner blends (`R == R_corner`) touch the planar top cap at a single
+            // north-pole vertex rather than a shared edge; accept them only when chained below
+            // to at least one planar-cap-backed edge round at matching `(z_face, radius)`!
+            let is_sph_corner = false
+            if !has_cap && has_wall && (surf is .Sphere { .. }) {
+                if pa_face_top_edge_round_info(snap, stock_to_op1, cloud, fi, ca, cfg.axis_cos_tol) is .Some((rc_s, zf_s)) {
+                    if (zf_s - w_bot_val - rc_s).abs() <= 0.25 {
+                        has_cap = true
+                        z_cap = zf_s
+                        is_sph_corner = true
+                    }
+                }
+            }
             if !has_cap || !has_wall || z_cap <= w_bot_val + 0.12 { continue }
 
             // Classify blend face `fi` as `.Fillet` or `.Chamfer`!
@@ -7364,6 +7387,7 @@ priv fn pa_stage_universal_edge_breaks(
             n_segs.push(segs_e)
             n_nwu.push(nw_u); n_nwv.push(nw_v)
             n_wfid.push(w_fid); n_wbot.push(w_bot_val)
+            n_issph.push(is_sph_corner)
         }
 
         let nn = n_fid.len()
@@ -7406,6 +7430,13 @@ priv fn pa_stage_universal_edge_breaks(
                     }
                 }
             }
+
+            // Never emit a standalone `.Sphere` dome/boss without a real planar-cap edge round!
+            let has_non_sph = false
+            for idx_s in chain {
+                if !n_issph[idx_s] { has_non_sph = true; break }
+            }
+            if !has_non_sph { continue }
 
             // Assemble closed Loop2Cam and vote `is_inside` from exact B-Rep wall normal `n_wall`!
             let zf_sum = 0.0; let sz_sum = 0.0; let ang_sum = 0.0
