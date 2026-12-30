@@ -672,3 +672,75 @@ test "prismatic_analytical clears open-topped concave-cylinder-bottomed U-channe
     // 6 outer box faces + 2 U-channel side walls cleared by `pa_uch_` (without `pa_stage_arch_channels` only 6/11 are covered).
     assert res.covered_faces >= 8u64
 }
+
+test "pa_ruled_extrusion_axis distinguishes straight-ruled F7a NurbsSurf from doubly-curved F8 NurbsSurf" {
+    // 1. Straight-ruled linear-in-V, quadratic-in-U NurbsSurf extruded strictly along +Z:
+    let knots_u: Vec<f64> = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    let knots_v: Vec<f64> = [0.0, 0.0, 1.0, 1.0]
+    let ruled_poles: Vec<d2cnc_brep_core.geom.Pt3> = [
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0),
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 20.0),
+        d2cnc_brep_core.geom.Pt3.new(10.0, 6.0, 0.0),
+        d2cnc_brep_core.geom.Pt3.new(10.0, 6.0, 20.0),
+        d2cnc_brep_core.geom.Pt3.new(20.0, 0.0, 0.0),
+        d2cnc_brep_core.geom.Pt3.new(20.0, 0.0, 20.0),
+    ]
+    let ruled_s: d2cnc_brep_core.curves_surfs.SurfaceGeom = .NurbsSurf {
+        u_deg: 2u8, v_deg: 1u8, u_rational: false, v_rational: false,
+        u_knots: knots_u.clone(), v_knots: knots_v.clone(),
+        weights: [], poles: ruled_poles, nu: 3u32, nv: 2u32,
+    }
+    let .Some(ax_r) = d2cnc_defeature_cam.prismatic_analytical.pa_ruled_extrusion_axis(ruled_s) else {
+        assert false
+        return
+    }
+    assert ax_r.z.abs() >= 0.999
+
+    // 2. Doubly-curved (twisted/barrelled) NurbsSurf MUST return `.None` (`F8` freeform):
+    let knots_v2: Vec<f64> = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    let dbl_poles: Vec<d2cnc_brep_core.geom.Pt3> = [
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0),
+        d2cnc_brep_core.geom.Pt3.new(0.0, 3.0, 10.0),
+        d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 20.0),
+        d2cnc_brep_core.geom.Pt3.new(10.0, 6.0, 0.0),
+        d2cnc_brep_core.geom.Pt3.new(10.0, 9.0, 10.0),
+        d2cnc_brep_core.geom.Pt3.new(10.0, 6.0, 20.0),
+        d2cnc_brep_core.geom.Pt3.new(20.0, 0.0, 0.0),
+        d2cnc_brep_core.geom.Pt3.new(20.0, 3.0, 10.0),
+        d2cnc_brep_core.geom.Pt3.new(20.0, 0.0, 20.0),
+    ]
+    let dbl_s: d2cnc_brep_core.curves_surfs.SurfaceGeom = .NurbsSurf {
+        u_deg: 2u8, v_deg: 2u8, u_rational: false, v_rational: false,
+        u_knots: knots_u, v_knots: knots_v2,
+        weights: [], poles: dbl_poles, nu: 3u32, nv: 3u32,
+    }
+    assert d2cnc_defeature_cam.prismatic_analytical.pa_ruled_extrusion_axis(dbl_s) is .None
+}
+
+test "prismatic_analytical universal edge breaks emit open single-edge chamfer with 100pct coverage" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let f0 = d2cnc_brep_core.geom.Frame3.world()
+    // 60x40x20mm block with a single 45deg 3mm bevel cut along ONE top edge (`x = +30`, `z = 17..20`).
+    let .Ok(fb) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(-30.0, -20.0, 0.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    let .Ok(blk_r) = d2cnc_brep_core.build.make_box(fb, 60.0, 40.0, 20.0) else { assert false; return }
+    let .Some(blk) = pa_test_validate_l0(move blk_r) else { assert false; return }
+
+    // Tilted 45deg cutter box slicing `(x >= 27, z >= 17, x + z >= 47)` along full Y length!
+    let s45 = 0.7071067811865475
+    let f_bev = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(27.0, -25.0, 20.0),
+        x_dir: d2cnc_brep_core.geom.Vec3.new(s45, 0.0, -s45),
+        y_dir: d2cnc_brep_core.geom.Vec3.new(0.0, 1.0, 0.0),
+        z_dir: d2cnc_brep_core.geom.Vec3.new(s45, 0.0, s45),
+    }
+    let .Ok(cut_r) = d2cnc_brep_core.build.make_box(f_bev, 20.0, 50.0, 20.0) else { assert false; return }
+    let .Some(cut) = pa_test_validate_l0(move cut_r) else { assert false; return }
+    let .Ok(res_s_r) = d2cnc_brep_core.boolean3d.boolean_3d(blk, cut, .Cut, mut fuel) else { assert false; return }
+    let .Some(bev) = pa_test_validate_l0(move res_s_r) else { assert false; return }
+
+    let res = d2cnc_defeature_cam.prismatic_analytical.synthesize_analytical_prismatic(bev.snap, f0, d2cnc_defeature_cam.prismatic_analytical.AnalyticalPrismaticConfig { program_name: "OpenEdgeChamfer" })
+    assert res.total_faces == 7u64
+    assert res.covered_faces == 7u64
+    assert res.dsl.contains("edge_break {")
+    assert res.dsl.contains("path:     line from")
+}
