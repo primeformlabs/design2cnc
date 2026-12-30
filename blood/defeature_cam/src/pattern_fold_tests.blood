@@ -478,6 +478,9 @@ test "pattern_fold Pass 3P folds N-fold periodic line/arc and polygon contours i
     src.push("}\nsetup \"Op1\" {\n  step \"Cut\" {\n    profile_outside {\n      tool: em6\n      contour: lobed_outer\n      z_top: 0mm\n      z_bottom: -8mm\n    }\n  }\n}\n")
     let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
     assert out.contains("contour lobed_outer (polar_repeat: 6, center: (0mm, 0mm)) {")
+    assert out.contains("line to (")
+    // Verify sector prefers ending on a `line to` segment (not `arc to`) when lines are present!
+    assert out.contains(";\n}\n") && !out.contains("cw;\n}\n") && !out.contains("ccw;\n}\n")
     assert out.len() < src.len()
     // Idempotency: re-running on already-folded polar_repeat contour leaves it verbatim!
     let (out2, _st2) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
@@ -501,4 +504,29 @@ test "pattern_fold Pass 3P folds N-fold periodic line/arc and polygon contours i
     let (out_b, _st_b) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src_bad)
     assert !out_b.contains("polar_repeat")
     assert out_b == src_bad
+
+    // 3. Co-located pre-existing `polar_repeat` guard: a second contour at the exact same
+    //    `(N=6, center=(16, 27.5), r=[20, 22])` MUST NOT fold (prevents coplanar CSG wall clashes),
+    //    while a concentric contour at a different radius `r=[10, 12]` STILL folds cleanly!
+    let src_col = "clearnc v1\ncontour pre_pr (polar_repeat: 6, center: (16.0000mm, 27.5000mm)) {\n  start (36.0000mm, 27.5000mm);\n  line to (35.0526mm, 38.5000mm);\n  line to (26.0000mm, 44.8205mm);\n}\ncontour dup_same_band {\n  start (36.0000mm, 27.5000mm);\n"
+    for k in 0..6u64 {
+        let a0 = k.to_f64() * step_rad
+        let am = a0 + 0.5 * step_rad
+        let a1 = a0 + step_rad
+        src_col.push("  line to (${d2cnc_defeature_cam.cam_common.fmt_4(16.0 + 22.0 * am.cos())}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(27.5 + 22.0 * am.sin())}mm);\n")
+        src_col.push("  line to (${d2cnc_defeature_cam.cam_common.fmt_4(16.0 + 20.0 * a1.cos())}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(27.5 + 20.0 * a1.sin())}mm);\n")
+    }
+    src_col.push("}\ncontour inner_step {\n  start (26.0000mm, 27.5000mm);\n")
+    for k in 0..6u64 {
+        let a0 = k.to_f64() * step_rad
+        let am = a0 + 0.5 * step_rad
+        let a1 = a0 + step_rad
+        src_col.push("  line to (${d2cnc_defeature_cam.cam_common.fmt_4(16.0 + 12.0 * am.cos())}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(27.5 + 12.0 * am.sin())}mm);\n")
+        src_col.push("  line to (${d2cnc_defeature_cam.cam_common.fmt_4(16.0 + 10.0 * a1.cos())}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(27.5 + 10.0 * a1.sin())}mm);\n")
+    }
+    src_col.push("}\nsetup \"Op1\" {\n  step \"S1\" {\n    pocket { tool: em6  boundary: pre_pr  z_top: 0mm  z_bottom: -10mm }\n  }\n  step \"S2\" {\n    pocket { tool: em6  boundary: dup_same_band  z_top: -2mm  z_bottom: -8mm }\n  }\n  step \"S3\" {\n    pocket { tool: em6  boundary: inner_step  z_top: 0mm  z_bottom: -4mm }\n  }\n}\n")
+    let (out_c, _st_c) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src_col)
+    assert out_c.contains("contour dup_same_band {")
+    assert !out_c.contains("contour dup_same_band (polar_repeat:")
+    assert out_c.contains("contour inner_step (polar_repeat: 6, center: (16mm, 27.5mm)) {")
 }

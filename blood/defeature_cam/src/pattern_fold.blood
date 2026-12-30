@@ -5679,6 +5679,15 @@ priv fn pr_round4(v: f64) -> f64 {
     (v * 10000.0).round() / 10000.0
 }
 
+/// Snaps a computed rotation center coordinate to the nearest `0.005mm` CAD grid point when within
+/// `0.0005mm` (preventing `100nm` quadrature rounding drift like `-15.9999mm` vs `-16mm` from
+/// creating near-coplanar CSG slivers against sibling analytic pockets).
+priv fn pr_snap_center_coord(v: f64) -> f64 {
+    if v.abs() <= 0.02 { return 0.0 }
+    let g = (v * 200.0).round() / 200.0
+    if (v - g).abs() <= 0.0005 { g } else { pr_round4(v) }
+}
+
 /// Attempts to slice a single exact `[start, rot(start, +TAU/N)]` sector starting at vertex `si`
 /// and verifies two-sided Hausdorff distance `<= tol_mm` against the full original contour.
 priv fn pr_try_extract_sector(
@@ -5794,13 +5803,92 @@ priv fn pr_try_extract_sector(
     .Some((sec, max_err))
 }
 
+priv struct ExistingPolarRepeat {
+    n_fold: u64,
+    cx: f64,
+    cy: f64,
+    r_min: f64,
+    r_max: f64,
+}
+
+/// Collects pre-existing `contour <name> (polar_repeat: N, center: (cxmm, cymm))` declarations so
+/// Pass 3P never folds a second overlapping contour at the same `(N, cx, cy)` and radial envelope
+/// (stacked coplanar `polar_repeat` boolean subtractions create wall degeneracies in mesh CSG).
+priv fn pr_collect_existing_polar_repeats(lines: [str]) -> Vec<ExistingPolarRepeat> {
+    let out: Vec<ExistingPolarRepeat> = []
+    let n = lines.len()
+    let i: u64 = 0u64
+    while i < n {
+        let t = trim_s(lines[i])
+        if t.starts_with("contour ") && t.contains("polar_repeat:") && t.ends_with("{") {
+            let j = i + 1u64
+            let bd: i64 = brace_delta(lines[i])
+            while j < n && bd > 0i64 {
+                bd += brace_delta(lines[j])
+                j += 1u64
+            }
+            let pr_pos = find_sub_from(t, "polar_repeat:", 0u64)
+            if bd == 0i64 && pr_pos >= 0i64 {
+                if parse_num_prefix(t[pr_pos.to_u64() + 13u64..t.len()]) is .Some((nf, _)) {
+                    let n_fold = nf.round().to_u64()
+                    let cx: f64 = 0.0
+                    let cy: f64 = 0.0
+                    let c_pos = find_sub_from(t, "center:", 0u64)
+                    if c_pos >= 0i64 {
+                        let lp = find_sub_from(t, "(", c_pos.to_u64())
+                        let rp = find_sub_from(t, ")", c_pos.to_u64())
+                        if lp >= 0i64 && rp > lp {
+                            let inner = t[lp.to_u64() + 1u64..rp.to_u64()]
+                            let cm = find_sub_from(inner, ",", 0u64)
+                            if cm >= 0i64 {
+                                if parse_mm_val(inner[0u64..cm.to_u64()]) is .Some(vx) { cx = vx }
+                                if parse_mm_val(inner[cm.to_u64() + 1u64..inner.len()]) is .Some(vy) { cy = vy }
+                            }
+                        }
+                    }
+                    let r_min: f64 = 1e30
+                    let r_max: f64 = 0.0
+                    let got_pt = false
+                    for li in (i + 1u64)..(j - 1u64) {
+                        let tl = trim_s(lines[li])
+                        let lp = find_sub_from(tl, "(", 0u64)
+                        let rp = if lp >= 0i64 { find_sub_from(tl, ")", lp.to_u64()) } else { -1i64 }
+                        if lp >= 0i64 && rp > lp {
+                            let tup = tl[lp.to_u64() + 1u64..rp.to_u64()]
+                            let cm = find_sub_from(tup, ",", 0u64)
+                            if cm >= 0i64 {
+                                if parse_mm_val(tup[0u64..cm.to_u64()]) is .Some(px) {
+                                    if parse_mm_val(tup[cm.to_u64() + 1u64..tup.len()]) is .Some(py) {
+                                        let r = std.f64.hypot(px - cx, py - cy)
+                                        if r < r_min { r_min = r }
+                                        if r > r_max { r_max = r }
+                                        got_pt = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if n_fold >= 3u64 && got_pt {
+                        out.push(ExistingPolarRepeat { n_fold, cx, cy, r_min, r_max })
+                    }
+                }
+            }
+            i = j
+            continue
+        }
+        i += 1u64
+    }
+    out
+}
+
 /// Pass 3P: Folds closed `N`-fold rotationally periodic contours (`N in 3..=60`) into ClearNC's
 /// native `contour <name> (polar_repeat: N, center: (cxmm, cymm)) { ... }` modifier with strict
-/// two-sided Hausdorff verification (`<= 0.018mm`, strictly below `0.02mm` gouge tolerance).
+/// two-sided Hausdorff verification (`<= 0.016mm`, strictly below `0.02mm` gouge tolerance).
 priv fn fold_polar_repeat_contours(lines: [str]) -> (Vec<str>, u32) {
     let n = lines.len()
     let decls = parse_contour_decls(lines)
     if decls.is_empty() { return (copy_lines(lines), 0u32) }
+    let existing_prs = pr_collect_existing_polar_repeats(lines)
 
     // Identify contours referenced with `closed: false` (never polar-repeat open paths) or `edge_break`.
     let used_open: Map<str, bool> = Map.new()
@@ -5909,8 +5997,8 @@ priv fn fold_polar_repeat_contours(lines: [str]) -> (Vec<str>, u32) {
         if area2.abs() < 2.0 { continue }
         let cx_raw = acx_num / (3.0 * area2)
         let cy_raw = acy_num / (3.0 * area2)
-        let cx = if cx_raw.abs() <= 0.02 { 0.0 } else { pr_round4(cx_raw) }
-        let cy = if cy_raw.abs() <= 0.02 { 0.0 } else { pr_round4(cy_raw) }
+        let cx = pr_snap_center_coord(cx_raw)
+        let cy = pr_snap_center_coord(cy_raw)
 
         // ClearNC `polar_repeat` rotates CCW (+TAU/N); canonicalize CW contours to CCW when safe.
         if area2 < 0.0 {
@@ -5969,23 +6057,30 @@ priv fn fold_polar_repeat_contours(lines: [str]) -> (Vec<str>, u32) {
                 pi += check_stride
             }
             if inv_ok {
-                // Try up to 16 evenly spaced start vertices and pick the lowest-Hausdorff 1-sector slice
-                // (tie-breaking on fewest segments when Hausdorff error is within 0.002mm).
+                // Try candidate start vertices (all vertices when `m <= 64`, else 24 evenly spaced)
+                // and pick the lowest-Hausdorff 1-sector slice, strictly preferring sectors that end
+                // on a `line to` segment (cleanest seam closure in ClearNC `polar_repeat` expansion).
                 let max_sec_segs = if old_lines > 5u64 { old_lines - 5u64 } else { 1u64 }
                 let m = segs.len()
-                let n_tries: u64 = if m < 16u64 { m } else { 16u64 }
+                let n_tries: u64 = if m <= 64u64 { m } else { 24u64 }
                 let got_best = false
+                let cur_best_line_end = false
                 let cur_best_err: f64 = tol_mm + 1.0
                 let cur_best_len: u64 = max_sec_segs + 1u64
                 for ti in 0..n_tries {
-                    let si = (ti * m) / n_tries
+                    let si = if m <= 64u64 { ti } else { (ti * m) / n_tries }
                     if pr_try_extract_sector(
                         segs.view_of(), si, cand_n, cx, cy,
                         pts.view_of(), orig_buckets.view_of(),
                         tol_mm, max_sec_segs,
                     ) is .Some((sec, err)) {
+                        let ends_line = sec[sec.len() - 1u64].kind == 1u8
                         let better = if !got_best {
                             true
+                        } else if ends_line && !cur_best_line_end {
+                            true
+                        } else if !ends_line && cur_best_line_end {
+                            false
                         } else if err + 0.002 < cur_best_err {
                             true
                         } else if (err - cur_best_err).abs() <= 0.002 && sec.len() < cur_best_len {
@@ -5994,6 +6089,7 @@ priv fn fold_polar_repeat_contours(lines: [str]) -> (Vec<str>, u32) {
                             false
                         }
                         if better {
+                            cur_best_line_end = ends_line
                             cur_best_err = err
                             cur_best_len = sec.len()
                             best_sec = sec
@@ -6010,6 +6106,20 @@ priv fn fold_polar_repeat_contours(lines: [str]) -> (Vec<str>, u32) {
         }
 
         if best_n >= 3u64 && !best_sec.is_empty() {
+            // Skip folding if a pre-existing `polar_repeat` contour already occupies the exact
+            // same `(N, cx, cy)` and radial envelope (prevents stacked coplanar CSG wall clashes).
+            let collides_existing = false
+            for ex in existing_prs {
+                if ex.n_fold == best_n
+                    && std.f64.hypot(cx - ex.cx, cy - ex.cy) <= 0.1
+                    && (r_min - ex.r_min).abs() <= 0.25
+                    && (r_max - ex.r_max).abs() <= 0.25
+                {
+                    collides_existing = true
+                    break
+                }
+            }
+            if collides_existing { continue }
             let new_lines: Vec<str> = Vec.with_capacity(best_sec.len() + 3u64)
             let ind = leading_spaces(d.raw_lines[0u64])
             let cx_s = if cx == 0.0 { "0" } else { fmt_pf4(cx) }
