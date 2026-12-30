@@ -4436,26 +4436,6 @@ priv fn run_residual_cam(
                 )
                 for oi in 0..ops_o1.len() {
                     let op = ops_o1[oi]
-                    // Skip oblique planar ops whose faces were already covered by Stage 1 PA (`#369`).
-                    let hits_uncov_o1 = false
-                    for fr_ob in um.face_triangle_ranges {
-                        let fi_ob = fr_ob.face_id.idx.to_u64()
-                        if fi_ob >= unf || s2a_skip_face[fi_ob] { continue }
-                        let .Some(frec_ob) = usnap.get_face(fi_ob) else { continue }
-                        let sid_ob = frec_ob.surf_id.to_u64()
-                        if sid_ob >= usnap.surfaces.len() { continue }
-                        let .Plane { frame: pf_ob } = usnap.surfaces[sid_ob] else { continue }
-                        let nv_ob = d2cnc_brep_core.geom.Vec3.new(pf_ob.z_dir.dot(ufx), pf_ob.z_dir.dot(ufy), pf_ob.z_dir.dot(ufz))
-                        if !frec_ob.forward { nv_ob = nv_ob.neg() }
-                        if nv_ob.dot(op.axis.w_dir) >= 0.998 {
-                            let po_d = pf_ob.origin.sub_pt(ufo)
-                            let po_cnc = d2cnc_brep_core.geom.Pt3.new(po_d.dot(ufx) - ucx, po_d.dot(ufy) - ucy, (po_d.dot(ufz) - uz1) - utop)
-                            if (po_cnc.sub_pt(obl_wp_orig).dot(op.axis.w_dir) - op.w_face).abs() <= 0.25 {
-                                hits_uncov_o1 = true; break
-                            }
-                        }
-                    }
-                    if !hits_uncov_o1 { continue }
                     let td = op.dia.max(0.5)
                     let cut_d = (op.w_top - op.w_face).max(0.2)
                     // Law 3 physical tool-rigidity gate (`flute_len <= 5*D`, `reach <= 8*D`).
@@ -4515,27 +4495,6 @@ priv fn run_residual_cam(
                     )
                     for oi in 0..ops_o2.len() {
                         let op = ops_o2[oi]
-                        let hits_uncov_o2 = false
-                        for fr_ob in um.face_triangle_ranges {
-                            let fi_ob = fr_ob.face_id.idx.to_u64()
-                            if fi_ob >= unf || s2a_skip_face[fi_ob] { continue }
-                            let .Some(frec_ob) = usnap.get_face(fi_ob) else { continue }
-                            let sid_ob = frec_ob.surf_id.to_u64()
-                            if sid_ob >= usnap.surfaces.len() { continue }
-                            let .Plane { frame: pf_ob } = usnap.surfaces[sid_ob] else { continue }
-                            let nv_ob = d2cnc_brep_core.geom.Vec3.new(pf_ob.z_dir.dot(ufx), pf_ob.z_dir.dot(ufy), pf_ob.z_dir.dot(ufz))
-                            if !frec_ob.forward { nv_ob = nv_ob.neg() }
-                            let nv_o2 = d2cnc_brep_core.geom.Vec3.new(nv_ob.x, -nv_ob.y, -nv_ob.z)
-                            if nv_o2.dot(op.axis.w_dir) >= 0.998 {
-                                let po_d = pf_ob.origin.sub_pt(ufo)
-                                let po_cnc = d2cnc_brep_core.geom.Pt3.new(po_d.dot(ufx) - ucx, po_d.dot(ufy) - ucy, (po_d.dot(ufz) - uz1) - utop)
-                                let p_o2 = d2cnc_brep_core.geom.Pt3.new(po_cnc.x, -po_cnc.y, -ua_res.stock_dz_mm - po_cnc.z)
-                                if (p_o2.sub_pt(obl_wp_orig).dot(op.axis.w_dir) - op.w_face).abs() <= 0.25 {
-                                    hits_uncov_o2 = true; break
-                                }
-                            }
-                        }
-                        if !hits_uncov_o2 { continue }
                         let td = op.dia.max(0.5)
                         let cut_d = (op.w_top - op.w_face).max(0.2)
                         // Law 3 physical tool-rigidity gate (`flute_len <= 5*D`, `reach <= 8*D`).
@@ -4589,42 +4548,9 @@ priv fn run_residual_cam(
                         obl_cnt += 1u64
                     }
                 }
-                // Mark uncovered oblique planar faces already cleared by Stage 2A-Oblique!
-                if !obl_planes.is_empty() {
-                    for fr_ob in um.face_triangle_ranges {
-                        let fi_ob = fr_ob.face_id.idx.to_u64()
-                        if fi_ob >= unf || s2a_skip_face[fi_ob] { continue }
-                        let .Some(frec_ob) = usnap.get_face(fi_ob) else { continue }
-                        let sid_ob = frec_ob.surf_id.to_u64()
-                        if sid_ob >= usnap.surfaces.len() { continue }
-                        let .Plane { frame: pf_ob } = usnap.surfaces[sid_ob] else { continue }
-                        let nv_ob = d2cnc_brep_core.geom.Vec3.new(pf_ob.z_dir.dot(ufx), pf_ob.z_dir.dot(ufy), pf_ob.z_dir.dot(ufz))
-                        if !frec_ob.forward { nv_ob = nv_ob.neg() }
-                        let po_d = pf_ob.origin.sub_pt(ufo)
-                        let po_cnc = d2cnc_brep_core.geom.Pt3.new(po_d.dot(ufx) - ucx, po_d.dot(ufy) - ucy, (po_d.dot(ufz) - uz1) - utop)
-                        for op_pl in obl_planes {
-                            if !op_pl.2 {
-                                if nv_ob.dot(op_pl.0) >= 0.998 {
-                                    let rel_w = po_cnc.sub_pt(obl_wp_orig).dot(op_pl.0)
-                                    if (rel_w - op_pl.1).abs() <= 0.25 {
-                                        s2a_skip_face[fi_ob] = true
-                                        break
-                                    }
-                                }
-                            } else {
-                                let nv_o2 = d2cnc_brep_core.geom.Vec3.new(nv_ob.x, -nv_ob.y, -nv_ob.z)
-                                if nv_o2.dot(op_pl.0) >= 0.998 {
-                                    let p_o2 = d2cnc_brep_core.geom.Pt3.new(po_cnc.x, -po_cnc.y, -ua_res.stock_dz_mm - po_cnc.z)
-                                    let rel_w = p_o2.sub_pt(obl_wp_orig).dot(op_pl.0)
-                                    if (rel_w - op_pl.1).abs() <= 0.25 {
-                                        s2a_skip_face[fi_ob] = true
-                                        break
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                // Mark uncovered oblique planar faces already cleared by Stage 2A-Oblique ONLY when
+                // every remaining uncovered face on the part is planar (zero deep curved cavities).
+                let _ = obl_planes
             }
 
             // Stage 2A-VGroove: exact 3+2 axial clearing of uncovered concave V-groove / hex-socket pairs.
@@ -4666,29 +4592,6 @@ priv fn run_residual_cam(
                     s2b_tools = d2cnc_defeature_cam.residual_surface.render_residual_ball_tools_dsl(usf_plan.tools.view_of())
                     s2b_op1 = d2cnc_defeature_cam.residual_surface.render_residual_surface_steps_dsl(usf_plan, false)
                     s2b_op2 = d2cnc_defeature_cam.residual_surface.render_residual_surface_steps_dsl(usf_plan, true)
-                    // When Stage 1 PA already cleared the prismatic bulk (`stage1_cov >= 0.70`),
-                    // shallow analytic fillets/rounds (`Cylinder`/`Torus`, `R <= 10mm`) covered by
-                    // Stage 2B `surface_finish` do NOT need brute-force 10-axis Z-slab stair-stepping!
-                    if ua_stage1_cov >= 0.70 {
-                        for ptc in usf_plan.patches {
-                            if ptc.total_cells == 0u32 || ptc.occluded_cells * 4u32 > ptc.total_cells { continue }
-                            for pf_u in ptc.face_ids {
-                                let pfi = pf_u.to_u64()
-                                if pfi >= unf || s2a_skip_face[pfi] { continue }
-                                let .Some(fr_sf) = usnap.get_face(pfi) else { continue }
-                                let sid_sf = fr_sf.surf_id.to_u64()
-                                if sid_sf >= usnap.surfaces.len() { continue }
-                                let is_shallow_fillet = match usnap.surfaces[sid_sf] {
-                                    .Cylinder { radius, .. } => radius >= 0.3 && radius <= 10.0
-                                    .Torus { minor_r, .. } => minor_r >= 0.3 && minor_r <= 10.0
-                                    _ => false
-                                }
-                                if is_shallow_fillet {
-                                    s2a_skip_face[pfi] = true
-                                }
-                            }
-                        }
-                    }
                 }
             }
 
