@@ -1991,3 +1991,92 @@ test "coarse-cell orthogonal raster staircases (cell=0.90mm) simplify outward an
     let ha1 = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(hol_simp.view_of())
     assert(ha1 > 0.0 && ha1 <= ha0 + 1e-6)
 }
+
+test "extract_concave_corner_rest_windows skips finite-leg micro-jags and smooth concave arcs but keeps real sharp corners" {
+    // 1. Finite-leg 0.10mm micro-jag on a CCW island roughed with D10mm:
+    //    true triangle altitude h_tri = 0.0707mm < 0.08mm -> must emit 0 rest windows.
+    let jag_outer: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(20.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(20.0, 9.90),
+        d2cnc_brep_core.geom.Pt2.new(19.90, 9.90),
+        d2cnc_brep_core.geom.Pt2.new(19.90, 10.00),
+        d2cnc_brep_core.geom.Pt2.new(20.0, 10.00),
+        d2cnc_brep_core.geom.Pt2.new(20.0, 20.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 20.0),
+    ]
+    let jag_isl: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = [d2cnc_brep_core.section_bool2d.PolyRegion2D {
+        outer: jag_outer,
+        holes: [],
+    }]
+    let jag_wins = d2cnc_defeature_cam.residual_slicer.extract_concave_corner_rest_windows(jag_isl.view_of(), 10.0, 8.0, 4u64)
+    assert(jag_wins.is_empty())
+
+    // 2. Smooth R=6mm concave circular bay (18deg/chord, sin(81deg)=0.988 < 0.992) on a CCW island
+    //    roughed with D4mm (r_rough = 2.0mm, R_curv = 6.0mm >= 1.05 * r_rough): must emit 0 windows.
+    let arc_outer: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(20.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(20.0, 4.0),
+    ]
+    // Semicircular bay centered at (20, 10), radius 6, curving inward (left) as y goes 4 -> 16.
+    for k in 1..10 {
+        let ang = -0.5 * std.f64.PI - (k.to_f64() / 10.0) * std.f64.PI
+        arc_outer.push(d2cnc_brep_core.geom.Pt2.new(20.0 + 6.0 * ang.cos(), 10.0 + 6.0 * ang.sin()))
+    }
+    arc_outer.push(d2cnc_brep_core.geom.Pt2.new(20.0, 16.0))
+    arc_outer.push(d2cnc_brep_core.geom.Pt2.new(20.0, 20.0))
+    arc_outer.push(d2cnc_brep_core.geom.Pt2.new(0.0, 20.0))
+    let arc_isl: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = [d2cnc_brep_core.section_bool2d.PolyRegion2D {
+        outer: arc_outer,
+        holes: [],
+    }]
+    let arc_wins = d2cnc_defeature_cam.residual_slicer.extract_concave_corner_rest_windows(arc_isl.view_of(), 4.0, 8.0, 4u64)
+    assert(arc_wins.is_empty())
+    // 2b. Same R=6.0mm concave bay roughed with D16mm (r_rough=8.0mm > R_curv=6.0mm):
+    //     MUST still emit a rest window despite short single-chord sagitta!
+    let tight_wins = d2cnc_defeature_cam.residual_slicer.extract_concave_corner_rest_windows(arc_isl.view_of(), 16.0, 8.0, 4u64)
+    assert(!tight_wins.is_empty())
+
+    // 3. Real macro L-bracket 90deg concave corner (legs = 5mm) roughed with D10mm:
+    //    must STILL emit its rest window cleanly!
+    let l_outer: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 5.0),
+        d2cnc_brep_core.geom.Pt2.new(5.0, 5.0),
+        d2cnc_brep_core.geom.Pt2.new(5.0, 10.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 10.0),
+    ]
+    let l_isl: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = [d2cnc_brep_core.section_bool2d.PolyRegion2D {
+        outer: l_outer,
+        holes: [],
+    }]
+    let l_wins = d2cnc_defeature_cam.residual_slicer.extract_concave_corner_rest_windows(l_isl.view_of(), 10.0, 8.0, 4u64)
+    assert(l_wins.len() == 1u64)
+    assert(l_wins[0].cusp_mm > 2.0)
+
+    // 4. Inward simplification of clipped rest window collapses dense micro-chords cleanly.
+    let dense_outer: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 5.0),
+    ]
+    // 40 dense collinear steps along top of step (10,5) -> (5,5)
+    for k in 1..40 {
+        dense_outer.push(d2cnc_brep_core.geom.Pt2.new(10.0 - 5.0 * (k.to_f64() / 40.0), 5.0))
+    }
+    dense_outer.push(d2cnc_brep_core.geom.Pt2.new(5.0, 5.0))
+    dense_outer.push(d2cnc_brep_core.geom.Pt2.new(5.0, 10.0))
+    dense_outer.push(d2cnc_brep_core.geom.Pt2.new(0.0, 10.0))
+    let d_isl: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = [d2cnc_brep_core.section_bool2d.PolyRegion2D {
+        outer: dense_outer,
+        holes: [],
+    }]
+    let idxs: Vec<u64> = [0u64]
+    let clipped = d2cnc_defeature_cam.residual_slicer.rs_clip_rest_window_against_islands(
+        (4.0, 11.0, 4.0, 11.0), d_isl.view_of(), idxs.view_of(), 0.3,
+    )
+    assert(clipped.len() == 1u64)
+    assert(clipped[0].len() == 8u64)
+}

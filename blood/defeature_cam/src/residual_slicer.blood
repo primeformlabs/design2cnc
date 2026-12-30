@@ -7411,7 +7411,30 @@ pub fn extract_concave_corner_rest_windows(
             let alpha = 0.5 * std.f64.acos(dot_uv)
             let sin_a = alpha.sin()
             if sin_a <= 0.05 || sin_a >= 0.992 { continue }
-            let cusp = r_rough * (1.0 / sin_a - 1.0)
+            let d02 = p_prev.distance(p_next)
+            let p_pp = lp[(i + n - 2u64) % n]
+            let p_nn = lp[(i + 2u64) % n]
+            let cr_prev = (p_prev.x - p_pp.x) * uy - (p_prev.y - p_pp.y) * ux
+            let cr_next = vx * (p_nn.y - p_next.y) - vy * (p_nn.x - p_next.x)
+            let is_smooth_arc = alpha > 1.22 && d02 > 1e-9 && (cr_prev < -1e-6 || cr_next < -1e-6)
+            let cusp: f64 = 0.0
+            if is_smooth_arc {
+                // Multi-chord concave fillet arc: compare discrete circumradius against cutter radius.
+                // Skip if the roughing cutter already fits (`R_curv >= 1.05 * r_rough`); otherwise
+                // preserve the true radial clearance deficit (`r_rough - R_curv`) without truncating
+                // to a single-chord sagitta.
+                let r_curv = (l0 * l1 * d02) / (2.0 * cr.abs())
+                if r_curv >= 1.05 * r_rough { continue }
+                cusp = r_rough * (1.0 / sin_a - 1.0)
+            } else {
+                // Isolated corner or sharp turn: even an infinite-radius cutter spanning
+                // `(p_prev, p_next)` leaves at most the triangle altitude `|cr| / d02` at `p_cur`.
+                // Filter micro-jags (`h_tri < 0.08mm`) while preserving `r_rough*(1/sin(a)-1)`
+                // priority ranking for genuine sharp corners.
+                let h_tri = if d02 > 1e-9 { cr.abs() / d02 } else { 0.0 }
+                if h_tri < 0.08 { continue }
+                cusp = r_rough * (1.0 / sin_a - 1.0)
+            }
             if cusp < 0.08 { continue }
             let local_span = std.f64.min(l0, l1)
             let want_dia: f64 = if rough_dia >= 10.0 {
@@ -7682,7 +7705,13 @@ pub fn rs_clip_rest_window_to_hole(
         let san = rs_sanitize_loop_2d(dr.outer.view_of(), false)
         if san.len() < 3u64 { continue }
         let ccw = rs_ensure_winding(san.view_of(), true)
-        let rq3 = rs_round_pt2_1e3(ccw.view_of())
+        let s_in = rs_simplify_closed_inward_ccw(ccw.view_of(), 0.015, 0.025)
+        let cand = if s_in.len() >= 3u64 && rs_is_simple_loop_strict(s_in.view_of(), 4096u64) && !rs_loop_has_thin_hairpin(s_in.view_of()) {
+            rs_ensure_winding(s_in.view_of(), true)
+        } else {
+            ccw
+        }
+        let rq3 = rs_round_pt2_1e3(cand.view_of())
         let fin = if rs_is_simple_loop_strict(rq3.view_of(), 4096u64) && !rs_loop_has_thin_hairpin(rq3.view_of()) {
             rq3
         } else {
@@ -8052,7 +8081,7 @@ priv fn rs_emit_slab_rest_ops(
         let loc_rc: f64 = depth
         for cd in w_cands {
             if cd < eff_min_w { continue }
-            if cd >= eff_rough - 0.35 { continue }
+            if cd > 0.72 * eff_rough || cd >= eff_rough - 0.35 { continue }
             let rc_p_w = rs_law3_rc_pad(cd)
             if depth + rc_p_w > d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * cd { continue }
             let win_obs = rs_local_holder_obstacle_w_grid(tris, tri_grid, wbb, [], z_top, cd)
@@ -8155,12 +8184,18 @@ pub fn rs_clip_rest_window_against_islands(
         let san = rs_sanitize_loop_2d(dr.outer.view_of(), false)
         if san.len() < 3u64 { continue }
         let ccw = rs_ensure_winding(san.view_of(), true)
-        let rq3 = rs_round_pt2_1e3(ccw.view_of())
-        let fin = if rs_is_simple_loop_strict(rq3.view_of(), 4096u64) {
+        let s_in = rs_simplify_closed_inward_ccw(ccw.view_of(), 0.015, 0.025)
+        let cand = if s_in.len() >= 3u64 && rs_is_simple_loop_strict(s_in.view_of(), 4096u64) && !rs_loop_has_thin_hairpin(s_in.view_of()) {
+            rs_ensure_winding(s_in.view_of(), true)
+        } else {
+            ccw
+        }
+        let rq3 = rs_round_pt2_1e3(cand.view_of())
+        let fin = if rs_is_simple_loop_strict(rq3.view_of(), 4096u64) && !rs_loop_has_thin_hairpin(rq3.view_of()) {
             rq3
         } else {
             let san3 = rs_sanitize_loop_2d(rq3.view_of(), false)
-            if san3.len() >= 3u64 && rs_is_simple_loop_strict(san3.view_of(), 4096u64) {
+            if san3.len() >= 3u64 && rs_is_simple_loop_strict(san3.view_of(), 4096u64) && !rs_loop_has_thin_hairpin(san3.view_of()) {
                 rs_ensure_winding(san3.view_of(), true)
             } else {
                 []
