@@ -783,6 +783,162 @@ priv fn rs_loop_grid_contains_pt(g: RsLoopGrid, p: d2cnc_brep_core.geom.Pt2) -> 
     inside
 }
 
+/// Returns true if `p` is strictly farther than `min_d` from every boundary edge of `g`.
+priv fn rs_loop_grid_clear_of_boundary(
+    g: RsLoopGrid,
+    p: d2cnc_brep_core.geom.Pt2,
+    min_d: f64,
+) -> bool {
+    let n = g.pts.len()
+    if n < 3u64 { return false }
+    let d2 = min_d * min_d
+    if g.use_grid {
+        let nb = g.buckets.len()
+        let b0i = ((p.y - min_d - g.y0) * g.inv_dy).floor().to_i64()
+        let b1i = ((p.y + min_d - g.y0) * g.inv_dy).floor().to_i64()
+        let b0 = if b0i < 0i64 { 0u64 } else if b0i >= nb.to_i64() { nb - 1u64 } else { b0i.to_u64() }
+        let b1 = if b1i < 0i64 { 0u64 } else if b1i >= nb.to_i64() { nb - 1u64 } else { b1i.to_u64() }
+        let bi = b0
+        while bi <= b1 {
+            for ei in g.buckets[bi] {
+                if p.x < g.edge_x0[ei] - min_d || p.x > g.edge_x1[ei] + min_d { continue }
+                if rs_pt_seg_dist_sq(p.x, p.y, g.pts[ei], g.pts[(ei + 1u64) % n]) <= d2 {
+                    return false
+                }
+            }
+            bi += 1u64
+        }
+    } else {
+        for ei in 0..n {
+            if p.x < g.edge_x0[ei] - min_d || p.x > g.edge_x1[ei] + min_d { continue }
+            if rs_pt_seg_dist_sq(p.x, p.y, g.pts[ei], g.pts[(ei + 1u64) % n]) <= d2 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Clips 2D segment `(a, b)` against axis-aligned box `(x0, x1, y0, y1)` via Liang-Barsky.
+priv fn rs_clip_seg_to_bbox(
+    a: d2cnc_brep_core.geom.Pt2,
+    b: d2cnc_brep_core.geom.Pt2,
+    bb: (f64, f64, f64, f64),
+) -> (bool, d2cnc_brep_core.geom.Pt2, d2cnc_brep_core.geom.Pt2) {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let t0: f64 = 0.0
+    let t1: f64 = 1.0
+    let ps: [f64; 4] = [-dx, dx, -dy, dy]
+    let qs: [f64; 4] = [a.x - bb.0, bb.1 - a.x, a.y - bb.2, bb.3 - a.y]
+    for i in 0..4u64 {
+        let p = ps[i]
+        let q = qs[i]
+        if p.abs() <= 1e-12 {
+            if q < 0.0 { return (false, a, b) }
+        } else {
+            let r = q / p
+            if p < 0.0 {
+                if r > t1 { return (false, a, b) }
+                if r > t0 { t0 = r }
+            } else {
+                if r < t0 { return (false, a, b) }
+                if r < t1 { t1 = r }
+            }
+        }
+    }
+    let ca = d2cnc_brep_core.geom.Pt2.new(a.x + t0 * dx, a.y + t0 * dy)
+    let cb = d2cnc_brep_core.geom.Pt2.new(a.x + t1 * dx, a.y + t1 * dy)
+    (true, ca, cb)
+}
+
+/// Extracts the farthest 2D segment `(pa, pb)` of a vertical triangle `t` clipped above `w_slice`.
+/// Returns `(false, ...)` if `t` has length `< 0.05mm` above `w_slice`.
+priv fn rs_vertical_tri_seg_above_w(
+    t: Tri3,
+    w_slice: f64,
+) -> (bool, d2cnc_brep_core.geom.Pt2, d2cnc_brep_core.geom.Pt2) {
+    let z0 = d2cnc_brep_core.geom.Pt2.new(0.0, 0.0)
+    let inp: [d2cnc_brep_core.geom.Pt3; 3] = [t.a, t.b, t.c]
+    let pts2: Vec<d2cnc_brep_core.geom.Pt2> = []
+    for i in 0..3u64 {
+        let p0 = inp[i]
+        let p1 = inp[(i + 1u64) % 3u64]
+        let in0 = p0.z >= w_slice
+        let in1 = p1.z >= w_slice
+        if in0 && in1 {
+            pts2.push(d2cnc_brep_core.geom.Pt2.new(p1.x, p1.y))
+        } else if in0 && !in1 {
+            let dw = p1.z - p0.z
+            let frac = if dw.abs() <= 1e-18 { 0.0 } else { rs_clamp((w_slice - p0.z) / dw, 0.0, 1.0) }
+            pts2.push(d2cnc_brep_core.geom.Pt2.new(p0.x + frac * (p1.x - p0.x), p0.y + frac * (p1.y - p0.y)))
+        } else if !in0 && in1 {
+            let dw = p1.z - p0.z
+            let frac = if dw.abs() <= 1e-18 { 0.0 } else { rs_clamp((w_slice - p0.z) / dw, 0.0, 1.0) }
+            pts2.push(d2cnc_brep_core.geom.Pt2.new(p0.x + frac * (p1.x - p0.x), p0.y + frac * (p1.y - p0.y)))
+            pts2.push(d2cnc_brep_core.geom.Pt2.new(p1.x, p1.y))
+        }
+    }
+    let np = pts2.len()
+    if np < 2u64 { return (false, z0, z0) }
+    let best_d2: f64 = -1.0
+    let pa = pts2[0]
+    let pb = pts2[1]
+    for i in 0..np {
+        for j in (i + 1u64)..np {
+            let dx = pts2[j].x - pts2[i].x
+            let dy = pts2[j].y - pts2[i].y
+            let d2 = dx * dx + dy * dy
+            if d2 > best_d2 {
+                best_d2 = d2
+                pa = pts2[i]
+                pb = pts2[j]
+            }
+        }
+    }
+    if best_d2 < 0.05 * 0.05 { return (false, z0, z0) }
+    (true, pa, pb)
+}
+
+/// If 2D segment `(pa, pb)` passes strictly through the interior of `g` (`> 0.04mm` clear of its
+/// boundary), returns a conservative `±0.025mm` CCW strip polygon clipped to `hbb`.
+priv fn rs_seg_hole_shadow_strip(
+    pa: d2cnc_brep_core.geom.Pt2,
+    pb: d2cnc_brep_core.geom.Pt2,
+    g: RsLoopGrid,
+    hbb: (f64, f64, f64, f64),
+) -> (bool, Vec<d2cnc_brep_core.geom.Pt2>) {
+    let (ok, ca, cb) = rs_clip_seg_to_bbox(pa, pb, hbb)
+    if !ok { return (false, []) }
+    let clen = ca.distance(cb)
+    if clen < 0.05 { return (false, []) }
+    let ts: [f64; 3] = [0.25, 0.50, 0.75]
+    let penetrates = false
+    for ti in 0..3u64 {
+        let tf = ts[ti]
+        let q = d2cnc_brep_core.geom.Pt2.new(ca.x + tf * (cb.x - ca.x), ca.y + tf * (cb.y - ca.y))
+        if rs_loop_grid_contains_pt(g, q) && rs_loop_grid_clear_of_boundary(g, q, 0.04) {
+            penetrates = true
+            break
+        }
+    }
+    if !penetrates { return (false, []) }
+    let ux = (cb.x - ca.x) / clen
+    let uy = (cb.y - ca.y) / clen
+    let nx = -uy
+    let ny = ux
+    let hw = 0.025
+    let ax = ca.x - ux * hw; let ay = ca.y - uy * hw
+    let bx = cb.x + ux * hw; let by = cb.y + uy * hw
+    let strip: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(ax - nx * hw, ay - ny * hw),
+        d2cnc_brep_core.geom.Pt2.new(bx - nx * hw, by - ny * hw),
+        d2cnc_brep_core.geom.Pt2.new(bx + nx * hw, by + ny * hw),
+        d2cnc_brep_core.geom.Pt2.new(ax + nx * hw, ay + ny * hw),
+    ]
+    (true, strip)
+}
+
 priv fn rs_loop_grid_covers_pt(g: RsLoopGrid, p: d2cnc_brep_core.geom.Pt2, tol: f64) -> bool {
     let n = g.pts.len()
     if n < 3u64 { return false }
@@ -896,8 +1052,26 @@ priv fn rs_poly_contained_in_loop_grid(
         let p = poly[i]
         if !rs_loop_grid_covers_pt(g, p, tol) { return false }
         let q = poly[(i + 1u64) % np]
-        let mid = d2cnc_brep_core.geom.Pt2.new(0.5 * (p.x + q.x), 0.5 * (p.y + q.y))
-        if !rs_loop_grid_covers_pt(g, mid, tol) { return false }
+        let elen = p.distance(q)
+        let n_sub: u64 = if elen > 2.0 {
+            rs_clamp(elen.ceil(), 4.0, 16.0).to_u64()
+        } else {
+            4u64
+        }
+        // Sample interior edge points (incl. near both endpoints) so a long sloped triangle
+        // edge that runs collinear with `prev_k_outer` and bridges across a concave notch
+        // cannot slip past midpoint-only containment!
+        for s in 1..n_sub {
+            let t = s.to_f64() / n_sub.to_f64()
+            let pt = d2cnc_brep_core.geom.Pt2.new(p.x + t * (q.x - p.x), p.y + t * (q.y - p.y))
+            if !rs_loop_grid_covers_pt(g, pt, tol) { return false }
+        }
+        if elen > 0.4 {
+            let p_lo = d2cnc_brep_core.geom.Pt2.new(p.x + 0.125 * (q.x - p.x), p.y + 0.125 * (q.y - p.y))
+            if !rs_loop_grid_covers_pt(g, p_lo, tol) { return false }
+            let p_hi = d2cnc_brep_core.geom.Pt2.new(p.x + 0.875 * (q.x - p.x), p.y + 0.875 * (q.y - p.y))
+            if !rs_loop_grid_covers_pt(g, p_hi, tol) { return false }
+        }
     }
     for i in 0..np {
         if rs_loop_grid_segs_cross_strict(g, poly[i], poly[(i + 1u64) % np]) {
@@ -1009,6 +1183,33 @@ pub fn rs_strip_concave_spikes_ccw(pts: [d2cnc_brep_core.geom.Pt2]) -> Vec<d2cnc
                     if cos_t < -0.10 {
                         let depth = rs_point_to_seg_dist(p_cur, p_prev, p_next)
                         if depth <= 0.065 {
+                            dropped = true
+                            last_dropped = true
+                            continue
+                        }
+                    }
+                }
+            }
+            // Isolated shallow concave tessellation V-dip along a collinear tangent crest
+            // (`0`-gouge theorem): bridges a single concave vertex `p_cur` (`depth <= 0.10mm`,
+            // `< 2.3°` dip) ONLY when BOTH flanking vertices turn strictly convex (`cr > 0`,
+            // so smooth concave arcs are 100% untouched!) AND both outer shoulders `p_{i-2}`,
+            // `p_{i+2}` stay collinear within `0.015mm` of the bridged line `(p_prev, p_next)`.
+            if cr < -1e-6 && !last_dropped && n >= 5u64 && base_w > 0.20 && base_w <= 10.0 {
+                let depth = rs_point_to_seg_dist(p_cur, p_prev, p_next)
+                if depth >= 0.025 && depth <= 0.10 && depth <= 0.04 * base_w {
+                    let p_pp = work[(i + n - 2u64) % n]
+                    let p_nn = work[(i + 2u64) % n]
+                    let cr_prev = (p_prev.x - p_pp.x) * (p_cur.y - p_prev.y) - (p_prev.y - p_pp.y) * (p_cur.x - p_prev.x)
+                    let cr_next = (p_next.x - p_cur.x) * (p_nn.y - p_next.y) - (p_next.y - p_cur.y) * (p_nn.x - p_next.x)
+                    if cr_prev > 1e-6 && cr_next > 1e-6 {
+                        let bx = (p_next.x - p_prev.x) / base_w
+                        let by = (p_next.y - p_prev.y) / base_w
+                        let d_pp_line = ((p_pp.x - p_prev.x) * by - (p_pp.y - p_prev.y) * bx).abs()
+                        let d_nn_line = ((p_nn.x - p_prev.x) * by - (p_nn.y - p_prev.y) * bx).abs()
+                        let t_pp = (p_pp.x - p_prev.x) * bx + (p_pp.y - p_prev.y) * by
+                        let t_nn = (p_nn.x - p_next.x) * bx + (p_nn.y - p_next.y) * by
+                        if d_pp_line <= 0.015 && d_nn_line <= 0.015 && t_pp < -0.05 && t_nn > 0.05 {
                             dropped = true
                             last_dropped = true
                             continue
@@ -4131,7 +4332,10 @@ pub fn compute_upper_envelope_shadow_band(
 
     let overhang_outer: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
     let hole_shadows: Vec<Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D>> = []
-    for _ in 0..raw_holes.len() { hole_shadows.push([]) }
+    let vwall_segs: Vec<(d2cnc_brep_core.geom.Pt2, d2cnc_brep_core.geom.Pt2)> = []
+    for _ in 0..raw_holes.len() {
+        hole_shadows.push([])
+    }
 
     for t in tris {
         let zmax = std.f64.max(t.a.z, std.f64.max(t.b.z, t.c.z))
@@ -4149,9 +4353,42 @@ pub fn compute_upper_envelope_shadow_band(
             if ty1 < ah_y0 - 0.02 || ty0 > ah_y1 + 0.02 { continue }
         }
         let proj = clip_tri_above_w_proj2d(t, w_slice)
-        if proj.len() < 3 { continue }
-        // Zero-area vertical wall projections cannot shadow any interior point in 2D and
-        // flood `hole_shadows` / `overhang_outer` with degenerate slivers that break `boolean_2d`!
+        // Zero-area vertical wall projections (`clip_tri_above_w_proj2d` returns `[]` when
+        // `area < 1e-4` or deduplicated to 2 vertices) cannot shadow exterior `overhang_outer`,
+        // but we record candidate vertical segments overlapping `all_holes_bb` so any vertical
+        // partition cutting strictly through a surviving open hole (after solid overhang
+        // subtraction!) splits the hole cleanly instead of getting milled through.
+        if proj.len() < 3u64 {
+            if !raw_holes.is_empty() && zmax > w_slice + 0.05 {
+                let tx0 = std.f64.min(t.a.x, std.f64.min(t.b.x, t.c.x))
+                let tx1 = std.f64.max(t.a.x, std.f64.max(t.b.x, t.c.x))
+                let ty0 = std.f64.min(t.a.y, std.f64.min(t.b.y, t.c.y))
+                let ty1 = std.f64.max(t.a.y, std.f64.max(t.b.y, t.c.y))
+                if rs_bbox_overlaps((tx0, tx1, ty0, ty1), all_holes_bb, 0.0) {
+                    let (ok_vw, pa0, pb0) = rs_vertical_tri_seg_above_w(t, w_slice)
+                    if ok_vw {
+                        // Canonical endpoint order for fast deduplication of coplanar seam tris.
+                        let (pa, pb) = if pa0.x < pb0.x - 1e-6 || ((pa0.x - pb0.x).abs() <= 1e-6 && pa0.y <= pb0.y) {
+                            (pa0, pb0)
+                        } else {
+                            (pb0, pa0)
+                        }
+                        let dup = false
+                        for prev in vwall_segs {
+                            if (prev.0.x - pa.x).abs() <= 0.01 && (prev.0.y - pa.y).abs() <= 0.01 &&
+                               (prev.1.x - pb.x).abs() <= 0.01 && (prev.1.y - pb.y).abs() <= 0.01 {
+                                dup = true
+                                break
+                            }
+                        }
+                        if !dup {
+                            vwall_segs.push((pa, pb))
+                        }
+                    }
+                }
+            }
+            continue
+        }
         let proj_area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(proj.view_of()).abs()
         if proj_area <= 1e-4 { continue }
         let pbb = rs_pt2_bbox(proj.view_of())
@@ -4530,6 +4767,62 @@ pub fn compute_upper_envelope_shadow_band(
         }
     }
 
+    // Post-subtraction vertical-partition protection: split any surviving open hole penetrated
+    // strictly through its interior (`> 0.04mm` clear of its subtracted boundary!) by a zero-area
+    // vertical wall/meridian face above `w_slice`. Solid overhanging tabs' side walls already sit
+    // ON the subtracted boundary (`dist == 0.0mm`) and are untouched (`0.0mm²` area distortion!).
+    if !vwall_segs.is_empty() && !free_holes.is_empty() {
+        let split_holes: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = Vec.with_capacity(free_holes.len())
+        for fi in 0..free_holes.len() {
+            let fbb = rs_pt2_bbox(free_holes[fi].outer.view_of())
+            let fg = rs_build_loop_grid(free_holes[fi].outer.view_of())
+            let strips: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+            for vs in vwall_segs {
+                let sbb = (
+                    std.f64.min(vs.0.x, vs.1.x),
+                    std.f64.max(vs.0.x, vs.1.x),
+                    std.f64.min(vs.0.y, vs.1.y),
+                    std.f64.max(vs.0.y, vs.1.y),
+                )
+                if !rs_bbox_overlaps(sbb, fbb, 0.0) { continue }
+                let (hit_vw, strip) = rs_seg_hole_shadow_strip(vs.0, vs.1, fg, fbb)
+                if hit_vw && strip.len() >= 3u64 {
+                    strips.push(d2cnc_brep_core.section_bool2d.PolyRegion2D { outer: strip, holes: [] })
+                }
+            }
+            if strips.is_empty() {
+                split_holes.push(rs_clone_region(free_holes[fi]))
+                continue
+            }
+            let st_u = union_regions_with_holes(strips.view_of())
+            let cur_h: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = [rs_clone_region(free_holes[fi])]
+            for si in 0..st_u.len() {
+                if cur_h.is_empty() { break }
+                let subj = regions_to_loop_vec(cur_h.view_of())
+                let clip = region_to_loop_vec(st_u[si])
+                match d2cnc_brep_core.section_bool2d.boolean_2d(subj, clip, .Difference) {
+                    .Ok(diffs) => {
+                        let nxt: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+                        for dr in diffs {
+                            if dr.outer.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(dr.outer.view_of()).abs() >= eff_min_hole_area {
+                                nxt.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                                    outer: rs_ensure_winding(dr.outer.view_of(), true),
+                                    holes: rs_clone_holes(dr.holes.view_of()),
+                                })
+                            }
+                        }
+                        cur_h = nxt
+                    }
+                    .Err(_) => {}
+                }
+            }
+            for ch in cur_h {
+                split_holes.push(rs_clone_region(ch))
+            }
+        }
+        free_holes = split_holes
+    }
+
     // Optional tessellation chord-sag guard for curved micro-holes (`>= 12` verts AND
     // `hydraulic_span <= 2.5mm`, or all holes on `preview`-tessellated mega-meshes).
     // Precision larger bores (`D >= 3mm`) and sharp rectilinear slots stay exact!
@@ -4538,7 +4831,7 @@ pub fn compute_upper_envelope_shadow_band(
         let guarded: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = Vec.with_capacity(free_holes.len())
         for fi in 0..free_holes.len() {
             let hp = free_holes[fi].outer.view_of()
-            if !guard_all && (hp.len() < 12u64 || loop_hydraulic_span(hp) > 2.5) {
+            if !guard_all && (hp.len() < 12u64 || loop_hydraulic_span(hp) > 3.2) {
                 guarded.push(rs_clone_region(free_holes[fi]))
                 continue
             }
@@ -4987,6 +5280,8 @@ pub fn rs_try_fit_full_circle(
     if !ok || max_err > tol_mm { return (false, 0.0, 0.0, 0.0) }
     let min_r = std.f64.INFINITY
     let max_r = 0.0
+    let max_sag = 0.0
+    let max_da = 0.0
     let sum_ang: f64 = 0.0
     let pos_steps: u64 = 0u64
     let neg_steps: u64 = 0u64
@@ -4998,10 +5293,14 @@ pub fn rs_try_fit_full_circle(
         let d0 = std.f64.hypot(dx0, dy0)
         if d0 < min_r { min_r = d0 }
         if d0 > max_r { max_r = d0 }
+        let d_mid = std.f64.hypot(0.5 * (dx0 + dx1), 0.5 * (dy0 + dy1))
+        let sag = _r - d_mid
+        if sag > max_sag { max_sag = sag }
         let cr = dx0 * dy1 - dy0 * dx1
         let dt = dx0 * dx1 + dy0 * dy1
         let da = std.f64.atan2(cr, dt)
         if da.abs() > 1.15 { return (false, 0.0, 0.0, 0.0) }
+        if da.abs() > max_da { max_da = da.abs() }
         if da > 1e-6 { pos_steps += 1u64 }
         else if da < -1e-6 { neg_steps += 1u64 }
         sum_ang += da
@@ -5009,6 +5308,12 @@ pub fn rs_try_fit_full_circle(
     if pos_steps > 0u64 && neg_steps > 0u64 { return (false, 0.0, 0.0, 0.0) }
     if (sum_ang.abs() - 2.0 * std.f64.PI).abs() > 0.15 { return (false, 0.0, 0.0, 0.0) }
     if (max_r - min_r) > std.f64.max(tol_mm * 1.5, 0.016) { return (false, 0.0, 0.0, 0.0) }
+    // Reject D-shaped / flat-walled bores whose vertices all lie on radius R while a flat
+    // chord dips inward by more than normal circular tessellation sagitta.
+    let avg_da = (2.0 * std.f64.PI) / n.to_f64()
+    if max_sag > 0.065 || (max_sag > std.f64.max(tol_mm * 1.5, 0.018) && max_da > 1.5 * avg_da) {
+        return (false, 0.0, 0.0, 0.0)
+    }
     let r_out = if circumscribe { max_r } else { min_r }
     if r_out < 0.20 || !r_out.is_finite() { return (false, 0.0, 0.0, 0.0) }
     (true, cx, cy, r_out)
@@ -5126,14 +5431,15 @@ pub fn rs_fit_line_arc_segments(
             let is_cw = turn_sign[i1] < 0i8
             let a0 = std.f64.atan2(pts[i0].y - best_cy, pts[i0].x - best_cx)
             let p_end = pts[(start_i + pos + best_k) % n]
-            let n_split: u64 = if best_sweep > 2.95 { 2u64 } else { 1u64 }
+            let n_split: u64 = if best_sweep > 4.70 { 3u64 } else if best_sweep > 2.35 { 2u64 } else { 1u64 }
             let cur_p = pts[i0]
             for sp in 0..n_split {
                 let is_last = (sp + 1u64 == n_split)
                 let nxt_p = if is_last {
                     p_end
                 } else {
-                    let am = a0 + (if is_cw { -0.5 } else { 0.5 }) * best_sweep
+                    let frac = (sp + 1u64).to_f64() / n_split.to_f64()
+                    let am = a0 + (if is_cw { -frac } else { frac }) * best_sweep
                     d2cnc_brep_core.geom.Pt2.new(best_cx + best_r * am.cos(), best_cy + best_r * am.sin())
                 }
                 let chord = cur_p.distance(nxt_p)
@@ -5549,12 +5855,12 @@ priv fn emit_contour_decl_cyls(
     }
     if !brep_cyls.is_empty() {
         let snapped_dsl = d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(name.clone(), uview, brep_cyls)
-        if !rs_dsl_is_polygon_fallback(snapped_dsl.clone()) && rs_dsl_matches_poly_safe(snapped_dsl.clone(), uview, 0.016) {
+        if !rs_dsl_is_polygon_fallback(snapped_dsl.clone()) && rs_dsl_matches_poly_safe(snapped_dsl.clone(), uview, 0.012) {
             out.push(snapped_dsl)
             return
         }
     }
-    let segs = rs_fit_line_arc_segments(uview, 0.008)
+    let segs = rs_fit_line_arc_segments(uview, 0.004)
     if !segs.is_empty() {
         emit_segs_contour_decl(mut out, name, segs.view_of())
         return
@@ -6607,6 +6913,9 @@ priv fn rs_emit_slab_rest_ops(
     // Per-corner local holder-obstacle rest cleanup: on mixed-height parts where a tall boss
     // forced a large unified rest tool (`f_dia >= 2.0mm`), finish low-wall concave corners
     // cleanly with smaller rigid cutters sized strictly to each corner window's local obstacle!
+    // Clip each local corner window against overlapping islands in 2D (`W \ islands`) so
+    // emitted corner rest pockets stay strictly island-free and never pass giant crossing
+    // islands to tiny rest rectangles (`0` crossing-island CSG slivers).
     let eff_rough = if emitted_f_dia > 0.0 { emitted_f_dia } else { rough_dia }
     let wins = extract_concave_corner_rest_windows(islands, eff_rough, depth + 1.0, cfg.max_rest_ops_per_slab)
     if wins.is_empty() { return }
@@ -6616,13 +6925,13 @@ priv fn rs_emit_slab_rest_ops(
     for wi in 0..wins.len() {
         let w = wins[wi]
         let wbb = (w.x0, w.x1, w.y0, w.y1)
-        let local_isls: Vec<str> = []
+        let local_idxs: Vec<u64> = []
         for ii in 0..islands.len() {
             if ii < isl_names.len() && rs_bbox_overlaps(wbb, isl_bbs[ii], 0.5) {
-                local_isls.push(isl_names[ii].clone())
+                local_idxs.push(ii)
             }
         }
-        if local_isls.is_empty() { continue }
+        if local_idxs.is_empty() { continue }
         let loc_dia: f64 = 0.0
         let loc_rc: f64 = depth
         for cd in w_cands {
@@ -6638,43 +6947,116 @@ priv fn rs_emit_slab_rest_ops(
             break
         }
         if loc_dia <= 0.0 { continue }
+        let clipped_loops = rs_clip_rest_window_against_islands(wbb, islands, local_idxs.view_of(), 0.30 * loc_dia)
+        if clipped_loops.is_empty() { continue }
         let fl_p_w = rs_clamp(0.25 * loc_dia, 0.10, 1.0)
-        let bnm = "${id_prefix}_r${wi + 1}"
-        emit_rect_contour(mut contours, bnm.clone(), w.x0, w.x1, w.y0, w.y1)
         let req_fl_w = std.f64.min(depth + fl_p_w, d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_FLUTE_LD * loc_dia)
         let rt = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, loc_dia, req_fl_w, loc_rc)
-        steps_out.push("\n  step \"${label_prefix} Rest ${wi + 1} (D${rs_fmt_2(loc_dia)}mm)\" {\n")
-        if !wp_header.is_empty() {
-            steps_out.push("    ${wp_header} {\n")
-            steps_out.push("      pocket {\n")
-            steps_out.push("        tool:      ${rt}\n")
-            steps_out.push("        boundary:  ${bnm}\n")
-            steps_out.push("        islands:   [")
-            for k in 0..local_isls.len() {
-                if k > 0u64 { steps_out.push(", ") }
-                steps_out.push(local_isls[k].clone())
+        for ci in 0..clipped_loops.len() {
+            let bnm = if clipped_loops.len() == 1u64 {
+                "${id_prefix}_r${wi + 1}"
+            } else {
+                "${id_prefix}_r${wi + 1}_${ci + 1}"
             }
-            steps_out.push("]\n")
-            steps_out.push("        z_top:     ${rs_fmt_3(z_top)}mm\n")
-            steps_out.push("        z_bottom:  ${rs_fmt_3(z_bot)}mm\n")
-            steps_out.push("      }\n")
-            steps_out.push("    }\n")
-        } else {
-            steps_out.push("    pocket {\n")
-            steps_out.push("      tool:      ${rt}\n")
-            steps_out.push("      boundary:  ${bnm}\n")
-            steps_out.push("      islands:   [")
-            for k in 0..local_isls.len() {
-                if k > 0u64 { steps_out.push(", ") }
-                steps_out.push(local_isls[k].clone())
+            let rtag = if clipped_loops.len() == 1u64 {
+                "${wi + 1}"
+            } else {
+                "${wi + 1}.${ci + 1}"
             }
-            steps_out.push("]\n")
-            steps_out.push("      z_top:     ${rs_fmt_3(z_top)}mm\n")
-            steps_out.push("      z_bottom:  ${rs_fmt_3(z_bot)}mm\n")
-            steps_out.push("    }\n")
+            emit_poly_contour_decl(mut contours, bnm.clone(), clipped_loops[ci].view_of())
+            steps_out.push("\n  step \"${label_prefix} Rest ${rtag} (D${rs_fmt_2(loc_dia)}mm)\" {\n")
+            if !wp_header.is_empty() {
+                steps_out.push("    ${wp_header} {\n")
+                steps_out.push("      pocket {\n")
+                steps_out.push("        tool:      ${rt}\n")
+                steps_out.push("        boundary:  ${bnm}\n")
+                steps_out.push("        z_top:     ${rs_fmt_3(z_top)}mm\n")
+                steps_out.push("        z_bottom:  ${rs_fmt_3(z_bot)}mm\n")
+                steps_out.push("      }\n")
+                steps_out.push("    }\n")
+            } else {
+                steps_out.push("    pocket {\n")
+                steps_out.push("      tool:      ${rt}\n")
+                steps_out.push("      boundary:  ${bnm}\n")
+                steps_out.push("      z_top:     ${rs_fmt_3(z_top)}mm\n")
+                steps_out.push("      z_bottom:  ${rs_fmt_3(z_bot)}mm\n")
+                steps_out.push("    }\n")
+            }
+            steps_out.push("  }\n")
         }
-        steps_out.push("  }\n")
     }
+}
+
+/// Clips a local concave-corner rest rectangle `wbb` against overlapping keep-out islands in 2D
+/// (`wbb \ islands`) using exact `orient2d` polygon difference, returning clean simple hole-free
+/// exterior sub-pockets strictly disjoint from all islands.
+pub fn rs_clip_rest_window_against_islands(
+    wbb: (f64, f64, f64, f64),
+    islands: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
+    isl_idxs: [u64],
+    min_span_mm: f64,
+) -> Vec<Vec<d2cnc_brep_core.geom.Pt2>> {
+    if wbb.1 - wbb.0 < 0.05 || wbb.3 - wbb.2 < 0.05 { return [] }
+    let win_poly: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(wbb.0, wbb.2),
+        d2cnc_brep_core.geom.Pt2.new(wbb.1, wbb.2),
+        d2cnc_brep_core.geom.Pt2.new(wbb.1, wbb.3),
+        d2cnc_brep_core.geom.Pt2.new(wbb.0, wbb.3),
+    ]
+    let cur_regs: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = [d2cnc_brep_core.section_bool2d.PolyRegion2D {
+        outer: win_poly,
+        holes: [],
+    }]
+    for k in 0..isl_idxs.len() {
+        if cur_regs.is_empty() { break }
+        let idx = isl_idxs[k]
+        if idx >= islands.len() { continue }
+        let isl_ccw = rs_ensure_winding(islands[idx].outer.view_of(), true)
+        if isl_ccw.len() < 3u64 { continue }
+        let subj = regions_to_loop_vec(cur_regs.view_of())
+        let clip: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [isl_ccw]
+        match d2cnc_brep_core.section_bool2d.boolean_2d(subj, clip, .Difference) {
+            .Ok(diffs) => {
+                let nxt: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+                for dr in diffs {
+                    if dr.outer.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(dr.outer.view_of()).abs() >= 0.08 {
+                        nxt.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                            outer: rs_ensure_winding(dr.outer.view_of(), true),
+                            holes: rs_clone_holes(dr.holes.view_of()),
+                        })
+                    }
+                }
+                cur_regs = nxt
+            }
+            .Err(_) => {
+                return []
+            }
+        }
+    }
+    let out: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+    for dr in cur_regs {
+        if !dr.holes.is_empty() { continue }
+        let san = rs_sanitize_loop_2d(dr.outer.view_of(), false)
+        if san.len() < 3u64 { continue }
+        let ccw = rs_ensure_winding(san.view_of(), true)
+        let rq3 = rs_round_pt2_1e3(ccw.view_of())
+        let fin = if rs_is_simple_loop_strict(rq3.view_of(), 4096u64) {
+            rq3
+        } else {
+            let san3 = rs_sanitize_loop_2d(rq3.view_of(), false)
+            if san3.len() >= 3u64 && rs_is_simple_loop_strict(san3.view_of(), 4096u64) {
+                rs_ensure_winding(san3.view_of(), true)
+            } else {
+                []
+            }
+        }
+        if fin.len() < 3u64 { continue }
+        let area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(fin.view_of()).abs()
+        if area < 0.08 { continue }
+        if min_span_mm > 0.0 && loop_hydraulic_span(fin.view_of()) < min_span_mm { continue }
+        out.push(fin)
+    }
+    out
 }
 
 /// Finds the deepest Z of the front feature zone on an extreme `L >> D` shaft/tube via an

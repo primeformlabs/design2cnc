@@ -534,6 +534,8 @@ pub struct DefeaturePlan {
     pub axial_rect_slots: Vec<AxialRectSlotSpec> = []
     /// Exact pure B-Rep concentric 360-degree axial annular face grooves / recesses (Op 1 front + Op 2 rear).
     pub axial_face_grooves: Vec<AxialFaceGrooveSpec> = []
+    /// Exact pure B-Rep axial OD D-flats / chord-cutouts (Op 1 B0 + Op 2 B180 live-tooling rect pockets).
+    pub axial_od_flats: Vec<AxialOdFlatSpec> = []
 }
 
 // ---------------------------------------------------------------------------
@@ -12955,6 +12957,7 @@ pub fn plan_defeature_to_stock(
     let axial_bolt_counterbores = extract_axial_bolt_counterbores(init_snap, frame, stock, axial_rim_counterbores.view_of())
     let axial_rect_slots = extract_axial_rect_slots(init_snap, frame, stock)
     let axial_face_grooves = extract_axial_face_grooves(init_snap, frame, stock)
+    let axial_od_flats = extract_axial_od_flats(init_snap, frame, stock)
 
     .Ok(DefeaturePlan {
         stock,
@@ -13007,6 +13010,7 @@ pub fn plan_defeature_to_stock(
         axial_bolt_counterbores,
         axial_rect_slots,
         axial_face_grooves,
+        axial_od_flats,
     })
 }
 
@@ -15574,6 +15578,200 @@ priv fn extract_axial_face_grooves(
             r_out_mm: r_out_match,
             z_open_mm: z_open,
             z_floor_mm: z_seat,
+        })
+    }
+    out
+}
+
+/// Exact pure B-Rep specification for an axial OD D-flat / chord-cutout on a turned cylinder step.
+@derive(Default, Show, std.Json)
+pub struct AxialOdFlatSpec {
+    pub opens_at_z_max: bool = true
+    pub nx: f64 = 1.0
+    pub ny: f64 = 0.0
+    pub d_mm: f64 = 0.0
+    pub r_step_mm: f64 = 0.0
+    pub r_out_mm: f64 = 0.0
+    pub half_w_mm: f64 = 0.0
+    pub z_open_mm: f64 = 0.0
+    pub z_floor_mm: f64 = 0.0
+}
+
+priv fn extract_axial_od_flats(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+    stock: d2cnc_defeature_cam.surface_graph.StockEnvelope,
+) -> Vec<AxialOdFlatSpec> {
+    let out: Vec<AxialOdFlatSpec> = []
+    if stock.kind != "cylinder" || stock.part_dia_mm < 10.0 || stock.part_length_mm < 3.0 {
+        return out
+    }
+    let part_r = 0.5 * stock.part_dia_mm
+    let z_min_s = stock.z_min_mm
+    let z_max_s = stock.z_max_mm
+    let nf = snap.face_count()
+
+    let od_bands: Vec<AfgCylBand> = []
+    let h_floors: Vec<(bool, f64, f64, f64)> = [] // (opens_at_z_max, z_seat, r_lo, r_hi)
+    let all_pts: Vec<(f64, f64, f64)> = []
+    for fi in 0..nf {
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        let sid = fr.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        let pts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+        if pts.is_empty() { continue }
+        let zlo = std.f64.INFINITY
+        let zhi = std.f64.NEG_INFINITY
+        let rlo = std.f64.INFINITY
+        let rhi = std.f64.NEG_INFINITY
+        for pw in pts {
+            let q = pw.sub_pt(frame.origin)
+            let lx = q.dot(frame.x_dir)
+            let ly = q.dot(frame.y_dir)
+            let lz = q.dot(frame.z_dir)
+            let r = std.f64.hypot(lx, ly)
+            if lz < zlo { zlo = lz }
+            if lz > zhi { zhi = lz }
+            if r < rlo { rlo = r }
+            if r > rhi { rhi = r }
+            all_pts.push((lx, ly, lz))
+        }
+        match snap.surfaces[sid] {
+            .Cylinder { frame: cf, radius: rad } => {
+                if fr.forward && cf.z_dir.dot(frame.z_dir).abs() >= 0.99 {
+                    let cq = cf.origin.sub_pt(frame.origin)
+                    if std.f64.hypot(cq.dot(frame.x_dir), cq.dot(frame.y_dir)) <= 0.15
+                        && rad >= 2.0 && rad <= part_r + 0.15 && zhi - zlo >= 0.5
+                    {
+                        od_bands.push(AfgCylBand { r: rad, zlo, zhi, oct_mask: 0u32 })
+                    }
+                }
+            }
+            .Plane { frame: pf } => {
+                let nw = if fr.forward { pf.z_dir } else { pf.z_dir.scale(-1.0) }
+                let nz = nw.dot(frame.z_dir)
+                if nz.abs() >= 0.98 {
+                    let z_seat = pf.origin.sub_pt(frame.origin).dot(frame.z_dir)
+                    if z_seat > z_min_s + 0.5 && z_seat < z_max_s - 0.5 {
+                        h_floors.push((nz > 0.0, z_seat, rlo, rhi))
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if od_bands.is_empty() || h_floors.is_empty() {
+        return out
+    }
+
+    for fi in 0..nf {
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        let sid = fr.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        let .Plane { frame: pf } = snap.surfaces[sid] else { continue }
+        let nw = if fr.forward { pf.z_dir } else { pf.z_dir.scale(-1.0) }
+        if nw.dot(frame.z_dir).abs() >= 0.05 { continue }
+        let nxl = nw.dot(frame.x_dir)
+        let nyl = nw.dot(frame.y_dir)
+        let nl = std.f64.hypot(nxl, nyl)
+        if nl < 0.95 { continue }
+        let nx = nxl / nl
+        let ny = nyl / nl
+        let pq = pf.origin.sub_pt(frame.origin)
+        let d_pl = pq.dot(frame.x_dir) * nx + pq.dot(frame.y_dir) * ny
+        if d_pl <= 1.0 || d_pl >= part_r - 0.4 { continue }
+
+        let pts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+        if pts.len() < 4u64 { continue }
+        let zlo = std.f64.INFINITY
+        let zhi = std.f64.NEG_INFINITY
+        let rmax = 0.0
+        for pw in pts {
+            let q = pw.sub_pt(frame.origin)
+            let lx = q.dot(frame.x_dir)
+            let ly = q.dot(frame.y_dir)
+            let lz = q.dot(frame.z_dir)
+            let r = std.f64.hypot(lx, ly)
+            if lz < zlo { zlo = lz }
+            if lz > zhi { zhi = lz }
+            if r > rmax { rmax = r }
+        }
+        if zhi - zlo < 0.8 { continue }
+        let near_max = (z_max_s - zhi) <= 2.0
+        let near_min = (zlo - z_min_s) <= 2.0
+        if near_max == near_min { continue }
+        let opens_at_z_max = near_max
+        let z_open = if opens_at_z_max { z_max_s } else { z_min_s }
+        let z_fl_cand = if opens_at_z_max { zlo } else { zhi }
+        // Snap floor to exact paired horizontal shelf plane within 1.5mm.
+        let found_fl = false
+        let z_floor = z_fl_cand
+        for hf in h_floors {
+            if hf.0 != opens_at_z_max { continue }
+            if (hf.1 - z_fl_cand).abs() <= 1.5 && hf.2 <= rmax + 0.5 && hf.3 >= d_pl + 0.2 {
+                if !found_fl || (hf.1 - z_fl_cand).abs() < (z_floor - z_fl_cand).abs() {
+                    z_floor = hf.1
+                    found_fl = true
+                }
+            }
+        }
+        if !found_fl { continue }
+        let depth = (z_open - z_floor).abs()
+        if depth < 0.8 || depth > 40.0 { continue }
+        let za = if z_open < z_floor { z_open } else { z_floor }
+        let zb = if z_open > z_floor { z_open } else { z_floor }
+
+        // Require a coaxial OD cylinder step spanning `[za, zb]` enclosing the chord.
+        let r_step: f64 = 0.0
+        for ob in od_bands {
+            if ob.r >= d_pl + 0.5 && ob.r >= rmax - 0.1 && ob.zlo <= zb - 0.2 && ob.zhi >= za + 0.2 {
+                if r_step <= 0.0 || ob.r < r_step {
+                    r_step = ob.r
+                }
+            }
+        }
+        if r_step <= d_pl + 0.5 { continue }
+        let r_out = r_step + 1.5
+        let half_w = (r_step * r_step - d_pl * d_pl).sqrt() + 0.5
+        let tx = -ny
+        let ty = nx
+
+        // Zero-gouge guard: reject if ANY solid point inside `(za + 0.08, zb - 0.08)` lies inside the milled pocket.
+        let blocked = false
+        for ap in all_pts {
+            if ap.2 <= za + 0.08 || ap.2 >= zb - 0.08 { continue }
+            let u = ap.0 * nx + ap.1 * ny
+            let tv = ap.0 * tx + ap.1 * ty
+            let r = std.f64.hypot(ap.0, ap.1)
+            if u > d_pl + 0.05 && tv.abs() < half_w + 0.05 && r < r_out - 0.05 {
+                blocked = true
+                break
+            }
+        }
+        if blocked { continue }
+
+        let dup = false
+        for ex in out {
+            if ex.opens_at_z_max == opens_at_z_max
+                && (ex.nx * nx + ex.ny * ny) > 0.999
+                && (ex.d_mm - d_pl).abs() <= 0.1
+                && (ex.z_floor_mm - z_floor).abs() <= 0.1
+            {
+                dup = true
+                break
+            }
+        }
+        if dup { continue }
+        out.push(AxialOdFlatSpec {
+            opens_at_z_max,
+            nx,
+            ny,
+            d_mm: d_pl,
+            r_step_mm: r_step,
+            r_out_mm: r_out,
+            half_w_mm: half_w,
+            z_open_mm: z_open,
+            z_floor_mm: z_floor,
         })
     }
     out

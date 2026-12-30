@@ -70,6 +70,10 @@ pub struct ResidualSurfacePatch {
     /// Optional matching `nu x nv` retracted upper surface in global `Op 1` CNC coordinates
     /// (emits continuous 5-axis ClearNC `942c144` `surface_finish { patch_rows, top_rows }`).
     pub top_rows: Vec<Vec<[f64; 3]>> = []
+    /// Optional ClearNC P2B analytic `surface_finish` descriptor (`torus(...)` / `cylinder(...)` / `cone(...)`).
+    /// When non-empty, `render_residual_surface_steps_dsl` emits the compact analytic descriptor
+    /// instead of raw `patch_rows` + `top_rows` (expanded bit-identically by ClearNC `d66df5e`).
+    pub analytic_surf_expr: str = ""
     pub occluded_cells: u32 = 0u32
     pub total_cells: u32 = 0u32
 }
@@ -5051,6 +5055,85 @@ priv fn fit_signed_torus(face: UncutFacePacket) -> FittedSignedTorus {
     best_tor
 }
 
+priv fn p2b_off_bots_min_max(off_bots: [f64]) -> (f64, f64) {
+    if off_bots.is_empty() { return (0.0, 0.0) }
+    let lo = off_bots[0u64]
+    let hi = lo
+    for v in off_bots {
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+    }
+    (lo, hi)
+}
+
+priv fn p2b_format_off_bot(off_bots: [f64]) -> str {
+    let (ob_lo, ob_hi) = p2b_off_bots_min_max(off_bots)
+    if ob_hi.abs() <= 1e-6 { return "" }
+    if ob_hi - ob_lo <= 0.005 {
+        return ", off_bot: ${rs_f5(ob_hi)}mm"
+    }
+    let s = ", off_bot: ["
+    for i in 0..off_bots.len() {
+        if i > 0u64 { s.push(", ") }
+        s.push("${rs_f5(off_bots[i])}mm")
+    }
+    s.push("]")
+    s
+}
+
+priv fn rs_f5(v: f64) -> str {
+    d2cnc_defeature_cam.cam_common.fmt_5(v)
+}
+
+priv fn format_torus_analytic_expr(
+    tor: FittedSignedTorus,
+    u0_rad: f64,
+    u1_rad: f64,
+    v0_rad: f64,
+    v1_rad: f64,
+    nu: u64,
+    nv: u64,
+    clr_mm: f64,
+    off_bots: [f64],
+) -> str {
+    if nu < 2u64 || nu > 128u64 || nv < 2u64 || nv > 128u64 { return "" }
+    if tor.major_r <= 0.0 || tor.minor_r <= 0.0 || clr_mm < 0.0 { return "" }
+    if tor.tx.cross(tor.ty).dot(tor.ax) <= 0.999 { return "" }
+    if off_bots.len() != nv { return "" }
+    let r2d = 180.0 / std.f64.PI
+    let cv = if tor.is_convex { "true" } else { "false" }
+    let ob_part = p2b_format_off_bot(off_bots)
+    "torus(origin: (${rs_f5(tor.cx)}mm, ${rs_f5(tor.cy)}mm, ${rs_f5(tor.cz)}mm), axis: (${rs_f5(tor.ax.x)}, ${rs_f5(tor.ax.y)}, ${rs_f5(tor.ax.z)}), ref_x: (${rs_f5(tor.tx.x)}, ${rs_f5(tor.tx.y)}, ${rs_f5(tor.tx.z)}), major_r: ${rs_f5(tor.major_r)}mm, minor_r: ${rs_f5(tor.minor_r)}mm, convex: ${cv}, u: ${rs_f5(u0_rad * r2d)}deg..${rs_f5(u1_rad * r2d)}deg, v: ${rs_f5(v0_rad * r2d)}deg..${rs_f5(v1_rad * r2d)}deg, nu: ${nu}, nv: ${nv}, clearance: ${rs_f5(clr_mm)}mm${ob_part})"
+}
+
+priv fn format_ruled_analytic_expr(
+    rld: FittedSignedRuled,
+    u0_rad: f64,
+    u1_rad: f64,
+    v0_mm: f64,
+    v1_mm: f64,
+    nu: u64,
+    nv: u64,
+    clr_mm: f64,
+    off_bots: [f64],
+) -> str {
+    if nu < 2u64 || nu > 128u64 || nv < 2u64 || nv > 128u64 { return "" }
+    if clr_mm < 0.0 || (v1_mm - v0_mm).abs() <= 1e-6 { return "" }
+    if rld.tx.cross(rld.ty).dot(rld.ax) <= 0.999 { return "" }
+    if off_bots.len() != nv { return "" }
+    let r0_end = rld.r0 + rld.slope * v0_mm
+    let r1_end = rld.r0 + rld.slope * v1_mm
+    if r0_end < 0.05 || r1_end < 0.05 { return "" }
+    let r2d = 180.0 / std.f64.PI
+    let cv = if rld.is_convex { "true" } else { "false" }
+    let ob_part = p2b_format_off_bot(off_bots)
+    if !rld.is_cone && (r1_end - r0_end).abs() <= 1e-6 {
+        "cylinder(origin: (${rs_f5(rld.cx)}mm, ${rs_f5(rld.cy)}mm, ${rs_f5(rld.cz)}mm), axis: (${rs_f5(rld.ax.x)}, ${rs_f5(rld.ax.y)}, ${rs_f5(rld.ax.z)}), ref_x: (${rs_f5(rld.tx.x)}, ${rs_f5(rld.tx.y)}, ${rs_f5(rld.tx.z)}), rad: ${rs_f5(r0_end)}mm, convex: ${cv}, u: ${rs_f5(u0_rad * r2d)}deg..${rs_f5(u1_rad * r2d)}deg, v: ${rs_f5(v0_mm)}mm..${rs_f5(v1_mm)}mm, nu: ${nu}, nv: ${nv}, clearance: ${rs_f5(clr_mm)}mm${ob_part})"
+    } else {
+        "cone(origin: (${rs_f5(rld.cx)}mm, ${rs_f5(rld.cy)}mm, ${rs_f5(rld.cz)}mm), axis: (${rs_f5(rld.ax.x)}, ${rs_f5(rld.ax.y)}, ${rs_f5(rld.ax.z)}), ref_x: (${rs_f5(rld.tx.x)}, ${rs_f5(rld.tx.y)}, ${rs_f5(rld.tx.z)}), r0: ${rs_f5(r0_end)}mm, r1: ${rs_f5(r1_end)}mm, convex: ${cv}, u: ${rs_f5(u0_rad * r2d)}deg..${rs_f5(u1_rad * r2d)}deg, v: ${rs_f5(v0_mm)}mm..${rs_f5(v1_mm)}mm, nu: ${nu}, nv: ${nv}, clearance: ${rs_f5(clr_mm)}mm${ob_part})"
+    }
+}
+
 priv fn eval_torus_pt_norm(
     tor: FittedSignedTorus,
     theta: f64,
@@ -5564,6 +5647,10 @@ priv fn build_torus_flowline_patches_in_setup(
                     cfg.min_ball_dia_mm,
                     cfg.max_ball_dia_mm,
                 )
+                let a_expr_tor = format_torus_analytic_expr(
+                    tor, th_s, th_e, psi_lo_use, psi_lo_use + (n_psi - 1u64).to_f64() * dpsi_step,
+                    n_rows, n_psi, run_clr, off_bots.view_of(),
+                )
                 out_patches.push(ResidualSurfacePatch {
                     face_ids: [face_raw.face_id],
                     axis_label: "TOR5X",
@@ -5583,6 +5670,7 @@ priv fn build_torus_flowline_patches_in_setup(
                     nv: n_psi.to_u32(),
                     rows: bot_rows,
                     top_rows,
+                    analytic_surf_expr: a_expr_tor,
                     occluded_cells: 0u32,
                     total_cells: ((n_rows - 1u64) * (n_psi - 1u64)).to_u32(),
                 })
@@ -6535,6 +6623,10 @@ priv fn build_ruled_flowline_patches_in_setup(
                     cfg.min_ball_dia_mm,
                     cfg.max_ball_dia_mm,
                 )
+                let a_expr_rld = format_ruled_analytic_expr(
+                    rld, th_s, th_e, h_lo_use, h_lo_use + (n_h - 1u64).to_f64() * dh_step,
+                    n_rows, n_h, run_clr, off_bots.view_of(),
+                )
                 out_patches.push(ResidualSurfacePatch {
                     face_ids: [face_raw.face_id],
                     axis_label: if rld.is_cone { "CONE5X" } else { "CYL5X" },
@@ -6554,6 +6646,7 @@ priv fn build_ruled_flowline_patches_in_setup(
                     nv: n_h.to_u32(),
                     rows: bot_rows,
                     top_rows,
+                    analytic_surf_expr: a_expr_rld,
                     occluded_cells: 0u32,
                     total_cells: ((n_rows - 1u64) * (n_h - 1u64)).to_u32(),
                 })
@@ -7209,9 +7302,10 @@ pub fn render_residual_surface_steps_dsl(plan: ResidualSurfacePlan, for_op2: boo
         if p.is_op2 != for_op2 { continue }
         if p.rows.len() < 2u64 { continue }
         idx += 1u32
-        let is_loft = !p.top_rows.is_empty() && p.top_rows.len() == p.rows.len()
-        // `top_rows` ops MUST emit in global `Op 1` coordinates without a `work_plane` wrapper
-        // so ClearNC `942c144` routes them straight to `build_lofted_grid_cutter_solid`.
+        let is_analytic = !p.analytic_surf_expr.is_empty()
+        let is_loft = is_analytic || (!p.top_rows.is_empty() && p.top_rows.len() == p.rows.len())
+        // `top_rows` / analytic `surface:` ops MUST emit in global `Op 1` coordinates without a `work_plane` wrapper
+        // so ClearNC `942c144` / `d66df5e` routes them straight to `build_lofted_grid_cutter_solid`.
         let needs_wp = !is_loft && (p.tilt_a_deg.abs() > 0.05 || p.rotate_c_deg.abs() > 0.05)
         let indent = if needs_wp { "      " } else { "    " }
         let fid0 = if p.face_ids.is_empty() { 0u32 } else { p.face_ids[0u64] }
@@ -7220,6 +7314,14 @@ pub fn render_residual_surface_steps_dsl(plan: ResidualSurfacePlan, for_op2: boo
             out.push("    work_plane \"ResSF_${idx}_${p.axis_label}\" (tilt_a: ${d2cnc_defeature_cam.cam_common.fmt_3(p.tilt_a_deg)}deg, rotate_c: ${d2cnc_defeature_cam.cam_common.fmt_3(p.rotate_c_deg)}deg, origin: (${d2cnc_defeature_cam.cam_common.fmt_3(p.origin_cnc[0])}mm, ${d2cnc_defeature_cam.cam_common.fmt_3(p.origin_cnc[1])}mm, ${d2cnc_defeature_cam.cam_common.fmt_3(p.origin_cnc[2])}mm)) {\n")
         }
         out.push("${if needs_wp { "      " } else { "    " }}surface_finish {\n")
+        if is_analytic {
+            out.push("${indent}  tool:    ${p.tool_name}\n")
+            out.push("${indent}  surface: ${p.analytic_surf_expr}\n")
+            out.push("${indent}  scallop: ${d2cnc_defeature_cam.cam_common.fmt_3(p.scallop_mm)}mm\n")
+            out.push("${if needs_wp { "      " } else { "    " }}}\n")
+            out.push("  }\n")
+            continue
+        }
         out.push("${indent}  tool:       ${p.tool_name}\n")
         out.push("${indent}  z_top:      ${d2cnc_defeature_cam.cam_common.fmt_3(p.z_top_mm)}mm\n")
         out.push("${indent}  z_bottom:   ${d2cnc_defeature_cam.cam_common.fmt_3(p.z_bottom_mm)}mm\n")

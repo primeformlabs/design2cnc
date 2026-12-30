@@ -1448,3 +1448,196 @@ test "residual_slicer compound fragment skips pure-2.5D side axes and respects u
     assert(frag.summary.tilted_slabs == 0u64)
     assert(frag.summary.op1_slabs > 0u64)
 }
+
+test "residual_slicer splits fitted circular arcs exceeding 135deg to bound center drift" {
+    // D-shaped contour with a 180deg semicircular arc (R=10mm, 36 chords ~0.87mm, sagitta 0.0095mm).
+    let pts: Vec<d2cnc_brep_core.geom.Pt2> = []
+    let n_arc: u64 = 36u64
+    for i in 0..=n_arc {
+        let a = (i.to_f64() * std.f64.PI) / n_arc.to_f64()
+        pts.push(d2cnc_brep_core.geom.Pt2.new(10.0 * a.cos(), 10.0 * a.sin()))
+    }
+    pts.push(d2cnc_brep_core.geom.Pt2.new(-10.0, -4.0))
+    pts.push(d2cnc_brep_core.geom.Pt2.new(10.0, -4.0))
+    let segs = d2cnc_defeature_cam.residual_slicer.rs_fit_line_arc_segments(pts.view_of(), 0.005)
+    assert(!segs.is_empty())
+    let arc_cnt: u64 = 0u64
+    for s in segs {
+        if s.is_arc {
+            arc_cnt += 1u64
+            let ch = std.f64.hypot(s.x1 - s.x0, s.y1 - s.y0)
+            // Every emitted arc must stay strictly below ~140deg (chord < 1.88 * R).
+            assert(ch <= 1.88 * s.rad)
+        }
+    }
+    assert(arc_cnt >= 2u64)
+}
+
+test "rs_try_fit_full_circle rejects D-shaped bore with flat chord wall" {
+    // R=4.25mm bore clipped by a flat chord 0.50mm inside the circle (all vertices lie on R=4.25mm!).
+    let r = 4.25
+    let cut_ang = std.f64.acos(3.75 / r)
+    let pts: Vec<d2cnc_brep_core.geom.Pt2> = []
+    let n_arc: u64 = 32u64
+    let a0 = cut_ang
+    let a1 = 2.0 * std.f64.PI - cut_ang
+    for i in 0..=n_arc {
+        let a = a0 + (a1 - a0) * (i.to_f64() / n_arc.to_f64())
+        pts.push(d2cnc_brep_core.geom.Pt2.new(5.0 + r * a.cos(), -2.0 + r * a.sin()))
+    }
+    let (ok_d, _cx, _cy, _rr) = d2cnc_defeature_cam.residual_slicer.rs_try_fit_full_circle(pts.view_of(), 0.012, false)
+    assert(!ok_d)
+}
+
+test "rs_clip_rest_window_against_islands clips crossing island to disjoint exterior pocket" {
+    // L-shaped island with a concave corner at (0, 0), much larger than the 2x2mm rest window.
+    let isl = d2cnc_brep_core.section_bool2d.PolyRegion2D {
+        outer: [
+            d2cnc_brep_core.geom.Pt2.new(-20.0, -20.0),
+            d2cnc_brep_core.geom.Pt2.new(20.0, -20.0),
+            d2cnc_brep_core.geom.Pt2.new(20.0, 0.0),
+            d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+            d2cnc_brep_core.geom.Pt2.new(0.0, 20.0),
+            d2cnc_brep_core.geom.Pt2.new(-20.0, 20.0),
+        ],
+        holes: [],
+    }
+    let clipped = d2cnc_defeature_cam.residual_slicer.rs_clip_rest_window_against_islands(
+        (-1.0, 1.0, -1.0, 1.0),
+        [isl],
+        [0u64],
+        0.3,
+    )
+    assert(clipped.len() == 1u64)
+    let area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(clipped[0].view_of()).abs()
+    // Exactly the open first-quadrant [0,1]x[0,1] corner (area = 1.0mm^2), strictly outside the island!
+    assert((area - 1.0).abs() < 0.02)
+    for p in clipped[0] {
+        assert(p.x >= -0.002 && p.y >= -0.002)
+    }
+}
+
+test "compute_upper_envelope_shadow_band catches long sloped edge bridging concave step" {
+    // Upper slab `prev_k` covers x in [0..6], y in [0..10], stepping inward at x=6 to y=9.5..10.
+    // A long sloped triangle spans from (0, 10, z=5) to (10, 10, z=-5) so at z=0 its edge
+    // (0, 10)->(10, 10) is collinear with `prev_k` over [0..6] (including midpoint x=5!) while
+    // bridging across the concave dent at x in [6..10]. The upper shadow must cover (8, 9.95)!
+    let prev_k: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = [
+        d2cnc_brep_core.section_bool2d.PolyRegion2D {
+            outer: [
+                d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+                d2cnc_brep_core.geom.Pt2.new(10.0, 0.0),
+                d2cnc_brep_core.geom.Pt2.new(10.0, 10.0),
+                d2cnc_brep_core.geom.Pt2.new(6.2, 9.5),
+                d2cnc_brep_core.geom.Pt2.new(6.0, 10.0),
+                d2cnc_brep_core.geom.Pt2.new(0.0, 10.0),
+            ],
+            holes: [],
+        },
+    ]
+    let p0 = d2cnc_brep_core.geom.Pt3.new(0.0, 10.0, 5.0)
+    let p1 = d2cnc_brep_core.geom.Pt3.new(10.0, 10.0, 0.1)
+    let p2 = d2cnc_brep_core.geom.Pt3.new(10.0, 0.0, 5.0)
+    let tri = d2cnc_defeature_cam.residual_slicer.Tri3 {
+        a: p0, b: p1, c: p2,
+        normal: d2cnc_brep_core.geom.Vec3.new(0.0, 0.2, 0.98),
+        area: 50.0,
+        is_planar: true,
+    }
+    let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {}
+    let (k_out, _fh) = d2cnc_defeature_cam.residual_slicer.compute_upper_envelope_shadow_band(
+        [tri], 0.0, 6.0, prev_k.view_of(), cfg,
+    )
+    assert(!k_out.is_empty())
+    let loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+    for r in k_out { loops.push(r.outer.clone()) }
+    // Point (8.0, 9.95) lies inside the concave dent of `prev_k` and MUST be covered by `k_out`!
+    let hit = d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(
+        d2cnc_brep_core.geom.Pt2.new(8.0, 9.95), loops, 0.0,
+    )
+    assert(!(hit is .Outside))
+}
+
+test "rs_strip_concave_spikes_ccw bridges isolated shallow crest dip but keeps smooth concave arc" {
+    // 1. Flat crest along y=10 with a single 0.06mm inward tessellation dip at x=5 -> must bridge!
+    let crest: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(12.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(12.0, 10.0),
+        d2cnc_brep_core.geom.Pt2.new(9.0, 10.0),
+        d2cnc_brep_core.geom.Pt2.new(7.0, 10.0),
+        d2cnc_brep_core.geom.Pt2.new(5.0, 9.94),
+        d2cnc_brep_core.geom.Pt2.new(3.0, 10.0),
+        d2cnc_brep_core.geom.Pt2.new(1.0, 10.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 10.0),
+    ]
+    let bridged = d2cnc_defeature_cam.residual_slicer.rs_strip_concave_spikes_ccw(crest.view_of())
+    assert(bridged.len() == 8u64)
+    for p in bridged {
+        assert(!(p.x > 4.9 && p.x < 5.1 && p.y < 9.98))
+    }
+
+    // 2. Smooth concave circular bay (all interior turns concave) -> must NOT drop any vertex!
+    let bay: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(12.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(12.0, 10.0),
+        d2cnc_brep_core.geom.Pt2.new(9.0, 9.96),
+        d2cnc_brep_core.geom.Pt2.new(6.0, 9.93),
+        d2cnc_brep_core.geom.Pt2.new(3.0, 9.96),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 10.0),
+    ]
+    let kept = d2cnc_defeature_cam.residual_slicer.rs_strip_concave_spikes_ccw(bay.view_of())
+    assert(kept.len() == 7u64)
+}
+
+priv fn test_push_quad_tris(
+    mut tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3>,
+    p0: d2cnc_brep_core.geom.Pt3,
+    p1: d2cnc_brep_core.geom.Pt3,
+    p2: d2cnc_brep_core.geom.Pt3,
+    p3: d2cnc_brep_core.geom.Pt3,
+    n: d2cnc_brep_core.geom.Vec3,
+) {
+    tris.push(d2cnc_defeature_cam.residual_slicer.Tri3 { a: p0, b: p1, c: p2, normal: n, area: 1.0, is_planar: true })
+    tris.push(d2cnc_defeature_cam.residual_slicer.Tri3 { a: p0, b: p2, c: p3, normal: n, area: 1.0, is_planar: true })
+}
+
+test "compute_upper_envelope_shadow_band splits open hole around interior vertical partition" {
+    // Closed hollow square outer [-5..5]x[-5..5] with open inner hole [-2..2]x[-2..2] from z=0..4,
+    // plus a zero-area vertical partition face along y=0 spanning x=[-3..3], z=[0.5..3.5].
+    let tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    let z0 = 0.0; let z1 = 4.0
+    let o0 = d2cnc_brep_core.geom.Pt3.new(-5.0, -5.0, z0); let o1 = d2cnc_brep_core.geom.Pt3.new(5.0, -5.0, z0)
+    let o2 = d2cnc_brep_core.geom.Pt3.new(5.0, 5.0, z0);   let o3 = d2cnc_brep_core.geom.Pt3.new(-5.0, 5.0, z0)
+    let u0 = d2cnc_brep_core.geom.Pt3.new(-5.0, -5.0, z1); let u1 = d2cnc_brep_core.geom.Pt3.new(5.0, -5.0, z1)
+    let u2 = d2cnc_brep_core.geom.Pt3.new(5.0, 5.0, z1);   let u3 = d2cnc_brep_core.geom.Pt3.new(-5.0, 5.0, z1)
+    test_push_quad_tris(mut tris, o0, o1, u1, u0, d2cnc_brep_core.geom.Vec3.new(0.0, -1.0, 0.0))
+    test_push_quad_tris(mut tris, o1, o2, u2, u1, d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0))
+    test_push_quad_tris(mut tris, o2, o3, u3, u2, d2cnc_brep_core.geom.Vec3.new(0.0, 1.0, 0.0))
+    test_push_quad_tris(mut tris, o3, o0, u0, u3, d2cnc_brep_core.geom.Vec3.new(-1.0, 0.0, 0.0))
+    let i0 = d2cnc_brep_core.geom.Pt3.new(-2.0, -2.0, z0); let i1 = d2cnc_brep_core.geom.Pt3.new(2.0, -2.0, z0)
+    let i2 = d2cnc_brep_core.geom.Pt3.new(2.0, 2.0, z0);   let i3 = d2cnc_brep_core.geom.Pt3.new(-2.0, 2.0, z0)
+    let j0 = d2cnc_brep_core.geom.Pt3.new(-2.0, -2.0, z1); let j1 = d2cnc_brep_core.geom.Pt3.new(2.0, -2.0, z1)
+    let j2 = d2cnc_brep_core.geom.Pt3.new(2.0, 2.0, z1);   let j3 = d2cnc_brep_core.geom.Pt3.new(-2.0, 2.0, z1)
+    test_push_quad_tris(mut tris, i1, i0, j0, j1, d2cnc_brep_core.geom.Vec3.new(0.0, 1.0, 0.0))
+    test_push_quad_tris(mut tris, i2, i1, j1, j2, d2cnc_brep_core.geom.Vec3.new(-1.0, 0.0, 0.0))
+    test_push_quad_tris(mut tris, i3, i2, j2, j3, d2cnc_brep_core.geom.Vec3.new(0.0, -1.0, 0.0))
+    test_push_quad_tris(mut tris, i0, i3, j3, j0, d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0))
+    // Zero-area vertical partition cutting straight across the hole along y = 0:
+    let v0 = d2cnc_brep_core.geom.Pt3.new(-3.0, 0.0, 0.5); let v1 = d2cnc_brep_core.geom.Pt3.new(3.0, 0.0, 0.5)
+    let v2 = d2cnc_brep_core.geom.Pt3.new(3.0, 0.0, 3.5);  let v3 = d2cnc_brep_core.geom.Pt3.new(-3.0, 0.0, 3.5)
+    test_push_quad_tris(mut tris, v0, v1, v2, v3, d2cnc_brep_core.geom.Vec3.new(0.0, 1.0, 0.0))
+    let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {}
+    let (_k, fh) = d2cnc_defeature_cam.residual_slicer.compute_upper_envelope_shadow_band(
+        tris.view_of(), 0.2, 4.0, [], cfg,
+    )
+    // Hole must be split into 2 halves on y > 0 and y < 0; center (0, 0) MUST NOT be inside any free hole!
+    assert(fh.len() == 2u64)
+    let h_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+    for h in fh { h_loops.push(h.outer.clone()) }
+    let hit = d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0), h_loops, 0.0,
+    )
+    assert(hit is .Outside)
+}

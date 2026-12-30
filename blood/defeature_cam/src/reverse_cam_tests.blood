@@ -244,3 +244,95 @@ test "concentric double-sided bearing ring emits pure circles for front and back
     assert !cam.clearnc_source.contains("step_down:")
     assert !cam.clearnc_source.contains("step_over:")
 }
+
+test "try_build_internal_gear_polar_ring converts valid tooth gullet to polar_repeat ring and rejects touching teeth" {
+    let pts: Vec<(f64, f64)> = [
+        (21.30625, 0.55535),
+        (21.30625, -0.55535),
+        (21.99299, -0.55535),
+        (22.50000, -0.35000),
+        (23.12500, 0.00000),
+        (22.50000, 0.35000),
+        (21.99299, 0.55535),
+    ]
+    match d2cnc_defeature_cam.reverse_cam.try_build_internal_gear_polar_ring("cav_1_ax", pts.view_of(), 90u32, 22.0) {
+        .Some(txt) => {
+            assert txt.contains("contour cav_1_ax (polar_repeat: 90, center: (0mm, 0mm))")
+            assert txt.contains("start (21.99299mm, -0.55535mm);")
+            assert txt.contains("arc to (")
+            assert txt.contains("rad 22mm ccw;")
+        }
+        .None => assert false,
+    }
+    // Negative: angular span >= 360/cnt (no bridge gap) must fall back to `.None`.
+    assert d2cnc_defeature_cam.reverse_cam.try_build_internal_gear_polar_ring("cav_wide", pts.view_of(), 130u32, 22.0) is .None
+}
+
+test "snap_profile_to_chamfer_ramps replaces binned staircases on both part_od and rear_od" {
+    // part_od (descending Z) with 3-point binned chamfer 97@-11.2 -> 97.75@-11.45 -> 98@-11.77
+    let od: Vec<d2cnc_defeature_cam.reverse_cam.ProfilePt> = [
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 71.0, z_mm: 0.0, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 71.0, z_mm: -11.2, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 97.0, z_mm: -11.2, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 97.75, z_mm: -11.45, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 98.0, z_mm: -11.77, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 98.0, z_mm: -61.9, chamfer_mm: 0.0, fillet_mm: 0.0 },
+    ]
+    let ramps: Vec<(f64, f64, f64, f64)> = [
+        (34.0, 35.0, -61.9, -61.4),
+        (72.0, 80.0, -60.9, -56.9),
+        (97.0, 98.0, -53.9, -53.4),
+        (97.0, 98.0, -11.7, -11.2),
+    ]
+    let od_out = d2cnc_defeature_cam.reverse_cam.snap_profile_to_chamfer_ramps(od.view_of(), ramps.view_of(), false, 98.0, -61.9)
+    assert od_out.len() == 5u64
+    assert (od_out[2u64].dia_mm - 97.0).abs() < 1e-6 && (od_out[2u64].z_mm - (-11.2)).abs() < 1e-6
+    assert (od_out[3u64].dia_mm - 98.0).abs() < 1e-6 && (od_out[3u64].z_mm - (-11.7)).abs() < 1e-6
+
+    // rear_od (ascending Z): start, interior multi-point ramp, and end-truncated ramp.
+    let rod: Vec<d2cnc_defeature_cam.reverse_cam.ProfilePt> = [
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 34.5, z_mm: -61.9, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 34.5, z_mm: -61.74, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 35.0, z_mm: -61.42, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 35.0, z_mm: -60.9, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 72.53, z_mm: -60.9, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 75.73, z_mm: -59.16, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 80.0, z_mm: -56.9, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 80.0, z_mm: -53.9, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 97.0, z_mm: -53.9, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 97.75, z_mm: -53.68, chamfer_mm: 0.0, fillet_mm: 0.0 },
+    ]
+    let rod_out = d2cnc_defeature_cam.reverse_cam.snap_profile_to_chamfer_ramps(rod.view_of(), ramps.view_of(), true, 98.0, -20.5)
+    assert rod_out.len() == 8u64
+    assert (rod_out[0u64].dia_mm - 34.0).abs() < 1e-6 && (rod_out[0u64].z_mm - (-61.9)).abs() < 1e-6
+    assert (rod_out[3u64].dia_mm - 72.0).abs() < 1e-6 && (rod_out[3u64].z_mm - (-60.9)).abs() < 1e-6
+    assert (rod_out[4u64].dia_mm - 80.0).abs() < 1e-6 && (rod_out[4u64].z_mm - (-56.9)).abs() < 1e-6
+    assert (rod_out[7u64].dia_mm - 98.0).abs() < 1e-6 && (rod_out[7u64].z_mm - (-53.4)).abs() < 1e-6
+}
+
+test "turned cylinder with axial OD D-flat emits pure rect live-tooling pocket (zero polygons)" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(f0) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    let .Ok(od_raw) = d2cnc_brep_core.build.make_cylinder(f0, 25.0, 24.0, std.f64.TAU) else { assert false; return }
+    let .Ok(od) = validate_level0_rc(move od_raw) else { assert false; return }
+    // Cut D-flat: x in [20, 30], y in [-25, 25], z in [16, 25] (depth = 8mm from z=24)
+    let .Ok(fb) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(20.0, -25.0, 16.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    let .Ok(box_raw) = d2cnc_brep_core.build.make_box(fb, 10.0, 50.0, 9.0) else { assert false; return }
+    let .Ok(bx) = validate_level0_rc(move box_raw) else { assert false; return }
+    let .Ok(res_raw) = d2cnc_brep_core.boolean3d.boolean_3d(od, bx, .Cut, mut fuel) else { assert false; return }
+    let .Ok(snap) = validate_level0_rc(move res_raw) else { assert false; return }
+
+    let .Ok(plan) = d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(snap, 2.0, 1.5, mut fuel) else { assert false; return }
+    assert plan.axial_od_flats.len() == 1u64
+    let r_opts = d2cnc_defeature_cam.reverse_cam.ReverseCamOpts {
+        part_name: "dflat_shaft",
+        machine_flavor: "mill_turn",
+        radial_allowance_mm: 2.0,
+        axial_allowance_mm: 1.5,
+    }
+    let .Ok(cam) = d2cnc_defeature_cam.reverse_cam.synthesize_reverse_cam(plan, r_opts) else { assert false; return }
+    assert cam.clearnc_source.contains("contour od_flat_1 {")
+    assert cam.clearnc_source.contains("rect center:")
+    assert cam.clearnc_source.contains("B0 Axial OD D-Flat 1")
+    assert !cam.clearnc_source.contains("polygon points:")
+}
