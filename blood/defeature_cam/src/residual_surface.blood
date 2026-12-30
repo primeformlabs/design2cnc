@@ -6638,14 +6638,18 @@ priv fn build_nurbs_flowline_patches_for_face(
     let du_g = (u_hi - u_lo) / (nu - 1u64).to_f64()
     let dv_g = (v_hi - v_lo) / (nv - 1u64).to_f64()
 
-    // Evaluate exact (pt, nrm) grid in active setup frame (Op 1 or flipped Op 2).
+    // Evaluate exact (pt, nrm) grid in active setup frame (Op 1 or flipped Op 2) + per-row AABBs.
     let g_pts: Vec<d2cnc_brep_core.geom.Vec3> = Vec.with_capacity(nu * nv)
     let g_nms: Vec<d2cnc_brep_core.geom.Vec3> = Vec.with_capacity(nu * nv)
+    let row_bb: Vec<[f64; 6]> = Vec.with_capacity(nu)
     let bx0 = std.f64.INFINITY; let bx1 = std.f64.NEG_INFINITY
     let by0 = std.f64.INFINITY; let by1 = std.f64.NEG_INFINITY
     let bz0 = std.f64.INFINITY; let bz1 = std.f64.NEG_INFINITY
     for ri in 0..nu {
         let u = u_lo + ri.to_f64() * du_g
+        let rx0 = std.f64.INFINITY; let rx1 = std.f64.NEG_INFINITY
+        let ry0 = std.f64.INFINITY; let ry1 = std.f64.NEG_INFINITY
+        let rz0 = std.f64.INFINITY; let rz1 = std.f64.NEG_INFINITY
         for ci in 0..nv {
             let v = v_lo + ci.to_f64() * dv_g
             let .Ok((pw, duw, dvw)) = d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf, u, v) else { return (empty, false) }
@@ -6659,12 +6663,16 @@ priv fn build_nurbs_flowline_patches_for_face(
             } else {
                 (p1, n1)
             }
-            if p_s.x < bx0 { bx0 = p_s.x }; if p_s.x > bx1 { bx1 = p_s.x }
-            if p_s.y < by0 { by0 = p_s.y }; if p_s.y > by1 { by1 = p_s.y }
-            if p_s.z < bz0 { bz0 = p_s.z }; if p_s.z > bz1 { bz1 = p_s.z }
+            if p_s.x < rx0 { rx0 = p_s.x }; if p_s.x > rx1 { rx1 = p_s.x }
+            if p_s.y < ry0 { ry0 = p_s.y }; if p_s.y > ry1 { ry1 = p_s.y }
+            if p_s.z < rz0 { rz0 = p_s.z }; if p_s.z > rz1 { rz1 = p_s.z }
             g_pts.push(p_s)
             g_nms.push(n_s)
         }
+        if rx0 < bx0 { bx0 = rx0 }; if rx1 > bx1 { bx1 = rx1 }
+        if ry0 < by0 { by0 = ry0 }; if ry1 > by1 { by1 = ry1 }
+        if rz0 < bz0 { bz0 = rz0 }; if rz1 > bz1 { bz1 = rz1 }
+        row_bb.push([rx0 - 1.01, rx1 + 1.01, ry0 - 1.01, ry1 + 1.01, rz0 - 1.01, rz1 + 1.01])
     }
 
     // Collect non-self obstacle triangles in active setup BVH once.
@@ -6673,33 +6681,49 @@ priv fn build_nurbs_flowline_patches_for_face(
     let clr_cands: [f64; 4] = [4.0, 2.0, 1.0, 0.40]
     let pad_bb = 4.5
     let cand_tis = bvh_collect_aabb(bvh_work, bx0 - pad_bb, bx1 + pad_bb, by0 - pad_bb, by1 + pad_bb, bz0 - pad_bb, bz1 + pad_bb)
+    let sx0 = bx0 - 1.01; let sx1 = bx1 + 1.01
+    let sy0 = by0 - 1.01; let sy1 = by1 + 1.01
+    let sz0 = bz0 - 1.01; let sz1 = bz1 + 1.01
     let loc_tris: Vec<TriCnc> = []
     let loc_bb: Vec<[f64; 6]> = []
     for cti in cand_tis {
         let tri = tris_work[cti]
-        // Skip triangles strictly belonging to this face's own tessellation (all 3 verts within 0.02mm of surface grid).
-        let is_self = true
-        let vs: [[f64; 3]; 3] = [[tri.ax, tri.ay, tri.az], [tri.bx, tri.by, tri.bz], [tri.cx, tri.cy, tri.cz]]
-        for vv in vs {
-            let hit_s = false
-            for gi in 0..g_pts.len() {
-                let gp = g_pts[gi]
-                let gn = g_nms[gi]
-                let dx = vv[0] - gp.x; let dy = vv[1] - gp.y; let dz = vv[2] - gp.z
-                let d_n = (dx * gn.x + dy * gn.y + dz * gn.z).abs()
-                if d_n <= 0.012 && dx * dx + dy * dy + dz * dz <= 1.0 {
-                    hit_s = true
-                    break
-                }
-            }
-            if !hit_s { is_self = false; break }
-        }
-        if is_self { continue }
-        loc_bb.push([
+        let tbb: [f64; 6] = [
             min_f(tri.ax, min_f(tri.bx, tri.cx)), max_f(tri.ax, max_f(tri.bx, tri.cx)),
             min_f(tri.ay, min_f(tri.by, tri.cy)), max_f(tri.ay, max_f(tri.by, tri.cy)),
             min_f(tri.az, min_f(tri.bz, tri.cz)), max_f(tri.az, max_f(tri.bz, tri.cz)),
-        ])
+        ]
+        // Fast exact reject: if triangle lies outside `g_pts` + 1.01mm, none of its 3 verts can match `is_self`.
+        let is_self = false
+        if tbb[0] >= sx0 && tbb[1] <= sx1 && tbb[2] >= sy0 && tbb[3] <= sy1 && tbb[4] >= sz0 && tbb[5] <= sz1 {
+            is_self = true
+            let vs: [[f64; 3]; 3] = [[tri.ax, tri.ay, tri.az], [tri.bx, tri.by, tri.bz], [tri.cx, tri.cy, tri.cz]]
+            for vv in vs {
+                let hit_s = false
+                for ri in 0..nu {
+                    let rbb = row_bb[ri]
+                    if vv[0] < rbb[0] || vv[0] > rbb[1] || vv[1] < rbb[2] || vv[1] > rbb[3] || vv[2] < rbb[4] || vv[2] > rbb[5] {
+                        continue
+                    }
+                    let base_g = ri * nv
+                    for ci in 0..nv {
+                        let gi = base_g + ci
+                        let gp = g_pts[gi]
+                        let gn = g_nms[gi]
+                        let dx = vv[0] - gp.x; let dy = vv[1] - gp.y; let dz = vv[2] - gp.z
+                        let d_n = (dx * gn.x + dy * gn.y + dz * gn.z).abs()
+                        if d_n <= 0.012 && dx * dx + dy * dy + dz * dz <= 1.0 {
+                            hit_s = true
+                            break
+                        }
+                    }
+                    if hit_s { break }
+                }
+                if !hit_s { is_self = false; break }
+            }
+        }
+        if is_self { continue }
+        loc_bb.push(tbb)
         loc_tris.push(tri)
     }
 
