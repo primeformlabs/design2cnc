@@ -2042,3 +2042,123 @@ test "tess_sphere_lune_preview_refines_meridional_chords" {
         assert (m20.distance(o) - r).abs() < 0.45
     }
 }
+
+priv fn assert_cyl_side_flat_preview_clean(
+    r: f64,
+    h: f64,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    cut_on_pos_x: bool,
+    cut_plane: f64,
+    z_cut_lo: f64,
+    z_cut_hi: f64,
+    expect_above_flat: bool,
+) {
+    let wf = d2cnc_brep_core.geom.Frame3.world()
+    let cyl_raw = match d2cnc_brep_core.build.make_cylinder(wf, r, h, std.f64.TAU) {
+        .Ok(c) => move c
+        .Err(_) => { assert false; return }
+    }
+    let cyl = validate_full(move cyl_raw)
+    let bf = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(x0, y0, z0),
+        x_dir: d2cnc_brep_core.geom.Vec3.unit_x(),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.unit_z(),
+    }
+    let box_raw = match d2cnc_brep_core.build.make_box(bf, dx, dy, dz) {
+        .Ok(bx) => move bx
+        .Err(_) => { assert false; return }
+    }
+    let bx = validate_full(move box_raw)
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let cut_raw = match d2cnc_brep_core.boolean3d.boolean_3d(cyl, bx, .Cut, mut fuel) {
+        .Ok(res) => move res
+        .Err(_) => { assert false; return }
+    }
+    let part = validate_full(move cut_raw)
+    let mp = match d2cnc_brep_core.measure.compute_mass_properties(part, 1e-4) {
+        .Ok(m) => move m
+        .Err(_) => { assert false; return }
+    }
+    let bb = match d2cnc_brep_core.measure.compute_bbox(part, true) {
+        .Ok(b) => b
+        .Err(_) => { assert false; return }
+    }
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: 0.05,
+        angular_deflection_rad: 0.25,
+        relative: false,
+    }
+    let plan = match d2cnc_tess_core.mesh.plan_tessellation(part, tol, bb.diagonal()) {
+        .Ok(p) => move p
+        .Err(_) => { assert false; return }
+    }
+    let cert = match d2cnc_tess_core.mesh.evaluate_tessellation_preview(move plan, mut fuel) {
+        .Ok(c) => move c
+        .Err(_) => { assert false; return }
+    }
+    assert cert.open_boundary_edges == 0u32
+    assert cert.inverted_triangles == 0u32
+    let mvol = d2cnc_tess_core.mesh.mesh_signed_volume(cert.mesh)
+    let rel_err = (mvol - mp.volume_mm3).abs() / mp.volume_mm3
+    assert rel_err < 0.015
+
+    // Inspect cylindrical wall triangles: zero triangles may overlap the milled flat opening,
+    // and when the flat is mid-shaft, cylinder skin must be present strictly above the flat.
+    let saw_cyl = false
+    let saw_above = false
+    for fr in cert.mesh.face_triangle_ranges {
+        let fi = fr.face_id.idx.to_u64()
+        let .Some(face) = part.snap.get_face(fi) else { continue }
+        let is_cyl = part.snap.surfaces[face.surf_id.to_u64()] is .Cylinder { .. }
+        if !is_cyl { continue }
+        saw_cyl = true
+        let s0 = fr.start.to_u64()
+        let c0 = fr.count.to_u64()
+        for ti in s0..(s0 + c0) {
+            let t = cert.mesh.triangles[ti]
+            let p0 = cert.mesh.positions[t.v0.to_u64()]
+            let p1 = cert.mesh.positions[t.v1.to_u64()]
+            let p2 = cert.mesh.positions[t.v2.to_u64()]
+            let cx = (p0.x + p1.x + p2.x) / 3.0
+            let cy = (p0.y + p1.y + p2.y) / 3.0
+            let cz = (p0.z + p1.z + p2.z) / 3.0
+            let coord = if cut_on_pos_x { cx } else { cy }
+            if cz > z_cut_lo + 0.5 && cz < z_cut_hi - 0.5 {
+                // Cylinder skin must NEVER overlap into the milled-away flat region.
+                assert coord <= cut_plane + 0.25
+            }
+            if expect_above_flat && cz > z_cut_hi + 2.0 && coord > cut_plane + 0.5 {
+                saw_above = true
+            }
+        }
+    }
+    assert saw_cyl
+    if expect_above_flat {
+        assert saw_above
+    }
+}
+
+/// Regression test for cylindrical shafts with milled side planar flats in `evaluate_tessellation_preview`:
+/// verifies mid-shaft (hole-loop) and end-reaching (notched-rim) cutouts both on the `u=0` seam (`+X`)
+/// and off-seam (`+Y`) are strictly watertight (`open == 0`) with zero overlapping cylinder skin and
+/// zero missing-triangle holes above the flat.
+test "tess_cylinder_side_flat_cutouts_preview_watertight_and_crisp" {
+    // 1. Mid-shaft side flat straddling the u=0 seam (+X)
+    assert_cyl_side_flat_preview_clean(20.0, 80.0, 14.0, -25.0, 20.0, 15.0, 50.0, 30.0, true, 14.0, 20.0, 50.0, true)
+    // 2. Mid-shaft side flat off-seam (+Y, u=PI/2)
+    assert_cyl_side_flat_preview_clean(20.0, 80.0, -25.0, 14.0, 20.0, 50.0, 15.0, 30.0, false, 14.0, 20.0, 50.0, true)
+    // 3. End-reaching D-flat straddling the u=0 seam (+X)
+    assert_cyl_side_flat_preview_clean(20.0, 80.0, 14.0, -25.0, 35.0, 15.0, 50.0, 50.0, true, 14.0, 35.0, 80.0, false)
+    // 4. End-reaching D-flat off-seam (+Y, u=PI/2)
+    assert_cyl_side_flat_preview_clean(20.0, 80.0, -25.0, 14.0, 35.0, 50.0, 15.0, 50.0, false, 14.0, 35.0, 80.0, false)
+    // 5. Through-length D-flat straddling the u=0 seam (+X)
+    assert_cyl_side_flat_preview_clean(20.0, 80.0, 14.0, -25.0, -5.0, 15.0, 50.0, 90.0, true, 14.0, 0.0, 80.0, false)
+    // 6. Through-length D-flat off-seam (+Y, u=PI/2)
+    assert_cyl_side_flat_preview_clean(20.0, 80.0, -25.0, 14.0, -5.0, 50.0, 15.0, 90.0, false, 14.0, 0.0, 80.0, false)
+}
