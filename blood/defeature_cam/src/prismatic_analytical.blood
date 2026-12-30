@@ -8950,6 +8950,7 @@ priv fn pa_stage_universal_edge_breaks(
                         let zq = z_lvls[zi_e]
                         if zq < w_cut_lo || w_tri_min > zq || w_tri_max < zq { continue }
                         let req_q = req_lvls[zi_e]
+                        let qh0u = 0.0; let qh0v = 0.0; let qh1u = 0.0; let qh1v = 0.0; let qn_h = 0u64
                         for ec in edges_er {
                             if (ec.2 <= zq && ec.5 >= zq) || (ec.5 <= zq && ec.2 >= zq) {
                                 let dw = ec.5 - ec.2
@@ -8957,6 +8958,11 @@ priv fn pa_stage_universal_edge_breaks(
                                     let f = (zq - ec.2) / dw
                                     let hu = ec.0 + (ec.3 - ec.0) * f
                                     let hv = ec.1 + (ec.4 - ec.1) * f
+                                    if qn_h == 0u64 {
+                                        qh0u = hu; qh0v = hv; qn_h = 1u64
+                                    } else if qn_h == 1u64 && ((hu - qh0u) * (hu - qh0u) + (hv - qh0v) * (hv - qh0v)) > 1e-10 {
+                                        qh1u = hu; qh1v = hv; qn_h = 2u64
+                                    }
                                     let (db, signed_in) = if is_open_c {
                                         let .Some(ds) = pa_open_chain_signed_dist(cand_c.segs.view_of(), hu, hv, open_end_pad, pilot_r_eb) else { continue }
                                         ds
@@ -8969,6 +8975,25 @@ priv fn pa_stage_universal_edge_breaks(
                                     }
                                     if db <= r_c + 0.25 && signed_in > -(r_c + 0.25) && signed_in < req_q - mid_tol {
                                         gouge_eb = true; g_u_eb = hu; g_v_eb = hv; break
+                                    }
+                                }
+                            }
+                        }
+                        if !gouge_eb && is_open_c && is_ch_c && qn_h == 2u64 && !cand_c.segs.is_empty() {
+                            let sdx = qh1u - qh0u; let sdy = qh1v - qh0v
+                            let sl2 = sdx * sdx + sdy * sdy
+                            if sl2 > 1e-10 {
+                                let ep_hd = cand_c.segs[0u64]
+                                let ep_tl = cand_c.segs[cand_c.segs.len() - 1u64]
+                                let eps_er = [(ep_hd.x0, ep_hd.y0), (ep_tl.x1, ep_tl.y1)]
+                                let seg_tol = mid_tol.max(0.18)
+                                for ep_q in eps_er {
+                                    let t_pr = (((ep_q.0 - qh0u) * sdx + (ep_q.1 - qh0v) * sdy) / sl2).max(0.0).min(1.0)
+                                    let cu = qh0u + sdx * t_pr; let cv = qh0v + sdy * t_pr
+                                    if pa_open_chain_signed_dist(cand_c.segs.view_of(), cu, cv, open_end_pad, pilot_r_eb) is .Some(ds) {
+                                        if ds.0 <= r_c + 0.25 && ds.1 > -(r_c + 0.25) && ds.1 < req_q - seg_tol {
+                                            gouge_eb = true; g_u_eb = cu; g_v_eb = cv; break
+                                        }
                                     }
                                 }
                             }
