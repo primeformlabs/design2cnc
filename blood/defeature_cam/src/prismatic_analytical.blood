@@ -4929,6 +4929,42 @@ priv fn pa_seg2_pt_dist(s: d2cnc_defeature_cam.cam_common.Seg2Cam, px: f64, py: 
     d0.min(d1)
 }
 
+/// Unit tangent vector of a `Seg2Cam` at its start (`at_end == false`) or end (`at_end == true`).
+fn pa_seg2_end_tangent(s: d2cnc_defeature_cam.cam_common.Seg2Cam, at_end: bool) -> (f64, f64, bool) {
+    if !s.is_arc {
+        let dx = s.x1 - s.x0; let dy = s.y1 - s.y0
+        let l = (dx * dx + dy * dy).sqrt()
+        if l < 1e-6 { return (0.0, 0.0, false) }
+        return (dx / l, dy / l, true)
+    }
+    let rx = (if at_end { s.x1 } else { s.x0 }) - s.cx
+    let ry = (if at_end { s.y1 } else { s.y0 }) - s.cy
+    let rl = (rx * rx + ry * ry).sqrt()
+    if rl < 1e-6 { return (0.0, 0.0, false) }
+    if s.cw {
+        (ry / rl, -rx / rl, true)
+    } else {
+        (-ry / rl, rx / rl, true)
+    }
+}
+
+/// True if any consecutive segment junction of `lp` reverses tangent direction (`dot < cos_thresh`).
+fn pa_loop2_has_tangent_hairpin(lp: d2cnc_defeature_cam.cam_common.Loop2Cam, cos_thresh: f64) -> bool {
+    if lp.is_full_circle { return false }
+    let n = lp.segs.len()
+    if n < 2u64 { return false }
+    for i in 0..n {
+        let s0 = lp.segs[i]
+        let s1 = lp.segs[(i + 1u64) % n]
+        let (tx0, ty0, ok0) = pa_seg2_end_tangent(s0, true)
+        let (tx1, ty1, ok1) = pa_seg2_end_tangent(s1, false)
+        if ok0 && ok1 && tx0 * tx1 + ty0 * ty1 < cos_thresh {
+            return true
+        }
+    }
+    false
+}
+
 /// Exact analytical per-segment parallel offset of a closed `Loop2Cam` (`seg_deltas[i] > 0`
 /// expands outward, `< 0` shrinks inward, `0.0` holds an unfilleted sharp wall exact).
 /// Preserves exact `circle` and `line`/`arc` geometry, collapses vanishing arcs (`new_r <= 0.05mm`),
@@ -4962,6 +4998,7 @@ pub fn pa_offset_loop2_analytic_per_edge(
     let orig_e: Vec<(f64, f64)> = []
     let orig_dx: Vec<f64> = []
     let orig_dy: Vec<f64> = []
+    let orig_sw: Vec<f64> = []
     let collapsed_after: Vec<bool> = []
     for i in 0..n_in {
         let s = lp.segs[i]
@@ -4981,6 +5018,7 @@ pub fn pa_offset_loop2_analytic_per_edge(
             orig_e.push((s.x1, s.y1))
             orig_dx.push(dx / l)
             orig_dy.push(dy / l)
+            orig_sw.push(0.0)
             collapsed_after.push(false)
         } else {
             if s.rad <= 1e-4 { continue }
@@ -4993,6 +5031,11 @@ pub fn pa_offset_loop2_analytic_per_edge(
                 }
                 continue
             }
+            let oa0 = (s.y0 - s.cy).atan2(s.x0 - s.cx)
+            let oa1 = (s.y1 - s.cy).atan2(s.x1 - s.cx)
+            let osw = if s.cw { oa0 - oa1 } else { oa1 - oa0 }
+            while osw < 0.0 { osw += std.f64.TAU }
+            while osw >= std.f64.TAU { osw -= std.f64.TAU }
             let sc = nr / s.rad
             prims.push(d2cnc_defeature_cam.cam_common.Seg2Cam {
                 x0: s.cx + (s.x0 - s.cx) * sc, y0: s.cy + (s.y0 - s.cy) * sc,
@@ -5004,6 +5047,7 @@ pub fn pa_offset_loop2_analytic_per_edge(
             orig_e.push((s.x1, s.y1))
             orig_dx.push(0.0)
             orig_dy.push(0.0)
+            orig_sw.push(osw)
             collapsed_after.push(false)
         }
     }
@@ -5094,10 +5138,17 @@ pub fn pa_offset_loop2_analytic_per_edge(
         let s = prims[i]
         let dx_n = s.x1 - s.x0; let dy_n = s.y1 - s.y0
         let sl = (dx_n * dx_n + dy_n * dy_n).sqrt()
-        // Reject miter-inverted line segments (`dot(new_dir, orig_dir) <= 0`) which create
-        // self-intersecting bowtie spikes when offsetting shallow-angle polyline chords!
+        // Reject miter-inverted line segments (`dot(new_dir, orig_dir) <= 0`) and sweep-inverted arcs
+        // (`orig_sw < 3.0 && nsw > PI + 0.5`) which create self-intersecting bowtie loops!
         if !s.is_arc && sl > 1e-4 {
             if dx_n * orig_dx[i] + dy_n * orig_dy[i] <= 1e-5 { return .None }
+        } else if s.is_arc && sl > 1e-4 {
+            let na0 = (s.y0 - s.cy).atan2(s.x0 - s.cx)
+            let na1 = (s.y1 - s.cy).atan2(s.x1 - s.cx)
+            let nsw = if s.cw { na0 - na1 } else { na1 - na0 }
+            while nsw < 0.0 { nsw += std.f64.TAU }
+            while nsw >= std.f64.TAU { nsw -= std.f64.TAU }
+            if orig_sw[i] < 3.0 && nsw > std.f64.PI + 0.5 { return .None }
         }
         if sl > 1e-4 { out_segs.push(s) }
         if bridges[i] is .Some(bs) {
@@ -6086,12 +6137,112 @@ priv fn pa_stage_planar_pockets(
                     }
                     for fid in cov_bn { covered[fid.to_u64()] = true }
                     // Open-mouth clear-sky extension on bull-nose U-slots (`exp_isls.is_empty()`):
-                    // extend any non-filleted straight edge opening cleanly into air by `td_bn*0.5 + 0.5`
-                    // using an exact straddling probe strip (`0.08mm` inward) so sharp solid walls are NEVER jumped!
+                    // Step A: resolve tangent hairpins (`dot < -0.95`) where an offset filleted straight wall
+                    // meets an open-air concave arc by replacing that arc with a clean 3-segment L-extension.
+                    // Step B: extend non-filleted straight edges and open-air convex/concave arcs into clear air
+                    // by `td_bn*0.5 + 0.5` using an exact straddling probe strip (`0.08mm` inward) + 3D guards.
                     let bn_outer_final = exp_ol
                     if exp_isls.is_empty() && !bn_outer_final.is_full_circle && !op1_tris.is_empty() && bn_outer_final.segs.len() >= 3u64 {
                         let pad_mouth = td_bn * 0.5 + 0.5
                         let s_ccw_m = if bn_outer_final.signed_area >= 0.0 { 1.0 } else { -1.0 }
+                        if pa_loop2_has_tangent_hairpin(bn_outer_final, -0.95) {
+                            let n_hp = bn_outer_final.segs.len()
+                            let hp_raw: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = []
+                            let hp_changed = false
+                            for j_hp in 0..n_hp {
+                                let s_a = bn_outer_final.segs[j_hp]
+                                let is_conv_a = (s_ccw_m > 0.0 && !s_a.cw) || (s_ccw_m < 0.0 && s_a.cw)
+                                let replaced_a = false
+                                if s_a.is_arc && !is_conv_a && s_a.rad >= 0.5 {
+                                    let s_pr = bn_outer_final.segs[(j_hp + n_hp - 1u64) % n_hp]
+                                    let s_nx = bn_outer_final.segs[(j_hp + 1u64) % n_hp]
+                                    let (t_pr_x, t_pr_y, ok_pr) = pa_seg2_end_tangent(s_pr, true)
+                                    let (t_a0_x, t_a0_y, ok_a0) = pa_seg2_end_tangent(s_a, false)
+                                    let (t_a1_x, t_a1_y, ok_a1) = pa_seg2_end_tangent(s_a, true)
+                                    let (t_nx_x, t_nx_y, ok_nx) = pa_seg2_end_tangent(s_nx, false)
+                                    let hp_start = !s_pr.is_arc && ok_pr && ok_a0 && (t_pr_x * t_a0_x + t_pr_y * t_a0_y) < -0.95
+                                    let hp_end = !s_nx.is_arc && ok_a1 && ok_nx && (t_a1_x * t_nx_x + t_a1_y * t_nx_y) < -0.95
+                                    if hp_start {
+                                        let dx_a = s_a.x1 - s_a.x0; let dy_a = s_a.y1 - s_a.y0
+                                        let du_a = dx_a * t_pr_x + dy_a * t_pr_y
+                                        let dpx = dx_a - t_pr_x * du_a; let dpy = dy_a - t_pr_y * du_a
+                                        let dpl = (dpx * dpx + dpy * dpy).sqrt()
+                                        if dpl > 0.1 {
+                                            let q0x = s_a.x0 + t_pr_x * pad_mouth; let q0y = s_a.y0 + t_pr_y * pad_mouth
+                                            let q1x = q0x + dpx; let q1y = q0y + dpy
+                                            hp_raw.push(d2cnc_defeature_cam.cam_common.Seg2Cam { x0: s_a.x0, y0: s_a.y0, x1: q0x, y1: q0y, is_arc: false })
+                                            hp_raw.push(d2cnc_defeature_cam.cam_common.Seg2Cam { x0: q0x, y0: q0y, x1: q1x, y1: q1y, is_arc: false })
+                                            hp_raw.push(d2cnc_defeature_cam.cam_common.Seg2Cam { x0: q1x, y0: q1y, x1: s_a.x1, y1: s_a.y1, is_arc: false })
+                                            replaced_a = true
+                                            hp_changed = true
+                                        }
+                                    } else if hp_end {
+                                        let ubx = -t_nx_x; let uby = -t_nx_y
+                                        let dx_a = s_a.x0 - s_a.x1; let dy_a = s_a.y0 - s_a.y1
+                                        let du_a = dx_a * ubx + dy_a * uby
+                                        let dpx = dx_a - ubx * du_a; let dpy = dy_a - uby * du_a
+                                        let dpl = (dpx * dpx + dpy * dpy).sqrt()
+                                        if dpl > 0.1 {
+                                            let q1x = s_a.x1 + ubx * pad_mouth; let q1y = s_a.y1 + uby * pad_mouth
+                                            let q0x = q1x + dpx; let q0y = q1y + dpy
+                                            hp_raw.push(d2cnc_defeature_cam.cam_common.Seg2Cam { x0: s_a.x0, y0: s_a.y0, x1: q0x, y1: q0y, is_arc: false })
+                                            hp_raw.push(d2cnc_defeature_cam.cam_common.Seg2Cam { x0: q0x, y0: q0y, x1: q1x, y1: q1y, is_arc: false })
+                                            hp_raw.push(d2cnc_defeature_cam.cam_common.Seg2Cam { x0: q1x, y0: q1y, x1: s_a.x1, y1: s_a.y1, is_arc: false })
+                                            replaced_a = true
+                                            hp_changed = true
+                                        }
+                                    }
+                                }
+                                if !replaced_a { hp_raw.push(s_a) }
+                            }
+                            if hp_changed && hp_raw.len() >= 3u64 {
+                                // Merge consecutive collinear straight segments created by the L-extensions
+                                let hp_merged: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = []
+                                for s_r in hp_raw {
+                                    let merged = false
+                                    if !s_r.is_arc && !hp_merged.is_empty() {
+                                        let li = hp_merged.len() - 1u64
+                                        let prev = hp_merged[li]
+                                        if !prev.is_arc {
+                                            let (tx0, ty0, ok0) = pa_seg2_end_tangent(prev, true)
+                                            let (tx1, ty1, ok1) = pa_seg2_end_tangent(s_r, false)
+                                            if ok0 && ok1 && (tx0 * ty1 - ty0 * tx1).abs() < 1e-4 && tx0 * tx1 + ty0 * ty1 > 0.999 {
+                                                hp_merged[li].x1 = s_r.x1
+                                                hp_merged[li].y1 = s_r.y1
+                                                merged = true
+                                            }
+                                        }
+                                    }
+                                    if !merged { hp_merged.push(s_r) }
+                                }
+                                if hp_merged.len() >= 3u64 {
+                                    let li = hp_merged.len() - 1u64
+                                    if !hp_merged[li].is_arc && !hp_merged[0u64].is_arc {
+                                        let (tx0, ty0, ok0) = pa_seg2_end_tangent(hp_merged[li], true)
+                                        let (tx1, ty1, ok1) = pa_seg2_end_tangent(hp_merged[0u64], false)
+                                        if ok0 && ok1 && (tx0 * ty1 - ty0 * tx1).abs() < 1e-4 && tx0 * tx1 + ty0 * ty1 > 0.999 {
+                                            hp_merged[0u64].x0 = hp_merged[li].x0
+                                            hp_merged[0u64].y0 = hp_merged[li].y0
+                                            let _ = hp_merged.pop() ?? hp_merged[0u64]
+                                        }
+                                    }
+                                }
+                                let cand_hp = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam { segs: hp_merged })
+                                let old_isl_hp = [bn_outer_final.clone()]
+                                if cand_hp.segs.len() >= 3u64
+                                    && !pa_loop2_has_tangent_hairpin(cand_hp, -0.985)
+                                    && !pa_has_material_above_loop(cloud, cand_hp, old_isl_hp, ca.u, ca.v, ca.w, z_bot_p, z_ext, 0.02)
+                                    && !d2cnc_defeature_cam.cam_common.tris_block_prism(
+                                        op1_tris, cand_hp, old_isl_hp, ca.u, ca.v, ca.w,
+                                        z_bot_p + 0.03, z_ext - 0.03,
+                                        d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.02 },
+                                    )
+                                    && !pa_tris_intrude_prism_strict(op1_tris, cand_hp, old_isl_hp, ca.u, ca.v, ca.w, z_bot_p + 0.03, z_ext - 0.03, 0.02)
+                                {
+                                    bn_outer_final = cand_hp
+                                }
+                            }
+                        }
                         let ext_ds: Vec<f64> = Vec.with_capacity(bn_outer_final.segs.len())
                         let any_open_e = false
                         for s_m in bn_outer_final.segs {
@@ -6134,42 +6285,40 @@ priv fn pa_stage_planar_pockets(
                                 }
                             } else if s_m.is_arc && !is_fil_s && s_m.rad >= 1.0 {
                                 let is_conv_m = (s_ccw_m > 0.0 && !s_m.cw) || (s_ccw_m < 0.0 && s_m.cw)
-                                if is_conv_m {
-                                    let a0_m = (s_m.y0 - s_m.cy).atan2(s_m.x0 - s_m.cx)
-                                    let a1_m = (s_m.y1 - s_m.cy).atan2(s_m.x1 - s_m.cx)
-                                    let sw_m = if s_m.cw { a0_m - a1_m } else { a1_m - a0_m }
-                                    while sw_m < 0.0 { sw_m += std.f64.TAU }
-                                    while sw_m >= std.f64.TAU { sw_m -= std.f64.TAU }
-                                    if sw_m >= 0.12 && sw_m <= 2.80 {
-                                        let trim_a = ((r_g + 0.15) / s_m.rad).min(sw_m * 0.30)
-                                        let dir_a = if s_m.cw { -1.0 } else { 1.0 }
-                                        let r_in_m = (s_m.rad - 0.08).max(0.2)
-                                        let r_out_m = s_m.rad + pad_mouth
-                                        let n_sub_m = 4u64
-                                        let p_pts: Vec<(f64, f64)> = []
-                                        for si_m in 0..(n_sub_m + 1u64) {
-                                            let ang = a0_m + dir_a * (trim_a + (sw_m - 2.0 * trim_a) * (si_m.to_f64() / n_sub_m.to_f64()))
-                                            p_pts.push((s_m.cx + r_in_m * ang.cos(), s_m.cy + r_in_m * ang.sin()))
-                                        }
-                                        for si_m in 0..(n_sub_m + 1u64) {
-                                            let rev_i = n_sub_m - si_m
-                                            let ang = a0_m + dir_a * (trim_a + (sw_m - 2.0 * trim_a) * (rev_i.to_f64() / n_sub_m.to_f64()))
-                                            p_pts.push((s_m.cx + r_out_m * ang.cos(), s_m.cy + r_out_m * ang.sin()))
-                                        }
-                                        let psegs_m: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = []
-                                        let np_m = p_pts.len()
-                                        for pi_m in 0..np_m {
-                                            let q0 = p_pts[pi_m]; let q1 = p_pts[(pi_m + 1u64) % np_m]
-                                            psegs_m.push(d2cnc_defeature_cam.cam_common.Seg2Cam { x0: q0.0, y0: q0.1, x1: q1.0, y1: q1.1, is_arc: false })
-                                        }
-                                        let probe_arc = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam { segs: psegs_m })
-                                        if !d2cnc_defeature_cam.cam_common.tris_block_prism(
-                                            op1_tris, probe_arc, [], ca.u, ca.v, ca.w,
-                                            z_bot_p + 0.03, z_ext - 0.03,
-                                            d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.02 },
-                                        ) {
-                                            open_ok_m = true
-                                        }
+                                let a0_m = (s_m.y0 - s_m.cy).atan2(s_m.x0 - s_m.cx)
+                                let a1_m = (s_m.y1 - s_m.cy).atan2(s_m.x1 - s_m.cx)
+                                let sw_m = if s_m.cw { a0_m - a1_m } else { a1_m - a0_m }
+                                while sw_m < 0.0 { sw_m += std.f64.TAU }
+                                while sw_m >= std.f64.TAU { sw_m -= std.f64.TAU }
+                                if sw_m >= 0.12 && sw_m <= 2.80 {
+                                    let trim_a = ((r_g + 0.15) / s_m.rad).min(sw_m * 0.30)
+                                    let dir_a = if s_m.cw { -1.0 } else { 1.0 }
+                                    let r_in_m = if is_conv_m { (s_m.rad - 0.08).max(0.2) } else { s_m.rad + 0.08 }
+                                    let r_out_m = if is_conv_m { s_m.rad + pad_mouth } else { (s_m.rad - pad_mouth).max(0.15) }
+                                    let n_sub_m = 4u64
+                                    let p_pts: Vec<(f64, f64)> = []
+                                    for si_m in 0..(n_sub_m + 1u64) {
+                                        let ang = a0_m + dir_a * (trim_a + (sw_m - 2.0 * trim_a) * (si_m.to_f64() / n_sub_m.to_f64()))
+                                        p_pts.push((s_m.cx + r_in_m * ang.cos(), s_m.cy + r_in_m * ang.sin()))
+                                    }
+                                    for si_m in 0..(n_sub_m + 1u64) {
+                                        let rev_i = n_sub_m - si_m
+                                        let ang = a0_m + dir_a * (trim_a + (sw_m - 2.0 * trim_a) * (rev_i.to_f64() / n_sub_m.to_f64()))
+                                        p_pts.push((s_m.cx + r_out_m * ang.cos(), s_m.cy + r_out_m * ang.sin()))
+                                    }
+                                    let psegs_m: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = []
+                                    let np_m = p_pts.len()
+                                    for pi_m in 0..np_m {
+                                        let q0 = p_pts[pi_m]; let q1 = p_pts[(pi_m + 1u64) % np_m]
+                                        psegs_m.push(d2cnc_defeature_cam.cam_common.Seg2Cam { x0: q0.0, y0: q0.1, x1: q1.0, y1: q1.1, is_arc: false })
+                                    }
+                                    let probe_arc = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam { segs: psegs_m })
+                                    if !d2cnc_defeature_cam.cam_common.tris_block_prism(
+                                        op1_tris, probe_arc, [], ca.u, ca.v, ca.w,
+                                        z_bot_p + 0.03, z_ext - 0.03,
+                                        d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.02 },
+                                    ) {
+                                        open_ok_m = true
                                     }
                                 }
                             }
@@ -6181,9 +6330,11 @@ priv fn pa_stage_planar_pockets(
                             }
                         }
                         if any_open_e {
+                            let applied_m = false
                             if pa_offset_loop2_analytic_per_edge(bn_outer_final, ext_ds.view_of()) is .Some(cand_m) {
                                 let old_isl = [bn_outer_final.clone()]
-                                if !pa_has_material_above_loop(cloud, cand_m, old_isl, ca.u, ca.v, ca.w, z_bot_p, z_ext, 0.02)
+                                if !pa_loop2_has_tangent_hairpin(cand_m, -0.985)
+                                    && !pa_has_material_above_loop(cloud, cand_m, old_isl, ca.u, ca.v, ca.w, z_bot_p, z_ext, 0.02)
                                     && !d2cnc_defeature_cam.cam_common.tris_block_prism(
                                         op1_tris, cand_m, old_isl, ca.u, ca.v, ca.w,
                                         z_bot_p + 0.03, z_ext - 0.03,
@@ -6192,6 +6343,41 @@ priv fn pa_stage_planar_pockets(
                                     && !pa_tris_intrude_prism_strict(op1_tris, cand_m, old_isl, ca.u, ca.v, ca.w, z_bot_p + 0.03, z_ext - 0.03, 0.02)
                                 {
                                     bn_outer_final = cand_m
+                                    applied_m = true
+                                }
+                            }
+                            // Safe fallback: if mixed arc/line offsetting inverted or pinched an adjacent arc,
+                            // extend only open-air straight edges isolated from arc junctions.
+                            if !applied_m {
+                                let n_em = bn_outer_final.segs.len()
+                                let ext_ds_safe: Vec<f64> = Vec.with_capacity(n_em)
+                                let any_safe = false
+                                for ei_m in 0..n_em {
+                                    let s_cur = bn_outer_final.segs[ei_m]
+                                    let s_pr = bn_outer_final.segs[(ei_m + n_em - 1u64) % n_em]
+                                    let s_nx = bn_outer_final.segs[(ei_m + 1u64) % n_em]
+                                    if ext_ds[ei_m] > 0.0 && !s_cur.is_arc && !s_pr.is_arc && !s_nx.is_arc {
+                                        ext_ds_safe.push(ext_ds[ei_m])
+                                        any_safe = true
+                                    } else {
+                                        ext_ds_safe.push(0.0)
+                                    }
+                                }
+                                if any_safe {
+                                    if pa_offset_loop2_analytic_per_edge(bn_outer_final, ext_ds_safe.view_of()) is .Some(cand_s) {
+                                        let old_isl_s = [bn_outer_final.clone()]
+                                        if !pa_loop2_has_tangent_hairpin(cand_s, -0.985)
+                                            && !pa_has_material_above_loop(cloud, cand_s, old_isl_s, ca.u, ca.v, ca.w, z_bot_p, z_ext, 0.02)
+                                            && !d2cnc_defeature_cam.cam_common.tris_block_prism(
+                                                op1_tris, cand_s, old_isl_s, ca.u, ca.v, ca.w,
+                                                z_bot_p + 0.03, z_ext - 0.03,
+                                                d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.02 },
+                                            )
+                                            && !pa_tris_intrude_prism_strict(op1_tris, cand_s, old_isl_s, ca.u, ca.v, ca.w, z_bot_p + 0.03, z_ext - 0.03, 0.02)
+                                        {
+                                            bn_outer_final = cand_s
+                                        }
+                                    }
                                 }
                             }
                         }
