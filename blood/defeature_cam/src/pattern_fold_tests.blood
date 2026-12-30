@@ -1091,3 +1091,144 @@ test "pattern_fold Pass 4C uses 0.015mm safe-side tolerance on islands-only whil
     assert !out.contains("5.012")
     assert out.contains("15.005")
 }
+
+test "pattern_fold Pass 2H-Intra folds mirrored and grid sibling heightfields with conservative max(z) and u*nv+v indexing" {
+    let src = "clearnc v1\n"
+    src.push("tools {\n  tool bm2 { type: ball_end_mill, dia: 2mm, flute_len: 10mm, reach: 15mm, holder_dia: 4mm }\n}\n")
+    src.push("setup \"Op1\" {\n  step \"ResSF\" {\n    work_plane (tilt_a: 0deg, rotate_c: 0deg, origin: (0mm, 0mm, 0mm)) {\n")
+    // Pair 1: mirror_x with nu=3, nv=2 in ClearNC z[iu*nv+iv] order (with +0.010mm diff on one cell -> conservative max!)
+    src.push("      surface_finish {\n")
+    src.push("        tool: bm2\n")
+    src.push("        surface: heightfield(x: [2.00000mm, 12.00000mm], y: [2.00000mm, 10.00000mm], nu: 3, nv: 2, z: [\n")
+    src.push("          -1.000, -2.500, -3.200, -5.800, -6.100, -9.400\n")
+    src.push("        ])\n")
+    src.push("        scallop: 0.05mm\n")
+    src.push("      }\n")
+    src.push("      surface_finish {\n")
+    src.push("        tool: bm2\n")
+    src.push("        surface: heightfield(x: [-12.00000mm, -2.00000mm], y: [2.00000mm, 10.00000mm], nu: 3, nv: 2, z: [\n")
+    src.push("          -6.090, -9.400, -3.200, -5.800, -1.000, -2.500\n")
+    src.push("        ])\n")
+    src.push("        scallop: 0.05mm\n")
+    src.push("      }\n")
+    // Pair 2: translated grid pair along X
+    src.push("      surface_finish {\n")
+    src.push("        tool: bm2\n")
+    src.push("        surface: heightfield(x: [5.00000mm, 15.00000mm], y: [-15.00000mm, -10.00000mm], nu: 2, nv: 2, z: [\n")
+    src.push("          -2.000, -2.100, -2.200, -2.300\n")
+    src.push("        ])\n")
+    src.push("        scallop: 0.05mm\n")
+    src.push("      }\n")
+    src.push("      surface_finish {\n")
+    src.push("        tool: bm2\n")
+    src.push("        surface: heightfield(x: [25.00000mm, 35.00000mm], y: [-15.00000mm, -10.00000mm], nu: 2, nv: 2, z: [\n")
+    src.push("          -1.995, -2.100, -2.200, -2.300\n")
+    src.push("        ])\n")
+    src.push("        scallop: 0.05mm\n")
+    src.push("      }\n")
+    src.push("    }\n  }\n}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert out.contains("apply mirror_x {")
+    assert out.contains("-6.090")
+    assert !out.contains("-6.100")
+    assert out.contains("apply grid(origin: (5mm, -15mm), nx: 2, ny: 1, dx: 20mm, dy: 0mm) {")
+    assert out.contains("x: [0mm, 10mm], y: [0mm, 5mm]")
+    assert out.contains("-1.995")
+    assert out.len() < src.len()
+    let (out2, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+}
+
+test "pattern_fold Pass 2H-Rot-Intra folds sibling rotational heightfield work_planes inside one step" {
+    let src = "clearnc v1\n"
+    src.push("tools {\n  tool bm2 { type: ball_end_mill, dia: 2mm, flute_len: 10mm, reach: 15mm, holder_dia: 4mm }\n}\n")
+    src.push("setup \"Op1\" {\n  step \"ResSF Multi\" {\n")
+    for k in 0..4u64 {
+        let ang = k.to_f64() * 90.0
+        src.push("    work_plane (tilt_a: 45.000deg, rotate_c: ${ang}deg, origin: (0.000mm, 0.000mm, 0.000mm)) {\n")
+        src.push("      surface_finish {\n")
+        src.push("        tool: bm2\n")
+        src.push("        surface: heightfield(x: [2.0mm, 6.0mm], y: [-2.0mm, 2.0mm], nu: 2, nv: 2, z: [\n")
+        src.push("          -1.000, -1.500, -2.000, -2.500\n")
+        src.push("        ])\n")
+        src.push("        scallop: 0.05mm\n")
+        src.push("      }\n")
+        src.push("    }\n")
+    }
+    src.push("  }\n}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert out.contains("repeat 4 as i {")
+    assert out.contains("rotate_c: i * (360deg / 4)")
+    assert out.len() < src.len()
+    let (out2, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+}
+
+test "pattern_fold Pass 5D consolidates exact and strictly dominated tools without dropping incompatible envelopes" {
+    let src = "clearnc v1\n"
+    src.push("tools {\n")
+    src.push("  tool em4_short { type: flat_end_mill, dia: 4.000mm, flute_len: 10.0mm, reach: 16.0mm, holder_dia: 10.0mm }\n")
+    src.push("  tool em4_long  { type: flat_end_mill, dia: 4mm, flute_len: 16mm, reach: 24mm, holder_dia: 8mm }\n")
+    src.push("  tool em4_fat   { type: flat_end_mill, dia: 4mm, flute_len: 20mm, reach: 30mm, holder_dia: 12mm }\n")
+    src.push("}\n")
+    src.push("contour c1 { rect center: (0mm, 0mm), size: (10mm, 10mm) }\n")
+    src.push("contour c2 { rect center: (20mm, 0mm), size: (10mm, 10mm) }\n")
+    src.push("contour c3 { rect center: (40mm, 0mm), size: (10mm, 10mm) }\n")
+    src.push("setup \"Op1\" {\n  step \"S1\" {\n")
+    src.push("    pocket {\n      tool: em4_short\n      boundary: c1\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n")
+    src.push("    pocket {\n      tool: em4_long\n      boundary: c2\n      z_top: 0mm\n      z_bottom: -12mm\n    }\n")
+    src.push("    pocket {\n      tool: em4_fat\n      boundary: c3\n      z_top: 0mm\n      z_bottom: -18mm\n    }\n")
+    src.push("  }\n}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    // em4_long strictly dominates em4_short (16>=10, 24>=16, 8<=10) -> em4_short consolidated & pruned!
+    assert !out.contains("em4_short")
+    assert out.contains("tool em4_long")
+    // em4_fat has bigger holder_dia (12 > 8) AND deeper flute_len (20 > 16) -> incomparable, MUST KEEP BOTH!
+    assert out.contains("tool em4_fat")
+    assert out.len() < src.len()
+    let (out2, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+}
+
+test "pattern_fold Pass 4C collapses exact 8-segment rounded rectangle to rect corner_rad and Pass 3W-Group merges non-adjacent same-pose pure-SF work_planes" {
+    let src = "clearnc v1\n"
+    src.push("tools {\n  tool em4 { type: flat_end_mill, dia: 4mm, flute_len: 12mm, reach: 20mm, holder_dia: 10mm }\n")
+    src.push("  tool bm2 { type: ball_end_mill, dia: 2mm, flute_len: 10mm, reach: 15mm, holder_dia: 4mm }\n}\n")
+    src.push("contour c_rrect {\n")
+    src.push("  start (-12.0000mm, -10.0000mm);\n")
+    src.push("  line to (12.0000mm, -10.0000mm);\n")
+    src.push("  arc to (15.0000mm, -7.0000mm) rad 3.0000mm ccw;\n")
+    src.push("  line to (15.0000mm, 7.0000mm);\n")
+    src.push("  arc to (12.0000mm, 10.0000mm) rad 3.0000mm ccw;\n")
+    src.push("  line to (-12.0000mm, 10.0000mm);\n")
+    src.push("  arc to (-15.0000mm, 7.0000mm) rad 3.0000mm ccw;\n")
+    src.push("  line to (-15.0000mm, -7.0000mm);\n")
+    src.push("  arc to (-12.0000mm, -10.0000mm) rad 3.0000mm ccw;\n")
+    src.push("}\n")
+    src.push("setup \"Op1\" {\n")
+    src.push("  step \"S1\" {\n    pocket {\n      tool: em4\n      boundary: c_rrect\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n  }\n")
+    src.push("  step \"ResSF Grouped\" {\n")
+    src.push("    work_plane \"A1\" (tilt_a: 45deg, rotate_c: 0deg, origin: (0mm, 0mm, 0mm)) {\n")
+    src.push("      surface_finish {\n        tool: bm2\n        surface: heightfield(x: [2mm, 6mm], y: [2mm, 6mm], nu: 2, nv: 2, z: [\n          -1.000, -1.500, -2.000, -2.500\n        ])\n        scallop: 0.05mm\n      }\n")
+    src.push("    }\n")
+    src.push("    work_plane \"B1\" (tilt_a: 45deg, rotate_c: 180deg, origin: (0mm, 0mm, 0mm)) {\n")
+    src.push("      surface_finish {\n        tool: bm2\n        surface: heightfield(x: [10mm, 14mm], y: [10mm, 14mm], nu: 2, nv: 2, z: [\n          -3.000, -3.500, -4.000, -4.500\n        ])\n        scallop: 0.05mm\n      }\n")
+    src.push("    }\n")
+    src.push("    work_plane \"A2\" (tilt_a: 45.000deg, rotate_c: 0.000deg, origin: (0.000mm, 0.000mm, 0.000mm)) {\n")
+    src.push("      surface_finish {\n        tool: bm2\n        surface: heightfield(x: [-6mm, -2mm], y: [2mm, 6mm], nu: 2, nv: 2, z: [\n          -2.000, -2.500, -1.000, -1.500\n        ])\n        scallop: 0.05mm\n      }\n")
+    src.push("    }\n")
+    src.push("  }\n")
+    src.push("}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert out.contains("rect center: (0mm, 0mm), size: (30mm, 20mm), corner_rad: 3mm")
+    // Pass 3W-Group merges A1 & A2 into one work_plane, AND Pass 2H-Intra immediately folds the mirrored heightfields!
+    assert !out.contains("work_plane \"A2\"")
+    assert out.contains("apply mirror_x {")
+    assert out.len() < src.len()
+    let (out2, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+}
