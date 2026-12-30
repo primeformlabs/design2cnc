@@ -5510,7 +5510,7 @@ priv fn rs_poly_overlaps_hole(
 priv fn rs_hole_witness_pts(hole: [d2cnc_brep_core.geom.Pt2]) -> Vec<d2cnc_brep_core.geom.Pt2> {
     let out: Vec<d2cnc_brep_core.geom.Pt2> = []
     let n = hole.len()
-    if n < 3 { return out }
+    if n < 3u64 { return out }
     let sx: f64 = 0.0; let sy: f64 = 0.0
     for p in hole { sx += p.x; sy += p.y }
     let c = d2cnc_brep_core.geom.Pt2.new(sx / n.to_f64(), sy / n.to_f64())
@@ -5518,7 +5518,7 @@ priv fn rs_hole_witness_pts(hole: [d2cnc_brep_core.geom.Pt2]) -> Vec<d2cnc_brep_
     if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(c, h_wrap.clone(), 0.0) is .Inside {
         out.push(c)
     }
-    let step = if n >= 4 { n / 4 } else { 1 }
+    let step = if n >= 4u64 { n / 4u64 } else { 1u64 }
     let i: u64 = 0u64
     while i < n && out.len() < 5u64 {
         let p = hole[i]
@@ -5528,7 +5528,63 @@ priv fn rs_hole_witness_pts(hole: [d2cnc_brep_core.geom.Pt2]) -> Vec<d2cnc_brep_
         }
         i += step
     }
+    // Near-perimeter interior witnesses along the CCW hole boundary: prevents a solid central
+    // island (boss-in-pocket, O-ring groove, hollow embossed character) whose top cap covers
+    // the centroid & 30%-radius ring from falsely setting `hole_roof_blocked = true`!
+    let hbb = rs_pt2_bbox(hole)
+    let span = std.f64.min(hbb.1 - hbb.0, hbb.3 - hbb.2)
+    let d_in = rs_clamp(0.06 * span, 0.04, 0.18)
+    let p_step = if n >= 8u64 { n / 8u64 } else { 1u64 }
+    let j: u64 = 0u64
+    let p_added: u64 = 0u64
+    while j < n && p_added < 8u64 {
+        let p0 = hole[j]
+        let p1 = hole[(j + 1u64) % n]
+        let dx = p1.x - p0.x; let dy = p1.y - p0.y
+        let elen = std.f64.hypot(dx, dy)
+        if elen > 0.02 {
+            let nx = -dy / elen; let ny = dx / elen
+            let mx = 0.5 * (p0.x + p1.x); let my = 0.5 * (p0.y + p1.y)
+            let w1 = d2cnc_brep_core.geom.Pt2.new(mx + nx * d_in, my + ny * d_in)
+            if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(w1, h_wrap.clone(), 0.0) is .Inside {
+                out.push(w1)
+                p_added += 1u64
+            } else {
+                let w2 = d2cnc_brep_core.geom.Pt2.new(mx + nx * 0.025, my + ny * 0.025)
+                if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(w2, h_wrap.clone(), 0.0) is .Inside {
+                    out.push(w2)
+                    p_added += 1u64
+                }
+            }
+        }
+        j += p_step
+    }
     out
+}
+
+/// Exact algebraic annular channel width `2 * net_area / total_perimeter` for a pocket
+/// containing interior solid islands (reduces identically to `R_out - R_in` on concentric rings).
+priv fn rs_region_annular_width(
+    outer: [d2cnc_brep_core.geom.Pt2],
+    islands: [Vec<d2cnc_brep_core.geom.Pt2>],
+) -> f64 {
+    let n = outer.len()
+    if n < 3u64 { return 0.0 }
+    let net_a = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(outer).abs()
+    let tot_p: f64 = 0.0
+    for i in 0..n {
+        tot_p += outer[i].distance(outer[(i + 1u64) % n])
+    }
+    for hi in 0..islands.len() {
+        let lp = islands[hi].view_of()
+        let m = lp.len()
+        if m < 3u64 { continue }
+        net_a -= d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(lp).abs()
+        for j in 0..m {
+            tot_p += lp[j].distance(lp[(j + 1u64) % m])
+        }
+    }
+    if net_a <= 1e-6 || tot_p <= 1e-6 { 0.0 } else { 2.0 * net_a / tot_p }
 }
 
 /// Exact zero-gouge upper-envelope keep-out shadow `K(w_bot)` and dual free-hole openings `H_free(w_bot)`.
@@ -5629,9 +5685,9 @@ pub fn compute_upper_envelope_shadow_band_ex(
     cfg: ResidualSlicerConfig,
 ) -> (Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D>, Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D>) {
     let w_slice = w_bot + cfg.slice_offset_mm
-    let is_shallow = (w_prev_hi - w_bot) <= 0.85
+    let is_shallow = (w_prev_hi - w_bot) <= 1.20
     let eff_min_hole_area = if is_shallow {
-        std.f64.min(cfg.min_hole_area_mm2, 0.08)
+        std.f64.min(cfg.min_hole_area_mm2, 0.06)
     } else {
         cfg.min_hole_area_mm2
     }
@@ -7930,12 +7986,24 @@ pub fn coalesce_axis_slab_holes(
         for k in 0..lim {
             let hi = order[k]
             let hp = sl.free_holes[hi].outer.view_of()
-            let eff_min_dia = if (zt - sl.w_bot) <= 0.85 {
+            let eff_min_dia = if (zt - sl.w_bot) <= 1.20 {
                 std.f64.min(cfg.min_tool_dia_mm, 0.3)
             } else {
                 cfg.min_tool_dia_mm
             }
-            let hd = pick_standard_end_mill_dia(rs_loop_min_span(hp), eff_min_dia)
+            let span_h = rs_loop_min_span(hp)
+            let hd = pick_standard_end_mill_dia(span_h, eff_min_dia)
+            if hd > 0.0 && !sl.free_holes[hi].holes.is_empty() {
+                let ann_w = rs_region_annular_width(hp, sl.free_holes[hi].holes.view_of())
+                if ann_w > 0.0 && ann_w < span_h {
+                    let hd_ann = pick_standard_end_mill_dia(ann_w, eff_min_dia)
+                    if hd_ann > 0.0 && hd_ann < hd {
+                        hd = hd_ann
+                    } else if hd_ann <= 0.0 {
+                        hd = eff_min_dia
+                    }
+                }
+            }
             if hd <= 0.0 { continue }
             let ha = areas[hi]
             let hbb = rs_pt2_bbox(hp)
@@ -8478,7 +8546,8 @@ priv fn rs_emit_hole_corner_finish(
     let depth = z_top - z_bot
     if depth < 0.08 { return }
     let cusp = rs_hole_max_concave_cusp(outer, rough_dia)
-    if cusp <= 0.04 { return }
+    let needs_annular = !hole_islands.is_empty() && rough_dia > 0.90 * rs_region_annular_width(outer, hole_islands)
+    if cusp <= 0.04 && !needs_annular { return }
     let hbb = rs_pt2_bbox(outer)
     let eff_min_f = if depth <= 3.0 { std.f64.min(cfg.min_tool_dia_mm, 0.3) } else { cfg.min_tool_dia_mm }
     let global_cap = std.f64.max(req_rc, depth)

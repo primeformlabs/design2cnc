@@ -2249,3 +2249,34 @@ test "extract_oblique_planar_ops groups co-normal stepped depths top-to-bottom u
     )
     assert(d_ops.len() == 1u64)
 }
+
+test "compute_upper_envelope_shadow_band_ex preserves annular ring pockets with central solid island and sizes cutter to channel width" {
+    // Solid block [-6, 6] x [-6, 6] x [-5, 0] with a 0.25mm-deep annular ring groove
+    // (outer square [-1.5, 1.5], central solid island [-0.95, 0.95], channel width = 0.55mm).
+    // The central island's top cap covers the centroid and 30%-radius ring of the outer pocket,
+    // so near-perimeter witnesses MUST keep `hole_roof_blocked = false` and emit the annular pocket
+    // with its central island preserved and cutter sized to the 0.55mm channel (`<= 0.50mm`).
+    let tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    // Solid floor below z = -0.25 + watertight outer rim [-6, 6] with pocket [-1.5, 1.5]
+    push_box_tris(mut tris, -6.0, 6.0, -6.0, 6.0, -5.0, -0.25)
+    push_hollow_rect_prism(mut tris, -6.0, 6.0, -6.0, 6.0, -1.5, 1.5, -1.5, 1.5, -0.25, 0.0)
+    // Central solid island [-0.95, 0.95] x [-0.95, 0.95] rising to z = 0.0 (covers centroid + 30% ring!)
+    push_box_tris(mut tris, -0.95, 0.95, -0.95, 0.95, -0.25, 0.0)
+    let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {}
+    let (_k, fh) = d2cnc_defeature_cam.residual_slicer.compute_upper_envelope_shadow_band_ex(
+        tris.view_of(), -0.25, 0.05, [], [], cfg,
+    )
+    assert(fh.len() == 1u64)
+    assert(fh[0].holes.len() == 1u64)
+    let sl = d2cnc_defeature_cam.residual_slicer.SlabPlan {
+        w_top: 0.0,
+        w_bot: -0.25,
+        depth: 0.25,
+        outer_islands: [],
+        free_holes: fh,
+    }
+    let chs = d2cnc_defeature_cam.residual_slicer.coalesce_axis_slab_holes([sl], cfg, false)
+    assert(chs.len() == 1u64)
+    assert(chs[0].islands.len() == 1u64)
+    assert(chs[0].dia <= 0.50)
+}
