@@ -190,3 +190,82 @@ test "prismatic_analytical pre-tessellated mesh reuse matches internal tessellat
     assert !res_int.dsl.contains("feed:")
     assert !res_int.dsl.contains("coolant:")
 }
+
+test "prismatic_analytical detects exact N-fold polar_repeat contours and rejects asymmetric loops" {
+    // 1. 10-tooth gear contour (20 line segments = 10 repeats of 2 segments) centered at (0, 0).
+    let segs_10: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = []
+    let n10 = 10u64
+    let step10 = std.f64.TAU / n10.to_f64()
+    for k in 0u64..n10 {
+        let a0 = k.to_f64() * step10
+        let am = a0 + 0.5 * step10
+        let a1 = (k + 1u64).to_f64() * step10
+        let p0x = 10.0 * a0.cos(); let p0y = 10.0 * a0.sin()
+        let pmx = 13.0 * am.cos(); let pmy = 13.0 * am.sin()
+        let p1x = 10.0 * a1.cos(); let p1y = 10.0 * a1.sin()
+        segs_10.push(d2cnc_defeature_cam.cam_common.Seg2Cam { x0: p0x, y0: p0y, x1: pmx, y1: pmy, is_arc: false })
+        segs_10.push(d2cnc_defeature_cam.cam_common.Seg2Cam { x0: pmx, y0: pmy, x1: p1x, y1: p1y, is_arc: false })
+    }
+    let .Some((nr10, ks10, cx10, cy10)) = d2cnc_defeature_cam.prismatic_analytical.detect_contour_polar_repeat(segs_10.view_of()) else {
+        assert false
+        return
+    }
+    assert nr10 == 10u64
+    assert ks10 == 2u64
+    assert cx10.abs() < 1e-4
+    assert cy10.abs() < 1e-4
+
+    // 2. Off-center 3-lobe flange (6 segments = 3 repeats of line + arc) centered at (1.5, -2.75).
+    let segs_3: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = []
+    let ocx = 1.5; let ocy = -2.75
+    let step3 = std.f64.TAU / 3.0
+    for k in 0u64..3u64 {
+        let a0 = k.to_f64() * step3
+        let am = a0 + 0.4 * step3
+        let a1 = (k + 1u64).to_f64() * step3
+        let p0x = ocx + 20.0 * a0.cos(); let p0y = ocy + 20.0 * a0.sin()
+        let pmx = ocx + 25.0 * am.cos(); let pmy = ocy + 25.0 * am.sin()
+        let p1x = ocx + 20.0 * a1.cos(); let p1y = ocy + 20.0 * a1.sin()
+        segs_3.push(d2cnc_defeature_cam.cam_common.Seg2Cam { x0: p0x, y0: p0y, x1: pmx, y1: pmy, is_arc: false })
+        segs_3.push(d2cnc_defeature_cam.cam_common.Seg2Cam { x0: pmx, y0: pmy, x1: p1x, y1: p1y, is_arc: true, rad: 25.0, cw: false, cx: ocx, cy: ocy })
+    }
+    let .Some((nr3, ks3, cx3, cy3)) = d2cnc_defeature_cam.prismatic_analytical.detect_contour_polar_repeat(segs_3.view_of()) else {
+        assert false
+        return
+    }
+    assert nr3 == 3u64
+    assert ks3 == 2u64
+    assert (cx3 - 1.5).abs() < 1e-4
+    assert (cy3 - (-2.75)).abs() < 1e-4
+
+    // 3. Perturb one tooth by 0.1mm -> must reject (strict 0.005mm exactness).
+    let bad = segs_10.clone()
+    let b0 = bad[5u64]
+    b0.x1 += 0.1
+    bad[5u64] = b0
+    let b1 = bad[6u64]
+    b1.x0 += 0.1
+    bad[6u64] = b1
+    assert d2cnc_defeature_cam.prismatic_analytical.detect_contour_polar_repeat(bad.view_of()) is .None
+
+    // 4. Verified end-to-end emission via `render_analytical_contour_dsl` on a 10-tooth star polygon.
+    let star_pts: Vec<d2cnc_brep_core.geom.Pt2> = []
+    for k in 0u64..n10 {
+        let a0 = k.to_f64() * step10
+        let am = a0 + 0.5 * step10
+        star_pts.push(d2cnc_brep_core.geom.Pt2.new(10.0 * a0.cos(), 10.0 * a0.sin()))
+        star_pts.push(d2cnc_brep_core.geom.Pt2.new(13.0 * am.cos(), 13.0 * am.sin()))
+    }
+    let empty_c: Vec<d2cnc_defeature_cam.prismatic_analytical.BrepCyl2D> = []
+    let dsl_star = d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl("star10", star_pts.view_of(), empty_c.view_of())
+    assert dsl_star.contains("contour star10 (polar_repeat: 10, center: (0mm, 0mm))")
+
+    // 5. Regular hexagon (6 segments -> polar_repeat: 6, 1 line segment).
+    let hex_pts: Vec<d2cnc_brep_core.geom.Pt2> = []
+    for k in 0u64..6u64 {
+        let a = k.to_f64() * (std.f64.TAU / 6.0)
+        hex_pts.push(d2cnc_brep_core.geom.Pt2.new(5.0 + 4.0 * a.cos(), -3.0 + 4.0 * a.sin()))
+    }
+    let dsl_hex = d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl("hex6", hex_pts.view_of(), empty_c.view_of())
+    assert dsl_hex.contains("contour hex6 (polar_repeat: 6, center: (5.0000mm, -3.0000mm))")
+}

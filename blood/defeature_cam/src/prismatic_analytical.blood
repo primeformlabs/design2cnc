@@ -5699,6 +5699,10 @@ priv fn pa_emit_poly_contour(cname: str, pts_in: [d2cnc_brep_core.geom.Pt2], bre
         }
         return pa_emit_loop_contour(cname, d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam { segs: asegs }))
     }
+    let poly_lp = pa_poly_to_loop2d(pts)
+    if detect_contour_polar_repeat(poly_lp.segs.view_of()) is .Some(_) {
+        return pa_emit_loop_contour(cname, poly_lp)
+    }
     let s = "contour ${cname} {\n"
     s.push("  polygon points: [\n")
     for i in 0..pts.len() {
@@ -6536,20 +6540,143 @@ priv fn pa_poly_lists_match(
     pa_polys_cover_all_pts(a_list, b_list, 0.012) && pa_polys_cover_all_pts(b_list, a_list, 0.012)
 }
 
+priv fn pa_round4(v: f64) -> f64 {
+    let r = (v * 10000.0).round() / 10000.0
+    if r.abs() < 5e-5 { 0.0 } else { r }
+}
+
+priv fn pa_rot2_pt(x: f64, y: f64, ang: f64, cx: f64, cy: f64) -> (f64, f64) {
+    let ca = ang.cos()
+    let sa = ang.sin()
+    let dx = x - cx
+    let dy = y - cy
+    (cx + dx * ca - dy * sa, cy + dx * sa + dy * ca)
+}
+
+/// Detects exact `N`-fold rotational periodicity (`N >= 3`, `N <= 1000`, `m >= 6`, `m % N == 0`)
+/// on a closed `Seg2Cam` loop (`#118` / `#125`). Returns `.Some((n_rep, sector_len, cx, cy))`
+/// only when ALL `N` rotated copies match sector 0 within `0.005mm` (10× tighter than ClearNC's
+/// `CNC-U17` closure gate) across segment kinds, arc radii, arc directions, and endpoints.
+pub fn detect_contour_polar_repeat(
+    segs: [d2cnc_defeature_cam.cam_common.Seg2Cam],
+) -> Option<(u64, u64, f64, f64)> {
+    let m = segs.len()
+    if m < 6u64 { return .None }
+    let tol = 0.005
+    // Require exact closed contiguous segment chain.
+    for i in 0..m {
+        let cur = segs[i]
+        let nxt = segs[(i + 1u64) % m]
+        let dx = cur.x1 - nxt.x0
+        let dy = cur.y1 - nxt.y0
+        if dx * dx + dy * dy > tol * tol { return .None }
+    }
+    // Exact rotational center is the arithmetic mean of all `m` vertices across the N orbits.
+    let sx = 0.0
+    let sy = 0.0
+    for s in segs {
+        sx += s.x0
+        sy += s.y0
+    }
+    let cx = pa_round4(sx / m.to_f64())
+    let cy = pa_round4(sy / m.to_f64())
+    let max_n = if m < 1000u64 { m } else { 1000u64 }
+    let n_cand = max_n
+    while n_cand >= 3u64 {
+        if m % n_cand == 0u64 {
+            let k = m / n_cand
+            if k >= 1u64 {
+                let step_abs = std.f64.TAU / n_cand.to_f64()
+                let p0x = pa_round4(segs[0u64].x0)
+                let p0y = pa_round4(segs[0u64].y0)
+                let pex = pa_round4(segs[k - 1u64].x1)
+                let pey = pa_round4(segs[k - 1u64].y1)
+                let (rpx, rpy) = pa_rot2_pt(p0x, p0y, step_abs, cx, cy)
+                let (rnx, rny) = pa_rot2_pt(p0x, p0y, -step_abs, cx, cy)
+                let dp = ((rpx - pex) * (rpx - pex) + (rpy - pey) * (rpy - pey)).sqrt()
+                let dn = ((rnx - pex) * (rnx - pex) + (rny - pey) * (rny - pey)).sqrt()
+                if dp.min(dn) <= tol {
+                    let step = if dp <= dn { step_abs } else { -step_abs }
+                    let all_ok = true
+                    for r in 1u64..n_cand {
+                        let ang = r.to_f64() * step
+                        for j in 0u64..k {
+                            let s0 = segs[j]
+                            let sr = segs[r * k + j]
+                            if s0.is_arc != sr.is_arc { all_ok = false; break }
+                            if s0.is_arc && (s0.cw != sr.cw || (s0.rad - sr.rad).abs() > tol) {
+                                all_ok = false
+                                break
+                            }
+                            let (q0x, q0y) = pa_rot2_pt(s0.x0, s0.y0, ang, cx, cy)
+                            let (q1x, q1y) = pa_rot2_pt(s0.x1, s0.y1, ang, cx, cy)
+                            if (q0x - sr.x0) * (q0x - sr.x0) + (q0y - sr.y0) * (q0y - sr.y0) > tol * tol
+                                || (q1x - sr.x1) * (q1x - sr.x1) + (q1y - sr.y1) * (q1y - sr.y1) > tol * tol
+                            {
+                                all_ok = false
+                                break
+                            }
+                            if s0.is_arc && s0.rad > 1e-4 {
+                                let (qcx, qcy) = pa_rot2_pt(s0.cx, s0.cy, ang, cx, cy)
+                                if (qcx - sr.cx) * (qcx - sr.cx) + (qcy - sr.cy) * (qcy - sr.cy) > 0.015 * 0.015 {
+                                    all_ok = false
+                                    break
+                                }
+                            }
+                        }
+                        if !all_ok { break }
+                    }
+                    if all_ok {
+                        return .Some((n_cand, k, cx, cy))
+                    }
+                }
+            }
+        }
+        n_cand -= 1u64
+    }
+    .None
+}
+
 priv fn pa_emit_loop_contour(cname: str, lp: d2cnc_defeature_cam.cam_common.Loop2Cam) -> str {
-    let s = "contour ${cname} {\n"
     if lp.is_full_circle {
+        let s = "contour ${cname} {\n"
         s.push("  circle center: (${d2cnc_defeature_cam.cam_common.fmt_4(lp.circ_cx)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(lp.circ_cy)}mm), dia: ${d2cnc_defeature_cam.cam_common.fmt_4(lp.circ_rad * 2.0)}mm\n")
-    } else if !lp.segs.is_empty() {
-        let first = lp.segs[0]
+        s.push("}\n\n")
+        return s
+    }
+    if lp.segs.is_empty() {
+        return "contour ${cname} {\n}\n\n"
+    }
+    if detect_contour_polar_repeat(lp.segs.view_of()) is .Some((n_rep, k_sec, cx, cy)) {
+        let ctr_s = if cx == 0.0 && cy == 0.0 {
+            "(0mm, 0mm)"
+        } else {
+            "(${d2cnc_defeature_cam.cam_common.fmt_4(cx)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(cy)}mm)"
+        }
+        let s = "contour ${cname} (polar_repeat: ${n_rep}, center: ${ctr_s}) {\n"
+        let first = lp.segs[0u64]
         s.push("  start (${d2cnc_defeature_cam.cam_common.fmt_4(first.x0)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(first.y0)}mm);\n")
-        for seg in lp.segs {
+        for j in 0u64..k_sec {
+            let seg = lp.segs[j]
             if seg.is_arc {
                 let dir_s = if seg.cw { "cw" } else { "ccw" }
                 s.push("  arc to (${d2cnc_defeature_cam.cam_common.fmt_4(seg.x1)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(seg.y1)}mm) rad ${d2cnc_defeature_cam.cam_common.fmt_4(seg.rad)}mm ${dir_s};\n")
             } else {
                 s.push("  line to (${d2cnc_defeature_cam.cam_common.fmt_4(seg.x1)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(seg.y1)}mm);\n")
             }
+        }
+        s.push("}\n\n")
+        return s
+    }
+    let s = "contour ${cname} {\n"
+    let first = lp.segs[0u64]
+    s.push("  start (${d2cnc_defeature_cam.cam_common.fmt_4(first.x0)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(first.y0)}mm);\n")
+    for seg in lp.segs {
+        if seg.is_arc {
+            let dir_s = if seg.cw { "cw" } else { "ccw" }
+            s.push("  arc to (${d2cnc_defeature_cam.cam_common.fmt_4(seg.x1)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(seg.y1)}mm) rad ${d2cnc_defeature_cam.cam_common.fmt_4(seg.rad)}mm ${dir_s};\n")
+        } else {
+            s.push("  line to (${d2cnc_defeature_cam.cam_common.fmt_4(seg.x1)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(seg.y1)}mm);\n")
         }
     }
     s.push("}\n\n")
