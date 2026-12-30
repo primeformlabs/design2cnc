@@ -365,3 +365,45 @@ test "pattern_fold 65F groups adjacent identical P2B grids and adjacent polar re
     assert out.contains("u: 20deg..40deg")
     assert out.len() < src.len()
 }
+
+
+test "pattern_fold W66 folds draft_angle pockets/rest_pockets, nests mirror over bolt_circle, and groups adjacent bolt_circles" {
+    // 1. Drafted rest_pocket 2x2 grid + mirrored pair of 4-hole bolt circles -> mirror_x { bolt_circle }
+    let src = "clearnc v1\ncontour d1 {\n  rect center: (-20mm, -10mm), size: (12mm, 8mm)\n}\ncontour d2 {\n  rect center: (20mm, -10mm), size: (12mm, 8mm)\n}\ncontour d3 {\n  rect center: (-20mm, 10mm), size: (12mm, 8mm)\n}\ncontour d4 {\n  rect center: (20mm, 10mm), size: (12mm, 8mm)\n}\ncontour b_hole {\n  circle center: (0mm, 0mm), dia: 6mm\n}\nsetup \"Op1\" {\n  step \"DR1\" {\n    rest_pocket {\n      tool: em4\n      boundary: d1\n      z_top: 0mm\n      z_bottom: -8mm\n      draft_angle: 10deg\n    }\n  }\n  step \"DR2\" {\n    rest_pocket {\n      tool: em4\n      boundary: d2\n      z_top: 0mm\n      z_bottom: -8mm\n      draft_angle: 10deg\n    }\n  }\n  step \"DR3\" {\n    rest_pocket {\n      tool: em4\n      boundary: d3\n      z_top: 0mm\n      z_bottom: -8mm\n      draft_angle: 10deg\n    }\n  }\n  step \"DR4\" {\n    rest_pocket {\n      tool: em4\n      boundary: d4\n      z_top: 0mm\n      z_bottom: -8mm\n      draft_angle: 10deg\n    }\n  }\n  step \"BC_L\" {\n    apply bolt_circle(center: (-50mm, 0mm), dia: 30mm, count: 4, start_angle: 45deg) {\n      pocket {\n        tool: em4\n        boundary: b_hole\n        z_top: 0mm\n        z_bottom: -6mm\n      }\n    }\n  }\n  step \"BC_R\" {\n    apply bolt_circle(center: (50mm, 0mm), dia: 30mm, count: 4, start_angle: 45deg) {\n      pocket {\n        tool: em4\n        boundary: b_hole\n        z_top: 0mm\n        z_bottom: -6mm\n      }\n    }\n  }\n  step \"BC_G1\" {\n    apply bolt_circle(center: (0mm, 0mm), dia: 80mm, count: 4, start_angle: 45deg) {\n      edge_break {\n        tool: ch6\n        contour: b_hole\n        side: inside\n        z_face: 0mm\n        size: 1mm\n      }\n    }\n  }\n  step \"BC_G2\" {\n    apply bolt_circle(center: (0mm, 0mm), dia: 80mm, count: 4, start_angle: 45deg) {\n      edge_break {\n        tool: ch6\n        contour: b_hole\n        side: inside\n        z_face: -5mm\n        size: 1mm\n      }\n    }\n  }\n}\n"
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert st.grids_folded == 1u32
+    assert st.mirrors_folded == 1u32
+    assert out.contains("rest_pocket {")
+    assert out.contains("draft_angle: 10deg")
+    assert out.contains("step \"Mirrored pocket bolt_circle (8x, mirror_x)\" {")
+    assert out.contains("apply bolt_circle(center: (50mm, 0mm), dia: 30mm, count: 4, start_angle: 45deg)")
+    assert out.contains("step \"Patterned edge_breaks (2x bolt_circle)\" {")
+    assert out.len() < src.len()
+}
+
+test "pattern_fold W66 folds open line-path and closed:false edge_breaks via grid and polar repeat while guarding open mirrors" {
+    // 1. 4x rotated inline `path: line from ... to ...` + 3x linear-row inline `path: line from ... to ...`
+    let src = "clearnc v1\nsetup \"Op1\" {\n  step \"L1\" {\n    edge_break {\n      tool: ch6\n      path: line from (20mm, -5mm) to (20mm, 5mm)\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n  step \"L2\" {\n    edge_break {\n      tool: ch6\n      path: line from (5mm, 20mm) to (-5mm, 20mm)\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n  step \"L3\" {\n    edge_break {\n      tool: ch6\n      path: line from (-20mm, 5mm) to (-20mm, -5mm)\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n  step \"L4\" {\n    edge_break {\n      tool: ch6\n      path: line from (-5mm, -20mm) to (5mm, -20mm)\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n  step \"T1\" {\n    edge_break {\n      tool: ch6\n      path: line from (-25mm, 40mm) to (-15mm, 40mm)\n      side: outside\n      z_face: -2mm\n      size: 1mm\n    }\n  }\n  step \"T2\" {\n    edge_break {\n      tool: ch6\n      path: line from (-5mm, 40mm) to (5mm, 40mm)\n      side: outside\n      z_face: -2mm\n      size: 1mm\n    }\n  }\n  step \"T3\" {\n    edge_break {\n      tool: ch6\n      path: line from (15mm, 40mm) to (25mm, 40mm)\n      side: outside\n      z_face: -2mm\n      size: 1mm\n    }\n  }\n}\n"
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert st.polar_repeats_folded == 1u32
+    assert st.linear_rows_folded == 1u32
+    assert out.contains("repeat 4 as i {")
+    assert out.contains("apply grid(origin: (-20mm, 40mm), nx: 3, ny: 1, dx: 20mm, dy: 0mm)")
+    assert out.contains("path:     line from (-5mm, 0mm) to (5mm, 0mm)")
+    assert out.len() < src.len()
+
+    // 2. 4x rotated open `closed: false` `start/line/arc` contour chains -> repeat 4 as i!
+    let src_open = "clearnc v1\ncontour oc1 {\n  start (20mm, -4mm);\n  line to (24mm, -4mm);\n  line to (24mm, 4mm);\n}\ncontour oc2 {\n  start (4mm, 20mm);\n  line to (4mm, 24mm);\n  line to (-4mm, 24mm);\n}\ncontour oc3 {\n  start (-20mm, 4mm);\n  line to (-24mm, 4mm);\n  line to (-24mm, -4mm);\n}\ncontour oc4 {\n  start (-4mm, -20mm);\n  line to (-4mm, -24mm);\n  line to (4mm, -24mm);\n}\nsetup \"Op1\" {\n  step \"O1\" {\n    edge_break {\n      tool: ch6\n      contour: oc1\n      closed: false\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n  step \"O2\" {\n    edge_break {\n      tool: ch6\n      contour: oc2\n      closed: false\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n  step \"O3\" {\n    edge_break {\n      tool: ch6\n      contour: oc3\n      closed: false\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n  step \"O4\" {\n    edge_break {\n      tool: ch6\n      contour: oc4\n      closed: false\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n}\n"
+    let (out_o, st_o) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src_open)
+    assert st_o.polar_repeats_folded == 1u32
+    assert out_o.contains("repeat 4 as i {")
+    assert out_o.contains("closed: false")
+    assert !out_o.contains("contour oc2 {")
+    assert out_o.len() < src_open.len()
+
+    // 3. Mirror safety guard: open `closed: false` polygon pair MUST NOT emit `apply mirror_x`!
+    let src_guard = "clearnc v1\ncontour op_a {\n  polygon points: [(20mm, 10mm), (35mm, 10mm), (35mm, 25mm)]\n}\ncontour op_b {\n  polygon points: [(-35mm, 25mm), (-35mm, 10mm), (-20mm, 10mm)]\n}\nsetup \"Op1\" {\n  step \"G1\" {\n    edge_break {\n      tool: ch6\n      contour: op_a\n      closed: false\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n  step \"G2\" {\n    edge_break {\n      tool: ch6\n      contour: op_b\n      closed: false\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n}\n"
+    let (out_g, st_g) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src_guard)
+    assert st_g.mirrors_folded == 0u32
+    assert out_g == src_guard
+}
