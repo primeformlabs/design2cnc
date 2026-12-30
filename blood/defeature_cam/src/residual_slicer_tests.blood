@@ -2138,3 +2138,40 @@ test "compute_upper_envelope_shadow_band_ex carries breached internal pockets be
     )
     assert(fh2.is_empty())
 }
+
+test "extract_oblique_planar_ops preserves upward-tilted faces above vise_z and clears end-walled bevel strips" {
+    let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {}
+    let wp = d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -17.0)
+
+    // 1. Upward-tilted 45deg ramp (n=(0, +0.707, +0.707)) spanning Z in [-26.5, -18.5]
+    //    (below midplane -17.0, straddling vise_z = -26.0 -> vise_lim = -25.75).
+    //    Op 2 cannot reach n.z < 0, so Op 1 MUST clip cleanly at vise_lim and emit it!
+    let t1 = make_tri(-6.0, 0.0, -18.5, 6.0, 8.0, -26.5, -6.0, 8.0, -26.5)
+    let t2 = make_tri(-6.0, 0.0, -18.5, 6.0, 0.0, -18.5, 6.0, 8.0, -26.5)
+    let ramp_tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = [
+        d2cnc_defeature_cam.residual_slicer.Tri3 { a: t1.a, b: t1.b, c: t1.c, normal: t1.normal, area: t1.area, is_planar: true },
+        d2cnc_defeature_cam.residual_slicer.Tri3 { a: t2.a, b: t2.b, c: t2.c, normal: t2.normal, area: t2.area, is_planar: true },
+    ]
+    let ops1 = d2cnc_defeature_cam.residual_slicer.extract_oblique_planar_ops(
+        ramp_tris.view_of(), wp, 40.0, 40.0, 34.0, -26.0, false, cfg,
+    )
+    assert(ops1.len() == 1u64)
+
+    // 2. Narrow 1.0mm x 10.0mm 45deg bevel (n=(0.707, 0, 0.707)) trapped between two tall end walls
+    //    at y=-5 and y=+5 and a back wall at x=0, with open sky on +X: end-wall-safe shifted box
+    //    must upsize to a rigid >= 3.0mm cutter without colliding with the end walls!
+    let bev_tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    let b1 = make_tri(0.0, -5.0, -12.0, 1.0, -5.0, -13.0, 1.0, 5.0, -13.0)
+    let b2 = make_tri(0.0, -5.0, -12.0, 1.0, 5.0, -13.0, 0.0, 5.0, -12.0)
+    bev_tris.push(d2cnc_defeature_cam.residual_slicer.Tri3 { a: b1.a, b: b1.b, c: b1.c, normal: b1.normal, area: b1.area, is_planar: true })
+    bev_tris.push(d2cnc_defeature_cam.residual_slicer.Tri3 { a: b2.a, b: b2.b, c: b2.c, normal: b2.normal, area: b2.area, is_planar: true })
+    // Back wall on -X (x in [-4, 0], z in [-15, 0]) and two tall end walls on y in [-9,-5] and [5,9].
+    push_box_tris(mut bev_tris, -4.0, 0.0, -9.0, 9.0, -15.0, 0.0)
+    push_box_tris(mut bev_tris, 0.0, 12.0, -9.0, -5.0, -15.0, 0.0)
+    push_box_tris(mut bev_tris, 0.0, 12.0, 5.0, 9.0, -15.0, 0.0)
+    let ops2 = d2cnc_defeature_cam.residual_slicer.extract_oblique_planar_ops(
+        bev_tris.view_of(), wp, 40.0, 40.0, 34.0, -26.0, false, cfg,
+    )
+    assert(ops2.len() == 1u64)
+    assert(ops2[0].dia >= 3.0)
+}
