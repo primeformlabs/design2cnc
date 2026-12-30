@@ -784,7 +784,7 @@ pub fn rc_pick_rigid_axial_gear_dia(
     ax_min_span: f64,
     slot_w: f64,
 ) -> f64 {
-    if req_depth <= 8.0 * base_dia - 0.6 {
+    if req_depth <= 8.0 * base_dia - 0.55 {
         return base_dia
     }
     let min_rigid = (req_depth + 0.6) / 8.0
@@ -7347,7 +7347,7 @@ priv fn rc_emit_mill_turn(
                 src.push("          size:     ${fmt_2(rcb_eb_sz_1)}mm\n")
                 src.push("        }\n")
             }
-            if rcb_step_sz_1 > 0.0 {
+            if rcb_step_sz_1 > 0.0 && !(rcb_eb_sz_1 > 0.0 && rcb_eb_cov_1 < n_rcb.to_u64()) {
                 src.push("        edge_break {\n")
                 src.push("          tool:     cr_rcb_${rcb_i + 1}\n")
                 src.push("          contour:  rcb_step_arc_${rcb_i + 1}\n")
@@ -7381,6 +7381,18 @@ priv fn rc_emit_mill_turn(
                     src.push("        z_face:   0mm\n")
                     src.push("        size:     ${fmt_2(rcb_eb_sz_1)}mm\n")
                     src.push("      }\n")
+                    if rcb_step_sz_1 > 0.0 {
+                        src.push("      edge_break {\n")
+                        src.push("        tool:     cr_rcb_${rcb_i + 1}\n")
+                        src.push("        contour:  rcb_step_arc_${rcb_i + 1}\n")
+                        src.push("        closed:   false\n")
+                        src.push("        side:     outside\n")
+                        src.push("        kind:     fillet\n")
+                        src.push("        segments: 6\n")
+                        src.push("        z_face:   ${fmt_5(-sc_d)}mm\n")
+                        src.push("        size:     ${fmt_2(rcb_step_sz_1)}mm\n")
+                        src.push("      }\n")
+                    }
                     src.push("    }\n")
                 }
                 src.push("  }\n")
@@ -8424,7 +8436,7 @@ priv fn rc_emit_mill_turn(
                     src.push("          size:     ${fmt_2(rcb_eb_sz_2)}mm\n")
                     src.push("        }\n")
                 }
-                if rcb_step_sz_2 > 0.0 {
+                if rcb_step_sz_2 > 0.0 && !(rcb_eb_sz_2 > 0.0 && rcb_eb_cov_2 < n_rcb.to_u64()) {
                     src.push("        edge_break {\n")
                     src.push("          tool:     cr_rcb_${rcb_i + 1}\n")
                     src.push("          contour:  rcb_step_arc_${rcb_i + 1}\n")
@@ -8458,6 +8470,18 @@ priv fn rc_emit_mill_turn(
                         src.push("        z_face:   0mm\n")
                         src.push("        size:     ${fmt_2(rcb_eb_sz_2)}mm\n")
                         src.push("      }\n")
+                        if rcb_step_sz_2 > 0.0 {
+                            src.push("      edge_break {\n")
+                            src.push("        tool:     cr_rcb_${rcb_i + 1}\n")
+                            src.push("        contour:  rcb_step_arc_${rcb_i + 1}\n")
+                            src.push("        closed:   false\n")
+                            src.push("        side:     outside\n")
+                            src.push("        kind:     fillet\n")
+                            src.push("        segments: 6\n")
+                            src.push("        z_face:   ${fmt_5(-sc_d)}mm\n")
+                            src.push("        size:     ${fmt_2(rcb_step_sz_2)}mm\n")
+                            src.push("      }\n")
+                        }
                         src.push("    }\n")
                     }
                     src.push("  }\n")
@@ -14547,7 +14571,7 @@ pub fn synthesize_reverse_cam(
             }
             let max_ax_dia = if c.is_internal_axial_gear && c.internal_gear_tooth_count == 0u32 && c.repeat_count == 1u32 && c.internal_gear_slot_width_mm > 0.2 {
                 let dz_nb = std.f64.max(c.z_max_mach - c.z_min_mach, 2.0)
-                if dz_nb <= 12.0 { 1.5 } else { clamp_f(round_01(0.35 * c.internal_gear_slot_width_mm), 1.5, 2.0) }
+                if dz_nb <= 10.65 { 1.4 } else if dz_nb <= 12.0 { 1.5 } else { clamp_f(round_01(0.35 * c.internal_gear_slot_width_mm), 1.5, 2.0) }
             } else if c.is_internal_axial_gear && c.internal_gear_slot_width_mm > 0.2 {
                 clamp_f(round_01(0.75 * c.internal_gear_slot_width_mm), 0.4, 4.0)
             } else if c_min_cr > 0.15 {
@@ -14673,11 +14697,37 @@ pub fn synthesize_reverse_cam(
                 c_decl.push("    (${fmt_num(r_root_ig)}mm, ${fmt_num(hw_out_ig)}mm)")
                 c_decl.push("\n  ]\n}\n")
             } else {
+                let bore_in_ext = 0.0
+                let x_lo_nb = c.axial_xy_contour[0].0
+                if c.is_internal_axial_gear && c.internal_gear_tooth_count == 0u32 && c.repeat_count == 1u32 && c.axial_xy_contour.len() == 4u64 {
+                    for ap_nb in c.axial_xy_contour {
+                        if ap_nb.0 < x_lo_nb { x_lo_nb = ap_nb.0 }
+                    }
+                    let open_bore_r = 0.0
+                    if front_bore_opt is .Some(fb_nb) {
+                        if c.z_min_mach >= fb_nb.z_back_mach - 1.0 && c.z_max_mach <= fb_nb.z_front_mach + 1.0 && 0.5 * fb_nb.dia_mm > open_bore_r {
+                            open_bore_r = 0.5 * fb_nb.dia_mm
+                        }
+                    }
+                    for rb_nb in rear_bores {
+                        if c.z_min_mach >= rb_nb.z_back_mach - 1.0 && c.z_max_mach <= rb_nb.z_front_mach + 1.0 && 0.5 * rb_nb.dia_mm > open_bore_r {
+                            open_bore_r = 0.5 * rb_nb.dia_mm
+                        }
+                    }
+                    if open_bore_r >= x_lo_nb - 0.5 && open_bore_r > 4.0 {
+                        bore_in_ext = std.f64.min(ax_d + 0.5, open_bore_r - 2.0)
+                    }
+                }
                 c_decl = "contour ${c_name_ax} {\n  polygon points: [\n"
                 for pi in 0..c.axial_xy_contour.len() {
                     if pi > 0 { c_decl.push(",\n") }
                     let p = c.axial_xy_contour[pi]
-                    c_decl.push("    (${fmt_num(p.0)}mm, ${fmt_num(p.1)}mm)")
+                    let px_em = if bore_in_ext > 0.0 && (p.0 - x_lo_nb).abs() <= 0.1 {
+                        p.0 - bore_in_ext
+                    } else {
+                        p.0
+                    }
+                    c_decl.push("    (${fmt_num(px_em)}mm, ${fmt_num(p.1)}mm)")
                 }
                 c_decl.push("\n  ]\n}\n")
             }
