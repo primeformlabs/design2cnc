@@ -2321,6 +2321,7 @@ priv fn pa_stage_outer_tiers(
     // 3b. Multi-tier exact silhouette `profile_outside` via `section_plane` + `boolean_2d(.Union)`
     //     for stepped / rounded / L-bracket / dogbone parts whose single top face didn't enclose
     //     the entire [op1_z_bot, op1_z_top] volume!
+    let tier_is_fallback: Vec<bool> = []
     if outer_tiers.is_empty() {
         let z_levels: Vec<f64> = [op1_z_top, op1_z_bot]
         for fi in 0..nf {
@@ -2673,7 +2674,7 @@ priv fn pa_stage_outer_tiers(
         // Only emit tiers that actually trim away stock outside the silhouette!
         let stock_area = stock_dx * stock_dy
         for bi in 0..band_polys.len() {
-            let blist = band_polys[bi]
+            let blist = band_polys[bi].clone()
             let zt = band_zt[bi]
             let zb = band_zb[bi]
             let tot_a = 0.0
@@ -2762,13 +2763,13 @@ priv fn pa_stage_outer_tiers(
                 }
                 if tri_blocked_top && tri_blocked_bot { break }
             }
-            if tri_blocked_top && tri_blocked_bot { continue }
+            let band_blocked = tri_blocked_top && tri_blocked_bot
             let tier_op2_only = tri_blocked_top && !tri_blocked_bot
-            if h_b > 0.14 {
+            if !band_blocked && h_b > 0.14 {
                 if blist.len() == 1 {
                     let cand_lp = pa_poly_to_loop2d(blist[0].view_of())
                     if pa_has_material_outside_loop(cloud, cand_lp, zt - eps_b, zb + eps_b, guard_tol) {
-                        continue
+                        band_blocked = true
                     }
                 } else {
                     let uncovered = false
@@ -2796,8 +2797,54 @@ priv fn pa_stage_outer_tiers(
                             if !ok { uncovered = true; break }
                         }
                     }
-                    if uncovered { continue }
+                    if uncovered { band_blocked = true }
                 }
+            }
+            // Column-envelope fallback for sloped/beveled mid-bands: when a Z-band `[zb, zt]` fails
+            // tight silhouette checks because a beveled/tapered face slopes across `[zb, zt]`, replace
+            // `blist` with the exact tight XY bounding rectangle of ALL `op1_tris` geometry at `z >= zb`
+            // (including edge crossings at `zb + 0.002`). Mathematically guaranteed 0-gouge while cleanly
+            // clearing the raw `2mm` stock XY skin off every flat vertical exterior wall in `[zb, zt]`!
+            let is_fb_tier = false
+            if band_blocked {
+                if op1_tris.is_empty() || h_b < 0.30 { continue }
+                let fx0 = 1e30; let fx1 = -1e30; let fy0 = 1e30; let fy1 = -1e30
+                for tr_f in op1_tris {
+                    let tz_mx = tr_f.a.z.max(tr_f.b.z).max(tr_f.c.z)
+                    let tz_mn = tr_f.a.z.min(tr_f.b.z).min(tr_f.c.z)
+                    if tz_mx < z_chk_lo { continue }
+                    for tp in [tr_f.a, tr_f.b, tr_f.c] {
+                        if tp.z >= z_chk_lo {
+                            if tp.x < fx0 { fx0 = tp.x }; if tp.x > fx1 { fx1 = tp.x }
+                            if tp.y < fy0 { fy0 = tp.y }; if tp.y > fy1 { fy1 = tp.y }
+                        }
+                    }
+                    if tz_mn < z_chk_lo && tz_mx >= z_chk_lo {
+                        for eg in [(tr_f.a, tr_f.b), (tr_f.b, tr_f.c), (tr_f.c, tr_f.a)] {
+                            let dz_e = eg.1.z - eg.0.z
+                            if dz_e.abs() <= 1e-9 { continue }
+                            if (eg.0.z <= z_chk_lo && eg.1.z >= z_chk_lo) || (eg.1.z <= z_chk_lo && eg.0.z >= z_chk_lo) {
+                                let f_e = (z_chk_lo - eg.0.z) / dz_e
+                                let hx = eg.0.x + (eg.1.x - eg.0.x) * f_e
+                                let hy = eg.0.y + (eg.1.y - eg.0.y) * f_e
+                                if hx < fx0 { fx0 = hx }; if hx > fx1 { fx1 = hx }
+                                if hy < fy0 { fy0 = hy }; if hy > fy1 { fy1 = hy }
+                            }
+                        }
+                    }
+                }
+                if fx1 <= fx0 + 0.5 || fy1 <= fy0 + 0.5 { continue }
+                let fb_area = (fx1 - fx0) * (fy1 - fy0)
+                if fb_area >= stock_area * 0.998 { continue }
+                let fb_poly: Vec<d2cnc_brep_core.geom.Pt2> = [
+                    d2cnc_brep_core.geom.Pt2.new(fx0, fy0),
+                    d2cnc_brep_core.geom.Pt2.new(fx1, fy0),
+                    d2cnc_brep_core.geom.Pt2.new(fx1, fy1),
+                    d2cnc_brep_core.geom.Pt2.new(fx0, fy1),
+                ]
+                blist = [fb_poly]
+                tier_op2_only = false
+                is_fb_tier = true
             }
             let tier_reach_b = (op1_z_top - zb).abs() + mz_s
             let td = pa_pick_rigid_for_depth((part_dx.min(part_dy) * 0.4).min(12.0).max(4.0), 0.0, tier_reach_b)
@@ -2891,6 +2938,26 @@ priv fn pa_stage_outer_tiers(
                     cov_3b.push(fi_c.to_u32())
                 }
             }
+            // Merge consecutive identical column-envelope fallback tiers to avoid redundant steps!
+            if is_fb_tier && !outer_tiers.is_empty() && tier_is_fallback[outer_tiers.len() - 1] {
+                let last_i = outer_tiers.len() - 1
+                let prev_fb_list: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [outer_tiers[last_i].poly_pts.clone()]
+                if (outer_tiers[last_i].z_bot - zt).abs() <= 0.02
+                    && pa_poly_lists_match(prev_fb_list.view_of(), blist.view_of())
+                {
+                    outer_tiers[last_i].z_bot = zb
+                    outer_tiers[last_i].tool_dia = td
+                    outer_tiers[last_i].tool_name = tn
+                    for cf_m in cov_3b {
+                        let dup_cf = false
+                        for ex_cf in outer_tiers[last_i].covered_faces {
+                            if ex_cf == cf_m { dup_cf = true; break }
+                        }
+                        if !dup_cf { outer_tiers[last_i].covered_faces.push(cf_m) }
+                    }
+                    continue
+                }
+            }
             outer_tiers.push(OuterTierOp {
                 poly_pts: blist[0].clone(),
                 extra_islands: extras,
@@ -2902,6 +2969,7 @@ priv fn pa_stage_outer_tiers(
                 op2_only: tier_op2_only,
                 covered_faces: cov_3b,
             })
+            tier_is_fallback.push(is_fb_tier)
         }
     }
 
@@ -2922,6 +2990,12 @@ priv fn pa_stage_outer_tiers(
     if op1_hull_last >= 2 {
         let cum_hull: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
         for ti_h in 0..op1_hull_last {
+            // Never propagate a conservative bounding-rectangle fallback tier into `cum_hull`:
+            // its artificial air corners outside a round/notched band would erase lower real
+            // silhouettes (which already pass Guardrail #1 against all `op1_tris` at `z >= zb`)!
+            if ti_h < tier_is_fallback.len() && tier_is_fallback[ti_h] {
+                continue
+            }
             if outer_tiers[ti_h].poly_pts.is_empty() {
                 cum_hull = []
                 continue
