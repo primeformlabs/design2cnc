@@ -1448,3 +1448,71 @@ test "residual_slicer compound fragment skips pure-2.5D side axes and respects u
     assert(frag.summary.tilted_slabs == 0u64)
     assert(frag.summary.op1_slabs > 0u64)
 }
+
+test "residual_slicer splits fitted circular arcs exceeding 135deg to bound center drift" {
+    // D-shaped contour with a 180deg semicircular arc (R=10mm, 36 chords ~0.87mm, sagitta 0.0095mm).
+    let pts: Vec<d2cnc_brep_core.geom.Pt2> = []
+    let n_arc: u64 = 36u64
+    for i in 0..=n_arc {
+        let a = (i.to_f64() * std.f64.PI) / n_arc.to_f64()
+        pts.push(d2cnc_brep_core.geom.Pt2.new(10.0 * a.cos(), 10.0 * a.sin()))
+    }
+    pts.push(d2cnc_brep_core.geom.Pt2.new(-10.0, -4.0))
+    pts.push(d2cnc_brep_core.geom.Pt2.new(10.0, -4.0))
+    let segs = d2cnc_defeature_cam.residual_slicer.rs_fit_line_arc_segments(pts.view_of(), 0.005)
+    assert(!segs.is_empty())
+    let arc_cnt: u64 = 0u64
+    for s in segs {
+        if s.is_arc {
+            arc_cnt += 1u64
+            let ch = std.f64.hypot(s.x1 - s.x0, s.y1 - s.y0)
+            // Every emitted arc must stay strictly below ~140deg (chord < 1.88 * R).
+            assert(ch <= 1.88 * s.rad)
+        }
+    }
+    assert(arc_cnt >= 2u64)
+}
+
+test "rs_try_fit_full_circle rejects D-shaped bore with flat chord wall" {
+    // R=4.25mm bore clipped by a flat chord 0.50mm inside the circle (all vertices lie on R=4.25mm!).
+    let r = 4.25
+    let cut_ang = std.f64.acos(3.75 / r)
+    let pts: Vec<d2cnc_brep_core.geom.Pt2> = []
+    let n_arc: u64 = 32u64
+    let a0 = cut_ang
+    let a1 = 2.0 * std.f64.PI - cut_ang
+    for i in 0..=n_arc {
+        let a = a0 + (a1 - a0) * (i.to_f64() / n_arc.to_f64())
+        pts.push(d2cnc_brep_core.geom.Pt2.new(5.0 + r * a.cos(), -2.0 + r * a.sin()))
+    }
+    let (ok_d, _cx, _cy, _rr) = d2cnc_defeature_cam.residual_slicer.rs_try_fit_full_circle(pts.view_of(), 0.012, false)
+    assert(!ok_d)
+}
+
+test "rs_clip_rest_window_against_islands clips crossing island to disjoint exterior pocket" {
+    // L-shaped island with a concave corner at (0, 0), much larger than the 2x2mm rest window.
+    let isl = d2cnc_brep_core.section_bool2d.PolyRegion2D {
+        outer: [
+            d2cnc_brep_core.geom.Pt2.new(-20.0, -20.0),
+            d2cnc_brep_core.geom.Pt2.new(20.0, -20.0),
+            d2cnc_brep_core.geom.Pt2.new(20.0, 0.0),
+            d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+            d2cnc_brep_core.geom.Pt2.new(0.0, 20.0),
+            d2cnc_brep_core.geom.Pt2.new(-20.0, 20.0),
+        ],
+        holes: [],
+    }
+    let clipped = d2cnc_defeature_cam.residual_slicer.rs_clip_rest_window_against_islands(
+        (-1.0, 1.0, -1.0, 1.0),
+        [isl],
+        [0u64],
+        0.3,
+    )
+    assert(clipped.len() == 1u64)
+    let area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(clipped[0].view_of()).abs()
+    // Exactly the open first-quadrant [0,1]x[0,1] corner (area = 1.0mm^2), strictly outside the island!
+    assert((area - 1.0).abs() < 0.02)
+    for p in clipped[0] {
+        assert(p.x >= -0.002 && p.y >= -0.002)
+    }
+}
