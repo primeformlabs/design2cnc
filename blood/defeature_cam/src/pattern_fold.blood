@@ -3390,7 +3390,8 @@ pub fn fold_clearnc_patterns_with_stats(src: str) -> (str, PatternFoldStats) {
     let (pass2w, wp_merged) = fold_adjacent_work_plane_steps(pass2r.view_of())
     let pass3 = fold_sibling_wp_ops(pass2w.view_of(), mut stats)
     let (pass3d, dup_cnt) = fold_duplicate_contours(pass3.view_of())
-    let pre_off = join_lines(pass3d.view_of())
+    let (pass3p, pr_cnt) = fold_polar_repeat_contours(pass3d.view_of())
+    let pre_off = join_lines(pass3p.view_of())
     let (folded_raw, off_cnt) = fold_derived_offsets(pre_off)
     stats.offsets_folded = off_cnt
     let any_folded = stats.ops_collapsed > 0u32
@@ -3404,6 +3405,7 @@ pub fn fold_clearnc_patterns_with_stats(src: str) -> (str, PatternFoldStats) {
         || stats.offsets_folded > 0u32
         || wp_merged > 0u32
         || dup_cnt > 0u32
+        || pr_cnt > 0u32
     let folded = if any_folded { collapse_blank_lines(folded_raw) } else { folded_raw }
     // Strictly monotonic size guarantee: never return a larger program than the input!
     if folded.len() > src.len() || (folded.len() == src.len() && !any_folded) {
@@ -5512,4 +5514,545 @@ priv fn fold_duplicate_contours(lines: [str]) -> (Vec<str>, u32) {
         }
     }
     (out, dup_cnt)
+}
+
+// ---------------------------------------------------------------------------
+// Pass 3P: Closed N-Fold Rotationally Periodic Contour Folding (`polar_repeat`)
+// ---------------------------------------------------------------------------
+
+priv struct PrSeg {
+    kind: u8, // 1 = line, 2 = arc
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    rad: f64,
+    is_cw: bool,
+}
+
+priv fn pr_rot(x: f64, y: f64, cx: f64, cy: f64, rad_ang: f64) -> (f64, f64) {
+    let c = rad_ang.cos()
+    let s = rad_ang.sin()
+    let dx = x - cx
+    let dy = y - cy
+    (cx + dx * c - dy * s, cy + dx * s + dy * c)
+}
+
+priv fn pr_angle_0_tau(x: f64, y: f64, cx: f64, cy: f64) -> f64 {
+    let a = std.f64.atan2(y - cy, x - cx)
+    if a < 0.0 { a + std.f64.TAU } else { a }
+}
+
+priv fn pr_wrap_dtheta(a0: f64, a1: f64) -> f64 {
+    let d = a1 - a0
+    while d > std.f64.PI { d -= std.f64.TAU }
+    while d <= -std.f64.PI { d += std.f64.TAU }
+    d
+}
+
+/// Appends dense polyline points for a single `PrSeg` (excluding `p0`, including `p1`).
+priv fn pr_flatten_seg(sg: PrSeg, mut pts: Vec<(f64, f64)>) {
+    let dx = sg.x1 - sg.x0
+    let dy = sg.y1 - sg.y0
+    let chord = std.f64.hypot(dx, dy)
+    if chord <= 1e-9 { return }
+    if sg.kind == 1u8 {
+        let nsteps = (chord / 0.5).ceil().to_u64()
+        let ns = if nsteps < 1u64 { 1u64 } else if nsteps > 32u64 { 32u64 } else { nsteps }
+        for k in 1..=ns {
+            let t = k.to_f64() / ns.to_f64()
+            pts.push((sg.x0 + t * dx, sg.y0 + t * dy))
+        }
+        return
+    }
+    // Circular arc from (x0,y0) to (x1,y1) with radius `sg.rad` and direction `sg.is_cw`.
+    let r = if sg.rad > 0.5 * chord + 1e-9 { sg.rad } else { 0.5 * chord + 1e-9 }
+    let h2 = r * r - 0.25 * chord * chord
+    let h = if h2 > 0.0 { h2.sqrt() } else { 0.0 }
+    let mx = 0.5 * (sg.x0 + sg.x1)
+    let my = 0.5 * (sg.y0 + sg.y1)
+    let nx = -dy / chord
+    let ny = dx / chord
+    let acx = if sg.is_cw { mx - h * nx } else { mx + h * nx }
+    let acy = if sg.is_cw { my - h * ny } else { my + h * ny }
+    let a0 = std.f64.atan2(sg.y0 - acy, sg.x0 - acx)
+    let a1 = std.f64.atan2(sg.y1 - acy, sg.x1 - acx)
+    let da = a1 - a0
+    if sg.is_cw {
+        while da >= 0.0 { da -= std.f64.TAU }
+    } else {
+        while da <= 0.0 { da += std.f64.TAU }
+    }
+    let arc_len = da.abs() * r
+    let ns_raw = (arc_len / 0.25).ceil().to_u64()
+    let ns = if ns_raw < 4u64 { 4u64 } else if ns_raw > 64u64 { 64u64 } else { ns_raw }
+    for k in 1..=ns {
+        let ang = a0 + da * (k.to_f64() / ns.to_f64())
+        pts.push((acx + r * ang.cos(), acy + r * ang.sin()))
+    }
+}
+
+priv fn pr_flatten_segs(segs: [PrSeg]) -> Vec<(f64, f64)> {
+    let pts: Vec<(f64, f64)> = []
+    if segs.is_empty() { return pts }
+    pts.push((segs[0u64].x0, segs[0u64].y0))
+    for sg in segs {
+        pr_flatten_seg(sg, mut pts)
+    }
+    pts
+}
+
+priv fn pr_build_ang_buckets(pts: [(f64, f64)], cx: f64, cy: f64) -> Vec<Vec<u64>> {
+    let nb: u64 = 72u64
+    let buckets: Vec<Vec<u64>> = Vec.with_capacity(nb)
+    for _ in 0..nb { buckets.push([]) }
+    if pts.len() < 2u64 { return buckets }
+    let inv_step = nb.to_f64() / std.f64.TAU
+    for i in 0..(pts.len() - 1u64) {
+        let a0 = pr_angle_0_tau(pts[i].0, pts[i].1, cx, cy)
+        let a1 = pr_angle_0_tau(pts[i + 1u64].0, pts[i + 1u64].1, cx, cy)
+        let d = pr_wrap_dtheta(a0, a1)
+        let lo = if d >= 0.0 { a0 } else { a0 + d }
+        let hi = if d >= 0.0 { a0 + d } else { a0 }
+        let b0 = ((lo * inv_step).floor().to_i64() - 1i64)
+        let b1 = ((hi * inv_step).floor().to_i64() + 1i64)
+        let span = b1 - b0
+        if span > 18i64 {
+            for b in 0..nb { buckets[b].push(i) }
+        } else {
+            let k = b0
+            while k <= b1 {
+                let bm = ((k % (nb.to_i64())) + nb.to_i64()) % nb.to_i64()
+                buckets[bm.to_u64()].push(i)
+                k += 1i64
+            }
+        }
+    }
+    buckets
+}
+
+priv fn pr_pt_seg_dist_sq(px: f64, py: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let l2 = dx * dx + dy * dy
+    let u = if l2 > 1e-12 {
+        let raw = ((px - x0) * dx + (py - y0) * dy) / l2
+        if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+    } else {
+        0.0
+    }
+    let ex = px - (x0 + u * dx)
+    let ey = py - (y0 + u * dy)
+    ex * ex + ey * ey
+}
+
+priv fn pr_dist_to_poly(
+    px: f64,
+    py: f64,
+    cx: f64,
+    cy: f64,
+    pts: [(f64, f64)],
+    buckets: [Vec<u64>],
+) -> f64 {
+    let nb = buckets.len()
+    let ang = pr_angle_0_tau(px, py, cx, cy)
+    let bi = ((ang * nb.to_f64() / std.f64.TAU).floor().to_u64()) % nb
+    let best_sq: f64 = 1e30
+    let bkt = buckets[bi]
+    if !bkt.is_empty() {
+        for idx in bkt {
+            let p0 = pts[idx]
+            let p1 = pts[idx + 1u64]
+            let d2 = pr_pt_seg_dist_sq(px, py, p0.0, p0.1, p1.0, p1.1)
+            if d2 < best_sq { best_sq = d2 }
+        }
+        return best_sq.sqrt()
+    }
+    for i in 0..(pts.len() - 1u64) {
+        let d2 = pr_pt_seg_dist_sq(px, py, pts[i].0, pts[i].1, pts[i + 1u64].0, pts[i + 1u64].1)
+        if d2 < best_sq { best_sq = d2 }
+    }
+    best_sq.sqrt()
+}
+
+priv fn pr_round4(v: f64) -> f64 {
+    (v * 10000.0).round() / 10000.0
+}
+
+/// Attempts to slice a single exact `[start, rot(start, +TAU/N)]` sector starting at vertex `si`
+/// and verifies two-sided Hausdorff distance `<= tol_mm` against the full original contour.
+priv fn pr_try_extract_sector(
+    segs: [PrSeg],
+    si: u64,
+    n_fold: u64,
+    cx: f64,
+    cy: f64,
+    orig_pts: [(f64, f64)],
+    orig_buckets: [Vec<u64>],
+    tol_mm: f64,
+    max_sec_segs: u64,
+) -> Option<(Vec<PrSeg>, f64)> {
+    let m = segs.len()
+    let step_rad = std.f64.TAU / n_fold.to_f64()
+    let sx = pr_round4(segs[si].x0)
+    let sy = pr_round4(segs[si].y0)
+    let (ex_raw, ey_raw) = pr_rot(sx, sy, cx, cy, step_rad)
+    let ex = pr_round4(ex_raw)
+    let ey = pr_round4(ey_raw)
+
+    let sec: Vec<PrSeg> = []
+    let acc_ang: f64 = 0.0
+    let cur_x = sx
+    let cur_y = sy
+    let reached = false
+    let limit = if max_sec_segs + 4u64 < m { max_sec_segs + 4u64 } else { m }
+
+    for k in 0..limit {
+        if sec.len() >= max_sec_segs { return .None }
+        let sg = segs[(si + k) % m]
+        let x0 = if k == 0u64 { cur_x } else { pr_round4(sg.x0) }
+        let y0 = if k == 0u64 { cur_y } else { pr_round4(sg.y0) }
+        let x1 = pr_round4(sg.x1)
+        let y1 = pr_round4(sg.y1)
+        let a0 = pr_angle_0_tau(x0, y0, cx, cy)
+        let a1 = pr_angle_0_tau(x1, y1, cx, cy)
+        let da = pr_wrap_dtheta(a0, a1)
+        let next_acc = acc_ang + da
+
+        // Check if endpoint of this segment already lands right on `p_end`.
+        if next_acc >= step_rad * 0.5 && std.f64.hypot(x1 - ex, y1 - ey) <= tol_mm {
+            let rad_use = sg.rad
+            if sg.kind == 2u8 {
+                let ch = std.f64.hypot(ex - x0, ey - y0)
+                if ch <= 1e-4 { reached = true; break }
+                if 2.0 * rad_use < ch + 1e-4 { rad_use = 0.5 * ch + 1e-3 }
+            }
+            if std.f64.hypot(ex - x0, ey - y0) > 1e-4 {
+                sec.push(PrSeg { kind: sg.kind, x0, y0, x1: ex, y1: ey, rad: pr_round4(rad_use), is_cw: sg.is_cw })
+            }
+            reached = true
+            break
+        }
+
+        // Check if this segment crosses the exact sector angle `step_rad`.
+        if next_acc >= step_rad - 1e-5 && da > 0.0 {
+            let ch = std.f64.hypot(ex - x0, ey - y0)
+            if ch <= 1e-4 {
+                reached = true
+                break
+            }
+            let rad_use = sg.rad
+            if sg.kind == 2u8 {
+                if 2.0 * rad_use < ch + 1e-4 { return .None }
+            }
+            sec.push(PrSeg { kind: sg.kind, x0, y0, x1: ex, y1: ey, rad: pr_round4(rad_use), is_cw: sg.is_cw })
+            reached = true
+            break
+        }
+
+        if std.f64.hypot(x1 - x0, y1 - y0) > 1e-4 {
+            sec.push(PrSeg { kind: sg.kind, x0, y0, x1, y1, rad: pr_round4(sg.rad), is_cw: sg.is_cw })
+        }
+        acc_ang = next_acc
+        cur_x = x1
+        cur_y = y1
+    }
+    if !reached || sec.is_empty() { return .None }
+
+    // Expand the exact rounded 1-sector `sec` by `n_fold` CCW rotations and verify BOTH directions
+    // of Hausdorff distance <= `tol_mm` against `orig_pts`!
+    let sec_pts = pr_flatten_segs(sec.view_of())
+    if sec_pts.len() < 2u64 { return .None }
+    let exp_pts: Vec<(f64, f64)> = Vec.with_capacity(sec_pts.len() * n_fold + 1u64)
+    exp_pts.push(sec_pts[0u64])
+    let max_err: f64 = 0.0
+    for copy_i in 0..n_fold {
+        let ang = copy_i.to_f64() * step_rad
+        for pi in 1..sec_pts.len() {
+            let (rx, ry) = pr_rot(sec_pts[pi].0, sec_pts[pi].1, cx, cy, ang)
+            let d = pr_dist_to_poly(rx, ry, cx, cy, orig_pts, orig_buckets)
+            if d > tol_mm {
+                return .None
+            }
+            if d > max_err { max_err = d }
+            exp_pts.push((rx, ry))
+        }
+    }
+    // Reverse Hausdorff check: every sample of `orig_pts` must lie within `tol_mm` of `exp_pts`.
+    let exp_buckets = pr_build_ang_buckets(exp_pts.view_of(), cx, cy)
+    let stride = if orig_pts.len() > 360u64 { orig_pts.len() / 360u64 } else { 1u64 }
+    let oi: u64 = 0u64
+    while oi < orig_pts.len() {
+        let op = orig_pts[oi]
+        let d = pr_dist_to_poly(op.0, op.1, cx, cy, exp_pts.view_of(), exp_buckets.view_of())
+        if d > tol_mm {
+            return .None
+        }
+        if d > max_err { max_err = d }
+        oi += stride
+    }
+    .Some((sec, max_err))
+}
+
+/// Pass 3P: Folds closed `N`-fold rotationally periodic contours (`N in 3..=60`) into ClearNC's
+/// native `contour <name> (polar_repeat: N, center: (cxmm, cymm)) { ... }` modifier with strict
+/// two-sided Hausdorff verification (`<= 0.018mm`, strictly below `0.02mm` gouge tolerance).
+priv fn fold_polar_repeat_contours(lines: [str]) -> (Vec<str>, u32) {
+    let n = lines.len()
+    let decls = parse_contour_decls(lines)
+    if decls.is_empty() { return (copy_lines(lines), 0u32) }
+
+    // Identify contours referenced with `closed: false` (never polar-repeat open paths) or `edge_break`.
+    let used_open: Map<str, bool> = Map.new()
+    let used_eb: Map<str, bool> = Map.new()
+    let li_scan: u64 = 0u64
+    while li_scan < n {
+        let t = trim_s(lines[li_scan])
+        if t == "edge_break {" {
+            let j = li_scan + 1u64
+            let bd: i64 = brace_delta(lines[li_scan])
+            let cname = ""
+            let is_open = false
+            while j < n && bd > 0i64 {
+                let tj = trim_s(lines[j])
+                if tj.starts_with("contour:") { cname = trim_s(tj[8u64..tj.len()]).clone() }
+                else if tj.starts_with("path:") { cname = trim_s(tj[5u64..tj.len()]).clone() }
+                else if tj.starts_with("closed:") && tj.contains("false") { is_open = true }
+                bd += brace_delta(lines[j])
+                j += 1u64
+            }
+            if !cname.is_empty() {
+                used_eb.insert(cname.clone(), true)
+                if is_open { used_open.insert(cname, true) }
+            }
+            li_scan = j
+            continue
+        }
+        li_scan += 1u64
+    }
+
+    let repl_lines: Vec<Vec<str>> = []
+    for _ in 0..decls.len() { repl_lines.push([]) }
+    let has_repl: Vec<bool> = []
+    for _ in 0..decls.len() { has_repl.push(false) }
+    let folded_cnt: u32 = 0u32
+    let tol_mm: f64 = 0.016
+
+    for di in 0..decls.len() {
+        let d = decls[di]
+        if d.raw_lines.is_empty() { continue }
+        let hdr0 = trim_s(d.raw_lines[0u64])
+        if !hdr0.starts_with("contour ") || hdr0.contains("(") { continue }
+        if used_open.lookup(d.name) is .Some(_) { continue }
+
+        let old_lines = d.end_line - d.start_line
+        if old_lines < 10u64 { continue }
+
+        // Build closed segment list from either `start/line/arc` or `polygon points: [...]`.
+        let segs: Vec<PrSeg> = []
+        if !d.rel_arc_segs.is_empty() {
+            let m_pts = d.rel_arc_segs.len()
+            if m_pts < 10u64 { continue }
+            let sx = d.cx + d.rel_arc_segs[0u64].1
+            let sy = d.cy + d.rel_arc_segs[0u64].2
+            let ex = d.cx + d.rel_arc_segs[m_pts - 1u64].1
+            let ey = d.cy + d.rel_arc_segs[m_pts - 1u64].2
+            if std.f64.hypot(ex - sx, ey - sy) > 0.02 { continue }
+            for k in 0..(m_pts - 1u64) {
+                let p0 = d.rel_arc_segs[k]
+                let p1 = d.rel_arc_segs[k + 1u64]
+                segs.push(PrSeg {
+                    kind: p1.0,
+                    x0: d.cx + p0.1,
+                    y0: d.cy + p0.2,
+                    x1: d.cx + p1.1,
+                    y1: d.cy + p1.2,
+                    rad: p1.3,
+                    is_cw: p1.4,
+                })
+            }
+        } else if !d.rel_pts.is_empty() {
+            let m_pts = d.rel_pts.len()
+            if m_pts < 12u64 { continue }
+            for k in 0..m_pts {
+                let p0 = d.rel_pts[k]
+                let p1 = d.rel_pts[(k + 1u64) % m_pts]
+                segs.push(PrSeg {
+                    kind: 1u8,
+                    x0: d.cx + p0.0,
+                    y0: d.cy + p0.1,
+                    x1: d.cx + p1.0,
+                    y1: d.cy + p1.1,
+                    rad: 0.0,
+                    is_cw: false,
+                })
+            }
+        } else {
+            continue
+        }
+        if segs.len() < 9u64 { continue }
+
+        // Flatten to dense polyline and compute exact signed area & area centroid.
+        let pts = pr_flatten_segs(segs.view_of())
+        if pts.len() < 12u64 { continue }
+        let area2: f64 = 0.0
+        let acx_num: f64 = 0.0
+        let acy_num: f64 = 0.0
+        for i in 0..(pts.len() - 1u64) {
+            let x0 = pts[i].0; let y0 = pts[i].1
+            let x1 = pts[i + 1u64].0; let y1 = pts[i + 1u64].1
+            let cr = x0 * y1 - x1 * y0
+            area2 += cr
+            acx_num += (x0 + x1) * cr
+            acy_num += (y0 + y1) * cr
+        }
+        if area2.abs() < 2.0 { continue }
+        let cx_raw = acx_num / (3.0 * area2)
+        let cy_raw = acy_num / (3.0 * area2)
+        let cx = if cx_raw.abs() <= 0.02 { 0.0 } else { pr_round4(cx_raw) }
+        let cy = if cy_raw.abs() <= 0.02 { 0.0 } else { pr_round4(cy_raw) }
+
+        // ClearNC `polar_repeat` rotates CCW (+TAU/N); canonicalize CW contours to CCW when safe.
+        if area2 < 0.0 {
+            if used_eb.lookup(d.name) is .Some(_) { continue }
+            let rev_segs: Vec<PrSeg> = Vec.with_capacity(segs.len())
+            let m = segs.len()
+            for k in 0..m {
+                let sg = segs[m - 1u64 - k]
+                rev_segs.push(PrSeg {
+                    kind: sg.kind,
+                    x0: sg.x1,
+                    y0: sg.y1,
+                    x1: sg.x0,
+                    y1: sg.y0,
+                    rad: sg.rad,
+                    is_cw: !sg.is_cw,
+                })
+            }
+            segs = rev_segs
+            pts = pr_flatten_segs(segs.view_of())
+        }
+
+        // Verify simple CCW winding around `(cx, cy)` and genuinely non-circular radial profile.
+        let r_min: f64 = 1e30
+        let r_max: f64 = 0.0
+        let tot_dtheta: f64 = 0.0
+        for i in 0..(pts.len() - 1u64) {
+            let r = std.f64.hypot(pts[i].0 - cx, pts[i].1 - cy)
+            if r < r_min { r_min = r }
+            if r > r_max { r_max = r }
+            let a0 = pr_angle_0_tau(pts[i].0, pts[i].1, cx, cy)
+            let a1 = pr_angle_0_tau(pts[i + 1u64].0, pts[i + 1u64].1, cx, cy)
+            tot_dtheta += pr_wrap_dtheta(a0, a1)
+        }
+        if r_min < 0.5 || (r_max - r_min) < 0.25 { continue }
+        if (tot_dtheta - std.f64.TAU).abs() > 0.1 { continue }
+
+        let orig_buckets = pr_build_ang_buckets(pts.view_of(), cx, cy)
+        let check_stride = if pts.len() > 240u64 { pts.len() / 240u64 } else { 1u64 }
+        let max_n: u64 = if segs.len() / 2u64 < 60u64 { segs.len() / 2u64 } else { 60u64 }
+        if max_n < 3u64 { continue }
+
+        let best_n: u64 = 0u64
+        let best_sec: Vec<PrSeg> = []
+        let cand_n = max_n
+        while cand_n >= 3u64 {
+            let step_rad = std.f64.TAU / cand_n.to_f64()
+            let inv_ok = true
+            let pi: u64 = 0u64
+            while pi < pts.len() {
+                let (rx, ry) = pr_rot(pts[pi].0, pts[pi].1, cx, cy, step_rad)
+                if pr_dist_to_poly(rx, ry, cx, cy, pts.view_of(), orig_buckets.view_of()) > tol_mm {
+                    inv_ok = false
+                    break
+                }
+                pi += check_stride
+            }
+            if inv_ok {
+                // Try up to 16 evenly spaced start vertices and pick the lowest-Hausdorff 1-sector slice
+                // (tie-breaking on fewest segments when Hausdorff error is within 0.002mm).
+                let max_sec_segs = if old_lines > 5u64 { old_lines - 5u64 } else { 1u64 }
+                let m = segs.len()
+                let n_tries: u64 = if m < 16u64 { m } else { 16u64 }
+                let got_best = false
+                let cur_best_err: f64 = tol_mm + 1.0
+                let cur_best_len: u64 = max_sec_segs + 1u64
+                for ti in 0..n_tries {
+                    let si = (ti * m) / n_tries
+                    if pr_try_extract_sector(
+                        segs.view_of(), si, cand_n, cx, cy,
+                        pts.view_of(), orig_buckets.view_of(),
+                        tol_mm, max_sec_segs,
+                    ) is .Some((sec, err)) {
+                        let better = if !got_best {
+                            true
+                        } else if err + 0.002 < cur_best_err {
+                            true
+                        } else if (err - cur_best_err).abs() <= 0.002 && sec.len() < cur_best_len {
+                            true
+                        } else {
+                            false
+                        }
+                        if better {
+                            cur_best_err = err
+                            cur_best_len = sec.len()
+                            best_sec = sec
+                            got_best = true
+                        }
+                    }
+                }
+                if got_best {
+                    best_n = cand_n
+                    break
+                }
+            }
+            cand_n -= 1u64
+        }
+
+        if best_n >= 3u64 && !best_sec.is_empty() {
+            let new_lines: Vec<str> = Vec.with_capacity(best_sec.len() + 3u64)
+            let ind = leading_spaces(d.raw_lines[0u64])
+            let cx_s = if cx == 0.0 { "0" } else { fmt_pf4(cx) }
+            let cy_s = if cy == 0.0 { "0" } else { fmt_pf4(cy) }
+            new_lines.push("${ind}contour ${d.name} (polar_repeat: ${best_n}, center: (${cx_s}mm, ${cy_s}mm)) {")
+            new_lines.push("${ind}  start (${fmt_pf4(best_sec[0u64].x0)}mm, ${fmt_pf4(best_sec[0u64].y0)}mm);")
+            for sg in best_sec {
+                if sg.kind == 1u8 {
+                    new_lines.push("${ind}  line to (${fmt_pf4(sg.x1)}mm, ${fmt_pf4(sg.y1)}mm);")
+                } else {
+                    let dir_s = if sg.is_cw { "cw" } else { "ccw" }
+                    new_lines.push("${ind}  arc to (${fmt_pf4(sg.x1)}mm, ${fmt_pf4(sg.y1)}mm) rad ${fmt_pf4(sg.rad)}mm ${dir_s};")
+                }
+            }
+            new_lines.push("${ind}}")
+            let old_bytes: u64 = 0u64
+            for rl in d.raw_lines { old_bytes += rl.len() + 1u64 }
+            let new_bytes: u64 = 0u64
+            for nl in new_lines { new_bytes += nl.len() + 1u64 }
+            if new_lines.len() + 2u64 < old_lines && new_bytes < old_bytes {
+                repl_lines[di] = new_lines
+                has_repl[di] = true
+                folded_cnt += 1u32
+            }
+        }
+    }
+
+    if folded_cnt == 0u32 { return (copy_lines(lines), 0u32) }
+    let out: Vec<str> = Vec.with_capacity(n)
+    let li: u64 = 0u64
+    while li < n {
+        let rpl = false
+        for di in 0..decls.len() {
+            if has_repl[di] && decls[di].start_line == li {
+                for nl in repl_lines[di] { out.push(nl.clone()) }
+                li = decls[di].end_line
+                rpl = true
+                break
+            }
+        }
+        if rpl { continue }
+        out.push(lines[li].clone())
+        li += 1u64
+    }
+    (out, folded_cnt)
 }

@@ -453,3 +453,52 @@ test "pattern_fold W66 consolidates adjacent identical work_plane steps and dedu
     let (out2, _st2) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(appended)
     assert out2 == out
 }
+
+test "pattern_fold Pass 3P folds N-fold periodic line/arc and polygon contours into polar_repeat and guards asymmetric contours" {
+    // 1. 6-lobe periodic arc+line contour centered at (0, 0), with intentionally unequal segment counts
+    //    between lobes (lobe 0 splits one line into 2 colinear segments) -> folds to `polar_repeat: 6`!
+    let src = "clearnc v1\ncontour lobed_outer {\n  start (20.0000mm, 0.0000mm);\n"
+    let step_rad = std.f64.TAU / 6.0
+    for k in 0..6u64 {
+        let a0 = k.to_f64() * step_rad
+        let am = a0 + 0.5 * step_rad
+        let a1 = a0 + step_rad
+        let mx = 22.0 * am.cos()
+        let my = 22.0 * am.sin()
+        let ex = 20.0 * a1.cos()
+        let ey = 20.0 * a1.sin()
+        if k == 0u64 {
+            let hx = 0.5 * (20.0 * a0.cos() + mx)
+            let hy = 0.5 * (20.0 * a0.sin() + my)
+            src.push("  line to (${d2cnc_defeature_cam.cam_common.fmt_4(hx)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(hy)}mm);\n")
+        }
+        src.push("  line to (${d2cnc_defeature_cam.cam_common.fmt_4(mx)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(my)}mm);\n")
+        src.push("  arc to (${d2cnc_defeature_cam.cam_common.fmt_4(ex)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(ey)}mm) rad 14.0000mm cw;\n")
+    }
+    src.push("}\nsetup \"Op1\" {\n  step \"Cut\" {\n    profile_outside {\n      tool: em6\n      contour: lobed_outer\n      z_top: 0mm\n      z_bottom: -8mm\n    }\n  }\n}\n")
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert out.contains("contour lobed_outer (polar_repeat: 6, center: (0mm, 0mm)) {")
+    assert out.len() < src.len()
+    // Idempotency: re-running on already-folded polar_repeat contour leaves it verbatim!
+    let (out2, _st2) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+
+    // 2. Asymmetric contour (one lobe bumped by +1.0mm) MUST NOT fold!
+    let src_bad = "clearnc v1\ncontour asym_outer {\n  start (20.0000mm, 0.0000mm);\n"
+    for k in 0..6u64 {
+        let a0 = k.to_f64() * step_rad
+        let am = a0 + 0.5 * step_rad
+        let a1 = a0 + step_rad
+        let r_pk = if k == 2u64 { 23.0 } else { 22.0 }
+        let mx = r_pk * am.cos()
+        let my = r_pk * am.sin()
+        let ex = 20.0 * a1.cos()
+        let ey = 20.0 * a1.sin()
+        src_bad.push("  line to (${d2cnc_defeature_cam.cam_common.fmt_4(mx)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(my)}mm);\n")
+        src_bad.push("  line to (${d2cnc_defeature_cam.cam_common.fmt_4(ex)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(ey)}mm);\n")
+    }
+    src_bad.push("}\nsetup \"Op1\" {\n  step \"Cut\" {\n    profile_outside {\n      tool: em6\n      contour: asym_outer\n      z_top: 0mm\n      z_bottom: -8mm\n    }\n  }\n}\n")
+    let (out_b, _st_b) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src_bad)
+    assert !out_b.contains("polar_repeat")
+    assert out_b == src_bad
+}
