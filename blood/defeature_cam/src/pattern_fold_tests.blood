@@ -87,7 +87,23 @@ test "pattern_fold preserves contours referenced by contour: or edge_break field
     let src = "clearnc v1\ncontour c1 {\n  circle center: (20mm, 0mm), dia: 8mm\n}\ncontour c2 {\n  circle center: (0mm, 20mm), dia: 8mm\n}\ncontour c3 {\n  circle center: (-20mm, 0mm), dia: 8mm\n}\ncontour c4 {\n  circle center: (0mm, -20mm), dia: 8mm\n}\nsetup \"Op1\" {\n  step \"E1\" {\n    edge_break {\n      tool: ch1\n      contour: c1\n    }\n  }\n  step \"P1\" {\n    work_plane \"WP\" (tilt_b: 0deg, rotate_c: 0deg, origin: (0mm, 0mm, 0mm)) {\n      pocket {\n        tool: em4\n        boundary: c1\n        z_top: 0mm\n        z_bottom: -5mm\n      }\n    }\n  }\n  step \"P2\" {\n    work_plane \"WP\" (tilt_b: 0deg, rotate_c: 0deg, origin: (0mm, 0mm, 0mm)) {\n      pocket {\n        tool: em4\n        boundary: c2\n        z_top: 0mm\n        z_bottom: -5mm\n      }\n    }\n  }\n  step \"P3\" {\n    work_plane \"WP\" (tilt_b: 0deg, rotate_c: 0deg, origin: (0mm, 0mm, 0mm)) {\n      pocket {\n        tool: em4\n        boundary: c3\n        z_top: 0mm\n        z_bottom: -5mm\n      }\n    }\n  }\n  step \"P4\" {\n    work_plane \"WP\" (tilt_b: 0deg, rotate_c: 0deg, origin: (0mm, 0mm, 0mm)) {\n      pocket {\n        tool: em4\n        boundary: c4\n        z_top: 0mm\n        z_bottom: -5mm\n      }\n    }\n  }\n}\n"
     let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
     assert out.contains("contour c1 {")
-    assert st.contour_patterns_folded == 0u32
+    assert !out.contains("contour c2 {")
+    assert st.contour_patterns_folded == 1u32
+    assert out.len() < src.len()
+}
+
+test "pattern_fold folds multi-slab shared contours reusing one canonical contour" {
+    let src = "clearnc v1\ncontour h1 {\n  circle center: (20mm, 0mm), dia: 6mm\n}\ncontour h2 {\n  circle center: (0mm, 20mm), dia: 6mm\n}\ncontour h3 {\n  circle center: (-20mm, 0mm), dia: 6mm\n}\ncontour h4 {\n  circle center: (0mm, -20mm), dia: 6mm\n}\nsetup \"Op1\" {\n  step \"Slab1\" {\n    pocket {\n      tool: em4\n      boundary: h1\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n    pocket {\n      tool: em4\n      boundary: h2\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n    pocket {\n      tool: em4\n      boundary: h3\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n    pocket {\n      tool: em4\n      boundary: h4\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n  }\n  step \"Slab2\" {\n    pocket {\n      tool: em4\n      boundary: h1\n      z_top: -5mm\n      z_bottom: -10mm\n    }\n    pocket {\n      tool: em4\n      boundary: h2\n      z_top: -5mm\n      z_bottom: -10mm\n    }\n    pocket {\n      tool: em4\n      boundary: h3\n      z_top: -5mm\n      z_bottom: -10mm\n    }\n    pocket {\n      tool: em4\n      boundary: h4\n      z_top: -5mm\n      z_bottom: -10mm\n    }\n  }\n}\n"
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert st.contour_patterns_folded == 2u32
+    assert st.bolt_circles_folded == 2u32
+    assert out.contains("contour pf_wp_canon_1 {")
+    assert !out.contains("contour pf_wp_canon_2 {")
+    assert !out.contains("contour h1 {")
+    assert !out.contains("contour h2 {")
+    assert !out.contains("contour h3 {")
+    assert !out.contains("contour h4 {")
+    assert out.len() < src.len()
 }
 
 test "pattern_fold preserves work_plane parameters following rotate_c:" {
@@ -749,4 +765,99 @@ test "pattern_fold Pass 2W2 consolidates adjacent same-stage work_plane steps wi
     // Strict idempotency
     let (fc2, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(fc.clone())
     assert fc2 == fc
+}
+
+test "pattern_fold Pass 3 folds intra-step bare sibling pockets into grid and mirror patterns" {
+    let src = "clearnc v1\n"
+    src.push("contour a1 {\n  polygon points: [\n    (10.000mm, 5.000mm),\n    (14.000mm, 5.000mm),\n    (14.000mm, 9.000mm),\n    (10.000mm, 8.000mm)\n  ]\n}\n")
+    src.push("contour a2 {\n  polygon points: [\n    (25.000mm, 5.000mm),\n    (29.000mm, 5.000mm),\n    (29.000mm, 9.000mm),\n    (25.000mm, 8.000mm)\n  ]\n}\n")
+    src.push("contour m_pos {\n  polygon points: [\n    (30.000mm, 1.000mm),\n    (35.000mm, 1.000mm),\n    (35.000mm, 4.000mm),\n    (31.000mm, 4.000mm)\n  ]\n}\n")
+    src.push("contour m_neg {\n  polygon points: [\n    (-30.000mm, 1.000mm),\n    (-35.000mm, 1.000mm),\n    (-35.000mm, 4.000mm),\n    (-31.000mm, 4.000mm)\n  ]\n}\n")
+    src.push("setup \"Op1\" {\n")
+    src.push("  step \"Residual Op1 Slab 1\" {\n")
+    src.push("    pocket {\n      tool:      em_rs_4\n      boundary:  a1\n      z_top:     0.000mm\n      z_bottom:  -3.000mm\n    }\n")
+    src.push("    pocket {\n      tool:      em_rs_4\n      boundary:  a2\n      z_top:     0.000mm\n      z_bottom:  -3.000mm\n    }\n")
+    src.push("    pocket {\n      tool:      em_rs_3\n      boundary:  m_pos\n      z_top:     0.000mm\n      z_bottom:  -2.000mm\n    }\n")
+    src.push("    pocket {\n      tool:      em_rs_3\n      boundary:  m_neg\n      z_top:     0.000mm\n      z_bottom:  -2.000mm\n    }\n")
+    src.push("  }\n")
+    src.push("}\n")
+
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert st.grids_folded >= 1u32
+    assert st.mirrors_folded >= 1u32
+    assert out.contains("apply grid(origin: (12mm, 6.75mm), nx: 2, ny: 1, dx: 15mm, dy: 0mm)")
+    assert out.contains("apply mirror_x {")
+    assert !out.contains("contour a1 {")
+    assert !out.contains("contour a2 {")
+    assert !out.contains("contour m_neg {")
+    assert out.len() < src.len()
+    // Strict idempotency
+    let (out2, _st2) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+}
+
+test "pattern_fold Pass 4C merges coaxial split arcs and collinear segments" {
+    let src = "clearnc v1\n"
+    src.push("contour c_fillet {\n")
+    src.push("  start (0.0000mm, 0.0000mm);\n")
+    src.push("  line to (10.0000mm, 0.0000mm);\n")
+    src.push("  line to (20.0000mm, 0.0000mm);\n")
+    src.push("  arc to (25.0000mm, 1.3397mm) rad 10.0000mm ccw;\n")
+    src.push("  line to (25.2992mm, 1.5195mm);\n")
+    src.push("  arc to (28.6603mm, 5.0000mm) rad 10.0000mm ccw;\n")
+    src.push("  arc to (30.0000mm, 10.0000mm) rad 10.0000mm ccw;\n")
+    src.push("  line to (30.0000mm, 20.0000mm);\n")
+    src.push("  line to (0.0000mm, 20.0000mm);\n")
+    src.push("  line to (0.0000mm, 0.0000mm);\n")
+    src.push("}\n")
+    src.push("setup \"Op1\" {\n  step \"S1\" {\n    pocket {\n      tool: em4\n      boundary: c_fillet\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n  }\n}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert out.len() < src.len()
+    assert out.contains("arc to (30mm, 10mm) rad ")
+    assert out.contains(" ccw;")
+    assert !out.contains("25.2992mm")
+    assert !out.contains("25mm, 1.3397mm")
+    assert !out.contains("10mm, 0mm")
+    // Strict idempotency
+    let (out2, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+}
+
+test "pattern_fold Pass 4C enforces strict one-sided gouge safety on boundary contours" {
+    // CCW boundary contour:
+    // - Bottom edge dips INWARD (+Y = +0.006mm): collapsing would cut OUTWARD (GOUGE!) -> MUST PRESERVE!
+    // - Top edge bulges OUTWARD (+Y = +20.006mm): collapsing shifts INWARD (SAFE stock!) -> MAY COLLAPSE!
+    let src = "clearnc v1\n"
+    src.push("contour c_one_sided {\n")
+    src.push("  start (0.0000mm, 0.0000mm);\n")
+    src.push("  line to (10.0000mm, 0.0060mm);\n")
+    src.push("  line to (20.0000mm, 0.0000mm);\n")
+    src.push("  line to (20.0000mm, 20.0000mm);\n")
+    src.push("  line to (10.0000mm, 20.0060mm);\n")
+    src.push("  line to (0.0000mm, 20.0000mm);\n")
+    src.push("  line to (0.0000mm, 0.0000mm);\n")
+    src.push("}\n")
+    src.push("setup \"Op1\" {\n  step \"S1\" {\n    pocket {\n      tool: em4\n      boundary: c_one_sided\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n  }\n}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert out.contains("0.006mm")
+    assert !out.contains("20.006mm")
+    assert out.len() < src.len()
+}
+
+test "pattern_fold Pass 4C collapses multi-arc full circle into circle primitive" {
+    let src = "clearnc v1\n"
+    src.push("contour c_circ {\n")
+    src.push("  start (15.0000mm, -3.0000mm);\n")
+    src.push("  arc to (5.0000mm, 7.0000mm) rad 10.0000mm ccw;\n")
+    src.push("  arc to (-5.0000mm, -3.0000mm) rad 10.0000mm ccw;\n")
+    src.push("  arc to (5.0000mm, -13.0000mm) rad 10.0000mm ccw;\n")
+    src.push("  arc to (15.0000mm, -3.0000mm) rad 10.0000mm ccw;\n")
+    src.push("}\n")
+    src.push("setup \"Op1\" {\n  step \"S1\" {\n    pocket {\n      tool: em4\n      boundary: c_circ\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n  }\n}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert out.contains("circle center: (5mm, -3mm), dia: 20mm")
+    assert out.len() < src.len()
 }
