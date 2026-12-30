@@ -28,6 +28,7 @@ pub struct PatternFoldStats {
     pub polar_repeats_folded: u32 = 0u32
     pub contour_patterns_folded: u32 = 0u32
     pub offsets_folded: u32 = 0u32
+    pub p2b_surfaces_folded: u32 = 0u32
     pub ops_collapsed: u32 = 0u32
 }
 
@@ -2884,9 +2885,16 @@ priv fn parse_top_apply_step(lines: [str], decls: [ContourDecl], setup_id: u32, 
     for li in (ai + 1u64)..(aj - 1u64) {
         let tl = trim_s(lines[li])
         if tl.starts_with("apply ") || tl.starts_with("repeat ") || tl.starts_with("work_plane") { return .None }
-        if op_kind.is_empty() && (is_contour_op_header(tl) || is_point_op_header(tl)) {
+        if op_kind.is_empty() && (is_contour_op_header(tl) || is_point_op_header(tl) || tl == "surface_finish {") {
             let sp = find_sub_from(tl, " ", 0u64)
             op_kind = if sp > 0i64 { tl[0u64..sp.to_u64()].clone() } else { tl.clone() }
+            if op_kind == "surface_finish" { sym_ok = false }
+        }
+        if op_kind == "surface_finish" && tl.starts_with("surface:") {
+            let sexpr = trim_s(tl[8u64..tl.len()]).clone()
+            if parse_p2b_surface_expr(sexpr) is .Some(ps) {
+                sym_ok = p2b_is_self_mirror_xy(ps)
+            }
         }
         if tl.starts_with("boundary:") || tl.starts_with("contour:") || tl.starts_with("path:") {
             let col = find_sub_from(tl, ":", 0u64)
@@ -3060,12 +3068,13 @@ priv fn fold_nested_apply_steps(lines: [str], mut stats: PatternFoldStats) -> Ve
         }
     }
 
-    // 2F-2: Merge directly adjacent bare `apply mirror_x` (or `apply mirror_y`) steps of the same `op_kind`.
+    // 2F-2: Merge directly adjacent bare `apply mirror_x` / `apply mirror_y` / identical `apply grid(...)`
+    //       steps of the same `op_kind`.
     let a = 0u64
     while a < blks.len() {
         if used[a] { a += 1u64; continue }
         let ba = blks[a]
-        if ba.kind != "mirror_x" && ba.kind != "mirror_y" { a += 1u64; continue }
+        if ba.kind != "mirror_x" && ba.kind != "mirror_y" && ba.kind != "grid" { a += 1u64; continue }
         let run: Vec<u64> = [a]
         let cur_end = ba.end_line
         let b = a + 1u64
@@ -3073,6 +3082,16 @@ priv fn fold_nested_apply_steps(lines: [str], mut stats: PatternFoldStats) -> Ve
             if used[b] { break }
             let bb = blks[b]
             if bb.setup_id != ba.setup_id || bb.kind != ba.kind || bb.op_kind != ba.op_kind { break }
+            if ba.kind == "grid" {
+                if bb.nx != ba.nx || bb.ny != ba.ny
+                    || (bb.ox - ba.ox).abs() > FOLD_POS_TOL_MM
+                    || (bb.oy - ba.oy).abs() > FOLD_POS_TOL_MM
+                    || (bb.dx - ba.dx).abs() > FOLD_POS_TOL_MM
+                    || (bb.dy - ba.dy).abs() > FOLD_POS_TOL_MM
+                {
+                    break
+                }
+            }
             // Must be directly adjacent (only blank/comment lines between `cur_end` and `bb.start_line`).
             let adj_ok = true
             for li in cur_end..bb.start_line {
@@ -3086,10 +3105,17 @@ priv fn fold_nested_apply_steps(lines: [str], mut stats: PatternFoldStats) -> Ve
         }
         if run.len() >= 2u64 {
             let ind = ba.indent
-            let repl: Vec<str> = [
-                "${ind}step \"Mirrored ${ba.op_kind}s (${run.len()}x ${ba.kind})\" {",
-                "${ind}  apply ${ba.kind} {",
-            ]
+            let repl: Vec<str> = if ba.kind == "grid" {
+                [
+                    "${ind}step \"Patterned ${ba.op_kind}s (${run.len()}x grid)\" {",
+                    "${ind}  apply grid(origin: (${fmt_pf(ba.ox)}mm, ${fmt_pf(ba.oy)}mm), nx: ${ba.nx}, ny: ${ba.ny}, dx: ${fmt_pf(ba.dx)}mm, dy: ${fmt_pf(ba.dy)}mm) {",
+                ]
+            } else {
+                [
+                    "${ind}step \"Mirrored ${ba.op_kind}s (${run.len()}x ${ba.kind})\" {",
+                    "${ind}  apply ${ba.kind} {",
+                ]
+            }
             for ri in run {
                 for il in blks[ri].inner_lines {
                     repl.push(il.clone())
@@ -3169,8 +3195,10 @@ pub fn fold_clearnc_patterns_with_stats(src: str) -> (str, PatternFoldStats) {
     let lines = split_lines_keep(src)
     let pass1 = fold_at_lists_in_lines(lines.view_of(), mut stats)
     let pass2 = fold_sibling_steps(pass1.view_of(), mut stats)
-    let pass2f = fold_nested_apply_steps(pass2.view_of(), mut stats)
-    let pass3 = fold_sibling_wp_ops(pass2f.view_of(), mut stats)
+    let pass2p = fold_p2b_surface_steps(pass2.view_of(), mut stats)
+    let pass2f = fold_nested_apply_steps(pass2p.view_of(), mut stats)
+    let pass2r = fold_adjacent_repeat_steps(pass2f.view_of())
+    let pass3 = fold_sibling_wp_ops(pass2r.view_of(), mut stats)
     let pre_off = join_lines(pass3.view_of())
     let (folded_raw, off_cnt) = fold_derived_offsets(pre_off)
     stats.offsets_folded = off_cnt
@@ -3181,6 +3209,7 @@ pub fn fold_clearnc_patterns_with_stats(src: str) -> (str, PatternFoldStats) {
         || stats.mirrors_folded > 0u32
         || stats.axial_repeats_folded > 0u32
         || stats.polar_repeats_folded > 0u32
+        || stats.p2b_surfaces_folded > 0u32
         || stats.offsets_folded > 0u32
     let folded = if any_folded { collapse_blank_lines(folded_raw) } else { folded_raw }
     // Strictly monotonic size guarantee: never return a larger program than the input!
@@ -3389,4 +3418,1186 @@ pub fn fold_derived_offsets(src: str) -> (str, u32) {
         return (src.clone(), 0u32)
     }
     (folded, folded_cnt)
+}
+
+
+// ---------------------------------------------------------------------------
+// Pass 2P: Analytic P2B `surface_finish` Pattern, Polar Repeat & Mirror Folding
+// ---------------------------------------------------------------------------
+
+priv struct P2bSurfSpec {
+    kind: str         // "cylinder" | "cone" | "torus" | "sphere"
+    origin: [f64; 3]
+    axis: [f64; 3]
+    ref_x: [f64; 3]
+    ref_y: [f64; 3]
+    rad: f64
+    r0: f64
+    r1: f64
+    major_r: f64
+    minor_r: f64
+    convex: bool
+    u0: f64
+    u1: f64
+    v0: f64
+    v1: f64
+    nu: i64
+    nv: i64
+    clearance: f64
+    off_bot_str: str
+    off_bot_mode: u8  // 0=scalar, 1=1D list, 2=2D list
+    off_bot_scalar: f64
+    pts: Vec<[f64; 3]>
+    nrms: Vec<[f64; 3]>
+    centroid: [f64; 3]
+}
+
+priv struct P2bSurfStep {
+    setup_id: u32
+    start_line: u64
+    end_line: u64
+    indent: str
+    tool: str
+    scallop_mm: f64
+    scallop_str: str
+    surf_raw_expr: str
+    extra_lines: Vec<str>
+    spec: P2bSurfSpec
+}
+
+priv fn fmt_pf5(v: f64) -> str {
+    if v.is_nan() || v.is_infinite() { return "0" }
+    let clean = if v.abs() < 0.000005 { 0.0 } else { v }
+    let neg = clean < 0.0
+    let scaled = (clean.abs() * 100000.0 + 0.5).floor().to_u64()
+    if scaled == 0u64 { return "0" }
+    let whole = scaled / 100000u64
+    let frac = scaled % 100000u64
+    let s = if neg { "-${whole}" } else { "${whole}" }
+    if frac == 0u64 { return s }
+    let d1 = frac / 10000u64
+    let d2 = (frac / 1000u64) % 10u64
+    let d3 = (frac / 100u64) % 10u64
+    let d4 = (frac / 10u64) % 10u64
+    let d5 = frac % 10u64
+    if d5 != 0u64 { "${s}.${d1}${d2}${d3}${d4}${d5}" }
+    else if d4 != 0u64 { "${s}.${d1}${d2}${d3}${d4}" }
+    else if d3 != 0u64 { "${s}.${d1}${d2}${d3}" }
+    else if d2 != 0u64 { "${s}.${d1}${d2}" }
+    else { "${s}.${d1}" }
+}
+
+priv fn p2b_v3_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+priv fn p2b_v3_scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+priv fn p2b_v3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn p2b_v3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn p2b_v3_norm(a: [f64; 3]) -> Option<[f64; 3]> {
+    let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+    if l <= 1e-12 || !l.is_finite() { .None } else { .Some([a[0] / l, a[1] / l, a[2] / l]) }
+}
+
+priv fn p2b_v3_dist(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0]
+    let dy = a[1] - b[1]
+    let dz = a[2] - b[2]
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+priv fn parse_vec3_any(s: str) -> Option<[f64; 3]> {
+    let t = trim_s(s)
+    if !t.starts_with("(") || !t.ends_with(")") { return .None }
+    let inner = t[1u64..t.len() - 1u64]
+    let c1 = find_sub_from(inner, ",", 0u64)
+    if c1 < 0i64 { return .None }
+    let c2 = find_sub_from(inner, ",", c1.to_u64() + 1u64)
+    if c2 < 0i64 { return .None }
+    let .Some((x, _)) = parse_num_prefix(inner[0u64..c1.to_u64()]) else { return .None }
+    let .Some((y, _)) = parse_num_prefix(inner[c1.to_u64() + 1u64..c2.to_u64()]) else { return .None }
+    let .Some((z, _)) = parse_num_prefix(inner[c2.to_u64() + 1u64..inner.len()]) else { return .None }
+    .Some([x, y, z])
+}
+
+priv fn parse_range_any(s: str) -> Option<(f64, f64)> {
+    let dd = find_sub_from(s, "..", 0u64)
+    if dd < 0i64 { return .None }
+    let .Some((a, _)) = parse_num_prefix(s[0u64..dd.to_u64()]) else { return .None }
+    let .Some((b, _)) = parse_num_prefix(s[dd.to_u64() + 2u64..s.len()]) else { return .None }
+    .Some((a, b))
+}
+
+priv fn parse_p2b_surface_expr(expr: str) -> Option<P2bSurfSpec> {
+    let t = trim_s(expr)
+    let lp = find_sub_from(t, "(", 0u64)
+    if lp <= 0i64 || !t.ends_with(")") { return .None }
+    let kind = trim_s(t[0u64..lp.to_u64()]).clone()
+    if kind != "cylinder" && kind != "cone" && kind != "torus" && kind != "sphere" {
+        return .None
+    }
+    let inner = t[lp.to_u64() + 1u64..t.len() - 1u64]
+    // Split top-level `key: val` pairs respecting nested `(...)` and `[...]`.
+    let keys: Vec<str> = []
+    let vals: Vec<str> = []
+    let depth: i64 = 0i64
+    let seg_start: u64 = 0u64
+    let n = inner.len()
+    let i: u64 = 0u64
+    while i <= n {
+        let at_end = i == n
+        let is_sep = false
+        if !at_end {
+            let b = inner.byte(i)
+            if b == 40u8 || b == 91u8 { depth += 1i64 }
+            else if b == 41u8 || b == 93u8 { depth -= 1i64 }
+            else if b == 44u8 && depth == 0i64 { is_sep = true }
+        }
+        if at_end || is_sep {
+            let item = trim_s(inner[seg_start..i])
+            if !item.is_empty() {
+                let col = find_sub_from(item, ":", 0u64)
+                if col > 0i64 {
+                    keys.push(trim_s(item[0u64..col.to_u64()]).clone())
+                    vals.push(trim_s(item[col.to_u64() + 1u64..item.len()]).clone())
+                }
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if depth != 0i64 { return .None }
+
+    let has_origin = false
+    let has_axis = false
+    let has_ref_x = false
+    let has_u = false
+    let has_v = false
+    let origin: [f64; 3] = [0.0, 0.0, 0.0]
+    let axis_raw: [f64; 3] = [0.0, 0.0, 1.0]
+    let ref_raw: [f64; 3] = [1.0, 0.0, 0.0]
+    let rad = 0.0
+    let r0 = 0.0
+    let r1 = 0.0
+    let major_r = 0.0
+    let minor_r = 0.0
+    let convex = false
+    let u0 = 0.0; let u1 = 0.0
+    let v0 = 0.0; let v1 = 0.0
+    let nu: i64 = 16i64
+    let nv: i64 = 8i64
+    let clearance = 0.0
+    let off_bot_str = "0mm"
+    let off_bot_mode: u8 = 0u8
+    let off_bot_scalar = 0.0
+
+    for ki in 0..keys.len() {
+        let k = keys[ki]
+        let v = vals[ki]
+        if k == "origin" {
+            let .Some(ov) = parse_vec3_any(v) else { return .None }
+            origin = ov
+            has_origin = true
+        } else if k == "axis" {
+            let .Some(av) = parse_vec3_any(v) else { return .None }
+            axis_raw = av
+            has_axis = true
+        } else if k == "ref_x" {
+            let .Some(rv) = parse_vec3_any(v) else { return .None }
+            ref_raw = rv
+            has_ref_x = true
+        } else if k == "rad" {
+            let .Some(rv) = parse_mm_val(v) else { return .None }
+            rad = rv
+        } else if k == "r0" {
+            let .Some(rv) = parse_mm_val(v) else { return .None }
+            r0 = rv
+        } else if k == "r1" {
+            let .Some(rv) = parse_mm_val(v) else { return .None }
+            r1 = rv
+        } else if k == "major_r" {
+            let .Some(rv) = parse_mm_val(v) else { return .None }
+            major_r = rv
+        } else if k == "minor_r" {
+            let .Some(rv) = parse_mm_val(v) else { return .None }
+            minor_r = rv
+        } else if k == "convex" {
+            if v == "true" { convex = true }
+            else if v == "false" { convex = false }
+            else { return .None }
+        } else if k == "u" {
+            let .Some((a, b)) = parse_range_any(v) else { return .None }
+            u0 = a; u1 = b
+            has_u = true
+        } else if k == "v" {
+            let .Some((a, b)) = parse_range_any(v) else { return .None }
+            v0 = a; v1 = b
+            has_v = true
+        } else if k == "nu" {
+            let .Some((nv_f, _)) = parse_num_prefix(v) else { return .None }
+            nu = nv_f.round().to_i64()
+        } else if k == "nv" {
+            let .Some((nv_f, _)) = parse_num_prefix(v) else { return .None }
+            nv = nv_f.round().to_i64()
+        } else if k == "clearance" {
+            let .Some(cv) = parse_mm_val(v) else { return .None }
+            clearance = cv
+        } else if k == "off_bot" {
+            off_bot_str = v.clone()
+            if v.starts_with("[") {
+                let inner_ob = trim_s(v[1u64..v.len()])
+                off_bot_mode = if inner_ob.starts_with("[") { 2u8 } else { 1u8 }
+            } else {
+                let .Some(obv) = parse_mm_val(v) else { return .None }
+                off_bot_scalar = obv
+                off_bot_mode = 0u8
+            }
+        } else {
+            // Unknown surface parameter: decline to fold conservatively.
+            return .None
+        }
+    }
+    if !has_origin || !has_axis || !has_ref_x || !has_u || !has_v || nu < 2i64 || nv < 2i64 {
+        return .None
+    }
+    let .Some(ax) = p2b_v3_norm(axis_raw) else { return .None }
+    let proj = p2b_v3_dot(ref_raw, ax)
+    let ex_raw = [ref_raw[0] - ax[0] * proj, ref_raw[1] - ax[1] * proj, ref_raw[2] - ax[2] * proj]
+    let .Some(ex) = p2b_v3_norm(ex_raw) else { return .None }
+    let ey = p2b_v3_cross(ax, ex)
+
+    // Precompute exact 3x3 sample grid + outward normals matching `expander.blood:960-985`.
+    let deg2rad = std.f64.PI / 180.0
+    let n_sign = if convex { 1.0 } else { -1.0 }
+    let dr_dv = if kind == "cone" && (v1 - v0).abs() > 1e-9 { (r1 - r0) / (v1 - v0) } else { 0.0 }
+    let pts: Vec<[f64; 3]> = Vec.with_capacity(9u64)
+    let nrms: Vec<[f64; 3]> = Vec.with_capacity(9u64)
+    let cx = 0.0; let cy = 0.0; let cz = 0.0
+    for si in 0..3u64 {
+        let tu = si.to_f64() * 0.5
+        let u = (u0 + (u1 - u0) * tu) * deg2rad
+        let r_dir = p2b_v3_add(p2b_v3_scale(ex, u.cos()), p2b_v3_scale(ey, u.sin()))
+        // Symmetric quadrature `(si + 0.5)/3` for unbiased centroid on closed 360deg rings & partial arcs.
+        let tu_c = (si.to_f64() + 0.5) / 3.0
+        let u_c = (u0 + (u1 - u0) * tu_c) * deg2rad
+        let r_dir_c = p2b_v3_add(p2b_v3_scale(ex, u_c.cos()), p2b_v3_scale(ey, u_c.sin()))
+        for sj in 0..3u64 {
+            let tv = sj.to_f64() * 0.5
+            let v = v0 + (v1 - v0) * tv
+            let tv_c = (sj.to_f64() + 0.5) / 3.0
+            let v_c = v0 + (v1 - v0) * tv_c
+            let pt: [f64; 3] = [0.0, 0.0, 0.0]
+            let pt_c: [f64; 3] = [0.0, 0.0, 0.0]
+            let n_out = r_dir
+            if kind == "cylinder" {
+                pt = p2b_v3_add(origin, p2b_v3_add(p2b_v3_scale(ax, v), p2b_v3_scale(r_dir, rad)))
+                pt_c = p2b_v3_add(origin, p2b_v3_add(p2b_v3_scale(ax, v_c), p2b_v3_scale(r_dir_c, rad)))
+                n_out = r_dir
+            } else if kind == "cone" {
+                let rv = r0 + (r1 - r0) * tv
+                let rv_c = r0 + (r1 - r0) * tv_c
+                pt = p2b_v3_add(origin, p2b_v3_add(p2b_v3_scale(ax, v), p2b_v3_scale(r_dir, rv)))
+                pt_c = p2b_v3_add(origin, p2b_v3_add(p2b_v3_scale(ax, v_c), p2b_v3_scale(r_dir_c, rv_c)))
+                let nr = p2b_v3_add(r_dir, p2b_v3_scale(ax, -dr_dv))
+                n_out = p2b_v3_norm(nr) ?? r_dir
+            } else if kind == "torus" {
+                let vr = v * deg2rad
+                let vr_c = v_c * deg2rad
+                let tn = p2b_v3_add(p2b_v3_scale(r_dir, vr.cos()), p2b_v3_scale(ax, vr.sin()))
+                let tn_c = p2b_v3_add(p2b_v3_scale(r_dir_c, vr_c.cos()), p2b_v3_scale(ax, vr_c.sin()))
+                pt = p2b_v3_add(origin, p2b_v3_add(p2b_v3_scale(r_dir, major_r), p2b_v3_scale(tn, minor_r)))
+                pt_c = p2b_v3_add(origin, p2b_v3_add(p2b_v3_scale(r_dir_c, major_r), p2b_v3_scale(tn_c, minor_r)))
+                n_out = tn
+            } else {
+                let vr = v * deg2rad
+                let vr_c = v_c * deg2rad
+                let sd = p2b_v3_add(p2b_v3_scale(r_dir, vr.cos()), p2b_v3_scale(ax, vr.sin()))
+                let sd_c = p2b_v3_add(p2b_v3_scale(r_dir_c, vr_c.cos()), p2b_v3_scale(ax, vr_c.sin()))
+                pt = p2b_v3_add(origin, p2b_v3_scale(sd, rad))
+                pt_c = p2b_v3_add(origin, p2b_v3_scale(sd_c, rad))
+                n_out = sd
+            }
+            let nrm = p2b_v3_scale(n_out, n_sign)
+            pts.push(pt)
+            nrms.push(nrm)
+            cx += pt_c[0]; cy += pt_c[1]; cz += pt_c[2]
+        }
+    }
+    .Some(P2bSurfSpec {
+        kind, origin, axis: ax, ref_x: ex, ref_y: ey,
+        rad, r0, r1, major_r, minor_r, convex,
+        u0, u1, v0, v1, nu, nv, clearance,
+        off_bot_str, off_bot_mode, off_bot_scalar,
+        pts, nrms,
+        centroid: [cx / 9.0, cy / 9.0, cz / 9.0],
+    })
+}
+
+priv fn p2b_is_self_mirror_xy(sp: P2bSurfSpec) -> bool {
+    sp.origin[0].abs() <= 0.01
+        && sp.origin[1].abs() <= 0.01
+        && sp.axis[2].abs() >= 0.9999
+        && (sp.u1 - sp.u0).abs() >= 359.5
+        && sp.off_bot_mode == 0u8
+}
+
+priv fn p2b_surf_expr_with_origin(raw_expr: str, ox: f64, oy: f64, oz: f64) -> Option<str> {
+    let oi = find_sub_from(raw_expr, "origin:", 0u64)
+    if oi < 0i64 { return .None }
+    let lp = find_sub_from(raw_expr, "(", oi.to_u64())
+    if lp < 0i64 { return .None }
+    let rp = find_sub_from(raw_expr, ")", lp.to_u64())
+    if rp <= lp { return .None }
+    let before = raw_expr[0u64..lp.to_u64()]
+    let after = raw_expr[rp.to_u64() + 1u64..raw_expr.len()]
+    .Some("${before}(${fmt_pf5(ox)}mm, ${fmt_pf5(oy)}mm, ${fmt_pf5(oz)}mm)${after}")
+}
+
+priv fn try_parse_p2b_surf_step(lines: [str], setup_id: u32, sline: u64, eline: u64) -> Option<P2bSurfStep> {
+    if eline <= sline + 4u64 { return .None }
+    let t0 = trim_s(lines[sline])
+    if !t0.starts_with("step ") || !t0.ends_with("{") { return .None }
+    let sf_start: i64 = -1i64
+    let sf_end: u64 = 0u64
+    let k = sline + 1u64
+    while k < eline - 1u64 {
+        let tk = trim_s(lines[k])
+        if tk.is_empty() || tk.starts_with("//") { k += 1u64; continue }
+        if sf_start < 0i64 && tk == "surface_finish {" {
+            sf_start = k.to_i64()
+            let bd = brace_delta(lines[k])
+            let m = k + 1u64
+            while m < eline && bd > 0i64 {
+                bd += brace_delta(lines[m])
+                m += 1u64
+            }
+            if bd != 0i64 { return .None }
+            sf_end = m
+            k = m
+            continue
+        }
+        return .None
+    }
+    if sf_start < 0i64 { return .None }
+    let tool = ""
+    let surf_expr = ""
+    let scallop_str = ""
+    let scallop_mm = 0.0
+    let has_scallop = false
+    let extra: Vec<str> = []
+    for li in (sf_start.to_u64() + 1u64)..(sf_end - 1u64) {
+        let tl = trim_s(lines[li])
+        if tl.is_empty() || tl.starts_with("//") { continue }
+        if tl.starts_with("tool:") {
+            tool = trim_s(tl[5u64..tl.len()]).clone()
+        } else if tl.starts_with("surface:") {
+            surf_expr = trim_s(tl[8u64..tl.len()]).clone()
+        } else if tl.starts_with("scallop:") {
+            scallop_str = trim_s(tl[8u64..tl.len()]).clone()
+            let .Some(sv) = parse_mm_val(scallop_str) else { return .None }
+            scallop_mm = sv
+            has_scallop = true
+        } else if tl.starts_with("patch_rows:") || tl.starts_with("top_rows:") {
+            return .None
+        } else {
+            extra.push(tl.clone())
+        }
+    }
+    if tool.is_empty() || surf_expr.is_empty() || !has_scallop { return .None }
+    let .Some(spec) = parse_p2b_surface_expr(surf_expr) else { return .None }
+    .Some(P2bSurfStep {
+        setup_id,
+        start_line: sline,
+        end_line: eline,
+        indent: leading_spaces(lines[sline]).clone(),
+        tool,
+        scallop_mm,
+        scallop_str,
+        surf_raw_expr: surf_expr,
+        extra_lines: extra,
+        spec,
+    })
+}
+
+priv fn p2b_base_compatible(a: P2bSurfStep, b: P2bSurfStep) -> bool {
+    if a.setup_id != b.setup_id || a.tool != b.tool { return false }
+    if a.extra_lines.len() != b.extra_lines.len() { return false }
+    for i in 0..a.extra_lines.len() {
+        if a.extra_lines[i] != b.extra_lines[i] { return false }
+    }
+    let sa = a.spec
+    let sb = b.spec
+    if sa.kind != sb.kind || sa.convex != sb.convex || sa.nu != sb.nu || sa.nv != sb.nv { return false }
+    if (sa.clearance - sb.clearance).abs() > 0.02 { return false }
+    if (a.scallop_mm - b.scallop_mm).abs() > 0.02 { return false }
+    if sa.off_bot_mode != sb.off_bot_mode { return false }
+    if sa.off_bot_mode == 0u8 {
+        if (sa.off_bot_scalar - sb.off_bot_scalar).abs() > 0.005 { return false }
+    } else {
+        if sa.off_bot_str != sb.off_bot_str { return false }
+    }
+    if sa.kind == "cylinder" || sa.kind == "sphere" {
+        if (sa.rad - sb.rad).abs() > 0.015 { return false }
+    } else if sa.kind == "cone" {
+        if (sa.r0 - sb.r0).abs() > 0.015 || (sa.r1 - sb.r1).abs() > 0.015 { return false }
+    } else {
+        if (sa.major_r - sb.major_r).abs() > 0.015 || (sa.minor_r - sb.minor_r).abs() > 0.015 { return false }
+    }
+    true
+}
+
+/// Exact 3x3 sample-grid + outward-normal equivalence check under transform `mode`:
+///   mode 0: XY translate `(dx = p0, dy = p1, dz = 0)`
+///   mode 1: Z translate `(0, 0, dz = p0)`
+///   mode 2: Z rotation by `deg = p2` around `(rcx = p0, rcy = p1)`
+///   mode 3: mirror_x `(-x, y, z)`
+///   mode 4: mirror_y `(x, -y, z)`
+priv fn p2b_grids_match(
+    a: P2bSurfSpec,
+    b: P2bSurfSpec,
+    mode: u8,
+    p0: f64,
+    p1: f64,
+    p2: f64,
+    tol_mm: f64,
+) -> bool {
+    let rad = if mode == 2u8 { p2 * (std.f64.PI / 180.0) } else { 0.0 }
+    let ca = rad.cos()
+    let sa_v = rad.sin()
+    let allow_rev_u = a.off_bot_mode != 2u8
+    let allow_rev_v = a.off_bot_mode == 0u8
+    for ru_i in 0..2u64 {
+        if ru_i == 1u64 && !allow_rev_u { continue }
+        for rv_i in 0..2u64 {
+            if rv_i == 1u64 && !allow_rev_v { continue }
+            let ok = true
+            for gi in 0..3u64 {
+                for gj in 0..3u64 {
+                    let ai = gi * 3u64 + gj
+                    let bgi = if ru_i == 1u64 { 2u64 - gi } else { gi }
+                    let bgj = if rv_i == 1u64 { 2u64 - gj } else { gj }
+                    let bi = bgi * 3u64 + bgj
+                    let pa = a.pts[ai]
+                    let na = a.nrms[ai]
+                    let tp: [f64; 3] = [0.0, 0.0, 0.0]
+                    let tn: [f64; 3] = [0.0, 0.0, 0.0]
+                    if mode == 0u8 {
+                        tp = [pa[0] + p0, pa[1] + p1, pa[2]]
+                        tn = na
+                    } else if mode == 1u8 {
+                        tp = [pa[0], pa[1], pa[2] + p0]
+                        tn = na
+                    } else if mode == 2u8 {
+                        let dx = pa[0] - p0
+                        let dy = pa[1] - p1
+                        tp = [p0 + dx * ca - dy * sa_v, p1 + dx * sa_v + dy * ca, pa[2]]
+                        tn = [na[0] * ca - na[1] * sa_v, na[0] * sa_v + na[1] * ca, na[2]]
+                    } else if mode == 3u8 {
+                        tp = [-pa[0], pa[1], pa[2]]
+                        tn = [-na[0], na[1], na[2]]
+                    } else {
+                        tp = [pa[0], -pa[1], pa[2]]
+                        tn = [na[0], -na[1], na[2]]
+                    }
+                    if p2b_v3_dist(tp, b.pts[bi]) > tol_mm {
+                        ok = false
+                        break
+                    }
+                    if p2b_v3_dot(tn, b.nrms[bi]) < 0.995 {
+                        ok = false
+                        break
+                    }
+                }
+                if !ok { break }
+            }
+            if ok { return true }
+        }
+    }
+    false
+}
+
+priv fn p2b_reorder_safe(lines: [str], steps: [P2bSurfStep], a: u64, b: u64) -> bool {
+    if b <= a { return true }
+    let su_a = steps[a].setup_id
+    if steps[b].setup_id != su_a { return false }
+    let cur = steps[a].end_line
+    let limit = steps[b].start_line
+    let si = a + 1u64
+    while cur < limit {
+        if si < b && cur == steps[si].start_line {
+            if steps[si].setup_id != su_a { return false }
+            cur = steps[si].end_line
+            si += 1u64
+            continue
+        }
+        let t = trim_s(lines[cur])
+        if t.starts_with("step ") && t.ends_with("{") { return false }
+        cur += 1u64
+    }
+    true
+}
+
+priv fn p2b_emit_op_lines(st: P2bSurfStep, surf_expr: str, pad: str) -> Vec<str> {
+    let out: Vec<str> = [
+        "${pad}surface_finish {",
+        "${pad}  tool:    ${st.tool}",
+        "${pad}  surface: ${surf_expr}",
+        "${pad}  scallop: ${st.scallop_str}",
+    ]
+    for el in st.extra_lines {
+        out.push("${pad}  ${el}")
+    }
+    out.push("${pad}}")
+    out
+}
+
+/// Pass 2P: Folds analytic P2B `surface_finish` ops (`cylinder`/`cone`/`torus`/`sphere`) into:
+///   - `apply bolt_circle` / `apply grid` / 1D linear `grid` (XY translations, multi-subset)
+///   - `repeat N as i { work_plane (rotate_c: i * (360deg / N), origin: (rcx, rcy, 0mm)) }`
+///   - `apply axial_repeat(count: N, pitch_z: Pmm)` (equal-pitch Z stacks)
+///   - `apply mirror_x` / `apply mirror_y` (exact off-axis reflections)
+priv fn fold_p2b_surface_steps(lines: [str], mut stats: PatternFoldStats) -> Vec<str> {
+    let steps: Vec<P2bSurfStep> = []
+    let n = lines.len()
+    let i: u64 = 0u64
+    let cur_setup_id: u32 = 0u32
+    let setup_depth: i64 = 0i64
+    while i < n {
+        let t = trim_s(lines[i])
+        if setup_depth == 0i64 && t.starts_with("setup ") && t.ends_with("{") {
+            cur_setup_id += 1u32
+            setup_depth = brace_delta(lines[i])
+            i += 1u64
+            continue
+        }
+        if setup_depth == 1i64 && t.starts_with("step ") && t.ends_with("{") {
+            let j = i + 1u64
+            let bd: i64 = brace_delta(lines[i])
+            while j < n && bd > 0i64 {
+                bd += brace_delta(lines[j])
+                j += 1u64
+            }
+            if bd == 0i64 {
+                if try_parse_p2b_surf_step(lines, cur_setup_id, i, j) is .Some(st) {
+                    steps.push(st)
+                }
+                i = j
+                continue
+            }
+        }
+        if setup_depth > 0i64 {
+            setup_depth += brace_delta(lines[i])
+            if setup_depth < 0i64 { setup_depth = 0i64 }
+        }
+        i += 1u64
+    }
+    if steps.len() < 2u64 { return copy_lines(lines) }
+
+    let step_skip: Vec<bool> = []
+    for _ in 0..steps.len() { step_skip.push(false) }
+    let line_skip: Vec<bool> = []
+    for _ in 0..n { line_skip.push(false) }
+    let step_repl_lines: Vec<Vec<str>> = []
+    for _ in 0..steps.len() { step_repl_lines.push([]) }
+    let step_has_repl: Vec<bool> = []
+    for _ in 0..steps.len() { step_has_repl.push(false) }
+    let did_any = false
+    let tol = 0.02
+
+    // 2P-A: XY-translated clusters (`N >= 3`) -> `apply bolt_circle` / `apply grid` / 1D `linear`
+    for a in 0..steps.len() {
+        if step_skip[a] { continue }
+        let sa = steps[a]
+        let use_org = sa.spec.axis[2].abs() >= 0.9999
+        let ax0 = if use_org { sa.spec.origin[0] } else { sa.spec.centroid[0] }
+        let ay0 = if use_org { sa.spec.origin[1] } else { sa.spec.centroid[1] }
+        let grp: Vec<u64> = [a]
+        let ctrs: Vec<(f64, f64)> = [(ax0, ay0)]
+        for b in (a + 1u64)..steps.len() {
+            if step_skip[b] { continue }
+            let sb = steps[b]
+            if !p2b_base_compatible(sa, sb) { continue }
+            if (sb.spec.centroid[2] - sa.spec.centroid[2]).abs() > tol { continue }
+            if !p2b_reorder_safe(lines, steps.view_of(), a, b) { continue }
+            let bx0 = if use_org { sb.spec.origin[0] } else { sb.spec.centroid[0] }
+            let by0 = if use_org { sb.spec.origin[1] } else { sb.spec.centroid[1] }
+            let dx = bx0 - ax0
+            let dy = by0 - ay0
+            if p2b_grids_match(sa.spec, sb.spec, 0u8, dx, dy, 0.0, tol) {
+                grp.push(b)
+                ctrs.push((bx0, by0))
+            }
+        }
+        let rem_local: Vec<u64> = []
+        for k in 0..grp.len() { rem_local.push(k) }
+        while rem_local.len() >= 3u64 {
+            let rem_ctrs: Vec<(f64, f64)> = Vec.with_capacity(rem_local.len())
+            for rk in rem_local { rem_ctrs.push(ctrs[rk]) }
+            let chosen_fp_opt: Option<FoldedPointPattern> = .None
+            let picked_in_rem: Vec<u64> = []
+            if classify_point_fold(rem_ctrs.view_of()) is .Some(fp_all) {
+                if fp_all.kind != "mirror" {
+                    chosen_fp_opt = .Some(fp_all)
+                    for k in 0..rem_local.len() { picked_in_rem.push(k) }
+                }
+            }
+            if chosen_fp_opt is .None {
+                if find_best_grid_or_linear_subset(rem_ctrs.view_of(), FOLD_POS_TOL_MM) is .Some((fp_sub, idxs_sub)) {
+                    if idxs_sub.len() >= 3u64 {
+                        chosen_fp_opt = .Some(fp_sub)
+                        picked_in_rem = idxs_sub
+                    }
+                }
+            }
+            let .Some(fp) = chosen_fp_opt else { break }
+            let sub_local: Vec<u64> = Vec.with_capacity(picked_in_rem.len())
+            let anchor_local = rem_local[picked_in_rem[0u64]]
+            for pk in picked_in_rem {
+                let lk = rem_local[pk]
+                sub_local.push(lk)
+                if lk < anchor_local { anchor_local = lk }
+            }
+            let anc_idx = grp[anchor_local]
+            let s_anc = steps[anc_idx]
+            let anc_px = ctrs[anchor_local].0
+            let anc_py = ctrs[anchor_local].1
+            let new_ox = s_anc.spec.origin[0] - anc_px
+            let new_oy = s_anc.spec.origin[1] - anc_py
+            let new_oz = s_anc.spec.origin[2]
+            if new_ox.abs() < 0.0001 { new_ox = 0.0 }
+            if new_oy.abs() < 0.0001 { new_oy = 0.0 }
+            let .Some(canon_expr) = p2b_surf_expr_with_origin(s_anc.surf_raw_expr, new_ox, new_oy, new_oz) else { break }
+            let ind = s_anc.indent
+            let repl: Vec<str> = [
+                "${ind}step \"Patterned P2B ${s_anc.spec.kind} (${sub_local.len()}x)\" {",
+                "${ind}  apply ${fp.transform_dsl} {",
+            ]
+            for ol in p2b_emit_op_lines(s_anc, canon_expr, "${ind}    ") {
+                repl.push(ol.clone())
+            }
+            repl.push("${ind}  }")
+            repl.push("${ind}}")
+            step_repl_lines[anc_idx] = repl
+            step_has_repl[anc_idx] = true
+            step_skip[anc_idx] = true
+            for lk in sub_local {
+                let g_idx = grp[lk]
+                step_skip[g_idx] = true
+                if g_idx != anc_idx {
+                    for li in steps[g_idx].start_line..steps[g_idx].end_line { line_skip[li] = true }
+                }
+            }
+            if fp.kind == "bolt_circle" { stats.bolt_circles_folded += 1u32 }
+            else if fp.kind == "grid" { stats.grids_folded += 1u32 }
+            else if fp.kind == "linear" { stats.linear_rows_folded += 1u32 }
+            stats.p2b_surfaces_folded += 1u32
+            stats.ops_collapsed += (sub_local.len() - 1u64).to_u32()
+            did_any = true
+
+            let next_rem: Vec<u64> = []
+            for rk in rem_local {
+                let used = false
+                for lk in sub_local { if lk == rk { used = true; break } }
+                if !used { next_rem.push(rk) }
+            }
+            rem_local = next_rem
+        }
+    }
+
+    // 2P-B: Z-rotated rings (`N >= 3`) -> `repeat N as i { work_plane (rotate_c: i * (360deg / N), origin: (rcx, rcy, 0mm)) { surface_finish ... } }`
+    //       First checks origin `(0, 0)` for `N in [12, 10, 9, 8, 6, 5, 4, 3]`, then centroid-derived `(rcx, rcy)`.
+    let ring_ns: [u64; 8] = [12u64, 10u64, 9u64, 8u64, 6u64, 5u64, 4u64, 3u64]
+    for a in 0..steps.len() {
+        if step_skip[a] { continue }
+        let sa = steps[a]
+        let r0_xy = std.f64.hypot(sa.spec.centroid[0], sa.spec.centroid[1])
+        let folded_ring = false
+        if r0_xy >= 1.0 {
+            for ni in 0..8u64 {
+                let nn = ring_ns[ni]
+                let step_deg = 360.0 / nn.to_f64()
+                let found: Vec<u64> = [a]
+                let ok_ring = true
+                for k in 1..nn {
+                    let ang = k.to_f64() * step_deg
+                    let match_b: i64 = -1i64
+                    for b in (a + 1u64)..steps.len() {
+                        if step_skip[b] { continue }
+                        let already = false
+                        for fi in found { if fi == b { already = true; break } }
+                        if already { continue }
+                        let sb = steps[b]
+                        if !p2b_base_compatible(sa, sb) { continue }
+                        if (sb.spec.centroid[2] - sa.spec.centroid[2]).abs() > tol { continue }
+                        if !p2b_reorder_safe(lines, steps.view_of(), a, b) { continue }
+                        if p2b_grids_match(sa.spec, sb.spec, 2u8, 0.0, 0.0, ang, tol) {
+                            match_b = b.to_i64()
+                            break
+                        }
+                    }
+                    if match_b < 0i64 { ok_ring = false; break }
+                    found.push(match_b.to_u64())
+                }
+                if ok_ring && found.len() == nn {
+                    let ind = sa.indent
+                    let repl: Vec<str> = [
+                        "${ind}step \"Polar P2B ${sa.spec.kind} (${nn}x)\" {",
+                        "${ind}  repeat ${nn} as i {",
+                        "${ind}    work_plane (rotate_c: i * (360deg / ${nn}), origin: (0mm, 0mm, 0mm)) {",
+                    ]
+                    for ol in p2b_emit_op_lines(sa, sa.surf_raw_expr, "${ind}      ") {
+                        repl.push(ol.clone())
+                    }
+                    repl.push("${ind}    }")
+                    repl.push("${ind}  }")
+                    repl.push("${ind}}")
+                    step_repl_lines[a] = repl
+                    step_has_repl[a] = true
+                    step_skip[a] = true
+                    for k in 1..found.len() {
+                        let gi = found[k]
+                        step_skip[gi] = true
+                        for li in steps[gi].start_line..steps[gi].end_line { line_skip[li] = true }
+                    }
+                    stats.polar_repeats_folded += 1u32
+                    stats.p2b_surfaces_folded += 1u32
+                    stats.ops_collapsed += (nn - 1u64).to_u32()
+                    did_any = true
+                    folded_ring = true
+                    break
+                }
+            }
+        }
+        if folded_ring { continue }
+
+        // Offset-center ring check for remaining compatible ops in the same setup & Z.
+        let cands: Vec<u64> = [a]
+        for b in (a + 1u64)..steps.len() {
+            if step_skip[b] { continue }
+            let sb = steps[b]
+            if !p2b_base_compatible(sa, sb) { continue }
+            if (sb.spec.centroid[2] - sa.spec.centroid[2]).abs() > tol { continue }
+            if !p2b_reorder_safe(lines, steps.view_of(), a, b) { continue }
+            cands.push(b)
+        }
+        if cands.len() >= 3u64 {
+            let rcx = 0.0; let rcy = 0.0
+            for ci in cands {
+                rcx += steps[ci].spec.centroid[0]
+                rcy += steps[ci].spec.centroid[1]
+            }
+            rcx /= cands.len().to_f64()
+            rcy /= cands.len().to_f64()
+            if rcx.abs() < 0.005 { rcx = 0.0 }
+            if rcy.abs() < 0.005 { rcy = 0.0 }
+            if rcx.abs() > 0.01 || rcy.abs() > 0.01 {
+                let r_sum = 0.0
+                let angs: Vec<f64> = []
+                for ci in cands {
+                    let rx = steps[ci].spec.centroid[0] - rcx
+                    let ry = steps[ci].spec.centroid[1] - rcy
+                    r_sum += std.f64.hypot(rx, ry)
+                    angs.push(std.f64.atan2(ry, rx) * (180.0 / std.f64.PI))
+                }
+                let r_mean = r_sum / cands.len().to_f64()
+                let rad_ok = r_mean >= 1.0
+                if rad_ok {
+                    for ci in cands {
+                        let rx = steps[ci].spec.centroid[0] - rcx
+                        let ry = steps[ci].spec.centroid[1] - rcy
+                        if (std.f64.hypot(rx, ry) - r_mean).abs() > 0.05 { rad_ok = false; break }
+                    }
+                }
+                if rad_ok {
+                    if d2cnc_defeature_cam.pattern_intent.detect_bolt_circle_angles(angs.view_of(), FOLD_ANG_TOL_DEG, false) is .Some((cnt, _p, _sd, _ip, _err)) {
+                        if cnt.to_u64() == cands.len() {
+                            let a0 = angs[0u64]
+                            let all_ok = true
+                            for k in 1..cands.len() {
+                                let ddeg = angs[k] - a0
+                                if !p2b_grids_match(sa.spec, steps[cands[k]].spec, 2u8, rcx, rcy, ddeg, tol) {
+                                    all_ok = false; break
+                                }
+                            }
+                            if all_ok {
+                                let sh_ox = sa.spec.origin[0] - rcx
+                                let sh_oy = sa.spec.origin[1] - rcy
+                                let sh_oz = sa.spec.origin[2]
+                                if p2b_surf_expr_with_origin(sa.surf_raw_expr, sh_ox, sh_oy, sh_oz) is .Some(sh_expr) {
+                                    let ind = sa.indent
+                                    let repl: Vec<str> = [
+                                        "${ind}step \"Polar P2B ${sa.spec.kind} (${cnt}x)\" {",
+                                        "${ind}  repeat ${cnt} as i {",
+                                        "${ind}    work_plane (rotate_c: i * (360deg / ${cnt}), origin: (${fmt_pf4(rcx)}mm, ${fmt_pf4(rcy)}mm, 0mm)) {",
+                                    ]
+                                    for ol in p2b_emit_op_lines(sa, sh_expr, "${ind}      ") {
+                                        repl.push(ol.clone())
+                                    }
+                                    repl.push("${ind}    }")
+                                    repl.push("${ind}  }")
+                                    repl.push("${ind}}")
+                                    step_repl_lines[a] = repl
+                                    step_has_repl[a] = true
+                                    step_skip[a] = true
+                                    for k in 1..cands.len() {
+                                        let gi = cands[k]
+                                        step_skip[gi] = true
+                                        for li in steps[gi].start_line..steps[gi].end_line { line_skip[li] = true }
+                                    }
+                                    stats.polar_repeats_folded += 1u32
+                                    stats.p2b_surfaces_folded += 1u32
+                                    stats.ops_collapsed += (cnt - 1u32)
+                                    did_any = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2P-C: Equal-pitch Z-stacked clusters (`N >= 3`) -> `apply axial_repeat(count: N, pitch_z: Pmm)`
+    for a in 0..steps.len() {
+        if step_skip[a] { continue }
+        let sa = steps[a]
+        let grp: Vec<u64> = [a]
+        for b in (a + 1u64)..steps.len() {
+            if step_skip[b] { continue }
+            let sb = steps[b]
+            if !p2b_base_compatible(sa, sb) { continue }
+            if !p2b_reorder_safe(lines, steps.view_of(), a, b) { continue }
+            let dz = sb.spec.centroid[2] - sa.spec.centroid[2]
+            if dz.abs() < 0.05 { continue }
+            if p2b_grids_match(sa.spec, sb.spec, 1u8, dz, 0.0, 0.0, tol) {
+                grp.push(b)
+            }
+        }
+        if grp.len() >= 3u64 {
+            // Sort by centroid Z ascending.
+            for p in 1..grp.len() {
+                let key = grp[p]
+                let q = p
+                while q > 0u64 && steps[grp[q - 1u64]].spec.centroid[2] > steps[key].spec.centroid[2] {
+                    grp[q] = grp[q - 1u64]
+                    q -= 1u64
+                }
+                grp[q] = key
+            }
+            let z0 = steps[grp[0u64]].spec.centroid[2]
+            let zn = steps[grp[grp.len() - 1u64]].spec.centroid[2]
+            let pitch = (zn - z0) / (grp.len() - 1u64).to_f64()
+            if pitch >= 0.05 {
+                let ok_z = true
+                for k in 0..grp.len() {
+                    if (steps[grp[k]].spec.centroid[2] - (z0 + k.to_f64() * pitch)).abs() > tol {
+                        ok_z = false; break
+                    }
+                }
+                if ok_z {
+                    let s0 = steps[grp[0u64]]
+                    let anchor_idx = grp[0u64]
+                    for gi in grp { if gi < anchor_idx { anchor_idx = gi } }
+                    let ind = s0.indent
+                    let repl: Vec<str> = [
+                        "${ind}step \"Axial P2B ${s0.spec.kind} (${grp.len()}x, pitch ${fmt_pf(pitch)}mm)\" {",
+                        "${ind}  apply axial_repeat(count: ${grp.len()}, pitch_z: ${fmt_pf(pitch)}mm) {",
+                    ]
+                    for ol in p2b_emit_op_lines(s0, s0.surf_raw_expr, "${ind}    ") {
+                        repl.push(ol.clone())
+                    }
+                    repl.push("${ind}  }")
+                    repl.push("${ind}}")
+                    step_repl_lines[anchor_idx] = repl
+                    step_has_repl[anchor_idx] = true
+                    step_skip[anchor_idx] = true
+                    for gi in grp {
+                        step_skip[gi] = true
+                        if gi != anchor_idx {
+                            for li in steps[gi].start_line..steps[gi].end_line { line_skip[li] = true }
+                        }
+                    }
+                    stats.axial_repeats_folded += 1u32
+                    stats.p2b_surfaces_folded += 1u32
+                    stats.ops_collapsed += (grp.len() - 1u64).to_u32()
+                    did_any = true
+                }
+            }
+        }
+    }
+
+    // 2P-D: Mirror-X / Mirror-Y pairs (`N == 2`) -> `apply mirror_x { ... }` / `apply mirror_y { ... }`
+    for a in 0..steps.len() {
+        if step_skip[a] { continue }
+        let sa = steps[a]
+        let found_b: i64 = -1i64
+        let found_flip_x = true
+        for b in (a + 1u64)..steps.len() {
+            if step_skip[b] { continue }
+            let sb = steps[b]
+            if !p2b_base_compatible(sa, sb) { continue }
+            if (sb.spec.centroid[2] - sa.spec.centroid[2]).abs() > tol { continue }
+            if !p2b_reorder_safe(lines, steps.view_of(), a, b) { continue }
+            if sa.spec.centroid[0].abs() > 0.5 && sa.spec.centroid[0] * sb.spec.centroid[0] < 0.0 {
+                if p2b_grids_match(sa.spec, sb.spec, 3u8, 0.0, 0.0, 0.0, tol) {
+                    found_b = b.to_i64()
+                    found_flip_x = true
+                    break
+                }
+            }
+            if sa.spec.centroid[1].abs() > 0.5 && sa.spec.centroid[1] * sb.spec.centroid[1] < 0.0 {
+                if p2b_grids_match(sa.spec, sb.spec, 4u8, 0.0, 0.0, 0.0, tol) {
+                    found_b = b.to_i64()
+                    found_flip_x = false
+                    break
+                }
+            }
+        }
+        if found_b >= 0i64 {
+            let bi = found_b.to_u64()
+            let sb = steps[bi]
+            let m_kw = if found_flip_x { "mirror_x" } else { "mirror_y" }
+            let keep_a = if found_flip_x { sa.spec.centroid[0] > 0.0 } else { sa.spec.centroid[1] > 0.0 }
+            let keep_s = if keep_a { sa } else { sb }
+            let ind = sa.indent
+            let repl: Vec<str> = [
+                "${ind}step \"Mirrored P2B ${keep_s.spec.kind} (${m_kw})\" {",
+                "${ind}  apply ${m_kw} {",
+            ]
+            for ol in p2b_emit_op_lines(keep_s, keep_s.surf_raw_expr, "${ind}    ") {
+                repl.push(ol.clone())
+            }
+            repl.push("${ind}  }")
+            repl.push("${ind}}")
+            step_repl_lines[a] = repl
+            step_has_repl[a] = true
+            step_skip[a] = true
+            step_skip[bi] = true
+            for li in sb.start_line..sb.end_line { line_skip[li] = true }
+            stats.mirrors_folded += 1u32
+            stats.p2b_surfaces_folded += 1u32
+            stats.ops_collapsed += 1u32
+            did_any = true
+        }
+    }
+
+    if !did_any { return copy_lines(lines) }
+    let out: Vec<str> = []
+    let li: u64 = 0u64
+    while li < n {
+        let rpl = false
+        for si in 0..steps.len() {
+            if step_has_repl[si] && steps[si].start_line == li {
+                for rl in step_repl_lines[si] { out.push(rl.clone()) }
+                li = steps[si].end_line
+                rpl = true
+                break
+            }
+        }
+        if rpl { continue }
+        if !line_skip[li] { out.push(lines[li].clone()) }
+        li += 1u64
+    }
+    out
+}
+
+priv struct RepeatWpStep {
+    setup_id: u32
+    start_line: u64
+    end_line: u64
+    indent: str
+    rep_hdr: str
+    wp_hdr: str
+    op_kind: str
+    inner_lines: Vec<str>
+}
+
+priv fn parse_repeat_wp_step(lines: [str], setup_id: u32, sline: u64, eline: u64) -> Option<RepeatWpStep> {
+    if eline <= sline + 6u64 { return .None }
+    let ind = leading_spaces(lines[sline]).clone()
+    let rep_i: i64 = -1i64
+    let k = sline + 1u64
+    while k < eline {
+        let tk = trim_s(lines[k])
+        if tk.is_empty() || tk.starts_with("//") { k += 1u64; continue }
+        if tk.starts_with("repeat ") && tk.ends_with("{") { rep_i = k.to_i64() }
+        break
+    }
+    if rep_i < 0i64 { return .None }
+    let ri = rep_i.to_u64()
+    let rep_hdr = trim_s(lines[ri]).clone()
+    let bd_r = brace_delta(lines[ri])
+    let rj = ri + 1u64
+    while rj < eline && bd_r > 0i64 {
+        bd_r += brace_delta(lines[rj])
+        rj += 1u64
+    }
+    if bd_r != 0i64 { return .None }
+    for tail in rj..(eline - 1u64) {
+        let tt = trim_s(lines[tail])
+        if !tt.is_empty() && !tt.starts_with("//") { return .None }
+    }
+    let wp_i: i64 = -1i64
+    let w = ri + 1u64
+    while w < rj - 1u64 {
+        let tw = trim_s(lines[w])
+        if tw.is_empty() || tw.starts_with("//") { w += 1u64; continue }
+        if tw.starts_with("work_plane") && tw.ends_with("{") { wp_i = w.to_i64() }
+        break
+    }
+    if wp_i < 0i64 { return .None }
+    let wi = wp_i.to_u64()
+    let wp_hdr = trim_s(lines[wi]).clone()
+    let bd_w = brace_delta(lines[wi])
+    let wj = wi + 1u64
+    while wj < rj && bd_w > 0i64 {
+        bd_w += brace_delta(lines[wj])
+        wj += 1u64
+    }
+    if bd_w != 0i64 { return .None }
+    for tail in wj..(rj - 1u64) {
+        let tt = trim_s(lines[tail])
+        if !tt.is_empty() && !tt.starts_with("//") { return .None }
+    }
+    let inner: Vec<str> = []
+    let op_kind = ""
+    for li in (wi + 1u64)..(wj - 1u64) {
+        let tl = trim_s(lines[li])
+        if tl.starts_with("repeat ") || tl.starts_with("work_plane") || tl.starts_with("apply ") { return .None }
+        if op_kind.is_empty() && (is_contour_op_header(tl) || is_point_op_header(tl) || tl == "surface_finish {") {
+            let sp = find_sub_from(tl, " ", 0u64)
+            op_kind = if sp > 0i64 { tl[0u64..sp.to_u64()].clone() } else { tl.clone() }
+        }
+        inner.push(lines[li].clone())
+    }
+    if op_kind.is_empty() || inner.is_empty() { return .None }
+    .Some(RepeatWpStep {
+        setup_id, start_line: sline, end_line: eline, indent: ind,
+        rep_hdr, wp_hdr, op_kind, inner_lines: inner,
+    })
+}
+
+/// Merges directly adjacent `step` blocks sharing the exact same `repeat N as i { work_plane (...) }`
+/// header and `op_kind` (e.g. multi-strip polar P2B impeller blades) into a single block.
+priv fn fold_adjacent_repeat_steps(lines: [str]) -> Vec<str> {
+    let blks: Vec<RepeatWpStep> = []
+    let n = lines.len()
+    let i: u64 = 0u64
+    let cur_setup_id: u32 = 0u32
+    let setup_depth: i64 = 0i64
+    while i < n {
+        let t = trim_s(lines[i])
+        if setup_depth == 0i64 && t.starts_with("setup ") && t.ends_with("{") {
+            cur_setup_id += 1u32
+            setup_depth = brace_delta(lines[i])
+            i += 1u64
+            continue
+        }
+        if setup_depth == 1i64 && t.starts_with("step ") && t.ends_with("{") {
+            let j = i + 1u64
+            let bd: i64 = brace_delta(lines[i])
+            while j < n && bd > 0i64 {
+                bd += brace_delta(lines[j])
+                j += 1u64
+            }
+            if bd == 0i64 {
+                if parse_repeat_wp_step(lines, cur_setup_id, i, j) is .Some(b) {
+                    blks.push(b)
+                }
+                i = j
+                continue
+            }
+        }
+        if setup_depth > 0i64 {
+            setup_depth += brace_delta(lines[i])
+            if setup_depth < 0i64 { setup_depth = 0i64 }
+        }
+        i += 1u64
+    }
+    if blks.len() < 2u64 { return copy_lines(lines) }
+
+    let line_skip: Vec<bool> = []
+    for _ in 0..n { line_skip.push(false) }
+    let repl_lines: Vec<Vec<str>> = []
+    for _ in 0..blks.len() { repl_lines.push([]) }
+    let has_repl: Vec<bool> = []
+    for _ in 0..blks.len() { has_repl.push(false) }
+    let did_any = false
+
+    let a: u64 = 0u64
+    while a < blks.len() {
+        let ba = blks[a]
+        let run: Vec<u64> = [a]
+        let cur_end = ba.end_line
+        let b = a + 1u64
+        while b < blks.len() {
+            let bb = blks[b]
+            if bb.setup_id != ba.setup_id || bb.rep_hdr != ba.rep_hdr || bb.wp_hdr != ba.wp_hdr || bb.op_kind != ba.op_kind {
+                break
+            }
+            let adj_ok = true
+            for li in cur_end..bb.start_line {
+                let tl = trim_s(lines[li])
+                if !tl.is_empty() && !tl.starts_with("//") { adj_ok = false; break }
+            }
+            if !adj_ok { break }
+            run.push(b)
+            cur_end = bb.end_line
+            b += 1u64
+        }
+        if run.len() >= 2u64 {
+            let ind = ba.indent
+            let repl: Vec<str> = [
+                "${ind}step \"Polar ${ba.op_kind}s (${run.len()}x grouped)\" {",
+                "${ind}  ${ba.rep_hdr}",
+                "${ind}    ${ba.wp_hdr}",
+            ]
+            for ri in run {
+                for il in blks[ri].inner_lines { repl.push(il.clone()) }
+            }
+            repl.push("${ind}    }")
+            repl.push("${ind}  }")
+            repl.push("${ind}}")
+            repl_lines[a] = repl
+            has_repl[a] = true
+            for k in 1..run.len() {
+                let ri = run[k]
+                for li in blks[ri].start_line..blks[ri].end_line { line_skip[li] = true }
+            }
+            did_any = true
+        }
+        a = b
+    }
+
+    if !did_any { return copy_lines(lines) }
+    let out: Vec<str> = []
+    let li: u64 = 0u64
+    while li < n {
+        let rpl = false
+        for bi in 0..blks.len() {
+            if has_repl[bi] && blks[bi].start_line == li {
+                for rl in repl_lines[bi] { out.push(rl.clone()) }
+                li = blks[bi].end_line
+                rpl = true
+                break
+            }
+        }
+        if rpl { continue }
+        if !line_skip[li] { out.push(lines[li].clone()) }
+        li += 1u64
+    }
+    out
 }
