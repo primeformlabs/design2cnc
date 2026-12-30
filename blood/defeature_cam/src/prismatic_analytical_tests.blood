@@ -317,3 +317,108 @@ test "prismatic_analytical detects exact N-fold polar_repeat contours and reject
     ]
     assert d2cnc_defeature_cam.prismatic_analytical.detect_axis_aligned_rect(r02_segs.view_of()) is .None
 }
+
+priv fn pa_test_validate_l0(move raw: d2cnc_brep_core.validate.UncheckedBrep) -> Option<d2cnc_brep_core.validate.ValidatedBrep> {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    match d2cnc_brep_core.validate.validate_brep(move raw, .Level0, mut fuel) {
+        .Ok(v) => .Some(move v),
+        .Err((bad, _)) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move bad)
+            .None
+        }
+    }
+}
+
+test "prismatic_analytical double-sided annular bearing ring emits pure circles and split deep holes" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let f0 = d2cnc_brep_core.geom.Frame3.world()
+    let .Ok(od_raw) = d2cnc_brep_core.build.make_cylinder(f0, 30.0, 24.0, std.f64.TAU) else { assert false; return }
+    let .Some(od) = pa_test_validate_l0(move od_raw) else { assert false; return }
+    let .Ok(fb) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -1.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    let .Ok(id_raw) = d2cnc_brep_core.build.make_cylinder(fb, 12.0, 26.0, std.f64.TAU) else { assert false; return }
+    let .Some(id) = pa_test_validate_l0(move id_raw) else { assert false; return }
+    let .Ok(ring_raw) = d2cnc_brep_core.boolean3d.boolean_3d(od, id, .Cut, mut fuel) else { assert false; return }
+    let .Some(ring) = pa_test_validate_l0(move ring_raw) else { assert false; return }
+    // Front face annular groove: R=[16, 24], z=[21, 24]
+    let .Ok(ff_o) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 21.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    let .Ok(fgo_r) = d2cnc_brep_core.build.make_cylinder(ff_o, 24.0, 4.0, std.f64.TAU) else { assert false; return }
+    let .Ok(fgi_r) = d2cnc_brep_core.build.make_cylinder(ff_o, 16.0, 4.0, std.f64.TAU) else { assert false; return }
+    let .Some(fgo) = pa_test_validate_l0(move fgo_r) else { assert false; return }
+    let .Some(fgi) = pa_test_validate_l0(move fgi_r) else { assert false; return }
+    let .Ok(fgf_r) = d2cnc_brep_core.boolean3d.boolean_3d(fgo, fgi, .Cut, mut fuel) else { assert false; return }
+    let .Some(fgf) = pa_test_validate_l0(move fgf_r) else { assert false; return }
+    let .Ok(r2_raw) = d2cnc_brep_core.boolean3d.boolean_3d(ring, fgf, .Cut, mut fuel) else { assert false; return }
+    let .Some(r2) = pa_test_validate_l0(move r2_raw) else { assert false; return }
+    // Rear face annular groove: R=[17, 25], z=[0, 2.5]
+    let .Ok(rgo_r) = d2cnc_brep_core.build.make_cylinder(fb, 25.0, 3.5, std.f64.TAU) else { assert false; return }
+    let .Ok(rgi_r) = d2cnc_brep_core.build.make_cylinder(fb, 17.0, 3.5, std.f64.TAU) else { assert false; return }
+    let .Some(rgo) = pa_test_validate_l0(move rgo_r) else { assert false; return }
+    let .Some(rgi) = pa_test_validate_l0(move rgi_r) else { assert false; return }
+    let .Ok(fgr_r) = d2cnc_brep_core.boolean3d.boolean_3d(rgo, rgi, .Cut, mut fuel) else { assert false; return }
+    let .Some(fgr) = pa_test_validate_l0(move fgr_r) else { assert false; return }
+    let .Ok(r3_raw) = d2cnc_brep_core.boolean3d.boolean_3d(r2, fgr, .Cut, mut fuel) else { assert false; return }
+    let .Some(r3) = pa_test_validate_l0(move r3_raw) else { assert false; return }
+    // Deep through-bolt hole at r=27mm (D=2.4mm, L=24mm -> L/D=10.0 > 8.0, requires Op1+Op2 split!)
+    let .Ok(fh) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(27.0, 0.0, -1.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    let .Ok(hl_r) = d2cnc_brep_core.build.make_cylinder(fh, 1.2, 26.0, std.f64.TAU) else { assert false; return }
+    let .Some(hl) = pa_test_validate_l0(move hl_r) else { assert false; return }
+    let .Ok(r4_raw) = d2cnc_brep_core.boolean3d.boolean_3d(r3, hl, .Cut, mut fuel) else { assert false; return }
+    let .Some(r4) = pa_test_validate_l0(move r4_raw) else { assert false; return }
+
+    let cfg = d2cnc_defeature_cam.prismatic_analytical.AnalyticalPrismaticConfig {
+        program_name: "BearingRing",
+    }
+    let res = d2cnc_defeature_cam.prismatic_analytical.synthesize_analytical_prismatic(r4.snap, f0, cfg)
+    assert res.total_faces > 0u64
+    assert res.covered_faces == res.total_faces
+    assert res.is_pure_prismatic
+    assert res.has_op2
+    assert res.dsl.contains("circle center:")
+    assert res.dsl.contains("Op2 Split Bore/Hole")
+    assert !res.dsl.contains("polygon points:")
+    assert !res.dsl.contains("work_plane")
+    assert !res.dsl.contains("step_down:")
+    assert !res.dsl.contains("step_over:")
+    assert !res.dsl.contains("speed:")
+}
+
+test "prismatic_analytical open-rim circular disk promotes outer rebate and overcuts open notches" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let f0 = d2cnc_brep_core.geom.Frame3.world()
+    let .Ok(od_raw) = d2cnc_brep_core.build.make_cylinder(f0, 27.0, 12.0, std.f64.TAU) else { assert false; return }
+    let .Some(cur) = pa_test_validate_l0(move od_raw) else { assert false; return }
+    // Outer annular rebate at bottom z=[0, 2.5], leaving central boss R=21.0
+    let .Ok(fb) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -1.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    let .Ok(ro_r) = d2cnc_brep_core.build.make_cylinder(fb, 30.0, 3.5, std.f64.TAU) else { assert false; return }
+    let .Ok(ri_r) = d2cnc_brep_core.build.make_cylinder(fb, 21.0, 3.5, std.f64.TAU) else { assert false; return }
+    let .Some(ro) = pa_test_validate_l0(move ro_r) else { assert false; return }
+    let .Some(ri) = pa_test_validate_l0(move ri_r) else { assert false; return }
+    let .Ok(reb_r) = d2cnc_brep_core.boolean3d.boolean_3d(ro, ri, .Cut, mut fuel) else { assert false; return }
+    let .Some(reb) = pa_test_validate_l0(move reb_r) else { assert false; return }
+    let .Ok(c1_r) = d2cnc_brep_core.boolean3d.boolean_3d(cur, reb, .Cut, mut fuel) else { assert false; return }
+    let .Some(c1) = pa_test_validate_l0(move c1_r) else { assert false; return }
+    // Cut 2 opposing open-rim outer notches at z=[0, 5.0] (r=[23.0, 30.0], width=6.0mm)
+    let .Ok(fn1) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(23.0, -3.0, -1.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    let .Ok(n1_r) = d2cnc_brep_core.build.make_box(fn1, 8.0, 6.0, 6.0) else { assert false; return }
+    let .Some(n1) = pa_test_validate_l0(move n1_r) else { assert false; return }
+    let .Ok(c2_r) = d2cnc_brep_core.boolean3d.boolean_3d(c1, n1, .Cut, mut fuel) else { assert false; return }
+    let .Some(c2) = pa_test_validate_l0(move c2_r) else { assert false; return }
+    let .Ok(fn2) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(-31.0, -3.0, -1.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    let .Ok(n2_r) = d2cnc_brep_core.build.make_box(fn2, 8.0, 6.0, 6.0) else { assert false; return }
+    let .Some(n2) = pa_test_validate_l0(move n2_r) else { assert false; return }
+    let .Ok(c3_r) = d2cnc_brep_core.boolean3d.boolean_3d(c2, n2, .Cut, mut fuel) else { assert false; return }
+    let .Some(c3) = pa_test_validate_l0(move c3_r) else { assert false; return }
+
+    let cfg = d2cnc_defeature_cam.prismatic_analytical.AnalyticalPrismaticConfig {
+        program_name: "OpenRimDisk",
+    }
+    let res = d2cnc_defeature_cam.prismatic_analytical.synthesize_analytical_prismatic(c3.snap, f0, cfg)
+    assert res.total_faces > 0u64
+    assert res.is_pure_prismatic
+    assert res.dsl.contains("dia: 54.0000mm")
+    // Outer rebate promoted to expanded circle (> 54mm) and open notches overcut past R=27mm!
+    assert !res.dsl.contains("rad 27.0000mm ccw")
+    assert !res.dsl.contains("polygon points:")
+    assert !res.dsl.contains("step_down:")
+    assert !res.dsl.contains("speed:")
+}
