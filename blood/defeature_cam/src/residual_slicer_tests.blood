@@ -1516,3 +1516,44 @@ test "rs_clip_rest_window_against_islands clips crossing island to disjoint exte
         assert(p.x >= -0.002 && p.y >= -0.002)
     }
 }
+
+test "compute_upper_envelope_shadow_band catches long sloped edge bridging concave step" {
+    // Upper slab `prev_k` covers x in [0..6], y in [0..10], stepping inward at x=6 to y=9.5..10.
+    // A long sloped triangle spans from (0, 10, z=5) to (10, 10, z=-5) so at z=0 its edge
+    // (0, 10)->(10, 10) is collinear with `prev_k` over [0..6] (including midpoint x=5!) while
+    // bridging across the concave dent at x in [6..10]. The upper shadow must cover (8, 9.95)!
+    let prev_k: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = [
+        d2cnc_brep_core.section_bool2d.PolyRegion2D {
+            outer: [
+                d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+                d2cnc_brep_core.geom.Pt2.new(10.0, 0.0),
+                d2cnc_brep_core.geom.Pt2.new(10.0, 10.0),
+                d2cnc_brep_core.geom.Pt2.new(6.2, 9.5),
+                d2cnc_brep_core.geom.Pt2.new(6.0, 10.0),
+                d2cnc_brep_core.geom.Pt2.new(0.0, 10.0),
+            ],
+            holes: [],
+        },
+    ]
+    let p0 = d2cnc_brep_core.geom.Pt3.new(0.0, 10.0, 5.0)
+    let p1 = d2cnc_brep_core.geom.Pt3.new(10.0, 10.0, 0.1)
+    let p2 = d2cnc_brep_core.geom.Pt3.new(10.0, 0.0, 5.0)
+    let tri = d2cnc_defeature_cam.residual_slicer.Tri3 {
+        a: p0, b: p1, c: p2,
+        normal: d2cnc_brep_core.geom.Vec3.new(0.0, 0.2, 0.98),
+        area: 50.0,
+        is_planar: true,
+    }
+    let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {}
+    let (k_out, _fh) = d2cnc_defeature_cam.residual_slicer.compute_upper_envelope_shadow_band(
+        [tri], 0.0, 6.0, prev_k.view_of(), cfg,
+    )
+    assert(!k_out.is_empty())
+    let loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+    for r in k_out { loops.push(r.outer.clone()) }
+    // Point (8.0, 9.95) lies inside the concave dent of `prev_k` and MUST be covered by `k_out`!
+    let hit = d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(
+        d2cnc_brep_core.geom.Pt2.new(8.0, 9.95), loops, 0.0,
+    )
+    assert(!(hit is .Outside))
+}
