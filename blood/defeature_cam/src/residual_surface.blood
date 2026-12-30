@@ -6537,40 +6537,44 @@ priv fn build_nurbs_flowline_patches_for_face(
     if nm_ml < 1e-7 { return (empty, false) }
     let n_sign = if nm_m_op1.scale(1.0 / nm_ml).dot(mn_f) < 0.0 { -1.0 } else { 1.0 }
 
-    // Adaptive grid sizing (8..18 per axis, <= 324 nodes) bounded by midpoint chord sagitta.
+    // Adaptive grid sizing (10..36 per axis) bounded by full 2D midpoint chord sagitta.
     let nu: u64 = 10u64
     let nv: u64 = 10u64
     let max_sag: f64 = 0.0
-    for _pass in 0..2u64 {
+    for _pass in 0..3u64 {
         let du_t = (u_hi - u_lo) / (nu - 1u64).to_f64()
         let dv_t = (v_hi - v_lo) / (nv - 1u64).to_f64()
         let sag_u = 0.0
         let sag_v = 0.0
-        let n_chk = 3u64
+        let n_chk = 5u64
         for ci_u in 0..n_chk {
             let uu0 = u_lo + (u_hi - u_lo) * ((ci_u.to_f64() + 0.5) / n_chk.to_f64())
-            let vv0 = v_lo + (v_hi - v_lo) * ((ci_u.to_f64() + 0.5) / n_chk.to_f64())
-            if d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf, uu0, vv0) is .Ok((p00, _, _)) {
-                if d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf, min_f(uu0 + du_t, u_hi), vv0) is .Ok((p10, _, _)) {
-                    if d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf, min_f(uu0 + 0.5 * du_t, u_hi), vv0) is .Ok((pmu, _, _)) {
-                        let mx = 0.5 * (p00.x + p10.x); let my = 0.5 * (p00.y + p10.y); let mz = 0.5 * (p00.z + p10.z)
-                        let s = ((pmu.x - mx) * (pmu.x - mx) + (pmu.y - my) * (pmu.y - my) + (pmu.z - mz) * (pmu.z - mz)).sqrt()
-                        if s > sag_u { sag_u = s }
+            for ci_v in 0..n_chk {
+                let vv0 = v_lo + (v_hi - v_lo) * ((ci_v.to_f64() + 0.5) / n_chk.to_f64())
+                if d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf, uu0, vv0) is .Ok((p00, _, _)) {
+                    let u_next = min_f(uu0 + du_t, u_hi)
+                    let v_next = min_f(vv0 + dv_t, v_hi)
+                    if d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf, u_next, vv0) is .Ok((p10, _, _)) {
+                        if d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf, 0.5 * (uu0 + u_next), vv0) is .Ok((pmu, _, _)) {
+                            let mx = 0.5 * (p00.x + p10.x); let my = 0.5 * (p00.y + p10.y); let mz = 0.5 * (p00.z + p10.z)
+                            let s = ((pmu.x - mx) * (pmu.x - mx) + (pmu.y - my) * (pmu.y - my) + (pmu.z - mz) * (pmu.z - mz)).sqrt()
+                            if s > sag_u { sag_u = s }
+                        }
                     }
-                }
-                if d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf, uu0, min_f(vv0 + dv_t, v_hi)) is .Ok((p01, _, _)) {
-                    if d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf, uu0, min_f(vv0 + 0.5 * dv_t, v_hi)) is .Ok((pmv, _, _)) {
-                        let mx = 0.5 * (p00.x + p01.x); let my = 0.5 * (p00.y + p01.y); let mz = 0.5 * (p00.z + p01.z)
-                        let s = ((pmv.x - mx) * (pmv.x - mx) + (pmv.y - my) * (pmv.y - my) + (pmv.z - mz) * (pmv.z - mz)).sqrt()
-                        if s > sag_v { sag_v = s }
+                    if d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf, uu0, v_next) is .Ok((p01, _, _)) {
+                        if d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf, uu0, 0.5 * (vv0 + v_next)) is .Ok((pmv, _, _)) {
+                            let mx = 0.5 * (p00.x + p01.x); let my = 0.5 * (p00.y + p01.y); let mz = 0.5 * (p00.z + p01.z)
+                            let s = ((pmv.x - mx) * (pmv.x - mx) + (pmv.y - my) * (pmv.y - my) + (pmv.z - mz) * (pmv.z - mz)).sqrt()
+                            if s > sag_v { sag_v = s }
+                        }
                     }
                 }
             }
         }
         max_sag = max_f(sag_u, sag_v)
         if sag_u <= 0.012 && sag_v <= 0.012 { break }
-        if sag_u > 0.012 && nu < 18u64 { nu = min_f(18.0, (nu.to_f64() * (sag_u / 0.010).sqrt()).ceil()).to_u64() }
-        if sag_v > 0.012 && nv < 18u64 { nv = min_f(18.0, (nv.to_f64() * (sag_v / 0.010).sqrt()).ceil()).to_u64() }
+        if sag_u > 0.012 && nu < 36u64 { nu = min_f(36.0, (nu.to_f64() * (sag_u / 0.010).sqrt()).ceil()).to_u64() }
+        if sag_v > 0.012 && nv < 36u64 { nv = min_f(36.0, (nv.to_f64() * (sag_v / 0.010).sqrt()).ceil()).to_u64() }
     }
     let off_bot = cfg.safe_pad_mm + min_f(max_sag, 0.022)
     let du_g = (u_hi - u_lo) / (nu - 1u64).to_f64()
@@ -6625,7 +6629,7 @@ priv fn build_nurbs_flowline_patches_for_face(
                 let gn = g_nms[gi]
                 let dx = vv[0] - gp.x; let dy = vv[1] - gp.y; let dz = vv[2] - gp.z
                 let d_n = (dx * gn.x + dy * gn.y + dz * gn.z).abs()
-                if d_n <= 0.025 && dx * dx + dy * dy + dz * dz <= 9.0 {
+                if d_n <= 0.012 && dx * dx + dy * dy + dz * dz <= 1.0 {
                     hit_s = true
                     break
                 }
@@ -6763,6 +6767,52 @@ priv fn build_nurbs_flowline_patches_for_face(
                 surf, xf16, is_op2, op2_z_offset_mm,
                 bu0, bu1, bv0, bv1, nr_b, nc_b, target_nm, blk_clr, off_bot,
             )
+            // For `patch_rows` fallback blocks (bilinear quad), reject any block where the true
+            // curved surface deviates from the bilinear quad beyond `0.025mm` at any cell center
+            // or edge midpoint (eliminates ring/tooth/lobe chord-approximation gouges).
+            if a_expr_bs.is_empty() {
+                let chord_gouge = false
+                let max_err_sq = 0.025 * 0.025
+                for rr in r0..h_end {
+                    let u0c = u_lo + rr.to_f64() * du_g
+                    let u1c = u0c + du_g
+                    let umc = 0.5 * (u0c + u1c)
+                    for cc in c0..w_end {
+                        let v0c = v_lo + cc.to_f64() * dv_g
+                        let v1c = v0c + dv_g
+                        let vmc = 0.5 * (v0c + v1c)
+                        let p00 = g_pts[rr * nv + cc]
+                        let p10 = g_pts[(rr + 1u64) * nv + cc]
+                        let p01 = g_pts[rr * nv + cc + 1u64]
+                        let p11 = g_pts[(rr + 1u64) * nv + cc + 1u64]
+                        let q_lin = p00.add(p10).add(p01).add(p11).scale(0.25)
+                        let e_u0 = p00.add(p10).scale(0.5)
+                        let e_u1 = p01.add(p11).scale(0.5)
+                        let e_v0 = p00.add(p01).scale(0.5)
+                        let e_v1 = p10.add(p11).scale(0.5)
+                        let probes: [[f64; 2]; 5] = [[umc, vmc], [umc, v0c], [umc, v1c], [u0c, vmc], [u1c, vmc]]
+                        let refs: [d2cnc_brep_core.geom.Vec3; 5] = [q_lin, e_u0, e_u1, e_v0, e_v1]
+                        for pi in 0..5u64 {
+                            if d2cnc_brep_core.curves_surfs.eval_nurbs_surf_d1_geom(surf, probes[pi][0], probes[pi][1]) is .Ok((pw_p, _, _)) {
+                                let p1p = xf16_apply_pt(xf16, pw_p)
+                                let psp = if is_op2 {
+                                    d2cnc_brep_core.geom.Vec3.new(p1p.x, -p1p.y, op2_z_offset_mm - p1p.z)
+                                } else {
+                                    p1p
+                                }
+                                let dvp = psp.sub(refs[pi])
+                                if dvp.dot(dvp) > max_err_sq {
+                                    chord_gouge = true
+                                    break
+                                }
+                            }
+                        }
+                        if chord_gouge { break }
+                    }
+                    if chord_gouge { break }
+                }
+                if chord_gouge { continue }
+            }
             out_patches.push(ResidualSurfacePatch {
                 face_ids: [face_raw.face_id],
                 axis_label: "NURBS5X",
