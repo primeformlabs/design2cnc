@@ -9212,12 +9212,41 @@ priv fn pa_stage_thru_and_open_pockets(
                 }
             }
             let p_idx_s = pockets.len() + 1
+            // Identify tiny sharp concave V-notch apex segments (two short straight segments
+            // `< 1.8*td_s` meeting at a sharp concave corner `dot(t0,t1) < 0.35`) where a round
+            // end-mill of dia `td_s` leaves an uncut V-wedge across almost the entire wall; keep
+            // those tiny V-notch faces uncovered so downstream V-groove finishing clears them!
+            let vnotch_segs: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = []
+            if n_sharp_s > 0u64 && td_s >= 0.40 && !slp.is_full_circle && slp.segs.len() >= 3u64 {
+                let ns_v = slp.segs.len()
+                let s_ccw_v = if slp.signed_area >= 0.0 { 1.0 } else { -1.0 }
+                for kv in 0..ns_v {
+                    let s0 = slp.segs[kv]
+                    let s1 = slp.segs[(kv + 1u64) % ns_v]
+                    if s0.is_arc || s1.is_arc { continue }
+                    let dx0 = s0.x1 - s0.x0; let dy0 = s0.y1 - s0.y0
+                    let l0 = (dx0 * dx0 + dy0 * dy0).sqrt()
+                    let dx1 = s1.x1 - s1.x0; let dy1 = s1.y1 - s1.y0
+                    let l1 = (dx1 * dx1 + dy1 * dy1).sqrt()
+                    if l0 <= 1e-4 || l1 <= 1e-4 || l0 >= td_s * 1.8 || l1 >= td_s * 1.8 { continue }
+                    let cr_v = (dx0 * dy1 - dy0 * dx1) / (l0 * l1)
+                    let dt_v = (dx0 * dx1 + dy0 * dy1) / (l0 * l1)
+                    if cr_v * s_ccw_v > 0.35 && dt_v < 0.35 {
+                        vnotch_segs.push(s0)
+                        vnotch_segs.push(s1)
+                    }
+                }
+            }
             let cov_s: Vec<u32> = []
             for fi2 in 0..nf {
                 if covered[fi2] { continue }
                 if pa_face_matches_seg_wall(snap, stock_to_op1, cloud, fi2, slp.segs.view_of(), ca_s.u, ca_s.v, ca_s.w, z_top_s, z_bot_s, cfg.plane_z_tol_mm) {
-                    cov_s.push(fi2.to_u32())
-                    covered[fi2] = true
+                    let skip_sharp_cov = !vnotch_segs.is_empty()
+                        && pa_face_matches_seg_wall(snap, stock_to_op1, cloud, fi2, vnotch_segs.view_of(), ca_s.u, ca_s.v, ca_s.w, z_top_s, z_bot_s, cfg.plane_z_tol_mm)
+                    if !skip_sharp_cov {
+                        cov_s.push(fi2.to_u32())
+                        covered[fi2] = true
+                    }
                 }
             }
             pockets.push(PlanarPocketOp {
