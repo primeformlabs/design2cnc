@@ -2472,3 +2472,68 @@ test "tess_wavy_ruled_cylinder_and_closed_nurbs_seam_zero_inversions" {
     }
     assert worst_sag <= 0.025
 }
+
+/// Verifies zero-allocation stack-array `fast_eval_surface_point` and `fast_nurbs_normal_uv`
+/// agree with `d2cnc_brep_core` D0/D2 evaluators to `< 1e-12` across polynomial and rational
+/// NURBS surfaces (both `forward=true` and `forward=false`, interior and boundary knots).
+test "tess_fast_nurbs_eval_and_normal_exact_parity" {
+    // Rational quarter-torus / curved weighted patch (u_deg=2, v_deg=2, rational=true, 3x4 poles).
+    let w_mid = 0.5 * std.f64.sqrt(2.0)
+    let poles: Vec<d2cnc_brep_core.geom.Pt3> = [
+        d2cnc_brep_core.geom.Pt3.new(10.0, 0.0, 0.0),
+        d2cnc_brep_core.geom.Pt3.new(10.0, 0.0, 5.0),
+        d2cnc_brep_core.geom.Pt3.new(8.0, 0.0, 10.0),
+        d2cnc_brep_core.geom.Pt3.new(6.0, 0.0, 14.0),
+
+        d2cnc_brep_core.geom.Pt3.new(10.0, 10.0, 1.0),
+        d2cnc_brep_core.geom.Pt3.new(10.0, 10.0, 6.0),
+        d2cnc_brep_core.geom.Pt3.new(8.0, 8.0, 11.0),
+        d2cnc_brep_core.geom.Pt3.new(6.0, 6.0, 15.0),
+
+        d2cnc_brep_core.geom.Pt3.new(0.0, 10.0, 2.0),
+        d2cnc_brep_core.geom.Pt3.new(0.0, 10.0, 7.0),
+        d2cnc_brep_core.geom.Pt3.new(0.0, 8.0, 12.0),
+        d2cnc_brep_core.geom.Pt3.new(0.0, 6.0, 16.0),
+    ]
+    let weights: Vec<f64> = [
+        1.0, 1.2, 0.9, 1.0,
+        w_mid, w_mid * 1.1, w_mid * 0.95, w_mid,
+        1.0, 1.15, 0.85, 1.0,
+    ]
+    let u_knots: Vec<f64> = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    let v_knots: Vec<f64> = [0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0]
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+    let s_id = b.add_surface(.NurbsSurf {
+        u_deg: 2u8, v_deg: 2u8, u_rational: true, v_rational: true,
+        u_knots, v_knots, weights, poles, nu: 3u32, nv: 4u32,
+    })
+    let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s_id, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min: 0.0, u_max: 1.0, v_min: 0.0, v_max: 1.0,
+        outer_loop: 0u32, loop_start: 0u32, loop_count: 0u32, forward: true, tol_mm: 1e-7,
+    })
+    let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s_id, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min: 0.0, u_max: 1.0, v_min: 0.0, v_max: 1.0,
+        outer_loop: 0u32, loop_start: 0u32, loop_count: 0u32, forward: false, tol_mm: 1e-7,
+    })
+    let snap = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(b.build())
+    let surf = d2cnc_brep_core.curves_surfs.clone_surface(snap.surfaces[0])
+    let us: [f64; 5] = [0.0, 0.23, 0.5, 0.77, 1.0]
+    let vs: [f64; 5] = [0.0, 0.19, 0.5, 0.81, 1.0]
+    for u in us {
+        for v in vs {
+            let .Ok(p_ref) = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u, v, snap.curves3.view_of()) else { assert false; return }
+            let .Ok(p_fast) = d2cnc_tess_core.mesh.fast_eval_surface_point(surf, u, v, snap.curves3.view_of()) else { assert false; return }
+            assert p_ref.distance(p_fast) < 1e-12
+
+            let .Ok(n_ref_f) = d2cnc_brep_core.eval.face_normal_at(snap, 0u32, u, v) else { assert false; return }
+            let .Some(n_fast_f) = d2cnc_tess_core.mesh.fast_nurbs_normal_uv(surf, true, u, v) else { assert false; return }
+            assert n_ref_f.sub(n_fast_f).norm() < 1e-12
+
+            let .Ok(n_ref_r) = d2cnc_brep_core.eval.face_normal_at(snap, 1u32, u, v) else { assert false; return }
+            let .Some(n_fast_r) = d2cnc_tess_core.mesh.fast_nurbs_normal_uv(surf, false, u, v) else { assert false; return }
+            assert n_ref_r.sub(n_fast_r).norm() < 1e-12
+        }
+    }
+}
