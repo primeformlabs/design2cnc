@@ -2300,3 +2300,59 @@ test "compute_upper_envelope_shadow_band_ex preserves annular ring pockets with 
     assert(frag.op1_steps_dsl.contains("cmp_ann_op1_s1_h1_i1"))
     assert(frag.contours_dsl.contains("contour cmp_ann_op1_s1_h1_i1"))
 }
+
+test "compute_upper_envelope_shadow_band_ex preserves newly-enclosed cavity when prev_k_outer closes an open bay and upsizes deep wide pocket cutters under Law 3" {
+    // Upper slab `prev_k_outer` covers the left wall `[-20, 0] x [-15, 15]`, while the lower
+    // slice `S(w_slice)` has a right-side C-channel (top rail `[0, 20] x [10, 15]`, bottom
+    // rail `[0, 20] x [-15, -10]`, right wall `[16, 20] x [-15, 15]`) whose interior bay
+    // `[0, 16] x [-10, 10]` is NOT a closed hole of `S(w_slice)` alone (`base_regs.holes = []`).
+    // When `prev_k_outer U base_regs` closes the ring, the interior bay MUST be harvested
+    // into `free_holes` instead of being swallowed solid by `K_outer`.
+    let tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    push_box_tris(mut tris, -20.0, 0.0, -15.0, 15.0, -10.0, 0.0)
+    push_box_tris(mut tris, 0.0, 20.0, 10.0, 15.0, -10.0, -4.0)
+    push_box_tris(mut tris, 0.0, 20.0, -15.0, -10.0, -10.0, -4.0)
+    push_box_tris(mut tris, 16.0, 20.0, -10.0, 10.0, -10.0, -4.0)
+    push_box_tris(mut tris, -20.0, 20.0, -15.0, 15.0, -14.0, -10.0)
+
+    let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {}
+    let (k1, fh1) = d2cnc_defeature_cam.residual_slicer.compute_upper_envelope_shadow_band_ex(
+        tris.view_of(), -4.0, 0.05, [], [], cfg,
+    )
+    assert(!k1.is_empty())
+    let (_k2, fh2) = d2cnc_defeature_cam.residual_slicer.compute_upper_envelope_shadow_band_ex(
+        tris.view_of(), -10.0, -3.995, k1.view_of(), fh1.view_of(), cfg,
+    )
+    assert(fh2.len() == 1u64)
+    let cav_a = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(fh2[0].outer.view_of()).abs()
+    assert(cav_a > 300.0 && cav_a < 330.0)
+
+    // Deep wide cavity (`160mm x 160mm`, depth `129mm` below `h_obs_top = -1mm`) cannot be
+    // reached by a 12mm (`96mm`) or 16mm (`128mm`) mill, so `rs_upsize_hole_dia_for_reach` MUST
+    // upsize to a Law-3 rigid 20mm cutter (`8*20 = 160mm >= 131mm`), while `-126mm` uses 16mm
+    // and a narrow 14mm cavity stays 12mm.
+    let wide_loop: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(-80.0, -80.0),
+        d2cnc_brep_core.geom.Pt2.new(80.0, -80.0),
+        d2cnc_brep_core.geom.Pt2.new(80.0, 80.0),
+        d2cnc_brep_core.geom.Pt2.new(-80.0, 80.0),
+    ]
+    let d_wide_16 = d2cnc_defeature_cam.residual_slicer.rs_upsize_hole_dia_for_reach(
+        wide_loop.view_of(), [], 12.0, -1.0, -126.0,
+    )
+    assert((d_wide_16 - 16.0).abs() < 1e-6)
+    let d_wide_20 = d2cnc_defeature_cam.residual_slicer.rs_upsize_hole_dia_for_reach(
+        wide_loop.view_of(), [], 12.0, -1.0, -130.0,
+    )
+    assert((d_wide_20 - 20.0).abs() < 1e-6)
+    let narrow_loop: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(-7.0, -7.0),
+        d2cnc_brep_core.geom.Pt2.new(7.0, -7.0),
+        d2cnc_brep_core.geom.Pt2.new(7.0, 7.0),
+        d2cnc_brep_core.geom.Pt2.new(-7.0, 7.0),
+    ]
+    let d_narrow = d2cnc_defeature_cam.residual_slicer.rs_upsize_hole_dia_for_reach(
+        narrow_loop.view_of(), [], 12.0, -1.0, -126.0,
+    )
+    assert((d_narrow - 12.0).abs() < 1e-6)
+}

@@ -5810,7 +5810,10 @@ pub fn compute_upper_envelope_shadow_band_ex(
                 // Require at least 58% of the carried pocket's perimeter to contact solid
                 // walls of `S(w_slice)`: keeps 3-wall side-slotted pockets while rejecting
                 // through-holes exiting into empty air or open 2-wall U-channel corners (<=50%).
-                if rs_loop_wall_contact_frac(ccw.view_of(), base_regs.view_of(), base_bbs.view_of(), 0.15) < 0.58 {
+                // Scale contact tolerance gently on large drafted/rasterized cavities (`<= 1.0mm`).
+                let c_span = rs_loop_min_span(ccw.view_of())
+                let contact_tol = rs_clamp(0.006 * c_span, 0.15, 1.0)
+                if rs_loop_wall_contact_frac(ccw.view_of(), base_regs.view_of(), base_bbs.view_of(), contact_tol) < 0.58 {
                     continue
                 }
                 let seeds: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
@@ -5831,6 +5834,32 @@ pub fn compute_upper_envelope_shadow_band_ex(
     }
 
     if outer_regs.len() >= 2u64 {
+        // Harvest any interior cavity newly enclosed when `prev_k_outer` bridges across
+        // an open concave bay of `S(w_slice)` (while keeping `outer_regs` strictly from
+        // `union_regions_arrangement` so exterior silhouettes stay untouched).
+        let merged_base_h = union_regions_with_holes(outer_regs.view_of())
+        if !merged_base_h.is_empty() {
+            let rh_bbs_mb: Vec<(f64, f64, f64, f64)> = Vec.with_capacity(raw_holes.len())
+            for rhi in 0..raw_holes.len() { rh_bbs_mb.push(rs_pt2_bbox(raw_holes[rhi].view_of())) }
+            for mbi in 0..merged_base_h.len() {
+                for mhi in 0..merged_base_h[mbi].holes.len() {
+                    let hlp = merged_base_h[mbi].holes[mhi].view_of()
+                    if hlp.len() < 3u64 { continue }
+                    let hsan = rs_sanitize_loop_2d(hlp, false)
+                    if hsan.len() < 3u64 { continue }
+                    let hccw = rs_ensure_winding(hsan.view_of(), true)
+                    let ha = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(hccw.view_of()).abs()
+                    if ha < eff_min_hole_area || loop_hydraulic_span(hccw.view_of()) < 0.40 { continue }
+                    if !rs_is_simple_loop_strict(hccw.view_of(), 4096u64) { continue }
+                    if !raw_holes.is_empty() && rs_loop_contained_in_union(hccw.view_of(), raw_holes.view_of(), rh_bbs_mb.view_of(), 0.05) {
+                        continue
+                    }
+                    raw_holes.push(hccw.clone())
+                    rh_bbs_mb.push(rs_pt2_bbox(hccw.view_of()))
+                    raw_hole_seed_shadows.push([])
+                }
+            }
+        }
         let merged_base = union_regions_arrangement(outer_regs.view_of())
         if !merged_base.is_empty() {
             outer_regs = merged_base
@@ -5996,6 +6025,7 @@ pub fn compute_upper_envelope_shadow_band_ex(
         (oh_span > 160.0 && overhang_outer.len() <= 1000u64)
     let k_merged: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
     let need_raster = !use_exact_oh
+    let enclosed_oh_holes: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
     if use_exact_oh {
         let k_all: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = rs_clone_regions(outer_regs.view_of())
         for i in 0..overhang_outer.len() {
@@ -6014,6 +6044,38 @@ pub fn compute_upper_envelope_shadow_band_ex(
         }
         if !need_raster {
             k_merged = exact_out
+            // When band overhangs expand `K_outer` beyond `outer_regs`, harvest any newly
+            // enclosed interior voids (read-only: `k_merged` stays untouched) so side/rim
+            // cavities closed by an upper flange enter the exact upper-shadow hole pipeline.
+            if !overhang_outer.is_empty() && (overhang_outer.len() <= cfg.max_overhang_exact_tris || oh_span <= 160.0) {
+                let or_a: f64 = 0.0
+                for oi in 0..outer_regs.len() {
+                    or_a += d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(outer_regs[oi].outer.view_of()).abs()
+                }
+                let km_a: f64 = 0.0
+                for ki in 0..k_merged.len() {
+                    km_a += d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(k_merged[ki].outer.view_of()).abs()
+                }
+                if km_a > or_a + eff_min_hole_area {
+                    let oh_h = union_regions_with_holes(k_all.view_of())
+                    for ei in 0..oh_h.len() {
+                        for ehi in 0..oh_h[ei].holes.len() {
+                            let hlp = oh_h[ei].holes[ehi].view_of()
+                            if hlp.len() < 3u64 { continue }
+                            let hsan = rs_sanitize_loop_2d(hlp, false)
+                            if hsan.len() < 3u64 { continue }
+                            let hccw = rs_ensure_winding(hsan.view_of(), true)
+                            let ha = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(hccw.view_of()).abs()
+                            if ha < eff_min_hole_area || loop_hydraulic_span(hccw.view_of()) < 0.40 { continue }
+                            if !rs_is_simple_loop_strict(hccw.view_of(), 4096u64) { continue }
+                            if !raw_holes.is_empty() && rs_loop_contained_in_union(hccw.view_of(), raw_holes.view_of(), hole_bbs.view_of(), 0.05) {
+                                continue
+                            }
+                            enclosed_oh_holes.push(hccw)
+                        }
+                    }
+                }
+            }
         }
     }
     if need_raster {
@@ -6160,6 +6222,98 @@ pub fn compute_upper_envelope_shadow_band_ex(
     // overlap zone under even-odd parity and gouge interior solid walls (`63` parts in corpus!).
     if k_clean.len() >= 2u64 && (appended_prev || dropped_sliver_area > 0.25 || rs_regions_have_overlap(k_clean.view_of())) {
         k_clean = rs_enforce_disjoint_islands(k_clean.view_of(), cfg.min_island_area_mm2)
+    }
+
+    // Any interior void newly enclosed by `outer_regs U overhang_outer` enters the exact
+    // same upper-triangle + vertical-wall shadow pipeline (`0`-gouge mathematical invariant).
+    if !enclosed_oh_holes.is_empty() {
+        let base_n = raw_holes.len()
+        let ex_x0 = std.f64.INFINITY; let ex_x1 = std.f64.NEG_INFINITY
+        let ex_y0 = std.f64.INFINITY; let ex_y1 = std.f64.NEG_INFINITY
+        for ei in 0..enclosed_oh_holes.len() {
+            let hlp = enclosed_oh_holes[ei].view_of()
+            let hg = rs_build_loop_grid(hlp)
+            let hbb = (hg.bx0, hg.bx1, hg.by0, hg.by1)
+            if hbb.0 < ex_x0 { ex_x0 = hbb.0 }
+            if hbb.1 > ex_x1 { ex_x1 = hbb.1 }
+            if hbb.2 < ex_y0 { ex_y0 = hbb.2 }
+            if hbb.3 > ex_y1 { ex_y1 = hbb.3 }
+            raw_holes.push(rs_clone_pt2_vec(hlp))
+            hole_bbs.push(hbb)
+            hole_grids.push(hg)
+            let ws = rs_hole_witness_pts(hlp)
+            let hits: Vec<bool> = []
+            for _ in 0..ws.len() { hits.push(false) }
+            hole_wits.push(ws)
+            hole_wit_hits.push(hits)
+            hole_roof_blocked.push(false)
+            hole_shadows.push([])
+        }
+        let ex_all_bb = (ex_x0, ex_x1, ex_y0, ex_y1)
+        for t in tris {
+            let zmax = std.f64.max(t.a.z, std.f64.max(t.b.z, t.c.z))
+            if zmax <= w_slice + 1e-4 { continue }
+            let tx0 = std.f64.min(t.a.x, std.f64.min(t.b.x, t.c.x))
+            let tx1 = std.f64.max(t.a.x, std.f64.max(t.b.x, t.c.x))
+            if tx1 < ex_x0 - 0.02 || tx0 > ex_x1 + 0.02 { continue }
+            let ty0 = std.f64.min(t.a.y, std.f64.min(t.b.y, t.c.y))
+            let ty1 = std.f64.max(t.a.y, std.f64.max(t.b.y, t.c.y))
+            if ty1 < ex_y0 - 0.02 || ty0 > ex_y1 + 0.02 { continue }
+            let proj = clip_tri_above_w_proj2d(t, w_slice)
+            if proj.len() < 3u64 {
+                if zmax > w_slice + 0.05 && rs_bbox_overlaps((tx0, tx1, ty0, ty1), ex_all_bb, 0.0) {
+                    let (ok_vw, pa0, pb0) = rs_vertical_tri_seg_above_w(t, w_slice)
+                    if ok_vw {
+                        let (pa, pb) = if pa0.x < pb0.x - 1e-6 || ((pa0.x - pb0.x).abs() <= 1e-6 && pa0.y <= pb0.y) {
+                            (pa0, pb0)
+                        } else {
+                            (pb0, pa0)
+                        }
+                        let dup = false
+                        for prev in vwall_segs {
+                            if (prev.0.x - pa.x).abs() <= 0.01 && (prev.0.y - pa.y).abs() <= 0.01 &&
+                               (prev.1.x - pb.x).abs() <= 0.01 && (prev.1.y - pb.y).abs() <= 0.01 {
+                                dup = true
+                                break
+                            }
+                        }
+                        if !dup { vwall_segs.push((pa, pb)) }
+                    }
+                }
+                continue
+            }
+            let proj_area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(proj.view_of()).abs()
+            if proj_area <= 1e-4 { continue }
+            let pbb = rs_pt2_bbox(proj.view_of())
+            if !rs_bbox_overlaps(pbb, ex_all_bb, 0.01) { continue }
+            let is_roof = t.normal.z.abs() > 0.25 && zmax > w_slice + 0.05
+            for hi in base_n..raw_holes.len() {
+                if hole_roof_blocked[hi] { continue }
+                if !rs_bbox_overlaps(pbb, hole_bbs[hi], 0.01) { continue }
+                if is_roof {
+                    let all_hit = !hole_wits[hi].is_empty()
+                    for wi in 0..hole_wits[hi].len() {
+                        if !hole_wit_hits[hi][wi] {
+                            if rs_pt_in_convex_poly(hole_wits[hi][wi], proj.view_of()) {
+                                hole_wit_hits[hi][wi] = true
+                            } else {
+                                all_hit = false
+                            }
+                        }
+                    }
+                    if all_hit {
+                        hole_roof_blocked[hi] = true
+                        continue
+                    }
+                }
+                if rs_poly_overlaps_hole_grid(proj.view_of(), pbb, hole_grids[hi]) {
+                    hole_shadows[hi].push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                        outer: rs_clone_pt2_vec(proj.view_of()),
+                        holes: [],
+                    })
+                }
+            }
+        }
     }
 
     // Dual exact hole opening: `H_free = Hole(w_bot) \ UpperShadow`.
@@ -6424,6 +6578,42 @@ pub fn loop_hydraulic_span(pts: [d2cnc_brep_core.geom.Pt2]) -> f64 {
         perim += pts[i].distance(pts[(i + 1) % n])
     }
     if perim <= 1e-9 { 0.0 } else { 4.0 * area / perim }
+}
+
+/// Upsizes a deep wide pocket cutter above `base_dia` strictly when `base_dia` cannot
+/// reach `w_bot` from `h_obs_top` under Law 3 (`reach <= 8*D`), clamped to `0.85 * avail_span`.
+pub fn rs_upsize_hole_dia_for_reach(
+    outer: [d2cnc_brep_core.geom.Pt2],
+    islands: [Vec<d2cnc_brep_core.geom.Pt2>],
+    base_dia: f64,
+    h_obs_top: f64,
+    w_bot: f64,
+) -> f64 {
+    if base_dia <= 0.1 { return base_dia }
+    let rc_pad = rs_law3_rc_pad(base_dia)
+    let req_rc = (h_obs_top - w_bot) + rc_pad
+    if req_rc <= d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * base_dia + 1e-6 {
+        return base_dia
+    }
+    let avail_span = rs_loop_min_span(outer)
+    if !islands.is_empty() {
+        let ann_w = rs_region_annular_width(outer, islands)
+        if ann_w > 0.0 && ann_w < avail_span { avail_span = ann_w }
+    }
+    let max_fit = 0.85 * avail_span
+    if max_fit <= base_dia + 0.5 { return base_dia }
+    let target_rc = (h_obs_top - w_bot) + 2.0
+    let rigid = d2cnc_defeature_cam.cam_common.pick_rigid_dia_for_reach(base_dia, 0.0, target_rc)
+    if rigid <= max_fit + 1e-6 {
+        return rigid
+    }
+    let std_big: [f64; 8] = [63.0, 50.0, 40.0, 32.0, 25.0, 20.0, 16.0, 12.0]
+    for d in std_big {
+        if d > base_dia + 0.1 && d <= max_fit + 1e-6 {
+            return d
+        }
+    }
+    base_dia
 }
 
 /// Picks the largest standard flat end mill diameter fitting strictly inside `max_span`.
@@ -8551,7 +8741,7 @@ priv fn rs_emit_hole_corner_finish(
     let hbb = rs_pt2_bbox(outer)
     let eff_min_f = if depth <= 3.0 { std.f64.min(cfg.min_tool_dia_mm, 0.3) } else { cfg.min_tool_dia_mm }
     let global_cap = std.f64.max(req_rc, depth)
-    let cands: [f64; 14] = [0.3, 0.4, 0.5, 0.8, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0]
+    let cands: [f64; 15] = [0.3, 0.4, 0.5, 0.8, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0]
     let f_dia: f64 = 0.0
     let f_base_rc: f64 = depth
     for cd in cands {
@@ -9338,6 +9528,11 @@ priv fn synthesize_residual_slicer_from_tris_impl(
     for hi in 0..op1_holes.len() {
         let ch = op1_holes[hi]
         let h_obs_top = rs_local_holder_obstacle_w_grid(op1_tris, op1_grid, (ch.bb_x0, ch.bb_x1, ch.bb_y0, ch.bb_y1), ch.outer.view_of(), ch.w_top, ch.dia)
+        let up_dia = rs_upsize_hole_dia_for_reach(ch.outer.view_of(), ch.islands.view_of(), ch.dia, h_obs_top, ch.w_bot)
+        if up_dia > ch.dia + 0.05 {
+            ch.dia = up_dia
+            h_obs_top = rs_local_holder_obstacle_w_grid(op1_tris, op1_grid, (ch.bb_x0, ch.bb_x1, ch.bb_y0, ch.bb_y1), ch.outer.view_of(), ch.w_top, ch.dia)
+        }
         let passes = rs_law3_depth_passes(h_obs_top, ch.w_top, ch.w_bot, ch.dia)
         if passes.is_empty() { continue }
         let eff_w_bot = passes[passes.len() - 1u64].1
@@ -9456,6 +9651,13 @@ priv fn synthesize_residual_slicer_from_tris_impl(
             let h_obs_top = rs_local_holder_obstacle_w_grid(
                 ax_tris_ref, ax_grid_ref, (ch.bb_x0, ch.bb_x1, ch.bb_y0, ch.bb_y1), ch.outer.view_of(), ch.w_top, ch.dia,
             )
+            let up_dia = rs_upsize_hole_dia_for_reach(ch.outer.view_of(), ch.islands.view_of(), ch.dia, h_obs_top, ch.w_bot)
+            if up_dia > ch.dia + 0.05 {
+                ch.dia = up_dia
+                h_obs_top = rs_local_holder_obstacle_w_grid(
+                    ax_tris_ref, ax_grid_ref, (ch.bb_x0, ch.bb_x1, ch.bb_y0, ch.bb_y1), ch.outer.view_of(), ch.w_top, ch.dia,
+                )
+            }
             let passes = rs_law3_depth_passes(h_obs_top, ch.w_top, ch.w_bot, ch.dia)
             if passes.is_empty() { continue }
             let eff_w_bot = passes[passes.len() - 1u64].1
@@ -9572,6 +9774,11 @@ priv fn synthesize_residual_slicer_from_tris_impl(
     for hi in 0..op2_holes.len() {
         let ch = op2_holes[hi]
         let h_obs_top = rs_local_holder_obstacle_w_grid(op2_tris.view_of(), op2_grid, (ch.bb_x0, ch.bb_x1, ch.bb_y0, ch.bb_y1), ch.outer.view_of(), ch.w_top, ch.dia)
+        let up_dia = rs_upsize_hole_dia_for_reach(ch.outer.view_of(), ch.islands.view_of(), ch.dia, h_obs_top, ch.w_bot)
+        if up_dia > ch.dia + 0.05 {
+            ch.dia = up_dia
+            h_obs_top = rs_local_holder_obstacle_w_grid(op2_tris.view_of(), op2_grid, (ch.bb_x0, ch.bb_x1, ch.bb_y0, ch.bb_y1), ch.outer.view_of(), ch.w_top, ch.dia)
+        }
         let passes = rs_law3_depth_passes(h_obs_top, ch.w_top, ch.w_bot, ch.dia)
         if passes.is_empty() { continue }
         let eff_w_bot = passes[passes.len() - 1u64].1
@@ -10159,6 +10366,11 @@ priv fn extract_compound_fragment_from_tris_impl(
                 op1_grid_built = true
             }
             let h_obs_top = rs_local_holder_obstacle_w_grid(op1_tris, op1_grid, hbb, hp, sl.w_top, hd)
+            let up_hd = rs_upsize_hole_dia_for_reach(hp, sl.free_holes[hi].holes.view_of(), hd, h_obs_top, sl.w_bot)
+            if up_hd > hd + 0.05 {
+                hd = up_hd
+                h_obs_top = rs_local_holder_obstacle_w_grid(op1_tris, op1_grid, hbb, hp, sl.w_top, hd)
+            }
             let passes = rs_law3_depth_passes(h_obs_top, sl.w_top, sl.w_bot, hd)
             if passes.is_empty() { continue }
             let eff_h_bot = passes[passes.len() - 1u64].1
@@ -10285,6 +10497,11 @@ priv fn extract_compound_fragment_from_tris_impl(
                     ax_grid_built = true
                 }
                 let h_obs_top = rs_local_holder_obstacle_w_grid(ax_tris.view_of(), ax_grid, hbb, hp, sl.w_top, hd)
+                let up_hd = rs_upsize_hole_dia_for_reach(hp, sl.free_holes[hi].holes.view_of(), hd, h_obs_top, sl.w_bot)
+                if up_hd > hd + 0.05 {
+                    hd = up_hd
+                    h_obs_top = rs_local_holder_obstacle_w_grid(ax_tris.view_of(), ax_grid, hbb, hp, sl.w_top, hd)
+                }
                 let passes = rs_law3_depth_passes(h_obs_top, sl.w_top, sl.w_bot, hd)
                 if passes.is_empty() { continue }
                 let eff_h_bot = passes[passes.len() - 1u64].1
@@ -10419,6 +10636,11 @@ priv fn extract_compound_fragment_from_tris_impl(
                     op2_grid_built = true
                 }
                 let h_obs_top = rs_local_holder_obstacle_w_grid(op2_tris.view_of(), op2_grid, hbb, hp, zt_eff, hd)
+                let up_hd = rs_upsize_hole_dia_for_reach(hp, sl.free_holes[hi].holes.view_of(), hd, h_obs_top, sl.w_bot)
+                if up_hd > hd + 0.05 {
+                    hd = up_hd
+                    h_obs_top = rs_local_holder_obstacle_w_grid(op2_tris.view_of(), op2_grid, hbb, hp, zt_eff, hd)
+                }
                 let passes = rs_law3_depth_passes(h_obs_top, zt_eff, sl.w_bot, hd)
                 if passes.is_empty() { continue }
                 let eff_h_bot = passes[passes.len() - 1u64].1
