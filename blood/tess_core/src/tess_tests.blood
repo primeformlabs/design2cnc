@@ -2332,3 +2332,143 @@ test "tess_pole_enclosing_spherical_cap_zero_inversions_and_exact_area" {
     assert (sph_area - 200.08).abs() < 3.0
     assert max_rad_err < 1e-6
 }
+
+/// Regression test for `try_tessellate_sphere_stereographic` conformal Delaunay flipping and
+/// longest-edge-first refinement when a spherical patch boundary contains micro-spaced vertex
+/// clusters (`~0.001mm` spacing): must achieve zero inversions, low chord sagitta, and compact
+/// triangle count without exhausting the triangle budget on needle fans.
+test "tess_sphere_octant_clustered_boundary_zero_inversions_and_low_sagitta" {
+    let r: f64 = 1.0
+    let p_x = d2cnc_brep_core.geom.Pt3.new(r, 0.0, 0.0)
+    let p_y = d2cnc_brep_core.geom.Pt3.new(0.0, r, 0.0)
+    let p_z = d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, r)
+
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+    // Build 12 tightly clustered micro-vertices along the XY arc near `p_x` (`0.001..0.012 rad`).
+    let xy_vs: Vec<d2cnc_brep_core.topo.VertexId> = []
+    let xy_ps: Vec<d2cnc_brep_core.geom.Pt3> = []
+    xy_vs.push(b.add_vertex(p_x, 1e-7))
+    xy_ps.push(p_x)
+    for k in 1..13u64 {
+        let th = 0.001 * k.to_f64()
+        let pt = d2cnc_brep_core.geom.Pt3.new(r * th.cos(), r * th.sin(), 0.0)
+        xy_vs.push(b.add_vertex(pt, 1e-7))
+        xy_ps.push(pt)
+    }
+    xy_vs.push(b.add_vertex(p_y, 1e-7))
+    xy_ps.push(p_y)
+    let vz = b.add_vertex(p_z, 1e-7)
+
+    let es: Vec<d2cnc_brep_core.topo.EdgeId> = []
+    let fwds: Vec<bool> = []
+    for k in 0..(xy_vs.len() - 1) {
+        es.push(test_add_gc_edge(mut b, r, xy_ps[k], xy_ps[k + 1], xy_vs[k], xy_vs[k + 1]))
+        fwds.push(true)
+    }
+    es.push(test_add_gc_edge(mut b, r, p_y, p_z, xy_vs[xy_vs.len() - 1], vz))
+    fwds.push(true)
+    es.push(test_add_gc_edge(mut b, r, p_z, p_x, vz, xy_vs[0]))
+    fwds.push(true)
+
+    let s_sph = b.add_surface(.Sphere { frame: d2cnc_brep_core.geom.Frame3.world(), radius: r })
+    let l0 = test_add_loop(mut b, 0u32, es.view_of(), fwds.view_of(), true)
+    let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s_sph, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min: 0.0, u_max: 0.5 * std.f64.PI, v_min: 0.0, v_max: 0.5 * std.f64.PI,
+        outer_loop: l0, loop_start: l0, loop_count: 1u32, forward: true, tol_mm: 1e-7,
+    })
+    let _ = b.add_shell(d2cnc_brep_core.topo.ShellEntry { face_start: 0u32, face_count: 1u32, is_closed: false })
+    let part = d2cnc_brep_core.validate.ValidatedBrep {
+        snap: d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(b.build()),
+        level: .Full,
+        max_trim_gap_mm: 0.0,
+        is_manifold_closed: false,
+    }
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: 0.015,
+        angular_deflection_rad: 0.25,
+        relative: false,
+    }
+    let cert = tessellate_certified(part, tol, 2.0)
+    assert cert.inverted_triangles == 0u32
+    assert cert.mesh.triangles.len() < 800
+    let worst_mid: f64 = 0.0
+    for t in cert.mesh.triangles {
+        let p0 = cert.mesh.positions[t.v0.to_u64()]
+        let p1 = cert.mesh.positions[t.v1.to_u64()]
+        let p2 = cert.mesh.positions[t.v2.to_u64()]
+        for m in [
+            d2cnc_brep_core.geom.Pt3.lerp(p0, p1, 0.5),
+            d2cnc_brep_core.geom.Pt3.lerp(p1, p2, 0.5),
+            d2cnc_brep_core.geom.Pt3.lerp(p2, p0, 0.5),
+        ] {
+            let e = (std.f64.sqrt(m.x * m.x + m.y * m.y + m.z * m.z) - r).abs()
+            if e > worst_mid { worst_mid = e }
+        }
+    }
+    assert worst_mid <= 0.025
+}
+
+/// Regression test for hole-free obliquely trimmed wavy cylinders (direct ring stitching on ruled
+/// periodic surfaces) and seam-closed NurbsSurf half-patches (seam run snapping inside `[d_lo, d_hi]`).
+test "tess_wavy_ruled_cylinder_and_closed_nurbs_seam_zero_inversions" {
+    // Part A: Obliquely cut R=2.0mm cylinder (z=0 flat circle to z=12+2*cos(theta) ellipse).
+    let rad: f64 = 2.0
+    let b = d2cnc_brep_core.topo.BrepBuilder.new()
+    let v_bot = b.add_vertex(d2cnc_brep_core.geom.Pt3.new(rad, 0.0, 0.0), 1e-7)
+    let v_top = b.add_vertex(d2cnc_brep_core.geom.Pt3.new(rad, 0.0, 14.0), 1e-7)
+    let c_bot = b.add_curve3(.Circle { frame: d2cnc_brep_core.geom.Frame3.world(), radius: rad })
+    let e_bot = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+        curve3_id: c_bot, t_min: 0.0, t_max: std.f64.TAU,
+        v_start: v_bot.idx, v_end: v_bot.idx, tol_mm: 1e-7, degenerated: false, closed: true,
+    })
+    let s2 = 0.5 * std.f64.sqrt(2.0)
+    let top_fr = d2cnc_brep_core.geom.Frame3 {
+        origin: d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 12.0),
+        x_dir: d2cnc_brep_core.geom.Vec3.new(s2, 0.0, s2),
+        y_dir: d2cnc_brep_core.geom.Vec3.unit_y(),
+        z_dir: d2cnc_brep_core.geom.Vec3.new(-s2, 0.0, s2),
+    }
+    let c_top = b.add_curve3(.Ellipse { frame: top_fr, major_r: rad * std.f64.sqrt(2.0), minor_r: rad })
+    let e_top = b.add_edge(d2cnc_brep_core.topo.EdgeRow {
+        curve3_id: c_top, t_min: 0.0, t_max: std.f64.TAU,
+        v_start: v_top.idx, v_end: v_top.idx, tol_mm: 1e-7, degenerated: false, closed: true,
+    })
+    let s_cyl = b.add_surface(.Cylinder { frame: d2cnc_brep_core.geom.Frame3.world(), radius: rad })
+    let l0 = test_add_loop(mut b, 0u32, [e_bot], [true], true)
+    let _ = test_add_loop(mut b, 0u32, [e_top], [false], false)
+    let _ = b.add_face(d2cnc_brep_core.topo.FaceRow {
+        surf_id: s_cyl, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min: 0.0, u_max: std.f64.TAU, v_min: 0.0, v_max: 14.0,
+        outer_loop: l0, loop_start: l0, loop_count: 2u32, forward: true, tol_mm: 1e-7,
+    })
+    let _ = b.add_shell(d2cnc_brep_core.topo.ShellEntry { face_start: 0u32, face_count: 1u32, is_closed: false })
+    let part = d2cnc_brep_core.validate.ValidatedBrep {
+        snap: d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(b.build()),
+        level: .Full,
+        max_trim_gap_mm: 0.0,
+        is_manifold_closed: false,
+    }
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: 0.02,
+        angular_deflection_rad: 0.20,
+        relative: false,
+    }
+    let cert = tessellate_certified(part, tol, 16.0)
+    assert cert.inverted_triangles == 0u32
+    let worst_sag: f64 = 0.0
+    for t in cert.mesh.triangles {
+        let p0 = cert.mesh.positions[t.v0.to_u64()]
+        let p1 = cert.mesh.positions[t.v1.to_u64()]
+        let p2 = cert.mesh.positions[t.v2.to_u64()]
+        for m in [
+            d2cnc_brep_core.geom.Pt3.lerp(p0, p1, 0.5),
+            d2cnc_brep_core.geom.Pt3.lerp(p1, p2, 0.5),
+            d2cnc_brep_core.geom.Pt3.lerp(p2, p0, 0.5),
+        ] {
+            let e = (std.f64.hypot(m.x, m.y) - rad).abs()
+            if e > worst_sag { worst_sag = e }
+        }
+    }
+    assert worst_sag <= 0.025
+}

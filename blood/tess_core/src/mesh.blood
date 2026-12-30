@@ -625,6 +625,30 @@ priv fn extract_loop_chain(
         }
     }
 
+    // Repair seam-ambiguous boundary runs on geometrically closed NurbsSurf patches
+    // (where `p(u_lo, v) == p(u_hi, v)` or `p(u, v_lo) == p(u, v_hi)`): `inverse_surface_uv`
+    // has no periodicity flag on `.NurbsSurf` and can land a seam vertex on `d_hi` when its
+    // adjacent interior edges lie near `d_lo` (or vice versa), stretching triangles across the
+    // full closed domain. Snap any contiguous seam run to the side agreed on by both flanking
+    // non-seam neighbors (strictly inside `[d_lo, d_hi]`).
+    if uvs.len() >= 3 {
+        if surf is .NurbsSurf { u_deg, v_deg, u_knots, v_knots, nu, nv, .. } {
+            let u_dom_opt = nurbs_domain_1d(u_knots.view_of(), u_deg, nu.to_u64())
+            let v_dom_opt = nurbs_domain_1d(v_knots.view_of(), v_deg, nv.to_u64())
+            if u_dom_opt is .Some((ud0, ud1)) && v_dom_opt is .Some((vd0, vd1)) {
+                let curves3 = snap.curves3.view_of()
+                let u_closed = is_nurbs_axis_closed(surf, curves3, true, ud0, ud1, vd0, vd1)
+                let v_closed = is_nurbs_axis_closed(surf, curves3, false, ud0, ud1, vd0, vd1)
+                if u_closed {
+                    snap_closed_nurbs_seam_axis(mut uvs, true, ud0, ud1)
+                }
+                if v_closed {
+                    snap_closed_nurbs_seam_axis(mut uvs, false, vd0, vd1)
+                }
+            }
+        }
+    }
+
     let u_min = uvs[0].x
     let u_max = uvs[0].x
     let v_min = uvs[0].y
@@ -655,6 +679,114 @@ priv fn extract_loop_chain(
         signed_area: area,
         wraps_u, wraps_v,
     })
+}
+
+/// Checks whether a NurbsSurf closes smoothly along `u` (`p(u0, v) ≈ p(u1, v)`) or
+/// along `v` (`p(u, v0) ≈ p(u, v1)`) at interior quarter-points of the cross axis.
+priv fn is_nurbs_axis_closed(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    curves3: [d2cnc_brep_core.curves_surfs.Curve3Geom],
+    check_u: bool,
+    u0: f64,
+    u1: f64,
+    v0: f64,
+    v1: f64,
+) -> bool {
+    let qs: [f64; 3] = [0.25, 0.50, 0.75]
+    for qi in 0..3u64 {
+        let f = qs[qi]
+        let (pa_r, pb_r) = if check_u {
+            let vq = v0 + f * (v1 - v0)
+            (
+                d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u0, vq, curves3),
+                d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u1, vq, curves3),
+            )
+        } else {
+            let uq = u0 + f * (u1 - u0)
+            (
+                d2cnc_brep_core.curves_surfs.eval_surface_point(surf, uq, v0, curves3),
+                d2cnc_brep_core.curves_surfs.eval_surface_point(surf, uq, v1, curves3),
+            )
+        }
+        let .Ok(pa) = pa_r else { return false }
+        let .Ok(pb) = pb_r else { return false }
+        if pa.distance(pb) > 1e-3 {
+            return false
+        }
+    }
+    true
+}
+
+/// Snaps contiguous runs of seam-boundary UV samples (`c ≈ d_lo` or `c ≈ d_hi`) on a closed
+/// NurbsSurf axis to the endpoint (`d_lo` or `d_hi`) agreed on by both flanking non-seam
+/// neighbors in the cyclic loop. Leaves genuine seam-crossing runs untouched.
+priv fn snap_closed_nurbs_seam_axis(
+    mut uvs: Vec<d2cnc_brep_core.geom.Pt2>,
+    is_u: bool,
+    d_lo: f64,
+    d_hi: f64,
+) {
+    let n = uvs.len()
+    let span = d_hi - d_lo
+    if n < 3 || span <= 1e-12 {
+        return
+    }
+    let tol = 1e-3 * span
+    let mid = 0.5 * (d_lo + d_hi)
+    let is_seam: Vec<bool> = Vec.with_capacity(n)
+    let first_non_seam: Option<u64> = .None
+    let any_seam = false
+    for i in 0..n {
+        let c = if is_u { uvs[i].x } else { uvs[i].y }
+        let on_s = (c - d_lo).abs() <= tol || (c - d_hi).abs() <= tol
+        is_seam.push(on_s)
+        if on_s {
+            any_seam = true
+        } else if first_non_seam is .None {
+            first_non_seam = .Some(i)
+        }
+    }
+    let .Some(anchor) = first_non_seam else {
+        return
+    }
+    if !any_seam {
+        return
+    }
+
+    let step: u64 = 0
+    while step < n {
+        let idx = (anchor + step) % n
+        if !is_seam[idx] {
+            step += 1
+            continue
+        }
+        let run_start = step
+        while step < n && is_seam[(anchor + step) % n] {
+            step += 1
+        }
+        let prev_i = (anchor + run_start + n - 1) % n
+        let next_i = (anchor + step) % n
+        let c_prev = if is_u { uvs[prev_i].x } else { uvs[prev_i].y }
+        let c_next = if is_u { uvs[next_i].x } else { uvs[next_i].y }
+        let target_opt: Option<f64> = if c_prev < mid && c_next < mid {
+            .Some(d_lo)
+        } else if c_prev > mid && c_next > mid {
+            .Some(d_hi)
+        } else {
+            .None
+        }
+        if target_opt is .Some(t_val) {
+            for r in run_start..step {
+                let ri = (anchor + r) % n
+                let p = uvs[ri]
+                uvs[ri] = if is_u {
+                    d2cnc_brep_core.geom.Pt2.new(t_val, p.y)
+                } else {
+                    d2cnc_brep_core.geom.Pt2.new(p.x, t_val)
+                }
+            }
+        }
+    }
 }
 
 /// Deduplicates ONLY consecutive identical global vertex IDs (`raw_vids[i] == last`), NEVER
@@ -5484,15 +5616,18 @@ priv fn try_tessellate_sphere_stereographic(
     }
     if tris.is_empty() { return .None }
 
-    // 4. Conformal stereographic 2D Delaunay flipping + 2-to-4 spherical chord refinement.
+    // 4. Conformal stereographic 2D Delaunay flipping + longest-edge 2-to-4 spherical refinement.
+    // Because stereographic projection is conformal and circle-preserving, exact 2D Delaunay
+    // flipping in `(sx, sy)` yields the exact 3D spherical Delaunay triangulation even when
+    // boundary splines have sub-micron vertex clusters.
     let max_tris: u64 = if preview_mode { 1024u64 } else { 4096u64 }
     let max_ang = std.f64.min(eff_angle, MAX_CURVED_ANG_RAD)
     let n_passes: u64 = if preview_mode { 4u64 } else { 8u64 }
 
-    for _pass in 0..n_passes {
-        // 4a. Conformal Delaunay edge-flip sweep in `(sx, sy)`.
+    for _pass in 0..(n_passes + 1u64) {
+        // 4a. Exact conformal Delaunay edge-flip sweep in `(sx, sy)` (incircle + quality).
         let dmap = build_dir_edge_map(tris.view_of())
-        for _sw in 0..24u64 {
+        for _sw in 0..128u64 {
             let any_f = false
             let nt = tris.len()
             for ti in 0..nt {
@@ -5520,18 +5655,34 @@ priv fn try_tessellate_sphere_stereographic(
                     let .Some(sb) = st_by_vid.lookup(b) else { continue }
                     let .Some(sc) = st_by_vid.lookup(c) else { continue }
                     let .Some(sd) = st_by_vid.lookup(d) else { continue }
+                    let o_abc = (sb.x - sa.x) * (sc.y - sa.y) - (sb.y - sa.y) * (sc.x - sa.x)
                     let o_adc = (sd.x - sa.x) * (sc.y - sa.y) - (sd.y - sa.y) * (sc.x - sa.x)
                     let o_bcd = (sc.x - sb.x) * (sd.y - sb.y) - (sc.y - sb.y) * (sd.x - sb.x)
                     if o_adc <= 1e-12 || o_bcd <= 1e-12 { continue }
-                    let q_old = std.f64.min(
-                        uv_tri_quality_scaled(sa.x, sa.y, sb.x, sb.y, sc.x, sc.y),
-                        uv_tri_quality_scaled(sb.x, sb.y, sa.x, sa.y, sd.x, sd.y),
-                    )
-                    let q_new = std.f64.min(
-                        uv_tri_quality_scaled(sa.x, sa.y, sd.x, sd.y, sc.x, sc.y),
-                        uv_tri_quality_scaled(sb.x, sb.y, sc.x, sc.y, sd.x, sd.y),
-                    )
-                    if q_new > q_old + 1e-3 {
+                    let should_flip = if o_abc > 1e-12 {
+                        let adx = sa.x - sd.x; let ady = sa.y - sd.y
+                        let bdx = sb.x - sd.x; let bdy = sb.y - sd.y
+                        let cdx = sc.x - sd.x; let cdy = sc.y - sd.y
+                        let ad2 = adx * adx + ady * ady
+                        let bd2 = bdx * bdx + bdy * bdy
+                        let cd2 = cdx * cdx + cdy * cdy
+                        let inc = adx * (bdy * cd2 - bd2 * cdy)
+                            - ady * (bdx * cd2 - bd2 * cdx)
+                            + ad2 * (bdx * cdy - bdy * cdx)
+                        let sc_ref = (ad2 + bd2 + cd2) * (ad2 + bd2 + cd2)
+                        inc > 1e-12 * sc_ref
+                    } else {
+                        let q_old = std.f64.min(
+                            uv_tri_quality_scaled(sa.x, sa.y, sb.x, sb.y, sc.x, sc.y),
+                            uv_tri_quality_scaled(sb.x, sb.y, sa.x, sa.y, sd.x, sd.y),
+                        )
+                        let q_new = std.f64.min(
+                            uv_tri_quality_scaled(sa.x, sa.y, sd.x, sd.y, sc.x, sc.y),
+                            uv_tri_quality_scaled(sb.x, sb.y, sc.x, sc.y, sd.x, sd.y),
+                        )
+                        q_new > q_old + 1e-9
+                    }
+                    if should_flip {
                         tris[ti] = MeshTri { v0: a, v1: d, v2: c }
                         tris[oi_t] = MeshTri { v0: b, v1: c, v2: d }
                         dmap.insert(directed_edge_key(a, b), DEAD_TRI)
@@ -5550,9 +5701,10 @@ priv fn try_tessellate_sphere_stereographic(
             if !any_f { break }
         }
 
-        if tris.len() >= max_tris { break }
+        if _pass >= n_passes || tris.len() >= max_tris { break }
 
-        // 4b. Interior 2-to-4 edge split whenever spherical sagitta > eff_deflection or chord angle > max_ang.
+        // 4b. Longest-edge-first interior 2-to-4 split whenever spherical sagitta > eff_deflection
+        // or chord angle > max_ang.
         let dmap2 = build_dir_edge_map(tris.view_of())
         let nt_cur = tris.len()
         let used_t: Vec<bool> = Vec.with_capacity(nt_cur)
@@ -5561,13 +5713,16 @@ priv fn try_tessellate_sphere_stereographic(
         for ti in 0..nt_cur {
             if used_t[ti] || tris.len() >= max_tris { continue }
             let t = tris[ti]
+            let best_j: u64 = 99u64
+            let best_ang: f64 = -1.0
+            let best_oi: u64 = 0u64
+            let best_d: u32 = 0u32
             for j in 0..3u64 {
                 let a = tri_corner_vid(t, j)
                 let b = tri_corner_vid(t, (j + 1u64) % 3u64)
-                let c = tri_corner_vid(t, (j + 2u64) % 3u64)
                 if a == b || is_boundary_edge(bkeys, a, b) { continue }
                 let .Some(oi_t) = edge_map_lookup(dmap2, directed_edge_key(b, a)) else { continue }
-                if oi_t >= nt_cur || oi_t <= ti || used_t[oi_t] { continue }
+                if oi_t == ti || oi_t >= nt_cur || used_t[oi_t] { continue }
                 let ot = tris[oi_t]
                 let d: u32 = if ot.v0 == b && ot.v1 == a { ot.v2 }
                     else if ot.v1 == b && ot.v2 == a { ot.v0 }
@@ -5581,30 +5736,41 @@ priv fn try_tessellate_sphere_stereographic(
                 let ang = ca.acos()
                 let sag = radius * (1.0 - (0.5 * ang).cos())
                 if sag <= eff_deflection && ang <= max_ang { continue }
-                let .Some(sa) = st_by_vid.lookup(a) else { continue }
-                let .Some(sb) = st_by_vid.lookup(b) else { continue }
-                let sm = d2cnc_brep_core.geom.Pt2.new(0.5 * (sa.x + sb.x), 0.5 * (sa.y + sb.y))
-                let den = 1.0 + sm.x * sm.x + sm.y * sm.y
-                let qx = 2.0 * sm.x / den
-                let qy = 2.0 * sm.y / den
-                let qz = (1.0 - sm.x * sm.x - sm.y * sm.y) / den
-                let pm = d2cnc_brep_core.geom.Pt3.new(
-                    origin.x + radius * (qx * e1.x + qy * e2.x + qz * d_avg.x),
-                    origin.y + radius * (qx * e1.y + qy * e2.y + qz * d_avg.y),
-                    origin.z + radius * (qx * e1.z + qy * e2.z + qz * d_avg.z),
-                )
-                let mid_vid = positions.len().to_u32()
-                positions.push(pm)
-                st_by_vid.insert(mid_vid, sm)
-                tris[ti] = MeshTri { v0: a, v1: mid_vid, v2: c }
-                tris[oi_t] = MeshTri { v0: b, v1: mid_vid, v2: d }
-                tris.push(MeshTri { v0: mid_vid, v1: b, v2: c })
-                tris.push(MeshTri { v0: mid_vid, v1: a, v2: d })
-                used_t[ti] = true
-                used_t[oi_t] = true
-                split_any = true
-                break
+                if ang > best_ang {
+                    best_ang = ang
+                    best_j = j
+                    best_oi = oi_t
+                    best_d = d
+                }
             }
+            if best_j >= 3u64 { continue }
+            let a = tri_corner_vid(t, best_j)
+            let b = tri_corner_vid(t, (best_j + 1u64) % 3u64)
+            let c = tri_corner_vid(t, (best_j + 2u64) % 3u64)
+            let oi_t = best_oi
+            let d = best_d
+            let .Some(sa) = st_by_vid.lookup(a) else { continue }
+            let .Some(sb) = st_by_vid.lookup(b) else { continue }
+            let sm = d2cnc_brep_core.geom.Pt2.new(0.5 * (sa.x + sb.x), 0.5 * (sa.y + sb.y))
+            let den = 1.0 + sm.x * sm.x + sm.y * sm.y
+            let qx = 2.0 * sm.x / den
+            let qy = 2.0 * sm.y / den
+            let qz = (1.0 - sm.x * sm.x - sm.y * sm.y) / den
+            let pm = d2cnc_brep_core.geom.Pt3.new(
+                origin.x + radius * (qx * e1.x + qy * e2.x + qz * d_avg.x),
+                origin.y + radius * (qx * e1.y + qy * e2.y + qz * d_avg.y),
+                origin.z + radius * (qx * e1.z + qy * e2.z + qz * d_avg.z),
+            )
+            let mid_vid = positions.len().to_u32()
+            positions.push(pm)
+            st_by_vid.insert(mid_vid, sm)
+            tris[ti] = MeshTri { v0: a, v1: mid_vid, v2: c }
+            tris[oi_t] = MeshTri { v0: b, v1: mid_vid, v2: d }
+            tris.push(MeshTri { v0: mid_vid, v1: b, v2: c })
+            tris.push(MeshTri { v0: mid_vid, v1: a, v2: d })
+            used_t[ti] = true
+            used_t[oi_t] = true
+            split_any = true
         }
         if !split_any { break }
     }
@@ -6007,7 +6173,13 @@ priv fn evaluate_tessellation_inner(
         let other_empty = other_loops.is_empty()
         let band_is_wavy = wrap_loops.len() == 2 && (wrap_loops[0].v_span >= WRAP_TOL || wrap_loops[1].v_span >= WRAP_TOL)
         let band_is_nonmono = wrap_loops.len() == 2 && (!is_ring_u_monotone(wrap_loops[0]) || !is_ring_u_monotone(wrap_loops[1]))
-        if band_is_nonmono || band_is_wavy {
+        // On hole-free ruled periodic surfaces (`Cylinder`/`Cone`), straight rulings between two
+        // strictly v-disjoint u-monotone wavy rings lie 100% exactly on the surface with zero axial
+        // sagitta — direct ring stitching avoids unrolled 2*PI ear-clipping diagonals & slits.
+        let ruled_wavy_disjoint = band_is_wavy && !band_is_nonmono && other_empty
+            && ((surf is .Cylinder { .. }) || (surf is .Cone { .. }))
+            && (wrap_loops[0].v_max < wrap_loops[1].v_min - 1e-4 || wrap_loops[1].v_max < wrap_loops[0].v_min - 1e-4)
+        if band_is_nonmono || (band_is_wavy && !ruled_wavy_disjoint) {
             if triangulate_nonmonotone_periodic_band(
                 surf,
                 snap.curves3.view_of(),
