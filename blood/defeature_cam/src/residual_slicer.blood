@@ -2372,6 +2372,101 @@ priv fn rs_has_tri_above_w_in_rect(
     false
 }
 
+/// Rotated 2D OBB analog of `rs_has_tri_above_w_in_rect`: checks whether ANY triangle above
+/// `w_clip` projects into the oriented box `rect` in the rotated plane basis `(u_rot, v_rot)`,
+/// including vertical walls (`rs_vertical_tri_seg_above_w`) and a `+0.05mm` safety pad.
+priv fn rs_has_tri_above_w_in_obb(
+    tris: [Tri3],
+    wp_origin: d2cnc_brep_core.geom.Pt3,
+    u_rot: d2cnc_brep_core.geom.Vec3,
+    v_rot: d2cnc_brep_core.geom.Vec3,
+    w_dir: d2cnc_brep_core.geom.Vec3,
+    w_clip: f64,
+    rect: (f64, f64, f64, f64),
+) -> bool {
+    for t in tris {
+        let da = t.a.sub_pt(wp_origin)
+        let db = t.b.sub_pt(wp_origin)
+        let dc = t.c.sub_pt(wp_origin)
+        let wa = da.dot(w_dir); let wb = db.dot(w_dir); let wc = dc.dot(w_dir)
+        if std.f64.max(wa, std.f64.max(wb, wc)) <= w_clip { continue }
+        let pa = d2cnc_brep_core.geom.Pt3.new(da.dot(u_rot), da.dot(v_rot), wa)
+        let pb = d2cnc_brep_core.geom.Pt3.new(db.dot(u_rot), db.dot(v_rot), wb)
+        let pc = d2cnc_brep_core.geom.Pt3.new(dc.dot(u_rot), dc.dot(v_rot), wc)
+        let sx0 = std.f64.min(pa.x, std.f64.min(pb.x, pc.x))
+        let sx1 = std.f64.max(pa.x, std.f64.max(pb.x, pc.x))
+        let sy0 = std.f64.min(pa.y, std.f64.min(pb.y, pc.y))
+        let sy1 = std.f64.max(pa.y, std.f64.max(pb.y, pc.y))
+        if !rs_bbox_overlaps((sx0, sx1, sy0, sy1), rect, 0.05) { continue }
+        let t_ax = Tri3 { a: pa, b: pb, c: pc, normal: d2cnc_brep_core.geom.Vec3.unit_z(), area: t.area, is_planar: false }
+        let proj = clip_tri_above_w_proj2d(t_ax, w_clip)
+        if proj.len() >= 3u64 {
+            let pbb = rs_pt2_bbox(proj.view_of())
+            if rs_bbox_overlaps(pbb, rect, 0.05) {
+                return true
+            }
+        } else {
+            let (ok_vw, va, vb) = rs_vertical_tri_seg_above_w(t_ax, w_clip)
+            if ok_vw {
+                let vbb = (
+                    std.f64.min(va.x, vb.x), std.f64.max(va.x, vb.x),
+                    std.f64.min(va.y, vb.y), std.f64.max(va.y, vb.y),
+                )
+                if rs_bbox_overlaps(vbb, rect, 0.05) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Computes the minimum-width 2D Oriented Bounding Box `(tx, ty, u0, u1, v0, v1)` of a closed
+/// polygon `pts` by testing edge unit directions. `(tx, ty)` is the long-axis unit vector and
+/// `(-ty, tx)` is the width-axis unit vector (`v1 - v0 <= u1 - u0`).
+pub fn rs_min_width_obb_2d(
+    pts: [d2cnc_brep_core.geom.Pt2],
+) -> (f64, f64, f64, f64, f64, f64) {
+    let n = pts.len()
+    if n < 3u64 { return (1.0, 0.0, 0.0, 0.0, 0.0, 0.0) }
+    let best_w = std.f64.INFINITY
+    let best_tx: f64 = 1.0; let best_ty: f64 = 0.0
+    let best_u0: f64 = 0.0; let best_u1: f64 = 0.0
+    let best_v0: f64 = 0.0; let best_v1: f64 = 0.0
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1u64) % n]
+        let dx = b.x - a.x; let dy = b.y - a.y
+        let l = std.f64.hypot(dx, dy)
+        if l <= 1e-4 { continue }
+        let tx = dx / l; let ty = dy / l
+        let nx = -ty; let ny = tx
+        let u0 = std.f64.INFINITY; let u1 = std.f64.NEG_INFINITY
+        let v0 = std.f64.INFINITY; let v1 = std.f64.NEG_INFINITY
+        for p in pts {
+            let pu = p.x * tx + p.y * ty
+            let pv = p.x * nx + p.y * ny
+            if pu < u0 { u0 = pu }
+            if pu > u1 { u1 = pu }
+            if pv < v0 { v0 = pv }
+            if pv > v1 { v1 = pv }
+        }
+        let du = u1 - u0; let dv = v1 - v0
+        let w = std.f64.min(du, dv)
+        if w < best_w {
+            best_w = w
+            if dv <= du {
+                best_tx = tx; best_ty = ty
+                best_u0 = u0; best_u1 = u1; best_v0 = v0; best_v1 = v1
+            } else {
+                best_tx = nx; best_ty = ny
+                best_u0 = v0; best_u1 = v1; best_v0 = -u1; best_v1 = -u0
+            }
+        }
+    }
+    (best_tx, best_ty, best_u0, best_u1, best_v0, best_v1)
+}
+
 /// Discovers truly coplanar non-cardinal oblique planar face clusters in a setup frame
 /// (`Op 1` or flipped `Op 2`), subtracts ALL geometry strictly above each plane
 /// (`w > w_face + 0.008mm`) using exact/CW-hole-preserving Boolean difference, checks vise
@@ -3164,7 +3259,10 @@ pub fn extract_oblique_planar_ops(
             // try symmetric expansion first; if blocked on one side by a shoulder wall, shift the
             // cutter strictly onto the open-sky side (`+0.02mm` wall inset) while verifying zero
             // part geometry exists above `w_face + 0.012mm` anywhere inside the swept prism.
-            let need_open_upsize = dia <= 0.0 || h_span < 1.8 || (reg_depth > 7.5 * dia)
+            // When axis-aligned expansion is blocked on a diagonally rotated strip, fall back to
+            // the exact minimum-width Oriented Bounding Box (OBB) along the strip's own long axis!
+            let need_open_upsize = dia <= 0.0 || h_span < 1.8 || (reg_depth > 7.5 * dia) ||
+                (dia < 4.0 && rs_hole_max_concave_cusp(simp.view_of(), dia) > 0.04)
             let used_open_box = false
             if isls.is_empty() && need_open_upsize {
                 let cand_ds: [f64; 10] = [12.0, 10.0, 8.0, 6.0, 4.0, 3.0, 2.0, 1.5, 1.0, 0.8]
@@ -3205,6 +3303,54 @@ pub fn extract_oblique_planar_ops(
                         }
                     }
                     if used_open_box { break }
+                }
+                if !used_open_box && simp.len() <= 64u64 {
+                    let (otx, oty, ou0, ou1, ov0, ov1) = rs_min_width_obb_2d(simp.view_of())
+                    let aabb_min = std.f64.min(rbb.1 - rbb.0, rbb.3 - rbb.2)
+                    let obb_w = ov1 - ov0
+                    if otx.abs() > 0.05 && oty.abs() > 0.05 && obb_w > 0.05 && obb_w < 0.92 * aabb_min {
+                        let onx = -oty; let ony = otx
+                        let u_rot = ax.u_dir.scale(otx).add(ax.v_dir.scale(oty))
+                        let v_rot = ax.u_dir.scale(onx).add(ax.v_dir.scale(ony))
+                        for cd in cand_ds {
+                            if cd < cfg.min_tool_dia_mm { continue }
+                            let rc_p = rs_law3_rc_pad(cd)
+                            if reg_depth > d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * cd - rc_p { continue }
+                            let r = 0.5 * cd
+                            let e = r + 0.15
+                            let w_in = 0.02
+                            let oboxes: [(f64, f64, f64, f64); 5] = [
+                                (ou0 - e, ou1 + e, ov0 - e, ov1 + e),
+                                (ou0 - e, ou1 + e, ov0 + w_in, ov1 + 2.0 * e),
+                                (ou0 - e, ou1 + e, ov0 - 2.0 * e, ov1 - w_in),
+                                (ou0 + w_in, ou1 + 2.0 * e, ov0 - e, ov1 + e),
+                                (ou0 - 2.0 * e, ou1 - w_in, ov0 - e, ov1 + e),
+                            ]
+                            for bi in 0..5u64 {
+                                if (bi == 1u64 || bi == 2u64) && (ov1 - ov0) >= cd + 0.3 { continue }
+                                if (bi == 3u64 || bi == 4u64) && (ou1 - ou0) >= cd + 0.3 { continue }
+                                let orect = oboxes[bi]
+                                if (orect.1 - orect.0) < cd + 0.05 || (orect.3 - orect.2) < cd + 0.05 { continue }
+                                let q0 = d2cnc_brep_core.geom.Pt2.new(orect.0 * otx + orect.2 * onx, orect.0 * oty + orect.2 * ony)
+                                let q1 = d2cnc_brep_core.geom.Pt2.new(orect.1 * otx + orect.2 * onx, orect.1 * oty + orect.2 * ony)
+                                let q2 = d2cnc_brep_core.geom.Pt2.new(orect.1 * otx + orect.3 * onx, orect.1 * oty + orect.3 * ony)
+                                let q3 = d2cnc_brep_core.geom.Pt2.new(orect.0 * otx + orect.3 * onx, orect.0 * oty + orect.3 * ony)
+                                let qy_min = std.f64.min(std.f64.min(q0.y, q1.y), std.f64.min(q2.y, q3.y))
+                                let qy_max = std.f64.max(std.f64.max(q0.y, q1.y), std.f64.max(q2.y, q3.y))
+                                let bz_lo = wp_origin.z + qy_min * ax.v_dir.z + w_face * ax.w_dir.z
+                                let bz_hi = wp_origin.z + qy_max * ax.v_dir.z + w_face * ax.w_dir.z
+                                if std.f64.min(bz_lo, bz_hi) < vise_lim { continue }
+                                if !rs_has_tri_above_w_in_obb(tris, wp_origin, u_rot, v_rot, ax.w_dir, w_face + 0.012, orect) {
+                                    let qv: Vec<d2cnc_brep_core.geom.Pt2> = [q0, q1, q2, q3]
+                                    dia = cd
+                                    bnd_out = rs_ensure_winding(qv.view_of(), true)
+                                    used_open_box = true
+                                    break
+                                }
+                            }
+                            if used_open_box { break }
+                        }
+                    }
                 }
             }
             // Enforce strict Law 3 physical tool-rigidity envelope (`reach <= 8×D`): never emit
