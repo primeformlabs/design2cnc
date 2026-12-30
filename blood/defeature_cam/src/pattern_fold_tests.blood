@@ -1058,3 +1058,36 @@ test "pattern_fold Pass 3W-Merge consolidates adjacent same-pose work_planes and
     let (out2, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
     assert out2 == out
 }
+
+test "pattern_fold Pass 4C uses 0.015mm safe-side tolerance on islands-only while keeping boundary at 0.008mm and gouge at 0.002mm" {
+    // Two identical contours with a 0.012mm safe-side deviation (between 0.008mm and 0.015mm):
+    // - When used as `islands:` only (`c_isl`): safe inward dip (-0.012mm) collapses cleanly;
+    //   outward gouge bump (+0.005mm) MUST be preserved!
+    // - When used as `boundary:` only (`c_bnd`): safe outward bulge (+0.012mm > 0.008mm) MUST be preserved!
+    let src = "clearnc v1\n"
+    src.push("contour c_bnd {\n")
+    src.push("  start (0.0000mm, 0.0000mm);\n")
+    src.push("  line to (20.0000mm, 0.0000mm);\n")
+    src.push("  line to (20.0000mm, 20.0000mm);\n")
+    src.push("  line to (10.0000mm, 20.0120mm);\n")
+    src.push("  line to (0.0000mm, 20.0000mm);\n")
+    src.push("  line to (0.0000mm, 0.0000mm);\n")
+    src.push("}\n")
+    src.push("contour c_isl {\n")
+    src.push("  start (5.0000mm, 5.0000mm);\n")
+    src.push("  line to (10.0000mm, 5.0120mm);\n") // inward safe notch on CCW island -> collapses!
+    src.push("  line to (15.0000mm, 5.0000mm);\n")
+    src.push("  line to (15.0000mm, 15.0000mm);\n")
+    src.push("  line to (10.0000mm, 15.0050mm);\n") // outward gouge bump on CCW island -> MUST PRESERVE!
+    src.push("  line to (5.0000mm, 15.0000mm);\n")
+    src.push("  line to (5.0000mm, 5.0000mm);\n")
+    src.push("}\n")
+    src.push("setup \"Op1\" {\n  step \"S1\" {\n    pocket {\n      tool: em4\n      boundary: c_bnd\n      islands: [c_isl]\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n  }\n}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    // Boundary keeps +0.012mm (> 0.008mm)
+    assert out.contains("20.012")
+    // Island drops safe inward 5.012mm (<= 0.015mm) but preserves gouge outward 15.005mm (> 0.002mm)
+    assert !out.contains("5.012")
+    assert out.contains("15.005")
+}
