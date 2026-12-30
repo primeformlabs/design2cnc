@@ -1879,9 +1879,11 @@ pub fn fold_clearnc_patterns_with_stats(src: str) -> (str, PatternFoldStats) {
     let pass1 = fold_at_lists_in_lines(lines.view_of(), mut stats)
     let pass2 = fold_sibling_steps(pass1.view_of(), mut stats)
     let pass3 = fold_sibling_wp_ops(pass2.view_of(), mut stats)
-    let folded = join_lines(pass3.view_of())
+    let pre_off = join_lines(pass3.view_of())
+    let (folded, off_cnt) = fold_derived_offsets(pre_off)
+    stats.offsets_folded = off_cnt
     // Strictly monotonic size guarantee: never return a larger program than the input!
-    if folded.len() > src.len() || (folded.len() == src.len() && stats.ops_collapsed == 0u32 && stats.bolt_circles_folded == 0u32 && stats.grids_folded == 0u32 && stats.linear_rows_folded == 0u32 && stats.mirrors_folded == 0u32 && stats.axial_repeats_folded == 0u32 && stats.polar_repeats_folded == 0u32) {
+    if folded.len() > src.len() || (folded.len() == src.len() && stats.ops_collapsed == 0u32 && stats.bolt_circles_folded == 0u32 && stats.grids_folded == 0u32 && stats.linear_rows_folded == 0u32 && stats.mirrors_folded == 0u32 && stats.axial_repeats_folded == 0u32 && stats.polar_repeats_folded == 0u32 && stats.offsets_folded == 0u32) {
         let kept = PatternFoldStats { bytes_before: src.len(), bytes_after: src.len() }
         return (src.clone(), kept)
     }
@@ -1983,8 +1985,12 @@ pub fn fold_derived_offsets(src: str) -> (str, u32) {
         let t = trim_s(lines[i])
         if t.starts_with("contour ") && t.ends_with("{") {
             let hdr_rest = trim_s(t[8u64..t.len() - 1u64])
-            // Skip contours carrying modifiers (`polar_repeat:`, `mirror:`, `coords:`).
-            if hdr_rest.contains("(") || hdr_rest.contains(")") || hdr_rest.contains(" ") {
+            // Skip contours carrying modifiers (`polar_repeat:`, `mirror:`, `coords:`) or synthetic
+            // reusable pattern templates (`pf_canon_*`, `pf_wp_canon_*`, `pf_rot_*`) whose `(0, 0)`
+            // origins are unrelated local template frames rather than concentric part features.
+            if hdr_rest.contains("(") || hdr_rest.contains(")") || hdr_rest.contains(" ")
+                || hdr_rest.starts_with("pf_canon_") || hdr_rest.starts_with("pf_wp_canon_") || hdr_rest.starts_with("pf_rot_")
+            {
                 out.push(lines[i].clone())
                 i += 1u64
                 continue
