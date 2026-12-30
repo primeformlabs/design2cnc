@@ -1250,6 +1250,117 @@ pub fn rs_simplify_raster_staircase_outward_ccw(
     rs_simplify_raster_staircase_outward_ccw_ex(pts, cell, 0.32)
 }
 
+/// Marks every vertex index of `lp` involved in a strict non-adjacent edge crossing
+/// (tested on both exact coordinates and `1e-4mm`-rounded coordinates) or a thin hairpin
+/// (`dot < -0.998`, or `dot < -0.980` with needle width `<= 0.045mm`), enabling per-tooth
+/// local rollback on pinched raster necks without abandoning an entire simplified island.
+priv fn rs_flag_bad_island_verts(lp: [d2cnc_brep_core.geom.Pt2]) -> Vec<bool> {
+    let n = lp.len()
+    let bad: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { bad.push(false) }
+    if n < 3u64 { return bad }
+    // 1. Flag thin hairpin vertices and their immediate neighbors.
+    for i in 0..n {
+        let im = (i + n - 1u64) % n
+        let ip = (i + 1u64) % n
+        let p0 = lp[im]
+        let p1 = lp[i]
+        let p2 = lp[ip]
+        let u0 = p1.x - p0.x; let v0 = p1.y - p0.y
+        let u1 = p2.x - p1.x; let v1 = p2.y - p1.y
+        let l0 = std.f64.hypot(u0, v0)
+        let l1 = std.f64.hypot(u1, v1)
+        if l0 > 1e-6 && l1 > 1e-6 {
+            let dot = (u0 * u1 + v0 * v1) / (l0 * l1)
+            let is_hp = dot < -0.998
+            if !is_hp && dot < -0.980 {
+                let w_needle = std.f64.min(
+                    rs_point_to_seg_dist(p0, p1, p2),
+                    rs_point_to_seg_dist(p2, p0, p1),
+                )
+                if w_needle <= 0.045 { is_hp = true }
+            }
+            if is_hp {
+                bad[im] = true
+                bad[i] = true
+                bad[ip] = true
+            }
+        }
+    }
+    if n < 4u64 { return bad }
+    // 2. Flag strictly crossing non-adjacent edges on exact AND 1e-4mm-rounded coordinates.
+    let q4 = rs_round_pt2_1e4(lp)
+    for pass in 0..2u64 {
+        let cur = if pass == 0u64 { lp } else { q4.view_of() }
+        if n >= 96u64 {
+            let bb = rs_pt2_bbox(cur)
+            let span_y = bb.3 - bb.2
+            if span_y > 1e-6 {
+                let nb: u64 = 32u64
+                let inv_dy = nb.to_f64() / span_y
+                let buckets: Vec<Vec<u64>> = Vec.with_capacity(nb)
+                for _ in 0..nb { buckets.push([]) }
+                for i in 0..n {
+                    let a = cur[i]
+                    let b = cur[(i + 1u64) % n]
+                    let b0i = ((std.f64.min(a.y, b.y) - bb.2) * inv_dy).floor().to_i64() - 1i64
+                    let b1i = ((std.f64.max(a.y, b.y) - bb.2) * inv_dy).floor().to_i64() + 1i64
+                    let b0 = if b0i < 0i64 { 0u64 } else if b0i >= nb.to_i64() { nb - 1u64 } else { b0i.to_u64() }
+                    let b1 = if b1i < 0i64 { 0u64 } else if b1i >= nb.to_i64() { nb - 1u64 } else { b1i.to_u64() }
+                    let bi = b0
+                    while bi <= b1 {
+                        buckets[bi].push(i)
+                        bi += 1u64
+                    }
+                }
+                for bi in 0..nb {
+                    let bkt = buckets[bi].view_of()
+                    let m = bkt.len()
+                    for p in 0..m {
+                        let i = bkt[p]
+                        let ip = (i + 1u64) % n
+                        let a = cur[i]
+                        let b = cur[ip]
+                        let q = p + 1u64
+                        while q < m {
+                            let j = bkt[q]
+                            if j > i + 1u64 && !(i == 0u64 && j + 1u64 == n) {
+                                let jp = (j + 1u64) % n
+                                if rs_segs_cross_strict(a, b, cur[j], cur[jp]) {
+                                    bad[i] = true
+                                    bad[ip] = true
+                                    bad[j] = true
+                                    bad[jp] = true
+                                }
+                            }
+                            q += 1u64
+                        }
+                    }
+                }
+                continue
+            }
+        }
+        for i in 0..n {
+            let ip = (i + 1u64) % n
+            let a = cur[i]
+            let b = cur[ip]
+            let j = i + 2u64
+            while j < n {
+                if i == 0u64 && j + 1u64 == n { j += 1u64; continue }
+                let jp = (j + 1u64) % n
+                if rs_segs_cross_strict(a, b, cur[j], cur[jp]) {
+                    bad[i] = true
+                    bad[ip] = true
+                    bad[j] = true
+                    bad[jp] = true
+                }
+                j += 1u64
+            }
+        }
+    }
+    bad
+}
+
 pub fn rs_simplify_raster_staircase_outward_ccw_ex(
     pts: [d2cnc_brep_core.geom.Pt2],
     cell: f64,
@@ -1261,9 +1372,13 @@ pub fn rs_simplify_raster_staircase_outward_ccw_ex(
     let leg_lim = 1.05 * cell
     let diag_lim = std.f64.max(12.0, 12.0 * cell)
     let n = ccw.len()
+    let dropped: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { dropped.push(false) }
     let s1: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+    let s1_orig: Vec<u64> = Vec.with_capacity(n)
     let last_dropped = false
     let first_dropped = false
+    let n_dropped: u64 = 0u64
     for i in 0..n {
         let prev = ccw[(i + n - 1u64) % n]
         let cur = ccw[i]
@@ -1282,16 +1397,81 @@ pub fn rs_simplify_raster_staircase_outward_ccw_ex(
                rs_point_to_seg_dist(cur, prev, nxt) <= tooth_tol {
                 last_dropped = true
                 if i == 0u64 { first_dropped = true }
+                dropped[i] = true
+                n_dropped += 1u64
                 continue
             }
         }
         last_dropped = false
         s1.push(cur)
+        s1_orig.push(i)
     }
-    let work = if s1.len() >= 3u64 && rs_is_clean_simple_island(s1.view_of()) {
-        s1
-    } else {
-        ccw.clone()
+    let work: Vec<d2cnc_brep_core.geom.Pt2> = []
+    let accepted = false
+    if s1.len() >= 3u64 && rs_is_clean_simple_island(s1.view_of()) {
+        work = s1
+        accepted = true
+    } else if n_dropped > 0u64 {
+        // Large rasterized loops (>4096 verts) may fail the strict size cap before collinear
+        // compaction: run one strictly-outward running-anchor pass first and re-certify.
+        if s1.len() > 4096u64 {
+            let c1 = rs_simplify_closed_outward_ccw(s1.view_of(), 0.015, 0.004)
+            if c1.len() >= 3u64 && rs_is_clean_simple_island(c1.view_of()) {
+                work = c1
+                accepted = true
+            }
+        }
+        // Per-tooth pinch/hairpin recovery: roll back ONLY the few dropped teeth adjacent to
+        // a self-intersection or thin hairpin on narrow necks, keeping all other tooth drops!
+        if !accepted && s1.len() >= 3u64 && s1.len() <= 8192u64 {
+            let cur_s1 = s1
+            let cur_orig = s1_orig
+            for _ in 0..4u64 {
+                let bad = rs_flag_bad_island_verts(cur_s1.view_of())
+                let restored: u64 = 0u64
+                for k in 0..cur_s1.len() {
+                    if !bad[k] { continue }
+                    let oi = cur_orig[k]
+                    let pm = (oi + n - 1u64) % n
+                    let pp = (oi + 1u64) % n
+                    if dropped[pm] {
+                        dropped[pm] = false
+                        restored += 1u64
+                    }
+                    if dropped[pp] {
+                        dropped[pp] = false
+                        restored += 1u64
+                    }
+                }
+                if restored == 0u64 { break }
+                let nxt_s1: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+                let nxt_orig: Vec<u64> = Vec.with_capacity(n)
+                for i in 0..n {
+                    if !dropped[i] {
+                        nxt_s1.push(ccw[i])
+                        nxt_orig.push(i)
+                    }
+                }
+                if nxt_s1.len() >= 3u64 && rs_is_clean_simple_island(nxt_s1.view_of()) {
+                    work = nxt_s1
+                    accepted = true
+                    break
+                }
+                if nxt_s1.len() > 4096u64 {
+                    let c2 = rs_simplify_closed_outward_ccw(nxt_s1.view_of(), 0.015, 0.004)
+                    if c2.len() >= 3u64 && rs_is_clean_simple_island(c2.view_of()) {
+                        work = c2
+                        accepted = true
+                        break
+                    }
+                }
+                cur_s1 = nxt_s1
+                cur_orig = nxt_orig
+            }
+        }
+    }
+    if !accepted {
+        work = ccw.clone()
     }
     let tol_env = 0.015
     for _ in 0..2u64 {

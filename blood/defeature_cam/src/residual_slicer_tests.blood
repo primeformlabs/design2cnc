@@ -1882,3 +1882,39 @@ test "rs_min_width_obb_2d recovers exact width and orientation of a rotated 30de
     assert(((v1 - v0) - 1.2).abs() < 1e-4)
     assert(tx.abs() > 0.8 && ty.abs() > 0.4)
 }
+
+test "rs_simplify_raster_staircase_outward_ccw_ex recovers pinched neck without aborting whole island" {
+    // CCW island with a long 20-step 45deg raster staircase along the right side PLUS a narrow
+    // 0.04mm pinched channel on the top where dropping two opposing concave pixel teeth would
+    // cross each other. Per-tooth recovery must roll back ONLY the pinched teeth while still
+    // collapsing the 20-step staircase cleanly outward-safely (area >= raw, simple loop)!
+    let c = 0.25
+    let pts: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 0.0),
+    ]
+    // 20-step diagonal staircase going up-right: outer corner then inward concave tooth.
+    for k in 0..20 {
+        let kf = k.to_f64()
+        pts.push(d2cnc_brep_core.geom.Pt2.new(10.0 + (kf + 1.0) * c, kf * c))
+        pts.push(d2cnc_brep_core.geom.Pt2.new(10.0 + (kf + 1.0) * c, (kf + 1.0) * c))
+    }
+    // Top rim with a narrow 0.04mm pinched slot where opposing concave teeth cross if both drop.
+    let top_y = 20.0 * c + 2.0
+    pts.push(d2cnc_brep_core.geom.Pt2.new(15.0, top_y))
+    pts.push(d2cnc_brep_core.geom.Pt2.new(6.0, top_y))
+    pts.push(d2cnc_brep_core.geom.Pt2.new(6.0, top_y - 0.20))
+    pts.push(d2cnc_brep_core.geom.Pt2.new(5.80, top_y - 0.20))
+    pts.push(d2cnc_brep_core.geom.Pt2.new(5.80, top_y - 1.00))
+    pts.push(d2cnc_brep_core.geom.Pt2.new(5.76, top_y - 1.00))
+    pts.push(d2cnc_brep_core.geom.Pt2.new(5.76, top_y - 0.20))
+    pts.push(d2cnc_brep_core.geom.Pt2.new(5.56, top_y - 0.20))
+    pts.push(d2cnc_brep_core.geom.Pt2.new(5.56, top_y))
+    pts.push(d2cnc_brep_core.geom.Pt2.new(0.0, top_y))
+    let raw_n = pts.len()
+    let simp = d2cnc_defeature_cam.residual_slicer.rs_simplify_raster_staircase_outward_ccw_ex(pts.view_of(), c, 0.32)
+    assert(simp.len() >= 6u64 && simp.len() * 2u64 < raw_n)
+    let a0 = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(pts.view_of())
+    let a1 = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of())
+    assert(a1 >= a0 - 1e-6)
+}
