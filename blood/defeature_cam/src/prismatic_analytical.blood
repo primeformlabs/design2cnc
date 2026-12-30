@@ -136,7 +136,7 @@ priv struct PaDrillCone {
     pub half_deg: f64 = 59.0
 }
 
-/// Analytical planar pocket / stepped-shelf operation.
+/// Analytical planar pocket / stepped-shelf / drafted pocket or boss operation.
 @derive(Default, Eq, Show)
 priv struct PlanarPocketOp {
     pub floor_face: u32 = 0u32
@@ -146,6 +146,8 @@ priv struct PlanarPocketOp {
     pub z_top: f64 = 0.0
     pub z_bot: f64 = 0.0
     pub fillet_rad: f64 = 0.0
+    pub draft_angle_deg: f64 = 0.0
+    pub is_profile_outside: bool = false
     pub tool_dia: f64 = 4.0
     pub tool_name: str = ""
     pub rest_tool_dia: f64 = 0.0
@@ -2164,6 +2166,11 @@ priv fn synthesize_analytical_prismatic_impl(
         snap, stock_to_op1, cfg, cloud, axes.view_of(), op1_tris.view_of(),
         part_dx, part_dy, op1_z_top, op1_z_bot, outer_tiers.view_of(), holes.view_of(),
         mut covered, mut tools, mut extra_tools,
+    )
+    pa_stage_drafted_bosses_and_cones(
+        snap, stock_to_op1, cfg, cloud, axes.view_of(), op1_tris.view_of(),
+        part_dx, part_dy, op1_z_top, op1_z_bot,
+        mut pockets, mut covered, mut tools,
     )
     pa_stage_arch_channels(
         snap, stock_to_op1, cfg, cloud, axes.view_of(), op1_tris.view_of(),
@@ -4898,6 +4905,7 @@ priv fn pa_stage_planar_pockets(
     let stock_half_x = part_dx * 0.5
     let stock_half_y = part_dy * 0.5
     // 5. Extract remaining concave planar pockets & stepped shelves across all 6 cardinal axes.
+    let adj_pkt = d2cnc_brep_core.adjacency.TopoAdjacency.build(snap)
     let pockets: Vec<PlanarPocketOp> = []
     for fi in 0..nf {
         if covered[fi] { continue }
@@ -5591,6 +5599,177 @@ priv fn pa_stage_planar_pockets(
             }
         }
         if bn_emitted_any { continue }
+
+        // F5a Case 1 (`#448`): Universal Drafted Planar Pocket (`draft_angle:` on `pocket`).
+        // If ALL perimeter walls adjacent to floor face `fi` flare upward with uniform draft
+        // `alpha ∈ [1.5°, 55°]` to a common `z_wall_top`, emit ONE exact ClearNC drafted pocket
+        // (`boundary = top_lp` at wide mouth `z_wall_top`, `z_top: z_wall_top`, `z_bottom: z_bot_p`,
+        // `draft_angle: alpha`) and mark both `fi` AND all drafted wall faces `covered = true`!
+        let emitted_draft_pkt = false
+        if !used_obl_bbox && isls.is_empty() && ax_i < 6u8 && !op1_tris.is_empty() && ol_idx < snap.loops.len() {
+            let lp_dr = snap.loops[ol_idx]
+            let us_d = lp_dr.use_start.to_u64()
+            let uc_d = lp_dr.use_count.to_u64()
+            let all_draft_ok = uc_d > 0u64 && us_d + uc_d <= snap.edge_uses.len()
+            let a_min = 1e30; let a_max = -1e30; let a_sum = 0.0
+            let zt_min = 1e30; let zt_max = -1e30; let zt_sum = 0.0
+            let n_dw = 0u64
+            let dw_fids: Vec<u32> = []
+            if all_draft_ok {
+                for kd in 0..uc_d {
+                    let eid_d = snap.edge_uses[us_d + kd].edge_id
+                    if snap.get_edge(eid_d.to_u64()) is .Some(er_d) {
+                        if er_d.degenerated { continue }
+                    }
+                    let efaces_d = d2cnc_brep_core.adjacency.edge_faces(adj_pkt, eid_d)
+                    let found_fw = false
+                    for fw_u32 in efaces_d {
+                        let fw = fw_u32.to_u64()
+                        if fw == fi { continue }
+                        found_fw = true
+                        let .Some(frw) = snap.get_face(fw) else { all_draft_ok = false; break }
+                        let sidw = frw.surf_id.to_u64()
+                        if sidw >= snap.surfaces.len() { all_draft_ok = false; break }
+                        let sw = snap.surfaces[sidw]
+                        let alpha_w = -1.0
+                        match sw {
+                            .Plane { frame: pfw } => {
+                                let nw = pa_unit(pa_world_to_frame_vec(stock_to_op1, pfw.z_dir))
+                                if !frw.forward { nw = nw.neg() }
+                                let dw_dot = nw.dot(ca.w)
+                                if dw_dot >= 0.026 && dw_dot <= 0.819 {
+                                    alpha_w = dw_dot.asin()
+                                }
+                            }
+                            .Cone { frame: cfw, semi_angle_rad, .. } => {
+                                let ax_w = pa_unit(pa_world_to_frame_vec(stock_to_op1, cfw.z_dir))
+                                let sa_a = semi_angle_rad.abs()
+                                if (ax_w.dot(ca.w)).abs() >= 0.995 && sa_a >= 0.026 && sa_a <= 0.960 {
+                                    let fpts_w = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fw.to_u32())
+                                    if !fpts_w.is_empty() {
+                                        let nw = pa_unit(pa_world_to_frame_vec(stock_to_op1, pa_eval_face_normal_world(sw, frw.forward, fpts_w[0u64])))
+                                        if nw.dot(ca.w) >= 0.026 {
+                                            alpha_w = sa_a
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        if alpha_w < 0.026 || alpha_w > 0.960 {
+                            all_draft_ok = false
+                            break
+                        }
+                        let (wlo_fw, whi_fw) = pa_face_w_bounds(snap, stock_to_op1, cloud, fw, ca)
+                        if wlo_fw > z_bot_p + 0.15 || whi_fw <= z_bot_p + 0.30 {
+                            all_draft_ok = false
+                            break
+                        }
+                        if alpha_w < a_min { a_min = alpha_w }
+                        if alpha_w > a_max { a_max = alpha_w }
+                        a_sum += alpha_w
+                        if whi_fw < zt_min { zt_min = whi_fw }
+                        if whi_fw > zt_max { zt_max = whi_fw }
+                        zt_sum += whi_fw
+                        n_dw += 1u64
+                        pa_push_unique_u32(mut dw_fids, fw.to_u32())
+                    }
+                    if !found_fw || !all_draft_ok {
+                        all_draft_ok = false
+                        break
+                    }
+                }
+            }
+            if all_draft_ok && n_dw >= 1u64 && (a_max - a_min) <= 0.026 && (zt_max - zt_min) <= 0.15 {
+                let alpha_avg = a_sum / n_dw.to_f64()
+                let z_wall_top = (zt_sum / n_dw.to_f64()).min(z_ext)
+                let h_dr = z_wall_top - z_bot_p
+                if h_dr >= 0.30 && z_wall_top <= z_ext + 0.08 {
+                    let d_top = h_dr * alpha_avg.tan()
+                    if pa_offset_loop2_analytic(ol_lp, d_top) is .Some(top_lp) {
+                        let top_span = (top_lp.max_x - top_lp.min_x).min(top_lp.max_y - top_lp.min_y)
+                        // ClearNC validator guard (`validator.blood:1462`): `d_top < 0.45 * min_span`.
+                        if top_span > 0.5 && d_top < 0.44 * top_span {
+                            let sky_ok = true
+                            if z_ext > z_wall_top + 0.08 {
+                                if pa_has_material_above_loop(cloud, top_lp, [], ca.u, ca.v, ca.w, z_wall_top + 0.03, z_ext, 0.020)
+                                    || d2cnc_defeature_cam.cam_common.tris_block_prism(
+                                        op1_tris, top_lp, [], ca.u, ca.v, ca.w,
+                                        z_wall_top + 0.03, z_ext - 0.02,
+                                        d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.025 },
+                                    )
+                                {
+                                    sky_ok = false
+                                }
+                            }
+                            if sky_ok {
+                                // Frustum collision guard at 4 heights: prism `lp_f x [z_f + 0.04, z_wall_top - 0.02]`
+                                // lies 100% strictly inside the upward-flaring drafted cavity!
+                                for ff in [0.25f64, 0.50, 0.75, 0.92] {
+                                    let z_f = z_bot_p + ff * h_dr
+                                    if z_wall_top - z_f <= 0.08 { continue }
+                                    match pa_offset_loop2_analytic(ol_lp, ff * d_top) {
+                                        .Some(lp_f) => {
+                                            if d2cnc_defeature_cam.cam_common.tris_block_prism(
+                                                op1_tris, lp_f, [], ca.u, ca.v, ca.w,
+                                                z_f + 0.04, z_wall_top - 0.02,
+                                                d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.025 },
+                                            ) {
+                                                sky_ok = false
+                                                break
+                                            }
+                                        }
+                                        .None => { sky_ok = false; break }
+                                    }
+                                }
+                            }
+                            if sky_ok {
+                                let bot_span = (ol_lp.max_x - ol_lp.min_x).min(ol_lp.max_y - ol_lp.min_y)
+                                let min_r_b = bot_span * 0.45
+                                for s_b in ol_lp.segs {
+                                    if s_b.is_arc && s_b.rad > 0.1 && s_b.rad < min_r_b { min_r_b = s_b.rad }
+                                }
+                                let depth_d = (z_ext - z_bot_p).max(0.5)
+                                let max_fit_d = (bot_span * 0.94).min(25.0)
+                                let pref_d = (min_r_b * 2.0).min(12.0).max(1.0)
+                                let td_d = pa_pick_rigid_for_depth(pref_d, max_fit_d, depth_d)
+                                if td_d > 0.0 {
+                                    let tn_d = pa_register_tool(mut tools, td_d, depth_d)
+                                    let p_idx_d = pockets.len() + 1u64
+                                    let cov_d: Vec<u32> = [fi.to_u32()]
+                                    covered[fi] = true
+                                    for fid_w in dw_fids {
+                                        covered[fid_w.to_u64()] = true
+                                        pa_push_unique_u32(mut cov_d, fid_w)
+                                    }
+                                    let alpha_deg = ((alpha_avg * (180.0 / std.f64.PI)) * 1000.0).round() / 1000.0
+                                    pockets.push(PlanarPocketOp {
+                                        floor_face: fi.to_u32(),
+                                        axis_idx: ax_i,
+                                        outer: top_lp,
+                                        islands: [],
+                                        z_top: z_wall_top,
+                                        z_bot: z_bot_p,
+                                        fillet_rad: 0.0,
+                                        draft_angle_deg: alpha_deg,
+                                        is_profile_outside: false,
+                                        tool_dia: td_d,
+                                        tool_name: tn_d,
+                                        rest_tool_dia: 0.0,
+                                        rest_tool_name: "",
+                                        cname: "pa_pkt_${p_idx_d}",
+                                        island_cnames: [],
+                                        covered_faces: cov_d,
+                                    })
+                                    emitted_draft_pkt = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if emitted_draft_pkt { continue }
 
         // Side-axis residual stock-top tightening (`#360`): when a cardinal side face (`±X/±Y`)
         // carries protruding boss islands (`!isls.is_empty()`) and Op 1 `outer_tiers` already
@@ -7137,6 +7316,526 @@ priv fn pa_stage_top_edge_rounds(
         }
     }
     out
+}
+
+/// Returns exact `(w_min, w_max)` bounds of face `fi` along setup axis `ca.w`
+/// across both `cloud.face_pts_op1[fi]` and all B-Rep loop edge samples.
+priv fn pa_face_w_bounds(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    stock_to_op1: d2cnc_brep_core.geom.Frame3,
+    cloud: PaPartCloud,
+    fi: u64,
+    ca: CardAxis,
+) -> (f64, f64) {
+    let w_min = 1e30
+    let w_max = -1e30
+    if fi < cloud.face_pts_op1.len() {
+        for p in cloud.face_pts_op1[fi] {
+            let w = p.x * ca.w.x + p.y * ca.w.y + p.z * ca.w.z
+            if w < w_min { w_min = w }
+            if w > w_max { w_max = w }
+        }
+    }
+    if snap.get_face(fi) is .Some(fr) {
+        let ls = fr.loop_start.to_u64()
+        let lc = fr.loop_count.to_u64()
+        for li in 0..lc {
+            let lid = ls + li
+            if lid >= snap.loops.len() { break }
+            let lp = snap.loops[lid]
+            let us = lp.use_start.to_u64(); let uc = lp.use_count.to_u64()
+            for ki in 0..uc {
+                if us + ki >= snap.edge_uses.len() { break }
+                let eid = snap.edge_uses[us + ki].edge_id.to_u64()
+                let .Some(er) = snap.get_edge(eid) else { continue }
+                if er.degenerated { continue }
+                let cid = er.curve3_id.to_u64()
+                if cid >= snap.curves3.len() { continue }
+                for tf in [0.0f64, 0.5, 1.0] {
+                    let t = er.t_min + (er.t_max - er.t_min) * tf
+                    let po = pa_world_to_frame_pt(stock_to_op1, pa_eval_curve3_pt(snap.curves3[cid], t))
+                    let w = po.x * ca.w.x + po.y * ca.w.y + po.z * ca.w.z
+                    if w < w_min { w_min = w }
+                    if w > w_max { w_max = w }
+                }
+            }
+        }
+    }
+    (w_min, w_max)
+}
+
+/// F5a Cases 2 & 3 (`#448`): Universal Drafted Outer/Stand-Alone Bosses (`profile_outside`
+/// with `draft_angle:`) AND Pure Drafted Conical Bores & Bosses across all 6 cardinal axes.
+priv fn pa_stage_drafted_bosses_and_cones(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    stock_to_op1: d2cnc_brep_core.geom.Frame3,
+    cfg: AnalyticalPrismaticConfig,
+    cloud: PaPartCloud,
+    axes: [CardAxis],
+    op1_tris: [d2cnc_defeature_cam.cam_common.Tri3Cam],
+    part_dx: f64,
+    part_dy: f64,
+    op1_z_top: f64,
+    op1_z_bot: f64,
+    mut pockets: Vec<PlanarPocketOp>,
+    mut covered: Vec<bool>,
+    mut tools: Vec<d2cnc_defeature_cam.cam_common.RigidToolSpec>,
+) {
+    let nf = snap.faces.len()
+    if op1_tris.is_empty() || nf == 0u64 { return }
+    let stock_half_x = part_dx * 0.5
+    let stock_half_y = part_dy * 0.5
+    let adj = d2cnc_brep_core.adjacency.TopoAdjacency.build(snap)
+
+    // Case 2: Drafted Bosses capped by a horizontal planar face `f_top` (normal `+ca.w`)
+    // surrounded on ALL perimeter edges by uniform outward-flaring drafted walls (`1.5°..55°`).
+    for fi in 0..nf {
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        let sid = fr.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        let .Plane { frame: pf } = snap.surfaces[sid] else { continue }
+        let n_top = pa_unit(pa_world_to_frame_vec(stock_to_op1, pf.z_dir))
+        if !fr.forward { n_top = n_top.neg() }
+        let .Some(ax_i) = pa_match_axis(n_top, axes, cfg.axis_cos_tol) else { continue }
+        if ax_i >= 6u8 { continue }
+        let ca = axes[ax_i.to_u64()]
+        if !cfg.enable_side_axes && !ca.is_op1_z && !ca.is_op2_z { continue }
+        if ax_i == 1u8 && !cfg.emit_op2_flip { continue }
+
+        let ol_idx = fr.outer_loop.to_u64()
+        if ol_idx >= snap.loops.len() { continue }
+        let .Some(top_lp) = pa_extract_loop_2d(snap, stock_to_op1, ol_idx, ca.u, ca.v, ca.w) else { continue }
+        if (top_lp.signed_area).abs() < cfg.min_pocket_area_mm2 { continue }
+
+        let po = pa_world_to_frame_pt(stock_to_op1, pf.origin)
+        let z_top_b = po.x * ca.w.x + po.y * ca.w.y + po.z * ca.w.z
+        let (_, z_ext) = pa_axis_stock_bounds(ca.w, stock_half_x, stock_half_y, op1_z_top, op1_z_bot)
+        if z_top_b > z_ext + 0.08 { continue }
+        let z_top_emit = z_top_b.min(z_ext)
+
+        let lp_b = snap.loops[ol_idx]
+        let us_b = lp_b.use_start.to_u64(); let uc_b = lp_b.use_count.to_u64()
+        if uc_b == 0u64 || us_b + uc_b > snap.edge_uses.len() { continue }
+
+        let all_ok = true
+        let any_uncov = false
+        let a_min = 1e30; let a_max = -1e30; let a_sum = 0.0
+        let zb_min = 1e30; let zb_max = -1e30; let zb_sum = 0.0
+        let n_bw = 0u64
+        let bw_fids: Vec<u32> = []
+
+        for kb in 0..uc_b {
+            let eid_b = snap.edge_uses[us_b + kb].edge_id
+            if snap.get_edge(eid_b.to_u64()) is .Some(er_b) {
+                if er_b.degenerated { continue }
+            }
+            let efaces_b = d2cnc_brep_core.adjacency.edge_faces(adj, eid_b)
+            let found_w = false
+            for fw_u32 in efaces_b {
+                let fw = fw_u32.to_u64()
+                if fw == fi { continue }
+                found_w = true
+                if !covered[fw] { any_uncov = true }
+                let .Some(frw) = snap.get_face(fw) else { all_ok = false; break }
+                let sidw = frw.surf_id.to_u64()
+                if sidw >= snap.surfaces.len() { all_ok = false; break }
+                let sw = snap.surfaces[sidw]
+                let alpha_w = -1.0
+                match sw {
+                    .Plane { frame: pfw } => {
+                        let nw = pa_unit(pa_world_to_frame_vec(stock_to_op1, pfw.z_dir))
+                        if !frw.forward { nw = nw.neg() }
+                        let dw_dot = nw.dot(ca.w)
+                        if dw_dot >= 0.026 && dw_dot <= 0.819 {
+                            alpha_w = dw_dot.asin()
+                        }
+                    }
+                    .Cone { frame: cfw, semi_angle_rad, .. } => {
+                        let ax_w = pa_unit(pa_world_to_frame_vec(stock_to_op1, cfw.z_dir))
+                        let sa_a = semi_angle_rad.abs()
+                        if (ax_w.dot(ca.w)).abs() >= 0.995 && sa_a >= 0.026 && sa_a <= 0.960 {
+                            let fpts_w = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fw.to_u32())
+                            if !fpts_w.is_empty() {
+                                let nw = pa_unit(pa_world_to_frame_vec(stock_to_op1, pa_eval_face_normal_world(sw, frw.forward, fpts_w[0u64])))
+                                if nw.dot(ca.w) >= 0.026 {
+                                    alpha_w = sa_a
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if alpha_w < 0.026 || alpha_w > 0.960 { all_ok = false; break }
+                let (wlo_fw, whi_fw) = pa_face_w_bounds(snap, stock_to_op1, cloud, fw, ca)
+                if whi_fw < z_top_b - 0.15 || wlo_fw >= z_top_b - 0.30 { all_ok = false; break }
+                // Confirm wall slopes OUTWARD from `top_lp` (a point on `fw` below `z_top_b` lies OUTSIDE `top_lp`)!
+                let out_ok = false
+                if fw < cloud.face_pts_op1.len() {
+                    for pw_s in cloud.face_pts_op1[fw] {
+                        let ww_s = pw_s.x * ca.w.x + pw_s.y * ca.w.y + pw_s.z * ca.w.z
+                        if ww_s < z_top_b - 0.05 {
+                            let uu_s = pw_s.x * ca.u.x + pw_s.y * ca.u.y + pw_s.z * ca.u.z
+                            let vv_s = pw_s.x * ca.v.x + pw_s.y * ca.v.y + pw_s.z * ca.v.z
+                            if !d2cnc_defeature_cam.cam_common.loop2_contains_pt(top_lp, uu_s, vv_s) {
+                                out_ok = true
+                            }
+                            break
+                        }
+                    }
+                }
+                if !out_ok { all_ok = false; break }
+                if alpha_w < a_min { a_min = alpha_w }
+                if alpha_w > a_max { a_max = alpha_w }
+                a_sum += alpha_w
+                if wlo_fw < zb_min { zb_min = wlo_fw }
+                if wlo_fw > zb_max { zb_max = wlo_fw }
+                zb_sum += wlo_fw
+                n_bw += 1u64
+                pa_push_unique_u32(mut bw_fids, fw.to_u32())
+            }
+            if !found_w || !all_ok { all_ok = false; break }
+        }
+        if !all_ok || !any_uncov || n_bw == 0u64 || (a_max - a_min) > 0.026 || (zb_max - zb_min) > 0.15 { continue }
+
+        let alpha_avg = a_sum / n_bw.to_f64()
+        let z_bot_b = zb_sum / n_bw.to_f64()
+        let h_b = z_top_emit - z_bot_b
+        if h_b < 0.30 { continue }
+        let d_bot = h_b * alpha_avg.tan()
+        let depth_b = (z_ext - z_bot_b).max(0.5)
+        let pref_td = (d_bot + 1.0).max(3.0).min(12.0)
+        let td_b = pa_pick_rigid_for_depth(pref_td, 20.0, depth_b)
+        if td_b <= 0.0 { continue }
+
+        // Bounded `pocket { boundary: boss_ring, islands: [top_lp], draft_angle }` so ClearNC
+        // flares `top_lp` outward (`+d_bot`) while shrinking `boss_ring` inward (`-d_bot`),
+        // leaving `td_b` clearance at `z_bot_b` without ever touching geometry outside `boss_ring`!
+        let ring_off = 2.0 * d_bot + td_b + 0.5
+        let .Some(boss_ring) = pa_offset_loop2_analytic(top_lp, ring_off) else { continue }
+        let ring_span = (boss_ring.max_x - boss_ring.min_x).min(boss_ring.max_y - boss_ring.min_y)
+        if ring_span <= 0.5 || d_bot >= 0.44 * ring_span { continue }
+
+        // 3D zero-gouge annulus guard above `z_top_emit` AND across 4 heights along the taper!
+        let clear_b = true
+        if z_ext > z_top_emit + 0.08 {
+            match (pa_offset_loop2_analytic(top_lp, 0.04), pa_offset_loop2_analytic(boss_ring, 0.12)) {
+                (.Some(in_sky), .Some(out_sky)) => {
+                    if d2cnc_defeature_cam.cam_common.tris_block_prism(
+                        op1_tris, out_sky, [in_sky], ca.u, ca.v, ca.w,
+                        z_top_emit + 0.03, z_ext - 0.02,
+                        d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.025 },
+                    ) {
+                        clear_b = false
+                    }
+                }
+                _ => { clear_b = false }
+            }
+        }
+        if clear_b {
+            for ff in [0.08f64, 0.40, 0.70, 0.95] {
+                let z_f = z_bot_b + ff * h_b
+                let d_f = (z_top_emit - z_f) * alpha_avg.tan()
+                let inner_opt = pa_offset_loop2_analytic(top_lp, d_f + 0.04)
+                let outer_opt = pa_offset_loop2_analytic(top_lp, (ring_off - d_f) + 0.12)
+                match (inner_opt, outer_opt) {
+                    (.Some(in_lp), .Some(out_lp)) => {
+                        if d2cnc_defeature_cam.cam_common.tris_block_prism(
+                            op1_tris, out_lp, [in_lp], ca.u, ca.v, ca.w,
+                            z_f + 0.04, z_ext - 0.02,
+                            d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.025 },
+                        ) {
+                            clear_b = false
+                            break
+                        }
+                    }
+                    _ => { clear_b = false; break }
+                }
+            }
+        }
+        if !clear_b { continue }
+
+        let tn_b = pa_register_tool(mut tools, td_b, depth_b)
+        let p_idx_b = pockets.len() + 1u64
+        let cov_b: Vec<u32> = []
+        if !covered[fi] {
+            covered[fi] = true
+            cov_b.push(fi.to_u32())
+        }
+        for fid_w in bw_fids {
+            covered[fid_w.to_u64()] = true
+            pa_push_unique_u32(mut cov_b, fid_w)
+        }
+        let alpha_deg = ((alpha_avg * (180.0 / std.f64.PI)) * 1000.0).round() / 1000.0
+        pockets.push(PlanarPocketOp {
+            floor_face: fi.to_u32(),
+            axis_idx: ax_i,
+            outer: boss_ring,
+            islands: [top_lp],
+            z_top: z_top_emit,
+            z_bot: z_bot_b,
+            fillet_rad: 0.0,
+            draft_angle_deg: alpha_deg,
+            is_profile_outside: false,
+            tool_dia: td_b,
+            tool_name: tn_b,
+            rest_tool_dia: 0.0,
+            rest_tool_name: "",
+            cname: "pa_pkt_${p_idx_b}",
+            island_cnames: ["pa_pkt_${p_idx_b}_i1"],
+            covered_faces: cov_b,
+        })
+    }
+
+    // Case 3: Pure Drafted Conical Bores (`pocket`) & Conical Bosses (`profile_outside`)
+    // coaxial with any cardinal axis (`half_angle ∈ [1.5°, 45°]`, `h >= 0.4mm`).
+    let cone_done: Vec<bool> = Vec.with_capacity(nf)
+    for _ in 0..nf { cone_done.push(false) }
+    for fi in 0..nf {
+        if covered[fi] || cone_done[fi] || fi >= cloud.face_pts_op1.len() || cloud.face_pts_op1[fi].is_empty() { continue }
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        let sid = fr.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        let .Cone { frame: cf, semi_angle_rad, .. } = snap.surfaces[sid] else { continue }
+        let alpha = semi_angle_rad.abs()
+        if alpha < 0.026 || alpha > 0.786 { continue }
+        let ax_o = pa_unit(pa_world_to_frame_vec(stock_to_op1, cf.z_dir))
+        let fpts_w0 = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+        if fpts_w0.is_empty() { continue }
+        let nw0 = pa_unit(pa_world_to_frame_vec(stock_to_op1, pa_eval_face_normal_world(snap.surfaces[sid], fr.forward, fpts_w0[0u64])))
+        let chosen_ax: i64 = -1i64
+        for ax_u in 0u64..6u64 {
+            let ca_t = axes[ax_u]
+            if !cfg.enable_side_axes && !ca_t.is_op1_z && !ca_t.is_op2_z { continue }
+            if ax_u == 1u64 && !cfg.emit_op2_flip { continue }
+            if (ax_o.dot(ca_t.w)).abs() >= cfg.axis_cos_tol && nw0.dot(ca_t.w) >= 0.026 {
+                chosen_ax = ax_u.to_i64()
+                break
+            }
+        }
+        if chosen_ax < 0i64 { continue }
+        let ax_i = chosen_ax.to_u8()
+        let ca = axes[chosen_ax.to_u64()]
+        let co = pa_world_to_frame_pt(stock_to_op1, cf.origin)
+        let cu = co.x * ca.u.x + co.y * ca.u.y + co.z * ca.u.z
+        let cv = co.x * ca.v.x + co.y * ca.v.y + co.z * ca.v.z
+
+        // Group split half-cone faces sharing identical axis `(cu, cv)` and `(alpha, w_lo, w_hi)`.
+        let (w_lo, w_hi) = pa_face_w_bounds(snap, stock_to_op1, cloud, fi, ca)
+        let h_c = w_hi - w_lo
+        if h_c < 0.40 { continue }
+        let grp_c: Vec<u64> = [fi]
+        cone_done[fi] = true
+        for fj in (fi + 1u64)..nf {
+            if covered[fj] || cone_done[fj] || fj >= cloud.face_pts_op1.len() || cloud.face_pts_op1[fj].is_empty() { continue }
+            let .Some(frj) = snap.get_face(fj) else { continue }
+            let sidj = frj.surf_id.to_u64()
+            if sidj >= snap.surfaces.len() { continue }
+            let .Cone { frame: cfj, semi_angle_rad: saj, .. } = snap.surfaces[sidj] else { continue }
+            if (saj.abs() - alpha).abs() > 0.02 { continue }
+            let ax_j = pa_unit(pa_world_to_frame_vec(stock_to_op1, cfj.z_dir))
+            if (ax_j.dot(ca.w)).abs() < cfg.axis_cos_tol { continue }
+            let coj = pa_world_to_frame_pt(stock_to_op1, cfj.origin)
+            let cuj = coj.x * ca.u.x + coj.y * ca.u.y + coj.z * ca.u.z
+            let cvj = coj.x * ca.v.x + coj.y * ca.v.y + coj.z * ca.v.z
+            if (cuj - cu) * (cuj - cu) + (cvj - cv) * (cvj - cv) > 0.01 { continue }
+            let (wlj, whj) = pa_face_w_bounds(snap, stock_to_op1, cloud, fj, ca)
+            if (wlj - w_lo).abs() <= 0.10 && (whj - w_hi).abs() <= 0.10 {
+                cone_done[fj] = true
+                grp_c.push(fj)
+            }
+        }
+        // Verify full 360° circular span from B-Rep `.Circle` edges at `w_hi` (handles both
+        // single-face closed cones and multi-face split cones without relying on sample count!).
+        let circ_sweep_hi = 0.0
+        let r_lo_e = 1e30; let r_hi_e = 1e30
+        let r_at_lo = 0.0; let r_at_hi = 0.0
+        for fk in grp_c {
+            if snap.get_face(fk) is .Some(frk) {
+                let ls = frk.loop_start.to_u64(); let lc = frk.loop_count.to_u64()
+                for li in 0..lc {
+                    if ls + li >= snap.loops.len() { break }
+                    let lpk = snap.loops[ls + li]
+                    let us = lpk.use_start.to_u64(); let uc = lpk.use_count.to_u64()
+                    for ki in 0..uc {
+                        if us + ki >= snap.edge_uses.len() { break }
+                        let .Some(erk) = snap.get_edge(snap.edge_uses[us + ki].edge_id.to_u64()) else { continue }
+                        if erk.degenerated || erk.curve3_id.to_u64() >= snap.curves3.len() { continue }
+                        let ck = snap.curves3[erk.curve3_id.to_u64()]
+                        if ck is .Circle { frame: cfc, radius: rc_e } {
+                            let co_e = pa_world_to_frame_pt(stock_to_op1, cfc.origin)
+                            let pw_e = co_e.x * ca.w.x + co_e.y * ca.w.y + co_e.z * ca.w.z
+                            if (pw_e - w_hi).abs() <= 0.12 {
+                                circ_sweep_hi += if erk.closed { std.f64.TAU } else { (erk.t_max - erk.t_min).abs() }
+                                if (pw_e - w_hi).abs() < r_hi_e { r_hi_e = (pw_e - w_hi).abs(); r_at_hi = rc_e }
+                            }
+                            if (pw_e - w_lo).abs() <= 0.12 && (pw_e - w_lo).abs() < r_lo_e {
+                                r_lo_e = (pw_e - w_lo).abs(); r_at_lo = rc_e
+                            }
+                        }
+                        for tf in [0.0f64, 0.5, 1.0] {
+                            let po = pa_world_to_frame_pt(stock_to_op1, pa_eval_curve3_pt(ck, erk.t_min + (erk.t_max - erk.t_min) * tf))
+                            let pu = po.x * ca.u.x + po.y * ca.u.y + po.z * ca.u.z
+                            let pv = po.x * ca.v.x + po.y * ca.v.y + po.z * ca.v.z
+                            let pw = po.x * ca.w.x + po.y * ca.w.y + po.z * ca.w.z
+                            let rr = ((pu - cu) * (pu - cu) + (pv - cv) * (pv - cv)).sqrt()
+                            if (pw - w_lo).abs() < r_lo_e { r_lo_e = (pw - w_lo).abs(); r_at_lo = rr }
+                            if (pw - w_hi).abs() < r_hi_e { r_hi_e = (pw - w_hi).abs(); r_at_hi = rr }
+                        }
+                    }
+                }
+            }
+        }
+        if circ_sweep_hi < std.f64.TAU - 0.15 { continue }
+        if r_at_lo < 0.40 || r_at_hi < 0.40 { continue }
+        let dr_c = (r_at_hi - r_at_lo).abs()
+        if (dr_c - h_c * alpha.tan()).abs() > 0.15 { continue }
+
+        let (_, z_ext) = pa_axis_stock_bounds(ca.w, stock_half_x, stock_half_y, op1_z_top, op1_z_bot)
+        if w_hi > z_ext + 0.08 { continue }
+        let z_top_c = w_hi.min(z_ext)
+        let depth_c = (z_ext - w_lo).max(0.5)
+        let top_circ = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam {
+            is_full_circle: true, circ_cx: cu, circ_cy: cv, circ_rad: r_at_hi,
+        })
+        let alpha_deg = ((alpha * (180.0 / std.f64.PI)) * 1000.0).round() / 1000.0
+
+        if r_at_hi > r_at_lo + 0.05 {
+            // Subcase 3a: Drafted Conical Bore (`pocket` tapering inward from `r_at_hi` at `z_top_c` to `r_at_lo` at `w_lo`).
+            if h_c * alpha.tan() >= 0.44 * (2.0 * r_at_hi) { continue }
+            let ok_cb = true
+            if z_ext > z_top_c + 0.08 {
+                if pa_has_material_above_loop(cloud, top_circ, [], ca.u, ca.v, ca.w, z_top_c + 0.03, z_ext, 0.020)
+                    || d2cnc_defeature_cam.cam_common.tris_block_prism(
+                        op1_tris, top_circ, [], ca.u, ca.v, ca.w,
+                        z_top_c + 0.03, z_ext - 0.02,
+                        d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.025 },
+                    )
+                {
+                    ok_cb = false
+                }
+            }
+            if ok_cb {
+                for ff in [0.25f64, 0.50, 0.75, 0.92] {
+                    let z_f = w_lo + ff * h_c
+                    if z_top_c - z_f <= 0.08 { continue }
+                    let r_f = r_at_lo + ff * (r_at_hi - r_at_lo)
+                    let lp_f = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam {
+                        is_full_circle: true, circ_cx: cu, circ_cy: cv, circ_rad: r_f,
+                    })
+                    if d2cnc_defeature_cam.cam_common.tris_block_prism(
+                        op1_tris, lp_f, [], ca.u, ca.v, ca.w,
+                        z_f + 0.04, z_top_c - 0.02,
+                        d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.025 },
+                    ) {
+                        ok_cb = false; break
+                    }
+                }
+            }
+            if !ok_cb { continue }
+            let max_fit_c = (2.0 * r_at_lo * 0.92).min(25.0)
+            let td_c = pa_pick_rigid_for_depth((2.0 * r_at_lo * 0.75).min(12.0).max(0.8), max_fit_c, depth_c)
+            if td_c <= 0.0 { continue }
+            let tn_c = pa_register_tool(mut tools, td_c, depth_c)
+            let p_idx_c = pockets.len() + 1u64
+            let cov_c: Vec<u32> = []
+            for fk in grp_c {
+                covered[fk] = true
+                cov_c.push(fk.to_u32())
+            }
+            pockets.push(PlanarPocketOp {
+                floor_face: fi.to_u32(),
+                axis_idx: ax_i,
+                outer: top_circ,
+                islands: [],
+                z_top: z_top_c,
+                z_bot: w_lo,
+                fillet_rad: 0.0,
+                draft_angle_deg: alpha_deg,
+                is_profile_outside: false,
+                tool_dia: td_c,
+                tool_name: tn_c,
+                rest_tool_dia: 0.0,
+                rest_tool_name: "",
+                cname: "pa_pkt_${p_idx_c}",
+                island_cnames: [],
+                covered_faces: cov_c,
+            })
+        } else if r_at_lo > r_at_hi + 0.05 {
+            // Subcase 3b: Drafted Conical Boss (`pocket { boundary: boss_ring, islands: [top_circ], draft_angle }`).
+            let d_bot_c = r_at_lo - r_at_hi
+            let td_c = pa_pick_rigid_for_depth((d_bot_c + 1.0).max(3.0).min(12.0), 20.0, depth_c)
+            if td_c <= 0.0 { continue }
+            let r_ring = r_at_hi + 2.0 * d_bot_c + td_c + 0.5
+            if d_bot_c >= 0.44 * (2.0 * r_ring) { continue }
+            let ring_circ = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam {
+                is_full_circle: true, circ_cx: cu, circ_cy: cv, circ_rad: r_ring,
+            })
+            let ok_cb = true
+            if z_ext > z_top_c + 0.08 {
+                let in_sky = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam {
+                    is_full_circle: true, circ_cx: cu, circ_cy: cv, circ_rad: r_at_hi + 0.04,
+                })
+                let out_sky = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam {
+                    is_full_circle: true, circ_cx: cu, circ_cy: cv, circ_rad: r_ring + 0.12,
+                })
+                if d2cnc_defeature_cam.cam_common.tris_block_prism(
+                    op1_tris, out_sky, [in_sky], ca.u, ca.v, ca.w,
+                    z_top_c + 0.03, z_ext - 0.02,
+                    d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.025 },
+                ) {
+                    ok_cb = false
+                }
+            }
+            if ok_cb {
+                for ff in [0.08f64, 0.40, 0.70, 0.95] {
+                    let z_f = w_lo + ff * h_c
+                    let d_f = (z_top_c - z_f) * alpha.tan()
+                    let r_in_f = r_at_hi + d_f + 0.04
+                    let r_out_f = (r_ring - d_f) + 0.12
+                    if r_out_f <= r_in_f + 0.1 { ok_cb = false; break }
+                    let in_lp = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam {
+                        is_full_circle: true, circ_cx: cu, circ_cy: cv, circ_rad: r_in_f,
+                    })
+                    let out_lp = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam {
+                        is_full_circle: true, circ_cx: cu, circ_cy: cv, circ_rad: r_out_f,
+                    })
+                    if d2cnc_defeature_cam.cam_common.tris_block_prism(
+                        op1_tris, out_lp, [in_lp], ca.u, ca.v, ca.w,
+                        z_f + 0.04, z_ext - 0.02,
+                        d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.025 },
+                    ) {
+                        ok_cb = false; break
+                    }
+                }
+            }
+            if !ok_cb { continue }
+            let tn_c = pa_register_tool(mut tools, td_c, depth_c)
+            let p_idx_c = pockets.len() + 1u64
+            let cov_c: Vec<u32> = []
+            for fk in grp_c {
+                covered[fk] = true
+                cov_c.push(fk.to_u32())
+            }
+            pockets.push(PlanarPocketOp {
+                floor_face: fi.to_u32(),
+                axis_idx: ax_i,
+                outer: ring_circ,
+                islands: [top_circ],
+                z_top: z_top_c,
+                z_bot: w_lo,
+                fillet_rad: 0.0,
+                draft_angle_deg: alpha_deg,
+                is_profile_outside: false,
+                tool_dia: td_c,
+                tool_name: tn_c,
+                rest_tool_dia: 0.0,
+                rest_tool_name: "",
+                cname: "pa_pkt_${p_idx_c}",
+                island_cnames: ["pa_pkt_${p_idx_c}_i1"],
+                covered_faces: cov_c,
+            })
+        }
+    }
 }
 
 priv fn pa_stage_thru_and_open_pockets(
@@ -8795,9 +9494,19 @@ priv fn pa_stage_emit_dsl(
         }
     }
     for p in pockets {
-        pa_intern_contour(p.cname.clone(), pa_emit_loop_contour(p.cname.clone(), p.outer), mut seen_ckeys, mut seen_cnames, mut alias_from, mut alias_to, mut contours_dsl)
+        let p_dsl = if p.draft_angle_deg > 0.1 && !p.outer.is_full_circle {
+            pa_emit_loop_contour_exact(p.cname.clone(), p.outer)
+        } else {
+            pa_emit_loop_contour(p.cname.clone(), p.outer)
+        }
+        pa_intern_contour(p.cname.clone(), p_dsl, mut seen_ckeys, mut seen_cnames, mut alias_from, mut alias_to, mut contours_dsl)
         for ii in 0..p.islands.len() {
-            pa_intern_contour(p.island_cnames[ii].clone(), pa_emit_loop_contour(p.island_cnames[ii].clone(), p.islands[ii]), mut seen_ckeys, mut seen_cnames, mut alias_from, mut alias_to, mut contours_dsl)
+            let isl_dsl = if p.draft_angle_deg > 0.1 && !p.islands[ii].is_full_circle {
+                pa_emit_loop_contour_exact(p.island_cnames[ii].clone(), p.islands[ii])
+            } else {
+                pa_emit_loop_contour(p.island_cnames[ii].clone(), p.islands[ii])
+            }
+            pa_intern_contour(p.island_cnames[ii].clone(), isl_dsl, mut seen_ckeys, mut seen_cnames, mut alias_from, mut alias_to, mut contours_dsl)
         }
     }
     for op in obl_pockets {
@@ -8949,24 +9658,30 @@ priv fn pa_stage_emit_dsl(
         op1_steps_dsl.push(pa_emit_pocket_op("  ", "Bore/Hole ${h.cname} (D${d2cnc_defeature_cam.cam_common.fmt_3(h.radius * 2.0)}mm)", h.tool_name, rc_h, [], h.cut_z_top, zb_op1, h.tool_dia, mz_s))
     }
 
-    // Op 1 +Z planar pockets
+    // Op 1 +Z planar & drafted pockets / bosses
     for p in pockets {
         if p.axis_idx != 0u8 { continue }
         op_count += 1
         let rc_p = pa_resolve_cname(p.cname, alias_from.view_of(), alias_to.view_of())
         let rc_isls: Vec<str> = Vec.with_capacity(p.island_cnames.len())
         for ic in p.island_cnames { rc_isls.push(pa_resolve_cname(ic, alias_from.view_of(), alias_to.view_of())) }
-        op1_steps_dsl.push(pa_emit_pocket_op("  ", "Pocket ${p.cname}", p.tool_name, rc_p, rc_isls.view_of(), p.z_top, p.z_bot, p.tool_dia, mz_s))
-        if p.rest_tool_dia > 0.0 && !p.rest_tool_name.is_empty() && p.islands.is_empty() && p.fillet_rad <= 0.0 {
-            op_count += 1
-            op1_steps_dsl.push("  step \"Corner rest finish (${p.cname})\" {\n")
-            op1_steps_dsl.push("    profile_inside {\n")
-            op1_steps_dsl.push("      tool:     ${p.rest_tool_name}\n")
-            op1_steps_dsl.push("      boundary: ${rc_p}\n")
-            op1_steps_dsl.push("      z_top:    ${d2cnc_defeature_cam.cam_common.fmt_4(p.z_top)}mm\n")
-            op1_steps_dsl.push("      z_bottom: ${d2cnc_defeature_cam.cam_common.fmt_4(p.z_bot)}mm\n")
-            op1_steps_dsl.push("    }\n")
+        if p.is_profile_outside {
+            op1_steps_dsl.push("  step \"Drafted boss ${p.cname}\" {\n")
+            op1_steps_dsl.push(pa_emit_profile_outside_inline("    ", p.tool_name, rc_p, p.z_top, p.z_bot, p.draft_angle_deg))
             op1_steps_dsl.push("  }\n\n")
+        } else {
+            op1_steps_dsl.push(pa_emit_pocket_op_draft("  ", "Pocket ${p.cname}", p.tool_name, rc_p, rc_isls.view_of(), p.z_top, p.z_bot, p.tool_dia, mz_s, p.draft_angle_deg))
+            if p.rest_tool_dia > 0.0 && !p.rest_tool_name.is_empty() && p.islands.is_empty() && p.fillet_rad <= 0.0 && p.draft_angle_deg <= 0.1 {
+                op_count += 1
+                op1_steps_dsl.push("  step \"Corner rest finish (${p.cname})\" {\n")
+                op1_steps_dsl.push("    profile_inside {\n")
+                op1_steps_dsl.push("      tool:     ${p.rest_tool_name}\n")
+                op1_steps_dsl.push("      boundary: ${rc_p}\n")
+                op1_steps_dsl.push("      z_top:    ${d2cnc_defeature_cam.cam_common.fmt_4(p.z_top)}mm\n")
+                op1_steps_dsl.push("      z_bottom: ${d2cnc_defeature_cam.cam_common.fmt_4(p.z_bot)}mm\n")
+                op1_steps_dsl.push("    }\n")
+                op1_steps_dsl.push("  }\n\n")
+            }
         }
     }
 
@@ -9069,7 +9784,11 @@ priv fn pa_stage_emit_dsl(
                 let rc_p = pa_resolve_cname(p.cname, alias_from.view_of(), alias_to.view_of())
                 let rc_isls: Vec<str> = Vec.with_capacity(p.island_cnames.len())
                 for ic in p.island_cnames { rc_isls.push(pa_resolve_cname(ic, alias_from.view_of(), alias_to.view_of())) }
-                op1_steps_dsl.push(pa_emit_pocket_inline("      ", p.tool_name, rc_p, rc_isls.view_of(), p.z_top, p.z_bot, p.tool_dia, true))
+                if p.is_profile_outside {
+                    op1_steps_dsl.push(pa_emit_profile_outside_inline("      ", p.tool_name, rc_p, p.z_top, p.z_bot, p.draft_angle_deg))
+                } else {
+                    op1_steps_dsl.push(pa_emit_pocket_inline_draft("      ", p.tool_name, rc_p, rc_isls.view_of(), p.z_top, p.z_bot, p.tool_dia, true, p.draft_angle_deg))
+                }
             }
         }
         for h in holes {
@@ -9085,7 +9804,11 @@ priv fn pa_stage_emit_dsl(
                 let rc_p = pa_resolve_cname(p.cname, alias_from.view_of(), alias_to.view_of())
                 let rc_isls: Vec<str> = Vec.with_capacity(p.island_cnames.len())
                 for ic in p.island_cnames { rc_isls.push(pa_resolve_cname(ic, alias_from.view_of(), alias_to.view_of())) }
-                op1_steps_dsl.push(pa_emit_pocket_inline("      ", p.tool_name, rc_p, rc_isls.view_of(), p.z_top, p.z_bot, p.tool_dia, true))
+                if p.is_profile_outside {
+                    op1_steps_dsl.push(pa_emit_profile_outside_inline("      ", p.tool_name, rc_p, p.z_top, p.z_bot, p.draft_angle_deg))
+                } else {
+                    op1_steps_dsl.push(pa_emit_pocket_inline_draft("      ", p.tool_name, rc_p, rc_isls.view_of(), p.z_top, p.z_bot, p.tool_dia, true, p.draft_angle_deg))
+                }
             }
         }
         for h in holes {
@@ -9277,7 +10000,7 @@ priv fn pa_stage_emit_dsl(
             op2_steps_dsl.push("    }\n")
             op2_steps_dsl.push("  }\n\n")
         }
-        // Op 2 -Z pockets BEFORE Op 2 drills & split-depth through-holes so pocket recesses open cleanly first!
+        // Op 2 -Z pockets & drafted bosses BEFORE Op 2 drills & split-depth through-holes so pocket recesses open cleanly first!
         for p in pockets {
             if p.axis_idx != 1u8 { continue }
             op_count += 1
@@ -9286,17 +10009,23 @@ priv fn pa_stage_emit_dsl(
             let rc_p = pa_resolve_cname(p.cname, alias_from.view_of(), alias_to.view_of())
             let rc_isls: Vec<str> = Vec.with_capacity(p.island_cnames.len())
             for ic in p.island_cnames { rc_isls.push(pa_resolve_cname(ic, alias_from.view_of(), alias_to.view_of())) }
-            op2_steps_dsl.push(pa_emit_pocket_op("  ", "Op2 Pocket ${p.cname}", p.tool_name, rc_p, rc_isls.view_of(), zt_o2, zb_o2, p.tool_dia, mz_s))
-            if p.rest_tool_dia > 0.0 && !p.rest_tool_name.is_empty() && p.islands.is_empty() && p.fillet_rad <= 0.0 {
-                op_count += 1
-                op2_steps_dsl.push("  step \"Op2 Corner rest finish (${p.cname})\" {\n")
-                op2_steps_dsl.push("    profile_inside {\n")
-                op2_steps_dsl.push("      tool:     ${p.rest_tool_name}\n")
-                op2_steps_dsl.push("      boundary: ${rc_p}\n")
-                op2_steps_dsl.push("      z_top:    ${d2cnc_defeature_cam.cam_common.fmt_4(zt_o2)}mm\n")
-                op2_steps_dsl.push("      z_bottom: ${d2cnc_defeature_cam.cam_common.fmt_4(zb_o2)}mm\n")
-                op2_steps_dsl.push("    }\n")
+            if p.is_profile_outside {
+                op2_steps_dsl.push("  step \"Op2 Drafted boss ${p.cname}\" {\n")
+                op2_steps_dsl.push(pa_emit_profile_outside_inline("    ", p.tool_name, rc_p, zt_o2, zb_o2, p.draft_angle_deg))
                 op2_steps_dsl.push("  }\n\n")
+            } else {
+                op2_steps_dsl.push(pa_emit_pocket_op_draft("  ", "Op2 Pocket ${p.cname}", p.tool_name, rc_p, rc_isls.view_of(), zt_o2, zb_o2, p.tool_dia, mz_s, p.draft_angle_deg))
+                if p.rest_tool_dia > 0.0 && !p.rest_tool_name.is_empty() && p.islands.is_empty() && p.fillet_rad <= 0.0 && p.draft_angle_deg <= 0.1 {
+                    op_count += 1
+                    op2_steps_dsl.push("  step \"Op2 Corner rest finish (${p.cname})\" {\n")
+                    op2_steps_dsl.push("    profile_inside {\n")
+                    op2_steps_dsl.push("      tool:     ${p.rest_tool_name}\n")
+                    op2_steps_dsl.push("      boundary: ${rc_p}\n")
+                    op2_steps_dsl.push("      z_top:    ${d2cnc_defeature_cam.cam_common.fmt_4(zt_o2)}mm\n")
+                    op2_steps_dsl.push("      z_bottom: ${d2cnc_defeature_cam.cam_common.fmt_4(zb_o2)}mm\n")
+                    op2_steps_dsl.push("    }\n")
+                    op2_steps_dsl.push("  }\n\n")
+                }
             }
         }
         // Op 2 -Z universal B-Rep edge breaks (`chamfer` & `kind: fillet`, `outside` & `inside`, closed & open, `#387`/`#424`)
@@ -10560,6 +11289,7 @@ priv fn pa_stage_split_thru_pockets(
 ) {
     let orig_n = pockets.len()
     for pi in 0..orig_n {
+        if pockets[pi].draft_angle_deg > 0.1 || pockets[pi].is_profile_outside { continue }
         if pockets[pi].axis_idx == 1u8 {
             // Sequential stock-state web thinning for Op 2 through-pockets sitting cleanly
             // inside an already-cleared wider Op 1 pocket cavity (strict `cut L/D <= 6.0`).
@@ -11625,7 +12355,27 @@ priv fn pa_emit_loop_contour(cname: str, lp: d2cnc_defeature_cam.cam_common.Loop
     s
 }
 
-priv fn pa_emit_pocket_inline(
+priv fn pa_emit_profile_outside_inline(
+    indent: str,
+    tool_name: str,
+    boundary: str,
+    z_top: f64,
+    z_bot: f64,
+    draft_angle_deg: f64,
+) -> str {
+    let s = "${indent}profile_outside {\n"
+    s.push("${indent}  tool:        ${tool_name}\n")
+    s.push("${indent}  boundary:    ${boundary}\n")
+    s.push("${indent}  z_top:       ${d2cnc_defeature_cam.cam_common.fmt_4(z_top)}mm\n")
+    s.push("${indent}  z_bottom:    ${d2cnc_defeature_cam.cam_common.fmt_4(z_bot)}mm\n")
+    if draft_angle_deg > 0.1 {
+        s.push("${indent}  draft_angle: ${d2cnc_defeature_cam.cam_common.fmt_3(draft_angle_deg)}deg\n")
+    }
+    s.push("${indent}}\n")
+    s
+}
+
+priv fn pa_emit_pocket_inline_draft(
     indent: str,
     tool_name: str,
     boundary: str,
@@ -11634,6 +12384,7 @@ priv fn pa_emit_pocket_inline(
     z_bot: f64,
     tool_dia: f64,
     exact_z_top: bool,
+    draft_angle_deg: f64,
 ) -> str {
     let _ = tool_dia
     let _ = exact_z_top
@@ -11650,7 +12401,42 @@ priv fn pa_emit_pocket_inline(
     }
     s.push("${indent}  z_top:    ${d2cnc_defeature_cam.cam_common.fmt_4(z_top)}mm\n")
     s.push("${indent}  z_bottom: ${d2cnc_defeature_cam.cam_common.fmt_4(z_bot)}mm\n")
+    if draft_angle_deg > 0.1 {
+        s.push("${indent}  draft_angle: ${d2cnc_defeature_cam.cam_common.fmt_3(draft_angle_deg)}deg\n")
+    }
     s.push("${indent}}\n")
+    s
+}
+
+priv fn pa_emit_pocket_inline(
+    indent: str,
+    tool_name: str,
+    boundary: str,
+    islands: [str],
+    z_top: f64,
+    z_bot: f64,
+    tool_dia: f64,
+    exact_z_top: bool,
+) -> str {
+    pa_emit_pocket_inline_draft(indent, tool_name, boundary, islands, z_top, z_bot, tool_dia, exact_z_top, 0.0)
+}
+
+priv fn pa_emit_pocket_op_draft(
+    indent: str,
+    title: str,
+    tool_name: str,
+    boundary: str,
+    islands: [str],
+    z_top: f64,
+    z_bot: f64,
+    tool_dia: f64,
+    mz_s: f64,
+    draft_angle_deg: f64,
+) -> str {
+    let _ = mz_s
+    let s = "${indent}step \"${title}\" {\n"
+    s.push(pa_emit_pocket_inline_draft("${indent}  ", tool_name, boundary, islands, z_top, z_bot, tool_dia, true, draft_angle_deg))
+    s.push("${indent}}\n\n")
     s
 }
 
@@ -11665,11 +12451,5 @@ priv fn pa_emit_pocket_op(
     tool_dia: f64,
     mz_s: f64,
 ) -> str {
-    // `stock.size` uses `cam_common.fmt_4` matching `z_bottom` (eliminating `0.2 µm` Op 2 wafers),
-    // so `exact_z_top: true` is safely enabled everywhere to prevent upward gouging of bosses!
-    let _ = mz_s
-    let s = "${indent}step \"${title}\" {\n"
-    s.push(pa_emit_pocket_inline("${indent}  ", tool_name, boundary, islands, z_top, z_bot, tool_dia, true))
-    s.push("${indent}}\n\n")
-    s
+    pa_emit_pocket_op_draft(indent, title, tool_name, boundary, islands, z_top, z_bot, tool_dia, mz_s, 0.0)
 }
