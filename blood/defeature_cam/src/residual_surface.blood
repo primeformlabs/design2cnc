@@ -5745,6 +5745,459 @@ priv fn build_torus_flowline_patches_for_face(
     (ps1, cov1 && !trim1)
 }
 
+@derive(Default)
+priv struct FittedSignedSphere {
+    active: bool = false
+    cx: f64 = 0.0
+    cy: f64 = 0.0
+    cz: f64 = 0.0
+    rad: f64 = 0.0
+    is_convex: bool = true
+    tx: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    ty: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    ax: d2cnc_brep_core.geom.Vec3 = d2cnc_brep_core.geom.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    u_lo: f64 = 0.0
+    u_hi: f64 = 0.0
+    v_lo: f64 = 0.0
+    v_hi: f64 = 0.0
+    max_err: f64 = 0.0
+}
+
+priv fn fit_signed_sphere(face: UncutFacePacket) -> FittedSignedSphere {
+    let off = FittedSignedSphere {}
+    let np = face.pts_cnc.len()
+    if !face.is_curved_or_tilted || np < 12u64 || face.norms_cnc.len() != np {
+        return off
+    }
+    // Collapse flat-triangle triples sharing identical normal into `(centroid, normal)`.
+    let c_pts: Vec<[f64; 3]> = []
+    let c_nms: Vec<[f64; 3]> = []
+    let k_g = 0u64
+    while k_g < np {
+        if k_g + 2u64 < np {
+            let n0 = face.norms_cnc[k_g]
+            let n1 = face.norms_cnc[k_g + 1u64]
+            let n2 = face.norms_cnc[k_g + 2u64]
+            let d01 = (n0[0] - n1[0]).abs() + (n0[1] - n1[1]).abs() + (n0[2] - n1[2]).abs()
+            let d02 = (n0[0] - n2[0]).abs() + (n0[1] - n2[1]).abs() + (n0[2] - n2[2]).abs()
+            if d01 < 1e-6 && d02 < 1e-6 {
+                let p0 = face.pts_cnc[k_g]; let p1 = face.pts_cnc[k_g + 1u64]; let p2 = face.pts_cnc[k_g + 2u64]
+                c_pts.push([
+                    (p0[0] + p1[0] + p2[0]) / 3.0,
+                    (p0[1] + p1[1] + p2[1]) / 3.0,
+                    (p0[2] + p1[2] + p2[2]) / 3.0,
+                ])
+                c_nms.push(n0)
+                k_g += 3u64
+                continue
+            }
+        }
+        c_pts.push(face.pts_cnc[k_g])
+        c_nms.push(face.norms_cnc[k_g])
+        k_g += 1u64
+    }
+    let nc = c_pts.len()
+    if nc < 6u64 { return off }
+
+    let pmx = 0.0; let pmy = 0.0; let pmz = 0.0
+    let nmx = 0.0; let nmy = 0.0; let nmz = 0.0
+    for k in 0..nc {
+        pmx += c_pts[k][0]; pmy += c_pts[k][1]; pmz += c_pts[k][2]
+        nmx += c_nms[k][0]; nmy += c_nms[k][1]; nmz += c_nms[k][2]
+    }
+    let inv_nc = 1.0 / nc.to_f64()
+    pmx *= inv_nc; pmy *= inv_nc; pmz *= inv_nc
+    nmx *= inv_nc; nmy *= inv_nc; nmz *= inv_nc
+
+    let num = 0.0; let den = 0.0
+    for k in 0..nc {
+        let dpx = c_pts[k][0] - pmx; let dpy = c_pts[k][1] - pmy; let dpz = c_pts[k][2] - pmz
+        let dnx = c_nms[k][0] - nmx; let dny = c_nms[k][1] - nmy; let dnz = c_nms[k][2] - nmz
+        num += dpx * dnx + dpy * dny + dpz * dnz
+        den += dnx * dnx + dny * dny + dnz * dnz
+    }
+    if den < 0.08 { return off }
+    let signed_r = num / den
+    let rad = signed_r.abs()
+    if !rad.is_finite() || rad < 0.5 || rad > 250.0 { return off }
+    let is_convex = signed_r > 0.0
+    let sgn = if is_convex { 1.0 } else { -1.0 }
+    let cx = pmx - signed_r * nmx
+    let cy = pmy - signed_r * nmy
+    let cz = pmz - signed_r * nmz
+
+    // Verify all raw vertices lie on sphere `||p - c|| == rad` within 0.025mm.
+    let max_err = 0.0
+    for k in 0..np {
+        let p = face.pts_cnc[k]
+        let dx = p[0] - cx; let dy = p[1] - cy; let dz = p[2] - cz
+        let err = ((dx * dx + dy * dy + dz * dz).sqrt() - rad).abs()
+        if err > 0.025 { return off }
+        if err > max_err { max_err = err }
+    }
+    // Verify centroid normals align radially with sphere normal (rejects cylinders/cones/tori).
+    let mx = 0.0; let my = 0.0; let mz = 0.0
+    for k in 0..nc {
+        let p = c_pts[k]; let n = c_nms[k]
+        let dx = p[0] - cx; let dy = p[1] - cy; let dz = p[2] - cz
+        let dl = (dx * dx + dy * dy + dz * dz).sqrt()
+        if dl < 1e-6 { return off }
+        let ux = dx / dl; let uy = dy / dl; let uz = dz / dl
+        if sgn * (ux * n[0] + uy * n[1] + uz * n[2]) < 0.96 { return off }
+        mx += ux; my += uy; mz += uz
+    }
+    let ml = (mx * mx + my * my + mz * mz).sqrt()
+    if ml < 1e-4 { return off }
+    // Place patch center on the equator (`u = 0, v = 0`) to eliminate polar singularities.
+    let tx = d2cnc_brep_core.geom.Vec3.new(mx / ml, my / ml, mz / ml)
+    let up_ref = if tx.z.abs() < 0.85 {
+        d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)
+    } else {
+        d2cnc_brep_core.geom.Vec3.new(0.0, 1.0, 0.0)
+    }
+    let ty_raw = up_ref.cross(tx)
+    let ty_l = ty_raw.norm()
+    if ty_l < 1e-6 { return off }
+    let ty = ty_raw.scale(1.0 / ty_l)
+    let ax = tx.cross(ty)
+
+    let u_lo = std.f64.INFINITY; let u_hi = std.f64.NEG_INFINITY
+    let v_lo = std.f64.INFINITY; let v_hi = std.f64.NEG_INFINITY
+    for k in 0..np {
+        let p = face.pts_cnc[k]
+        let rx = (p[0] - cx) / rad; let ry = (p[1] - cy) / rad; let rz = (p[2] - cz) / rad
+        let px = rx * tx.x + ry * tx.y + rz * tx.z
+        let py = rx * ty.x + ry * ty.y + rz * ty.z
+        let pz = d2cnc_defeature_cam.cam_common.clamp_f64(rx * ax.x + ry * ax.y + rz * ax.z, -1.0, 1.0)
+        let u = std.f64.atan2(py, px)
+        let v = pz.asin()
+        if u.abs() > 2.40 || v.abs() > 1.38 { return off }
+        if u < u_lo { u_lo = u }; if u > u_hi { u_hi = u }
+        if v < v_lo { v_lo = v }; if v > v_hi { v_hi = v }
+    }
+    if u_hi - u_lo < 0.08 || v_hi - v_lo < 0.08 { return off }
+    FittedSignedSphere {
+        active: true, cx, cy, cz, rad, is_convex,
+        tx, ty, ax, u_lo, u_hi, v_lo, v_hi, max_err,
+    }
+}
+
+priv fn eval_sphere_pt_norm(
+    sph: FittedSignedSphere,
+    u: f64,
+    v: f64,
+) -> (d2cnc_brep_core.geom.Vec3, d2cnc_brep_core.geom.Vec3) {
+    let cu = u.cos(); let su = u.sin()
+    let cv = v.cos(); let sv = v.sin()
+    let rdx = cu * sph.tx.x + su * sph.ty.x
+    let rdy = cu * sph.tx.y + su * sph.ty.y
+    let rdz = cu * sph.tx.z + su * sph.ty.z
+    let sdx = cv * rdx + sv * sph.ax.x
+    let sdy = cv * rdy + sv * sph.ax.y
+    let sdz = cv * rdz + sv * sph.ax.z
+    let pt = d2cnc_brep_core.geom.Vec3.new(
+        sph.cx + sph.rad * sdx,
+        sph.cy + sph.rad * sdy,
+        sph.cz + sph.rad * sdz,
+    )
+    let os = if sph.is_convex { 1.0 } else { -1.0 }
+    let nm = d2cnc_brep_core.geom.Vec3.new(os * sdx, os * sdy, os * sdz)
+    (pt, nm)
+}
+
+priv fn format_sphere_analytic_expr(
+    sph: FittedSignedSphere,
+    u0_rad: f64,
+    u1_rad: f64,
+    v0_rad: f64,
+    v1_rad: f64,
+    nu: u64,
+    nv: u64,
+    clr_mm: f64,
+    off_bots: [f64],
+) -> str {
+    if nu < 2u64 || nu > 128u64 || nv < 2u64 || nv > 128u64 { return "" }
+    if sph.rad <= 0.0 || clr_mm < 0.0 { return "" }
+    if sph.tx.cross(sph.ty).dot(sph.ax) <= 0.999 { return "" }
+    if off_bots.len() != nv { return "" }
+    let r2d = 180.0 / std.f64.PI
+    let cv = if sph.is_convex { "true" } else { "false" }
+    let ob_part = p2b_format_off_bot(off_bots)
+    "sphere(origin: (${rs_f5(sph.cx)}mm, ${rs_f5(sph.cy)}mm, ${rs_f5(sph.cz)}mm), axis: (${rs_f5(sph.ax.x)}, ${rs_f5(sph.ax.y)}, ${rs_f5(sph.ax.z)}), ref_x: (${rs_f5(sph.tx.x)}, ${rs_f5(sph.tx.y)}, ${rs_f5(sph.tx.z)}), rad: ${rs_f5(sph.rad)}mm, convex: ${cv}, u: ${rs_f5(u0_rad * r2d)}deg..${rs_f5(u1_rad * r2d)}deg, v: ${rs_f5(v0_rad * r2d)}deg..${rs_f5(v1_rad * r2d)}deg, nu: ${nu}, nv: ${nv}, clearance: ${rs_f5(clr_mm)}mm${ob_part})"
+}
+
+priv fn sphere_grid_is_clear(
+    sph: FittedSignedSphere,
+    nu: u64,
+    nv: u64,
+    du: f64,
+    dv: f64,
+    off_bot: f64,
+    clr: f64,
+    vise_ceil: f64,
+    vise_clr: f64,
+    loc_tris: [TriCnc],
+    loc_bb: [[f64; 6]],
+) -> bool {
+    let z_need = vise_ceil + vise_clr
+    let has_vise = vise_ceil > -90000.0
+    for i in 0..(nu - 1u64) {
+        let u0 = sph.u_lo + i.to_f64() * du
+        let u1 = u0 + du
+        for j in 0..(nv - 1u64) {
+            let v0 = sph.v_lo + j.to_f64() * dv
+            let v1 = v0 + dv
+            let (p00, n00) = eval_sphere_pt_norm(sph, u0, v0)
+            let (p10, n10) = eval_sphere_pt_norm(sph, u1, v0)
+            let (p01, n01) = eval_sphere_pt_norm(sph, u0, v1)
+            let (p11, n11) = eval_sphere_pt_norm(sph, u1, v1)
+            let b00 = p00.add(n00.scale(off_bot))
+            let b10 = p10.add(n10.scale(off_bot))
+            let b01 = p01.add(n01.scale(off_bot))
+            let b11 = p11.add(n11.scale(off_bot))
+            let t00 = b00.add(n00.scale(clr))
+            let t10 = b10.add(n10.scale(clr))
+            let t01 = b01.add(n01.scale(clr))
+            let t11 = b11.add(n11.scale(clr))
+            if has_vise {
+                let zmin = min_f(min_f(min_f(b00.z, b10.z), min_f(b01.z, b11.z)), min_f(min_f(t00.z, t10.z), min_f(t01.z, t11.z)))
+                if zmin < z_need { return false }
+            }
+            let cx0 = min_f(min_f(min_f(b00.x, b10.x), min_f(b01.x, b11.x)), min_f(min_f(t00.x, t10.x), min_f(t01.x, t11.x))) - 0.05
+            let cx1 = max_f(max_f(max_f(b00.x, b10.x), max_f(b01.x, b11.x)), max_f(max_f(t00.x, t10.x), max_f(t01.x, t11.x))) + 0.05
+            let cy0 = min_f(min_f(min_f(b00.y, b10.y), min_f(b01.y, b11.y)), min_f(min_f(t00.y, t10.y), min_f(t01.y, t11.y))) - 0.05
+            let cy1 = max_f(max_f(max_f(b00.y, b10.y), max_f(b01.y, b11.y)), max_f(max_f(t00.y, t10.y), max_f(t01.y, t11.y))) + 0.05
+            let cz0 = min_f(min_f(min_f(b00.z, b10.z), min_f(b01.z, b11.z)), min_f(min_f(t00.z, t10.z), min_f(t01.z, t11.z))) - 0.05
+            let cz1 = max_f(max_f(max_f(b00.z, b10.z), max_f(b01.z, b11.z)), max_f(max_f(t00.z, t10.z), max_f(t01.z, t11.z))) + 0.05
+
+            let m_b = b00.add(b10).add(b01).add(b11).scale(0.25)
+            let eu_v = b10.sub(b00).add(b11.sub(b01)).scale(0.5)
+            let eul = eu_v.norm()
+            if eul < 1e-5 { return false }
+            let eu = eu_v.scale(1.0 / eul)
+            let ew_v = n00.add(n10).add(n01).add(n11)
+            let ewl = ew_v.norm()
+            if ewl < 1e-6 { return false }
+            let ew = ew_v.scale(1.0 / ewl)
+            if ew.dot(t00.sub(b00)) < 0.0 { ew = ew.scale(-1.0) }
+            let ev_raw = ew.cross(eu)
+            let evl = ev_raw.norm()
+            if evl < 1e-5 { return false }
+            let ev = ev_raw.scale(1.0 / evl)
+            let s_half = 0.5 * eul + 0.002
+            let v_half = max_f(0.002, 0.5 * max_f(b01.sub(b00).dot(ev).abs(), b11.sub(b10).dot(ev).abs()) - 0.002)
+            let w_bot_max = max_f(max_f(b00.sub(m_b).dot(ew), b10.sub(m_b).dot(ew)), max_f(b01.sub(m_b).dot(ew), b11.sub(m_b).dot(ew)))
+            let w_top_max = max_f(max_f(t00.sub(m_b).dot(ew), t10.sub(m_b).dot(ew)), max_f(t01.sub(m_b).dot(ew), t11.sub(m_b).dot(ew)))
+            let w_lo = w_bot_max + 0.004
+            let w_hi = w_top_max + 0.02
+            let w_mid = 0.5 * (w_lo + w_hi)
+            let w_half = 0.5 * (w_hi - w_lo)
+            if w_half <= 0.0 { return false }
+
+            let m_t = t00.add(t10).add(t01).add(t11).scale(0.25)
+            let tu_v = t10.sub(t00).add(t11.sub(t01)).scale(0.5)
+            let tul = tu_v.norm()
+            let ts_half = if tul > 1e-5 { 0.5 * tul + 0.002 } else { s_half }
+            let tu = if tul > 1e-5 { tu_v.scale(1.0 / tul) } else { eu }
+            let tv_raw = ew.cross(tu)
+            let tvl = tv_raw.norm()
+            let tv = if tvl > 1e-5 { tv_raw.scale(1.0 / tvl) } else { ev }
+            let tv_half = max_f(0.002, 0.5 * max_f(t01.sub(t00).dot(tv).abs(), t11.sub(t10).dot(tv).abs()) - 0.002)
+            let chk_s_half = max_f(s_half, ts_half)
+            let chk_v_half = max_f(v_half, tv_half)
+
+            for ti in 0..loc_tris.len() {
+                let tb = loc_bb[ti]
+                if tb[1] < cx0 || tb[0] > cx1 || tb[3] < cy0 || tb[2] > cy1 || tb[5] < cz0 || tb[4] > cz1 {
+                    continue
+                }
+                let tri = loc_tris[ti]
+                let ra = d2cnc_brep_core.geom.Vec3.new(tri.ax - m_b.x, tri.ay - m_b.y, tri.az - m_b.z)
+                let rb = d2cnc_brep_core.geom.Vec3.new(tri.bx - m_b.x, tri.by - m_b.y, tri.bz - m_b.z)
+                let rc = d2cnc_brep_core.geom.Vec3.new(tri.cx - m_b.x, tri.cy - m_b.y, tri.cz - m_b.z)
+                if tri_hits_swarf_slab(
+                    [ra.dot(eu), ra.dot(ev), ra.dot(ew) - w_mid],
+                    [rb.dot(eu), rb.dot(ev), rb.dot(ew) - w_mid],
+                    [rc.dot(eu), rc.dot(ev), rc.dot(ew) - w_mid],
+                    -chk_s_half, chk_s_half, chk_v_half, w_half,
+                ) {
+                    return false
+                }
+                let tra = d2cnc_brep_core.geom.Vec3.new(tri.ax - m_t.x, tri.ay - m_t.y, tri.az - m_t.z)
+                let trb = d2cnc_brep_core.geom.Vec3.new(tri.bx - m_t.x, tri.by - m_t.y, tri.bz - m_t.z)
+                let trc = d2cnc_brep_core.geom.Vec3.new(tri.cx - m_t.x, tri.cy - m_t.y, tri.cz - m_t.z)
+                if tri_hits_swarf_slab(
+                    [tra.dot(tu), tra.dot(tv), tra.dot(ew)],
+                    [trb.dot(tu), trb.dot(tv), trb.dot(ew)],
+                    [trc.dot(tu), trc.dot(tv), trc.dot(ew)],
+                    -ts_half, ts_half, tv_half, 0.04,
+                ) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn build_sphere_flowline_patches_in_setup(
+    face_raw: UncutFacePacket,
+    face: UncutFacePacket,
+    is_op2: bool,
+    tris_work: [TriCnc],
+    bvh_work: Tri3DBvh,
+    vise_ceil: f64,
+    cfg: ResidualSurfaceConfig,
+) -> (Vec<ResidualSurfacePatch>, bool) {
+    let empty: Vec<ResidualSurfacePatch> = []
+    let sph = fit_signed_sphere(face)
+    if !sph.active { return (empty, false) }
+    let clr_cands: Vec<f64> = []
+    if sph.is_convex {
+        clr_cands.push(8.0); clr_cands.push(4.0); clr_cands.push(2.0); clr_cands.push(1.0); clr_cands.push(0.5)
+    } else {
+        let c1 = min_f(8.0, 0.65 * sph.rad)
+        let c2 = min_f(4.0, 0.50 * sph.rad)
+        let c3 = min_f(2.0, 0.35 * sph.rad)
+        if c1 >= 0.15 { clr_cands.push(c1) }
+        if c2 >= 0.15 && (c1 - c2).abs() > 0.05 { clr_cands.push(c2) }
+        if c3 >= 0.15 && (c2 - c3).abs() > 0.05 { clr_cands.push(c3) }
+    }
+    if clr_cands.is_empty() { return (empty, false) }
+    let clr_max = clr_cands[0u64]
+
+    let s_target = 0.011
+    let d_ang_max = (8.0 * s_target / max_f(sph.rad, 0.25)).sqrt()
+    let u_span = sph.u_hi - sph.u_lo
+    let v_span = sph.v_hi - sph.v_lo
+    let nu = d2cnc_defeature_cam.cam_common.clamp_f64((u_span / d_ang_max).ceil() + 1.0, 4.0, 18.0).to_u64()
+    let nv = d2cnc_defeature_cam.cam_common.clamp_f64((v_span / d_ang_max).ceil() + 1.0, 4.0, 18.0).to_u64()
+    let du = u_span / (nu - 1u64).to_f64()
+    let dv = v_span / (nv - 1u64).to_f64()
+    let sag_ob = if sph.is_convex {
+        let sec = (0.5 * du).cos() * (0.5 * dv).cos()
+        if sec > 0.5 { min_f(sph.rad * (1.0 / sec - 1.0), 0.022) } else { 0.022 }
+    } else {
+        0.0
+    }
+    let off_bot = cfg.safe_pad_mm + sag_ob
+
+    let pad = sph.rad + clr_max + off_bot + 0.5
+    let cand_tis = bvh_collect_aabb(bvh_work, sph.cx - pad, sph.cx + pad, sph.cy - pad, sph.cy + pad, sph.cz - pad, sph.cz + pad)
+    let loc_tris: Vec<TriCnc> = []
+    let loc_bb: Vec<[f64; 6]> = []
+    for cti in cand_tis {
+        let tri = tris_work[cti]
+        let ea = (((tri.ax - sph.cx) * (tri.ax - sph.cx) + (tri.ay - sph.cy) * (tri.ay - sph.cy) + (tri.az - sph.cz) * (tri.az - sph.cz)).sqrt() - sph.rad).abs()
+        let eb = (((tri.bx - sph.cx) * (tri.bx - sph.cx) + (tri.by - sph.cy) * (tri.by - sph.cy) + (tri.bz - sph.cz) * (tri.bz - sph.cz)).sqrt() - sph.rad).abs()
+        let ec = (((tri.cx - sph.cx) * (tri.cx - sph.cx) + (tri.cy - sph.cy) * (tri.cy - sph.cy) + (tri.cz - sph.cz) * (tri.cz - sph.cz)).sqrt() - sph.rad).abs()
+        if ea <= 0.008 && eb <= 0.008 && ec <= 0.008 { continue }
+        loc_bb.push([
+            min_f(tri.ax, min_f(tri.bx, tri.cx)), max_f(tri.ax, max_f(tri.bx, tri.cx)),
+            min_f(tri.ay, min_f(tri.by, tri.cy)), max_f(tri.ay, max_f(tri.by, tri.cy)),
+            min_f(tri.az, min_f(tri.bz, tri.cz)), max_f(tri.az, max_f(tri.bz, tri.cz)),
+        ])
+        loc_tris.push(tri)
+    }
+
+    let chosen_clr = 0.0
+    for ch in clr_cands {
+        if sphere_grid_is_clear(sph, nu, nv, du, dv, off_bot, ch, vise_ceil, cfg.vise_clearance_mm, loc_tris.view_of(), loc_bb.view_of()) {
+            chosen_clr = ch
+            break
+        }
+    }
+    if chosen_clr <= 0.0 { return (empty, false) }
+
+    let bot_rows: Vec<Vec<[f64; 3]>> = Vec.with_capacity(nu)
+    let top_rows: Vec<Vec<[f64; 3]>> = Vec.with_capacity(nu)
+    let z_lo = std.f64.INFINITY; let z_hi = std.f64.NEG_INFINITY
+    for ri in 0..nu {
+        let u = sph.u_lo + ri.to_f64() * du
+        let br: Vec<[f64; 3]> = Vec.with_capacity(nv)
+        let tr: Vec<[f64; 3]> = Vec.with_capacity(nv)
+        for ci in 0..nv {
+            let v = sph.v_lo + ci.to_f64() * dv
+            let (p, n) = eval_sphere_pt_norm(sph, u, v)
+            let b = p.add(n.scale(off_bot))
+            let t = b.add(n.scale(chosen_clr))
+            z_lo = min_f(z_lo, min_f(b.z, t.z))
+            z_hi = max_f(z_hi, max_f(b.z, t.z))
+            br.push([b.x, b.y, b.z])
+            tr.push([t.x, t.y, t.z])
+        }
+        bot_rows.push(br)
+        top_rows.push(tr)
+    }
+    if z_hi - z_lo > 254.0 { return (empty, false) }
+    let off_bots: Vec<f64> = Vec.with_capacity(nv)
+    for _ in 0..nv { off_bots.push(off_bot) }
+    let a_expr = format_sphere_analytic_expr(sph, sph.u_lo, sph.u_hi, sph.v_lo, sph.v_hi, nu, nv, chosen_clr, off_bots.view_of())
+    if a_expr.is_empty() { return (empty, false) }
+    let dia = select_ball_tool_dia(
+        if sph.is_convex { max_f(sph.rad, 2.0) } else { sph.rad },
+        cfg.min_ball_dia_mm,
+        cfg.max_ball_dia_mm,
+    )
+    let p_out = ResidualSurfacePatch {
+        face_ids: [face_raw.face_id],
+        axis_label: "SPH5X",
+        tilt_a_deg: 0.0,
+        rotate_c_deg: 0.0,
+        is_op2,
+        origin_cnc: [0.0, 0.0, 0.0],
+        tool_name: "",
+        tool_dia_mm: dia,
+        z_top_mm: z_hi,
+        z_bottom_mm: z_lo,
+        scallop_mm: max_f(0.03, 0.25 * sph.rad * max_f(du, dv)),
+        reach_needed_mm: max_f(4.0, max_f(chosen_clr, z_hi - z_lo) + 1.0),
+        min_concave_r_mm: face_raw.min_concave_r_mm,
+        grid_step_mm: sph.rad * max_f(du, dv),
+        nu: nu.to_u32(),
+        nv: nv.to_u32(),
+        rows: bot_rows,
+        top_rows,
+        analytic_surf_expr: a_expr,
+        occluded_cells: 0u32,
+        total_cells: ((nu - 1u64) * (nv - 1u64)).to_u32(),
+    }
+    ([p_out], true)
+}
+
+/// Stage 0C: Analytic spherical surface flowlines (`surface: sphere(...)`, `SPH5X`) in Op 1 / Op 2.
+priv fn build_sphere_flowline_patches_for_face(
+    face_raw: UncutFacePacket,
+    tris_cnc: [TriCnc],
+    bvh_op1: Tri3DBvh,
+    tris_op2: [TriCnc],
+    bvh_op2: Tri3DBvh,
+    op2_z_offset_mm: f64,
+    cfg: ResidualSurfaceConfig,
+) -> (Vec<ResidualSurfacePatch>, bool) {
+    let empty: Vec<ResidualSurfacePatch> = []
+    if !cfg.enable_lofted_5x || !face_raw.is_curved_or_tilted || face_raw.pts_cnc.len() < 12u64 {
+        return (empty, false)
+    }
+    let mn = mean_unit_normal(face_raw.norms_cnc.view_of())
+    let has_op2 = op2_z_offset_mm < -1e-3 && cfg.op2_vise_top_z_mm > -90000.0
+    let prefer_op2 = has_op2 && mn.z < -0.10
+    if prefer_op2 {
+        let f2 = flip_face_op2(face_raw, op2_z_offset_mm)
+        return build_sphere_flowline_patches_in_setup(face_raw, f2, true, tris_op2, bvh_op2, cfg.op2_vise_top_z_mm, cfg)
+    }
+    let (ps1, cov1) = build_sphere_flowline_patches_in_setup(face_raw, face_raw.clone(), false, tris_cnc, bvh_op1, cfg.op1_vise_top_z_mm, cfg)
+    if cov1 || !has_op2 || mn.z > 0.15 {
+        return (ps1, cov1)
+    }
+    let f2 = flip_face_op2(face_raw, op2_z_offset_mm)
+    let (ps2, cov2) = build_sphere_flowline_patches_in_setup(face_raw, f2, true, tris_op2, bvh_op2, cfg.op2_vise_top_z_mm, cfg)
+    if cov2 || ps2.len() > ps1.len() {
+        return (ps2, cov2)
+    }
+    (ps1, cov1)
+}
+
 
 // ===========================================================================
 // Stage 0B: Unified Polar Cone & Curved Cylinder 5-Axis Flowlines (`CONE5X` / `CYL5X`)
@@ -6814,6 +7267,24 @@ pub fn plan_residual_surface_finish(
                     patches.push(rp_mut)
                 }
                 if rld_cov {
+                    covered += 1u32
+                    continue
+                }
+            }
+            // Stage 0C: Analytic Spherical 5-Axis Flowlines (`SPH5X`, `surface: sphere(...)`).
+            let (sph_ps, sph_cov) = build_sphere_flowline_patches_for_face(
+                fin, tris_cnc, bvh_op1, tris_op2.view_of(), bvh_op2, op2_z_offset_mm, cfg,
+            )
+            if !sph_ps.is_empty() {
+                for sp in sph_ps {
+                    if patches.len() >= cfg.max_patches.to_u64() || total_nodes >= cfg.max_total_nodes { break }
+                    let sname = intern_ball_tool(mut tools, sp.tool_dia_mm, sp.reach_needed_mm)
+                    let sp_mut = sp.clone()
+                    sp_mut.tool_name = sname
+                    total_nodes += sp_mut.nu.to_u64() * sp_mut.nv.to_u64()
+                    patches.push(sp_mut)
+                }
+                if sph_cov {
                     covered += 1u32
                     continue
                 }
@@ -9207,4 +9678,47 @@ test "residual_surface minimal intent-only ball tool DSL omits ClearNC defaults 
     let d2 = render_residual_ball_tools_dsl([t_stepped])
     assert d2.contains("shank_dia: 3.00mm")
     assert !d2.contains("holder_dia:")
+}
+
+test "residual_surface SPH5X emits exact analytic surface sphere descriptor on convex and concave patches" {
+    let rad = 10.0
+    let cz = -12.0
+    let pts_cv: Vec<[f64; 3]> = []
+    let nms_cv: Vec<[f64; 3]> = []
+    let pts_cc: Vec<[f64; 3]> = []
+    let nms_cc: Vec<[f64; 3]> = []
+    for i in 0..8u64 {
+        let u = -0.45 + i.to_f64() * (0.90 / 7.0)
+        for j in 0..8u64 {
+            let v = -0.35 + j.to_f64() * (0.70 / 7.0)
+            let nx = v.cos() * u.cos()
+            let ny = v.cos() * u.sin()
+            let nz = v.sin()
+            pts_cv.push([rad * nx, rad * ny, cz + rad * nz])
+            nms_cv.push([nx, ny, nz])
+            pts_cc.push([rad * nx, rad * ny, cz + rad * nz])
+            nms_cc.push([-nx, -ny, -nz])
+        }
+    }
+    let f_cv = UncutFacePacket { face_id: 950u32, is_curved_or_tilted: true, is_concave: false, min_concave_r_mm: rad, pts_cnc: pts_cv, norms_cnc: nms_cv }
+    let f_cc = UncutFacePacket { face_id: 951u32, is_curved_or_tilted: true, is_concave: true, min_concave_r_mm: rad, pts_cnc: pts_cc, norms_cnc: nms_cc }
+    let tris: Vec<TriCnc> = []
+    let cfg = ResidualSurfaceConfig { op1_vise_top_z_mm: -30.0, vise_clearance_mm: 0.50 }
+    let plan = plan_residual_surface_finish([f_cv, f_cc], tris.view_of(), -32.0, cfg)
+    assert plan.total_covered_faces == 2u32
+    assert plan.patches.len() == 2u64
+    let dsl = render_residual_surface_steps_dsl(plan, false)
+    assert dsl.contains("surface: sphere(")
+    assert dsl.contains("convex: true")
+    assert dsl.contains("convex: false")
+    assert !dsl.contains("patch_rows:")
+    for p in plan.patches {
+        assert p.axis_label == "SPH5X"
+        for row in p.rows {
+            for pt in row {
+                let d = (pt[0] * pt[0] + pt[1] * pt[1] + (pt[2] - cz) * (pt[2] - cz)).sqrt()
+                assert (d - rad).abs() >= 0.011 && (d - rad).abs() <= 0.036
+            }
+        }
+    }
 }
