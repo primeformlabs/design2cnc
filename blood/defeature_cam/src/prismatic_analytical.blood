@@ -7084,11 +7084,53 @@ priv fn pa_loop_uniform_edge_round_rad(
             if found_e { adj_f = fj.to_i64(); break }
         }
         if adj_f < 0i64 { continue }
-        if pa_face_top_edge_round_info(snap, stock_to_op1, cloud, adj_f.to_u64(), ca, cos_tol) is .Some((rc, _)) {
+        let af_u = adj_f.to_u64()
+        if pa_face_top_edge_round_info(snap, stock_to_op1, cloud, af_u, ca, cos_tol) is .Some((rc, _)) {
             n_hit += 1u64
             r_sum += rc
             if rc < r_min { r_min = rc }
             if rc > r_max { r_max = rc }
+        } else if snap.get_face(af_u) is .Some(fr_ch) {
+            // Also recognize uniform top-edge chamfers (`Plane` or coaxial `Cone` sloping
+            // downward from top face `fi`) so chamfered through-slots/obrounds inset cleanly
+            // to their exact vertical throat walls!
+            let sid_ch = fr_ch.surf_id.to_u64()
+            if sid_ch < snap.surfaces.len() {
+                let (w_lo_ch, w_hi_ch) = pa_face_w_bounds(snap, stock_to_op1, cloud, af_u, ca)
+                let h_ch = w_hi_ch - w_lo_ch
+                if h_ch >= 0.15 && h_ch <= 6.0 {
+                    let r_ch_opt: Option<f64> = match snap.surfaces[sid_ch] {
+                        .Plane { frame: pf_ch } => {
+                            let n_raw = pa_unit(pa_world_to_frame_vec(stock_to_op1, pf_ch.z_dir))
+                            let n_ch = if !fr_ch.forward { n_raw.neg() } else { n_raw }
+                            let nz_ch = (n_ch).dot(ca.w)
+                            if nz_ch >= 0.25 && nz_ch <= 0.94 {
+                                let nr_ch = (1.0 - nz_ch * nz_ch).max(1e-6).sqrt()
+                                .Some(h_ch * (nz_ch / nr_ch))
+                            } else {
+                                .None
+                            }
+                        }
+                        .Cone { frame: cf_ch, semi_angle_rad, .. } => {
+                            let ax_ch = pa_unit(pa_world_to_frame_vec(stock_to_op1, cf_ch.z_dir))
+                            if ((ax_ch).dot(ca.w)).abs() >= cos_tol && semi_angle_rad >= 0.25 && semi_angle_rad <= 1.32 {
+                                .Some(h_ch * semi_angle_rad.tan())
+                            } else {
+                                .None
+                            }
+                        }
+                        _ => .None
+                    }
+                    if r_ch_opt is .Some(rc_ch) {
+                        if rc_ch >= 0.20 && rc_ch <= 6.0 {
+                            n_hit += 1u64
+                            r_sum += rc_ch
+                            if rc_ch < r_min { r_min = rc_ch }
+                            if rc_ch > r_max { r_max = rc_ch }
+                        }
+                    }
+                }
+            }
         }
     }
     if n_hit == 0u64 || n_hit * 4u64 < uc * 3u64 || r_max - r_min > 0.15 { return 0.0 }
@@ -8443,23 +8485,30 @@ priv fn pa_stage_universal_edge_breaks(
             // tangent to cover the face's full projected span first, falling back cleanly to `clp`
             // if the extended endpoints touch any solid geometry!
             let cand_clps: Vec<d2cnc_defeature_cam.cam_common.Loop2Cam> = []
-            if is_open_c && is_ch_c && clp.segs.len() == 1u64 && !clp.segs[0u64].is_arc {
-                let s0 = clp.segs[0u64]
-                let dxs = s0.x1 - s0.x0; let dys = s0.y1 - s0.y0
-                let sls = (dxs * dxs + dys * dys).sqrt()
-                if sls > 0.5 {
-                    let txs = dxs / sls; let tys = dys / sls
-                    let s_lo = 0.0; let s_hi = sls
-                    for idx_e in chain {
-                        let fi_e = n_fid[idx_e]
-                        for fp_e in cloud.face_pts_op1[fi_e] {
+            if is_open_c && is_ch_c && !clp.segs.is_empty() {
+                let ns_ext = clp.segs.len()
+                let s_hd0 = clp.segs[0u64]
+                let s_tl0 = clp.segs[ns_ext - 1u64]
+                let ext_cap = (r_c * 2.0).max(1.0)
+                let d_head = 0.0
+                let d_tail = 0.0
+                if !s_hd0.is_arc {
+                    let dx0 = s_hd0.x1 - s_hd0.x0; let dy0 = s_hd0.y1 - s_hd0.y0
+                    let sl0 = (dx0 * dx0 + dy0 * dy0).sqrt()
+                    if sl0 > 0.5 {
+                        let tx0 = dx0 / sl0; let ty0 = dy0 / sl0
+                        let s_lo0 = 0.0
+                        let fi_hd = n_fid[chain[0u64]]
+                        for fp_e in cloud.face_pts_op1[fi_hd] {
                             let pu_e = fp_e.x * ca.u.x + fp_e.y * ca.u.y + fp_e.z * ca.u.z
                             let pv_e = fp_e.x * ca.v.x + fp_e.y * ca.v.y + fp_e.z * ca.v.z
-                            let sv = (pu_e - s0.x0) * txs + (pv_e - s0.y0) * tys
-                            if sv < s_lo { s_lo = sv }
-                            if sv > s_hi { s_hi = sv }
+                            let perp = (-(pu_e - s_hd0.x0) * ty0 + (pv_e - s_hd0.y0) * tx0).abs()
+                            if perp <= r_c + 0.5 {
+                                let sv = (pu_e - s_hd0.x0) * tx0 + (pv_e - s_hd0.y0) * ty0
+                                if sv < s_lo0 { s_lo0 = sv }
+                            }
                         }
-                        if snap.get_face(fi_e) is .Some(fr_e) {
+                        if snap.get_face(fi_hd) is .Some(fr_e) {
                             let ls_e = fr_e.loop_start.to_u64(); let lc_e = fr_e.loop_count.to_u64()
                             for li_e in 0..lc_e {
                                 if ls_e + li_e >= snap.loops.len() { break }
@@ -8474,28 +8523,80 @@ priv fn pa_stage_universal_edge_breaks(
                                             let po_e = pa_world_to_frame_pt(stock_to_op1, vp_e)
                                             let pu_e = po_e.x * ca.u.x + po_e.y * ca.u.y + po_e.z * ca.u.z
                                             let pv_e = po_e.x * ca.v.x + po_e.y * ca.v.y + po_e.z * ca.v.z
-                                            let sv = (pu_e - s0.x0) * txs + (pv_e - s0.y0) * tys
-                                            if sv < s_lo { s_lo = sv }
-                                            if sv > s_hi { s_hi = sv }
+                                            let perp = (-(pu_e - s_hd0.x0) * ty0 + (pv_e - s_hd0.y0) * tx0).abs()
+                                            if perp <= r_c + 0.5 {
+                                                let sv = (pu_e - s_hd0.x0) * tx0 + (pv_e - s_hd0.y0) * ty0
+                                                if sv < s_lo0 { s_lo0 = sv }
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
+                        d_head = (-s_lo0).max(0.0).min(ext_cap)
                     }
-                    let ext_cap = (r_c * 2.0).max(1.0)
-                    let d_head = (-s_lo).max(0.0).min(ext_cap)
-                    let d_tail = (s_hi - sls).max(0.0).min(ext_cap)
-                    if d_head > 0.20 || d_tail > 0.20 {
-                        let s_ext = d2cnc_defeature_cam.cam_common.Seg2Cam {
-                            x0: s0.x0 - txs * d_head,
-                            y0: s0.y0 - tys * d_head,
-                            x1: s0.x1 + txs * d_tail,
-                            y1: s0.y1 + tys * d_tail,
-                            is_arc: false,
+                }
+                if !s_tl0.is_arc {
+                    let dx1 = s_tl0.x1 - s_tl0.x0; let dy1 = s_tl0.y1 - s_tl0.y0
+                    let sl1 = (dx1 * dx1 + dy1 * dy1).sqrt()
+                    if sl1 > 0.5 {
+                        let tx1 = dx1 / sl1; let ty1 = dy1 / sl1
+                        let s_hi1 = sl1
+                        let fi_tl = n_fid[chain[chain.len() - 1u64]]
+                        for fp_e in cloud.face_pts_op1[fi_tl] {
+                            let pu_e = fp_e.x * ca.u.x + fp_e.y * ca.u.y + fp_e.z * ca.u.z
+                            let pv_e = fp_e.x * ca.v.x + fp_e.y * ca.v.y + fp_e.z * ca.v.z
+                            let perp = (-(pu_e - s_tl0.x0) * ty1 + (pv_e - s_tl0.y0) * tx1).abs()
+                            if perp <= r_c + 0.5 {
+                                let sv = (pu_e - s_tl0.x0) * tx1 + (pv_e - s_tl0.y0) * ty1
+                                if sv > s_hi1 { s_hi1 = sv }
+                            }
                         }
-                        cand_clps.push(d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam { segs: [s_ext] }))
+                        if snap.get_face(fi_tl) is .Some(fr_e) {
+                            let ls_e = fr_e.loop_start.to_u64(); let lc_e = fr_e.loop_count.to_u64()
+                            for li_e in 0..lc_e {
+                                if ls_e + li_e >= snap.loops.len() { break }
+                                let lp_e = snap.loops[ls_e + li_e]
+                                let us_e = lp_e.use_start.to_u64(); let uc_e = lp_e.use_count.to_u64()
+                                for ki_e in 0..uc_e {
+                                    if us_e + ki_e >= snap.edge_uses.len() { break }
+                                    let eu_e = snap.edge_uses[us_e + ki_e]
+                                    let .Some(er_e) = snap.get_edge(eu_e.edge_id.to_u64()) else { continue }
+                                    for vi_e in [er_e.v_start.to_u64(), er_e.v_end.to_u64()] {
+                                        if snap.vertex_pt3(vi_e) is .Some(vp_e) {
+                                            let po_e = pa_world_to_frame_pt(stock_to_op1, vp_e)
+                                            let pu_e = po_e.x * ca.u.x + po_e.y * ca.u.y + po_e.z * ca.u.z
+                                            let pv_e = po_e.x * ca.v.x + po_e.y * ca.v.y + po_e.z * ca.v.z
+                                            let perp = (-(pu_e - s_tl0.x0) * ty1 + (pv_e - s_tl0.y0) * tx1).abs()
+                                            if perp <= r_c + 0.5 {
+                                                let sv = (pu_e - s_tl0.x0) * tx1 + (pv_e - s_tl0.y0) * ty1
+                                                if sv > s_hi1 { s_hi1 = sv }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        d_tail = (s_hi1 - sl1).max(0.0).min(ext_cap)
                     }
+                }
+                if d_head > 0.20 || d_tail > 0.20 {
+                    let ext_segs: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = Vec.with_capacity(ns_ext)
+                    for ek in 0..ns_ext {
+                        let se = clp.segs[ek]
+                        if ek == 0u64 && d_head > 0.20 && !se.is_arc {
+                            let dx0 = se.x1 - se.x0; let dy0 = se.y1 - se.y0
+                            let sl0 = (dx0 * dx0 + dy0 * dy0).sqrt()
+                            se.x0 -= (dx0 / sl0) * d_head; se.y0 -= (dy0 / sl0) * d_head
+                        }
+                        if ek == ns_ext - 1u64 && d_tail > 0.20 && !se.is_arc {
+                            let dx1 = se.x1 - se.x0; let dy1 = se.y1 - se.y0
+                            let sl1 = (dx1 * dx1 + dy1 * dy1).sqrt()
+                            se.x1 += (dx1 / sl1) * d_tail; se.y1 += (dy1 / sl1) * d_tail
+                        }
+                        ext_segs.push(se)
+                    }
+                    cand_clps.push(d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam { segs: ext_segs }))
                 }
             }
             cand_clps.push(clp.clone())
@@ -8541,8 +8642,8 @@ priv fn pa_stage_universal_edge_breaks(
             while ci_cand < cand_clps.len() {
                 let cand_c = cand_clps[ci_cand]
                 let is_ext_cand = orig_cand_cnt >= 2u64 && ci_cand == 0u64
-                let open_tol = if is_ext_cand { 0.02 } else { 0.14 }
-                let mid_tol = if is_ext_cand { 0.02 } else { 0.16 }
+                let open_tol = if is_ext_cand { 0.02 } else { (0.14f64).min((r_c * 0.16).max(0.04)) }
+                let mid_tol = if is_ext_cand { 0.02 } else { (0.16f64).min((r_c * 0.18).max(0.05)) }
                 // Compute true tight bbox even for axis-aligned single straight segments where
                 // `x0 == x1` or `y0 == y1` (`loop2_finalize` zeroes degenerate axes!).
                 let (c_mnx, c_mxx, c_mny, c_mxy) = if cand_c.is_full_circle {
@@ -8707,6 +8808,7 @@ priv fn pa_stage_universal_edge_breaks(
                     if d_hd <= peel_rad || d_tl <= peel_rad {
                         let trim_head = d_hd <= d_tl
                         let p_segs: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = Vec.with_capacity(cand_c.segs.len())
+                        let trim_step = if r_c <= 0.85 { r_c.max(0.35) } else { 1.5 }
                         if cand_c.segs.len() >= 6u64 {
                             let end_seg = if trim_head { s_hd } else { s_tl }
                             let (_, _, end_len) = pa_seg_right_normal_len(end_seg)
@@ -8716,7 +8818,7 @@ priv fn pa_stage_universal_edge_breaks(
                                 } else {
                                     for pk in 0..(cand_c.segs.len() - 1u64) { p_segs.push(cand_c.segs[pk]) }
                                 }
-                            } else if pa_trim_seg_end(end_seg, trim_head, 1.5) is .Some(trimmed_s) {
+                            } else if pa_trim_seg_end(end_seg, trim_head, trim_step) is .Some(trimmed_s) {
                                 if trim_head {
                                     p_segs.push(trimmed_s)
                                     for pk in 1..cand_c.segs.len() { p_segs.push(cand_c.segs[pk]) }
@@ -8727,7 +8829,7 @@ priv fn pa_stage_universal_edge_breaks(
                             }
                         } else {
                             let end_seg = if trim_head { s_hd } else { s_tl }
-                            match pa_trim_seg_end(end_seg, trim_head, 1.5) {
+                            match pa_trim_seg_end(end_seg, trim_head, trim_step) {
                                 .Some(trimmed_s) => {
                                     if trim_head {
                                         p_segs.push(trimmed_s)
