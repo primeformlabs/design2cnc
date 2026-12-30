@@ -3335,8 +3335,10 @@ pub fn fold_clearnc_patterns_with_stats(src: str) -> (str, PatternFoldStats) {
     let pass2l = fold_open_line_edge_breaks(pass2p.view_of(), mut stats)
     let pass2f = fold_nested_apply_steps(pass2l.view_of(), mut stats)
     let pass2r = fold_adjacent_repeat_steps(pass2f.view_of())
-    let pass3 = fold_sibling_wp_ops(pass2r.view_of(), mut stats)
-    let pre_off = join_lines(pass3.view_of())
+    let (pass2w, wp_merged) = fold_adjacent_work_plane_steps(pass2r.view_of())
+    let pass3 = fold_sibling_wp_ops(pass2w.view_of(), mut stats)
+    let (pass3d, dup_cnt) = fold_duplicate_contours(pass3.view_of())
+    let pre_off = join_lines(pass3d.view_of())
     let (folded_raw, off_cnt) = fold_derived_offsets(pre_off)
     stats.offsets_folded = off_cnt
     let any_folded = stats.ops_collapsed > 0u32
@@ -3348,6 +3350,8 @@ pub fn fold_clearnc_patterns_with_stats(src: str) -> (str, PatternFoldStats) {
         || stats.polar_repeats_folded > 0u32
         || stats.p2b_surfaces_folded > 0u32
         || stats.offsets_folded > 0u32
+        || wp_merged > 0u32
+        || dup_cnt > 0u32
     let folded = if any_folded { collapse_blank_lines(folded_raw) } else { folded_raw }
     // Strictly monotonic size guarantee: never return a larger program than the input!
     if folded.len() > src.len() || (folded.len() == src.len() && !any_folded) {
@@ -5102,4 +5106,296 @@ priv fn fold_open_line_edge_breaks(lines: [str], mut stats: PatternFoldStats) ->
         li += 1u64
     }
     out
+}
+
+
+// ---------------------------------------------------------------------------
+// Pass 2W: Adjacent Identical `work_plane` Step Consolidation
+// ---------------------------------------------------------------------------
+
+priv struct AdjWpStep {
+    setup_id: u32
+    start_line: u64
+    end_line: u64
+    indent: str
+    title: str
+    wp_hdr: str
+    wp_key: str
+    op_kind: str
+    inner_lines: Vec<str>
+}
+
+priv fn parse_step_title(line: str) -> str {
+    let q1 = find_sub_from(line, "\"", 0u64)
+    if q1 < 0i64 { return "" }
+    let q2 = find_sub_from(line, "\"", q1.to_u64() + 1u64)
+    if q2 <= q1 { return "" }
+    line[q1.to_u64() + 1u64..q2.to_u64()].clone()
+}
+
+priv fn parse_adj_wp_step(lines: [str], setup_id: u32, sline: u64, eline: u64) -> Option<AdjWpStep> {
+    if eline <= sline + 5u64 { return .None }
+    let title = parse_step_title(lines[sline])
+    // Preserve already-consolidated Stage A steps verbatim across `--append-to` passes (`--resume-from` safe!).
+    if title.starts_with("3+2 Indexed ") { return .None }
+    let ind = leading_spaces(lines[sline]).clone()
+    let wp_i: i64 = -1i64
+    let k = sline + 1u64
+    while k < eline - 1u64 {
+        let tk = trim_s(lines[k])
+        if tk.is_empty() || tk.starts_with("//") { k += 1u64; continue }
+        if tk.starts_with("work_plane") && tk.ends_with("{") {
+            wp_i = k.to_i64()
+        }
+        break
+    }
+    if wp_i < 0i64 { return .None }
+    let wi = wp_i.to_u64()
+    let wp_hdr = trim_s(lines[wi]).clone()
+    let lp = find_sub_from(wp_hdr, "(", 0u64)
+    if lp < 0i64 { return .None }
+    let wp_key = wp_hdr[lp.to_u64()..wp_hdr.len()].clone()
+    let bd = brace_delta(lines[wi])
+    let wj = wi + 1u64
+    while wj < eline && bd > 0i64 {
+        bd += brace_delta(lines[wj])
+        wj += 1u64
+    }
+    if bd != 0i64 { return .None }
+    for tail in wj..(eline - 1u64) {
+        let tt = trim_s(lines[tail])
+        if !tt.is_empty() && !tt.starts_with("//") { return .None }
+    }
+    let inner: Vec<str> = []
+    let op_kind = ""
+    for li in (wi + 1u64)..(wj - 1u64) {
+        let tl = trim_s(lines[li])
+        if tl.starts_with("work_plane") { return .None }
+        if op_kind.is_empty() && (is_contour_op_header(tl) || is_point_op_header(tl) || tl == "surface_finish {") {
+            let sp = find_sub_from(tl, " ", 0u64)
+            op_kind = if sp > 0i64 { tl[0u64..sp.to_u64()].clone() } else { tl.clone() }
+        }
+        inner.push(lines[li].clone())
+    }
+    if op_kind.is_empty() || inner.is_empty() { return .None }
+    .Some(AdjWpStep {
+        setup_id, start_line: sline, end_line: eline, indent: ind,
+        title, wp_hdr, wp_key, op_kind, inner_lines: inner,
+    })
+}
+
+/// Consolidates directly adjacent `step` blocks inside the same `setup` sharing the exact same
+/// `work_plane (...)` orientation/origin and `op_kind`, eliminating redundant `step`/`work_plane`
+/// wrappers while strictly preserving operation order and `--resume-from` Stage A title stability.
+priv fn fold_adjacent_work_plane_steps(lines: [str]) -> (Vec<str>, u32) {
+    let blks: Vec<AdjWpStep> = []
+    let n = lines.len()
+    let i: u64 = 0u64
+    let cur_setup_id: u32 = 0u32
+    let setup_depth: i64 = 0i64
+    while i < n {
+        let t = trim_s(lines[i])
+        if setup_depth == 0i64 && t.starts_with("setup ") && t.ends_with("{") {
+            cur_setup_id += 1u32
+            setup_depth = brace_delta(lines[i])
+            i += 1u64
+            continue
+        }
+        if setup_depth == 1i64 && t.starts_with("step ") && t.ends_with("{") {
+            let j = i + 1u64
+            let bd: i64 = brace_delta(lines[i])
+            while j < n && bd > 0i64 {
+                bd += brace_delta(lines[j])
+                j += 1u64
+            }
+            if bd == 0i64 {
+                if parse_adj_wp_step(lines, cur_setup_id, i, j) is .Some(b) {
+                    blks.push(b)
+                }
+                i = j
+                continue
+            }
+        }
+        if setup_depth > 0i64 {
+            setup_depth += brace_delta(lines[i])
+            if setup_depth < 0i64 { setup_depth = 0i64 }
+        }
+        i += 1u64
+    }
+    if blks.len() < 2u64 { return (copy_lines(lines), 0u32) }
+
+    let line_skip: Vec<bool> = []
+    for _ in 0..n { line_skip.push(false) }
+    let repl_lines: Vec<Vec<str>> = []
+    for _ in 0..blks.len() { repl_lines.push([]) }
+    let has_repl: Vec<bool> = []
+    for _ in 0..blks.len() { has_repl.push(false) }
+    let merged_cnt: u32 = 0u32
+
+    let a: u64 = 0u64
+    while a < blks.len() {
+        let ba = blks[a]
+        let run: Vec<u64> = [a]
+        let cur_end = ba.end_line
+        let b = a + 1u64
+        while b < blks.len() {
+            let bb = blks[b]
+            if bb.setup_id != ba.setup_id || bb.wp_key != ba.wp_key || bb.op_kind != ba.op_kind {
+                break
+            }
+            let adj_ok = true
+            for li in cur_end..bb.start_line {
+                let tl = trim_s(lines[li])
+                if !tl.is_empty() && !tl.starts_with("//") { adj_ok = false; break }
+            }
+            if !adj_ok { break }
+            run.push(b)
+            cur_end = bb.end_line
+            b += 1u64
+        }
+        if run.len() >= 2u64 {
+            let ind = ba.indent
+            let repl: Vec<str> = [
+                "${ind}step \"3+2 Indexed ${ba.op_kind}s (${run.len()}x)\" {",
+                "${ind}  ${ba.wp_hdr}",
+            ]
+            for ri in run {
+                for il in blks[ri].inner_lines { repl.push(il.clone()) }
+            }
+            repl.push("${ind}  }")
+            repl.push("${ind}}")
+            repl_lines[a] = repl
+            has_repl[a] = true
+            for k in 1..run.len() {
+                let ri = run[k]
+                for li in blks[ri].start_line..blks[ri].end_line { line_skip[li] = true }
+            }
+            merged_cnt += (run.len() - 1u64).to_u32()
+        }
+        a = b
+    }
+
+    if merged_cnt == 0u32 { return (copy_lines(lines), 0u32) }
+    let out: Vec<str> = []
+    let li: u64 = 0u64
+    while li < n {
+        let rpl = false
+        for bi in 0..blks.len() {
+            if has_repl[bi] && blks[bi].start_line == li {
+                for rl in repl_lines[bi] { out.push(rl.clone()) }
+                li = blks[bi].end_line
+                rpl = true
+                break
+            }
+        }
+        if rpl { continue }
+        if !line_skip[li] { out.push(lines[li].clone()) }
+        li += 1u64
+    }
+    (out, merged_cnt)
+}
+
+// ---------------------------------------------------------------------------
+// Pass 3D: Exact Duplicate Plain Contour Deduplication
+// ---------------------------------------------------------------------------
+
+priv fn replace_ident_tokens_in_line(line: str, rename_map: Map<str, str>) -> str {
+    let t = trim_s(line)
+    if t.starts_with("//") || t.starts_with("contour ") || t.is_empty() {
+        return line.clone()
+    }
+    let out = ""
+    let n = line.len()
+    let in_str = false
+    let seg_start: u64 = 0u64
+    let changed = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = line.byte(i)
+        if b == 34u8 && (i == 0u64 || line.byte(i - 1u64) != 92u8) {
+            in_str = !in_str
+            i += 1u64
+            continue
+        }
+        if !in_str {
+            if b == 47u8 && i + 1u64 < n && line.byte(i + 1u64) == 47u8 {
+                break
+            }
+            if is_ident_byte(b) {
+                let j = i + 1u64
+                while j < n && is_ident_byte(line.byte(j)) { j += 1u64 }
+                let tok = line[i..j]
+                if rename_map.lookup(tok) is .Some(canon) {
+                    out.push(line[seg_start..i])
+                    out.push(canon)
+                    seg_start = j
+                    changed = true
+                }
+                i = j
+                continue
+            }
+        }
+        i += 1u64
+    }
+    if !changed { return line.clone() }
+    out.push(line[seg_start..n])
+    out
+}
+
+/// Deduplicates top-level plain `contour` declarations (no header modifiers) with identical
+/// normalized bodies, rewriting unquoted identifier references to the canonical first declaration.
+priv fn fold_duplicate_contours(lines: [str]) -> (Vec<str>, u32) {
+    let n = lines.len()
+    let body_to_name: Map<str, str> = Map.new()
+    let rename_map: Map<str, str> = Map.new()
+    let line_skip: Vec<bool> = []
+    for _ in 0..n { line_skip.push(false) }
+    let dup_cnt: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let t = trim_s(lines[i])
+        if t.starts_with("contour ") && t.ends_with("{") {
+            let hdr_rest = trim_s(t[8u64..t.len() - 1u64])
+            let j = i + 1u64
+            let bd: i64 = brace_delta(lines[i])
+            while j < n && bd > 0i64 {
+                bd += brace_delta(lines[j])
+                j += 1u64
+            }
+            if bd == 0i64 && !hdr_rest.is_empty() && !hdr_rest.contains("(") && !hdr_rest.contains(")") && !hdr_rest.contains(" ") {
+                let body_key = ""
+                let has_offset = false
+                for li in (i + 1u64)..(j - 1u64) {
+                    let tl = trim_s(lines[li])
+                    if tl.is_empty() || tl.starts_with("//") { continue }
+                    if tl.starts_with("offset ") { has_offset = true }
+                    body_key.push(tl)
+                    body_key.push("\n")
+                }
+                if !body_key.is_empty() && !has_offset {
+                    let cname = hdr_rest.clone()
+                    if body_to_name.lookup(body_key) is .Some(canon) {
+                        if canon != cname {
+                            rename_map.insert(cname, canon.clone())
+                            for li in i..j { line_skip[li] = true }
+                            dup_cnt += 1u32
+                        }
+                    } else {
+                        body_to_name.insert(body_key, cname)
+                    }
+                }
+            }
+            i = j
+            continue
+        }
+        i += 1u64
+    }
+    if dup_cnt == 0u32 { return (copy_lines(lines), 0u32) }
+    let out: Vec<str> = Vec.with_capacity(n)
+    for li in 0..n {
+        if !line_skip[li] {
+            out.push(replace_ident_tokens_in_line(lines[li], rename_map))
+        }
+    }
+    (out, dup_cnt)
 }

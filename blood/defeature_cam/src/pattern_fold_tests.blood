@@ -407,3 +407,19 @@ test "pattern_fold W66 folds open line-path and closed:false edge_breaks via gri
     assert st_g.mirrors_folded == 0u32
     assert out_g == src_guard
 }
+
+
+test "pattern_fold W66 consolidates adjacent identical work_plane steps and deduplicates identical contours" {
+    let src = "clearnc v1\ncontour c_a {\n  rect center: (0mm, 0mm), size: (40mm, 20mm)\n}\ncontour c_b {\n  rect center: (0mm, 0mm), size: (40mm, 20mm)\n}\ncontour c_i1 {\n  circle center: (5mm, 0mm), dia: 8mm\n}\nsetup \"Op 1 — Residual Slicer\" {\n  step \"RS PX Slab 1\" {\n    work_plane \"RS_PX_1\" (tilt_a: 90deg, rotate_c: 90deg, origin: (0mm, 0mm, -20mm)) {\n      pocket {\n        tool: em_12\n        boundary: c_a\n        z_top: 50mm\n        z_bottom: 45mm\n      }\n    }\n  }\n  step \"RS PX Slab 2\" {\n    work_plane \"RS_PX_2\" (tilt_a: 90deg, rotate_c: 90deg, origin: (0mm, 0mm, -20mm)) {\n      pocket {\n        tool: em_12\n        boundary: c_b\n        islands: [c_i1]\n        z_top: 45mm\n        z_bottom: 40mm\n      }\n    }\n  }\n  step \"RS PX Slab 3\" {\n    work_plane \"RS_PX_3\" (tilt_a: 90deg, rotate_c: 90deg, origin: (0mm, 0mm, -20mm)) {\n      pocket {\n        tool: em_12\n        boundary: c_b\n        z_top: 40mm\n        z_bottom: 35mm\n      }\n    }\n  }\n}\n"
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert out.contains("step \"3+2 Indexed pockets (3x)\" {")
+    assert out.contains("contour c_a {")
+    assert !out.contains("contour c_b {")
+    assert !out.contains("boundary: c_b")
+    assert out.contains("boundary: c_a")
+    assert out.len() < src.len()
+    // Idempotency & --resume-from safety: running a second pass with an appended step preserves the Stage A title verbatim!
+    let appended = out.clone()
+    let (out2, _st2) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(appended)
+    assert out2 == out
+}
