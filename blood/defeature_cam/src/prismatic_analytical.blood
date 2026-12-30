@@ -7981,6 +7981,120 @@ priv fn pa_nurbs_swept_top_edge_round_rad(
     .None
 }
 
+/// Recognizes a swept or bilinear ruled `NurbsSurf` top-edge chamfer spanning `z_cap` down to
+/// `w_bot` with constant bevel angle `ha` (`15°..75°`), straight cross-section profile (`<= 0.015mm`
+/// deviation from chord, strictly excluding rounded fillets), and convex alignment with wall normal
+/// `(nw_u, nw_v)`, returning `(size_mm, included_angle_deg, mid_nwu, mid_nwv)`.
+priv fn pa_nurbs_swept_top_edge_chamfer_info(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    stock_to_op1: d2cnc_brep_core.geom.Frame3,
+    ca: CardAxis,
+    z_cap: f64,
+    w_bot: f64,
+    nw_u: f64,
+    nw_v: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    let dz = z_cap - w_bot
+    if dz < 0.15 || dz > 15.0 { return .None }
+    let .NurbsSurf { u_deg, v_deg, poles, nu, nv, .. } = surf else { return .None }
+    let n_u = nu.to_u64()
+    let n_v = nv.to_u64()
+    if n_u < 2u64 || n_v < 2u64 || poles.len() != n_u * n_v { return .None }
+    let has_nw = nw_u * nw_u + nw_v * nw_v > 0.01
+
+    for pass_o in 0u64..2u64 {
+        let n_s = if pass_o == 0u64 { n_u } else { n_v }
+        let n_p = if pass_o == 0u64 { n_v } else { n_u }
+        let p_deg = if pass_o == 0u64 { v_deg } else { u_deg }
+        if n_p < 2u64 || n_p > 5u64 || n_s < 2u64 { continue }
+        if p_deg > 1u8 && n_p == 2u64 { continue }
+        let n_samp = if n_s <= 9u64 { n_s } else { 9u64 }
+        let all_ok = true
+        let ha_min = 1e30; let ha_max = -1e30; let ha_sum = 0.0
+        let mid_nwu = 0.0; let mid_nwv = 0.0
+        for sk in 0..n_samp {
+            let si = if n_samp <= 1u64 { 0u64 } else { (sk * (n_s - 1u64)) / (n_samp - 1u64) }
+            let qu: Vec<f64> = Vec.with_capacity(n_p)
+            let qv: Vec<f64> = Vec.with_capacity(n_p)
+            let qw: Vec<f64> = Vec.with_capacity(n_p)
+            for pi in 0..n_p {
+                let idx = if pass_o == 0u64 { si * n_v + pi } else { pi * n_v + si }
+                let po = pa_world_to_frame_pt(stock_to_op1, poles[idx])
+                qu.push(po.x * ca.u.x + po.y * ca.u.y + po.z * ca.u.z)
+                qv.push(po.x * ca.v.x + po.y * ca.v.y + po.z * ca.v.z)
+                qw.push(po.x * ca.w.x + po.y * ca.w.y + po.z * ca.w.z)
+            }
+            let w0 = qw[0u64]; let we = qw[n_p - 1u64]
+            let top_first = (w0 - z_cap).abs() <= 0.15 && (we - w_bot).abs() <= 0.15
+            let bot_first = (we - z_cap).abs() <= 0.15 && (w0 - w_bot).abs() <= 0.15
+            if !top_first && !bot_first { all_ok = false; break }
+            let top_pi = if top_first { 0u64 } else { n_p - 1u64 }
+            let (tu, tv, tw, bu, bv, bw) = if top_first {
+                (qu[0u64], qv[0u64], w0, qu[n_p - 1u64], qv[n_p - 1u64], we)
+            } else {
+                (qu[n_p - 1u64], qv[n_p - 1u64], we, qu[0u64], qv[0u64], w0)
+            }
+            // Sweep tangent `(ts_u, ts_v)` along the cap rim so perpendicular run `d_perp`
+            // is exact even when the control quad has mitered 45-deg corners!
+            let si_a = if si > 0u64 { si - 1u64 } else { 0u64 }
+            let si_b = if si + 1u64 < n_s { si + 1u64 } else { n_s - 1u64 }
+            let idx_ta = if pass_o == 0u64 { si_a * n_v + top_pi } else { top_pi * n_v + si_a }
+            let idx_tb = if pass_o == 0u64 { si_b * n_v + top_pi } else { top_pi * n_v + si_b }
+            let pa_t = pa_world_to_frame_pt(stock_to_op1, poles[idx_ta])
+            let pb_t = pa_world_to_frame_pt(stock_to_op1, poles[idx_tb])
+            let ts_u = (pb_t.x - pa_t.x) * ca.u.x + (pb_t.y - pa_t.y) * ca.u.y + (pb_t.z - pa_t.z) * ca.u.z
+            let ts_v = (pb_t.x - pa_t.x) * ca.v.x + (pb_t.y - pa_t.y) * ca.v.y + (pb_t.z - pa_t.z) * ca.v.z
+            let ts_l = (ts_u * ts_u + ts_v * ts_v).sqrt()
+            if ts_l <= 1e-6 { all_ok = false; break }
+            let tx_s = ts_u / ts_l; let ty_s = ts_v / ts_l
+            let du_r = bu - tu; let dv_r = bv - tv; let dw_s = tw - bw
+            let perp_s = -du_r * ty_s + dv_r * tx_s
+            let d_perp = perp_s.abs()
+            if dw_s < 0.12 || d_perp < 0.12 { all_ok = false; break }
+            // Verify strict straight-line profile across any interior poles (`<= 0.015mm` chord dev).
+            if n_p > 2u64 {
+                let c_dx = bu - tu; let c_dy = bv - tv; let c_dz = bw - tw
+                let c_len2 = c_dx * c_dx + c_dy * c_dy + c_dz * c_dz
+                if c_len2 <= 1e-9 { all_ok = false; break }
+                for pi in 1..(n_p - 1u64) {
+                    let rx = qu[pi] - tu; let ry = qv[pi] - tv; let rz = qw[pi] - tw
+                    let t_p = (rx * c_dx + ry * c_dy + rz * c_dz) / c_len2
+                    if t_p < -0.02 || t_p > 1.02 { all_ok = false; break }
+                    let px = rx - t_p * c_dx; let py = ry - t_p * c_dy; let pz = rz - t_p * c_dz
+                    if px * px + py * py + pz * pz > 0.015 * 0.015 {
+                        all_ok = false; break
+                    }
+                }
+                if !all_ok { break }
+            }
+            let ha_s = std.f64.atan2(d_perp, dw_s)
+            if ha_s < 0.26 || ha_s > 1.31 { all_ok = false; break }
+            if ha_s < ha_min { ha_min = ha_s }
+            if ha_s > ha_max { ha_max = ha_s }
+            ha_sum += ha_s
+            let (u_dir, v_dir) = if perp_s >= 0.0 { (-ty_s, tx_s) } else { (ty_s, -tx_s) }
+            if has_nw {
+                let nd = u_dir * nw_u + v_dir * nw_v
+                if nd <= 0.0 || (sk == n_samp / 2u64 && nd < 0.50) {
+                    all_ok = false; break
+                }
+            }
+            if sk == n_samp / 2u64 {
+                mid_nwu = u_dir
+                mid_nwv = v_dir
+            }
+        }
+        if all_ok && (ha_max - ha_min) <= 0.055 {
+            let ha = ha_sum / n_samp.to_f64()
+            let sz_c = dz * ha.tan()
+            if sz_c >= 0.15 && sz_c <= 15.0 {
+                return .Some((sz_c, 2.0 * ha * (180.0 / std.f64.PI), mid_nwu, mid_nwv))
+            }
+        }
+    }
+    .None
+}
+
 /// Wave 65A (`#387`) — Unified B-Rep Topology-Driven Universal Edge-Break Stage (`.Chamfer` + `.Fillet`):
 /// Uses `TopoAdjacency.build(snap)` (O(|F|+|E|)) to detect EVERY uncovered Op 1 (`+Z`) & Op 2 (`-Z`)
 /// blend face sandwiched between a horizontal cap plane (`z_face`) and a vertical wall (`e_bot`),
@@ -8272,6 +8386,19 @@ priv fn pa_stage_universal_edge_breaks(
                             }
                         }
                     }
+                } else if surf is .NurbsSurf { .. } {
+                    let max_w_n = -1e30
+                    for fp_n in cloud.face_pts_op1[fi] {
+                        let fw_n = fp_n.x * ca.w.x + fp_n.y * ca.w.y + fp_n.z * ca.w.z
+                        if fw_n > max_w_n { max_w_n = fw_n }
+                    }
+                    if max_w_n > w_bot_val + 0.15 && max_w_n <= w_bot_val + 15.0 {
+                        if pa_nurbs_swept_top_edge_chamfer_info(surf, stock_to_op1, ca, max_w_n, w_bot_val, nw_u, nw_v) is .Some(_) {
+                            has_cap = true
+                            z_cap = max_w_n
+                            is_sph_corner = true
+                        }
+                    }
                 }
             }
             if !has_cap || !has_wall || z_cap <= w_bot_val + 0.12 { continue }
@@ -8355,6 +8482,15 @@ priv fn pa_stage_universal_edge_breaks(
                                 if nw_u * nw_u + nw_v * nw_v < 0.01 {
                                     nw_u = ns_nwu
                                     nw_v = ns_nwv
+                                }
+                            } else if pa_nurbs_swept_top_edge_chamfer_info(surf, stock_to_op1, ca, z_cap, w_bot_val, nw_u, nw_v) is .Some((sz_nc, ang_nc, nc_nwu, nc_nwv)) {
+                                is_ch = true
+                                sz_b = sz_nc
+                                ang_b = ang_nc
+                                ok_blend = true
+                                if nw_u * nw_u + nw_v * nw_v < 0.01 {
+                                    nw_u = nc_nwu
+                                    nw_v = nc_nwv
                                 }
                             } else if pa_ruled_extrusion_axis(surf) is .Some(rax_b) {
                                 let rax_o = pa_unit(pa_world_to_frame_vec(stock_to_op1, rax_b))
@@ -9134,7 +9270,10 @@ priv fn pa_stage_universal_edge_breaks(
             let dz_tot = if is_ch_c { r_c / ha_c.tan() } else { r_c }
             let depth_top_est = (z_ext - (z_face - dz_tot)).abs().max(dz_tot + 1.0)
             let req_rc_est = (depth_top_est + 2.0).max(r_c * 3.0 + 6.0)
-            let pilot_r_eb = if is_ch_c {
+            let is_single_line_ch = is_ch_c && is_open_c && clp.segs.len() == 1u64 && !clp.segs[0u64].is_arc
+            let pilot_r_eb = if is_ch_c && !is_single_line_ch {
+                0.20
+            } else if is_ch_c {
                 let d_est = (r_c * 2.5 + 2.0).max(6.0).max(req_rc_est / 7.5).min(31.0)
                 (0.5 * d_est - r_c).max(1.5)
             } else {
