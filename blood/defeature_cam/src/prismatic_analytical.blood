@@ -6617,6 +6617,44 @@ priv fn pa_stage_emit_dsl(
     out.push("  flavor:   mill_5axis\n")
     out.push("  material: \"6061-T6\"\n")
     out.push("}\n\n")
+    // Auto-select a built-in larger-travel 5-axis gantry machine strictly when stock or active
+    // 3+2 tilted swing envelope exceeds the default 5-axis travel envelope (750 x 650 x 560mm).
+    // Preserves `#146` Minimal Intent-Only (omits `machine` block) for all standard-size parts!
+    let req_tx = stock_dx
+    let req_ty = stock_dy
+    let req_tz = stock_dz
+    let bz_riser = stock_dz + 25.0
+    for ax_u in 2u64..axes.len() {
+        let ax_i = ax_u.to_u8()
+        let active_ax = false
+        for h in holes { if h.emitted && h.chosen_axis == ax_i { active_ax = true; break } }
+        if !active_ax { for p in pockets { if p.axis_idx == ax_i { active_ax = true; break } } }
+        if !active_ax { for cs in csinks { if cs.axis_idx == ax_i { active_ax = true; break } } }
+        if !active_ax { continue }
+        let ca_m = axes[ax_u]
+        let rx = stock_dx * (ca_m.u.x).abs() + stock_dy * (ca_m.u.y).abs() + bz_riser * (ca_m.u.z).abs()
+        let ry = stock_dx * (ca_m.v.x).abs() + stock_dy * (ca_m.v.y).abs() + bz_riser * (ca_m.v.z).abs()
+        let rz = stock_dx * (ca_m.w.x).abs() + stock_dy * (ca_m.w.y).abs() + bz_riser * (ca_m.w.z).abs()
+        if rx > req_tx { req_tx = rx }
+        if ry > req_ty { req_ty = ry }
+        if rz > req_tz { req_tz = rz }
+    }
+    for oa_m in obl_axes {
+        let rx = stock_dx * (oa_m.u.x).abs() + stock_dy * (oa_m.u.y).abs() + bz_riser * (oa_m.u.z).abs()
+        let ry = stock_dx * (oa_m.v.x).abs() + stock_dy * (oa_m.v.y).abs() + bz_riser * (oa_m.v.z).abs()
+        let rz = stock_dx * (oa_m.w.x).abs() + stock_dy * (oa_m.w.y).abs() + bz_riser * (oa_m.w.z).abs()
+        if rx > req_tx { req_tx = rx }
+        if ry > req_ty { req_ty = ry }
+        if rz > req_tz { req_tz = rz }
+    }
+    if req_tx > 749.0 || req_ty > 649.0 || req_tz > 559.0 {
+        let mach_id = if req_tx <= 1999.0 && req_ty <= 1499.0 && req_tz <= 999.0 {
+            "dmg_mori_dmu200_gantry"
+        } else {
+            "dmg_mori_dmu340_gantry"
+        }
+        out.push("machine {\n  model: \"${mach_id}\"\n}\n\n")
+    }
     out.push("stock {\n")
     out.push("  form: block\n")
     out.push("  size: (${d2cnc_defeature_cam.cam_common.fmt_4(stock_dx)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(stock_dy)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(stock_dz)}mm)\n")
