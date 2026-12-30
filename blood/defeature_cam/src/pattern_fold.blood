@@ -664,15 +664,10 @@ priv fn parse_one_contour_shape(cname: str, sline: u64, eline: u64, move raw: Ve
                     let cx = sx * inv
                     let cy = sy * inv
                     let rpts: Vec<(f64, f64)> = []
-                    let key = "poly:${pts.len()}:"
                     for p in pts {
-                        let rx = p.0 - cx
-                        let ry = p.1 - cy
-                        rpts.push((rx, ry))
-                        let rq_x = (rx * 100.0).round() / 100.0
-                        let rq_y = (ry * 100.0).round() / 100.0
-                        key.push("${fmt_pf(rq_x)},${fmt_pf(rq_y)};")
+                        rpts.push((p.0 - cx, p.1 - cy))
                     }
+                    let key = canon_polygon_rel_key(rpts.view_of())
                     return ContourDecl {
                         name: cname.clone(), start_line: sline, end_line: eline,
                         raw_lines: raw, has_xy_pts: true, cx, cy,
@@ -810,6 +805,7 @@ priv struct SimpleWpStep {
     op_kind: str
     boundary_kw: str
     boundary_name: str
+    boundary_ref_count: u32
     is_point_op: bool
     pt_x: f64
     pt_y: f64
@@ -859,19 +855,97 @@ priv fn parse_wp_rotate_c(prefix: str) -> Option<(f64, str, str)> {
     .Some((ang, before, after))
 }
 
+/// Builds a cyclic-rotation-invariant quantized shape key for a polygon's centroid-relative
+/// vertices so identical translated polygons emitted with different starting vertices group cleanly.
+priv fn canon_polygon_rel_key(rpts: [(f64, f64)]) -> str {
+    let m = rpts.len()
+    if m == 0u64 { return "" }
+    let qx: Vec<i64> = Vec.with_capacity(m)
+    let qy: Vec<i64> = Vec.with_capacity(m)
+    for p in rpts {
+        qx.push((p.0 * 100.0).round().to_i64())
+        qy.push((p.1 * 100.0).round().to_i64())
+    }
+    let best_sh: u64 = 0u64
+    for sh in 1..m {
+        let cmp: i32 = 0i32
+        for k in 0..m {
+            let i_a = (sh + k) % m
+            let i_b = (best_sh + k) % m
+            if qx[i_a] != qx[i_b] {
+                cmp = if qx[i_a] < qx[i_b] { -1i32 } else { 1i32 }
+                break
+            }
+            if qy[i_a] != qy[i_b] {
+                cmp = if qy[i_a] < qy[i_b] { -1i32 } else { 1i32 }
+                break
+            }
+        }
+        if cmp < 0i32 { best_sh = sh }
+    }
+    let key = "poly:${m}:"
+    for k in 0..m {
+        let idx = (best_sh + k) % m
+        let rx_q = qx[idx].to_f64() / 100.0
+        let ry_q = qy[idx].to_f64() / 100.0
+        key.push("${fmt_pf(rx_q)},${fmt_pf(ry_q)};")
+    }
+    key
+}
+
+/// Verifies exact vertex-wise translation equivalence between two polygon contours within `tol_mm`.
+/// When `allow_cyclic` is true (closed polygons), tests all cyclic vertex rotations; when false
+/// (open `edge_break` chains), requires exact unshifted vertex order.
+priv fn polygons_match_translated(
+    da: ContourDecl,
+    db: ContourDecl,
+    allow_cyclic: bool,
+    tol_mm: f64,
+) -> bool {
+    let m = da.rel_pts.len()
+    if m < 3u64 || db.rel_pts.len() != m { return true }
+    if !allow_cyclic {
+        for i in 0..m {
+            let dx = da.rel_pts[i].0 - db.rel_pts[i].0
+            let dy = da.rel_pts[i].1 - db.rel_pts[i].1
+            if std.f64.hypot(dx, dy) > tol_mm { return false }
+        }
+        return true
+    }
+    for sh in 0..m {
+        let ok = true
+        for i in 0..m {
+            let j = (i + sh) % m
+            let dx = da.rel_pts[j].0 - db.rel_pts[i].0
+            let dy = da.rel_pts[j].1 - db.rel_pts[i].1
+            if std.f64.hypot(dx, dy) > tol_mm {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
 priv fn try_parse_simple_wp_step(lines: [str], setup_id: u32, sline: u64, eline: u64) -> Option<SimpleWpStep> {
     if eline <= sline + 4u64 { return .None }
     let t0 = trim_s(lines[sline])
     if !t0.starts_with("step ") || !t0.ends_with("{") { return .None }
-    // Must contain strictly ONE contour op (`pocket`/`contour_mill`/`edge_break`/`profile_*`/`chamfer`)
-    // OR ONE single-point op (`drill`/`bore`/`countersink`/`counterbore`), either inside strictly ONE
-    // `work_plane ... {` or bare directly inside `step { ... }` (no nested `repeat`/`apply`).
+    // Accepts either:
+    //   - strictly ONE single-point op (`drill`/`bore`/`countersink`/`counterbore`), OR
+    //   - ONE OR MORE contour ops (`pocket`/`contour_mill`/`edge_break`/`profile_*`/`chamfer`)
+    //     of the exact same `op_kind` sharing the exact same single `boundary_name` (multi-pass
+    //     rough+finish+corner hole/pocket steps!),
+    // either inside strictly ONE `work_plane ... {` or bare directly inside `step { ... }`
+    // (no nested `repeat`/`apply`).
     let wp_line: u64 = 0u64
     let wp_cnt: u32 = 0u32
-    let op_cnt: u32 = 0u32
-    let op_start: u64 = 0u64
-    let op_end: u64 = 0u64
+    let op_starts: Vec<u64> = []
+    let op_ends: Vec<u64> = []
     let is_pt_op = false
+    let has_pt = false
+    let has_cont = false
     let other_stmt_cnt: u32 = 0u32
     let k = sline + 1u64
     while k < eline {
@@ -881,9 +955,9 @@ priv fn try_parse_simple_wp_step(lines: [str], setup_id: u32, sline: u64, eline:
             wp_cnt += 1u32
             wp_line = k
         } else if is_contour_op_header(tk) || is_point_op_header(tk) {
-            op_cnt += 1u32
-            op_start = k
-            is_pt_op = is_point_op_header(tk)
+            let cur_pt = is_point_op_header(tk)
+            if cur_pt { has_pt = true } else { has_cont = true }
+            is_pt_op = cur_pt
             let bd: i64 = brace_delta(lines[k])
             let m = k + 1u64
             while m < eline && bd > 0i64 {
@@ -891,7 +965,8 @@ priv fn try_parse_simple_wp_step(lines: [str], setup_id: u32, sline: u64, eline:
                 m += 1u64
             }
             if bd != 0i64 { return .None }
-            op_end = m
+            op_starts.push(k)
+            op_ends.push(m)
             k = m
             continue
         } else if !tk.is_empty() && tk != "}" && !tk.starts_with("//") {
@@ -899,7 +974,10 @@ priv fn try_parse_simple_wp_step(lines: [str], setup_id: u32, sline: u64, eline:
         }
         k += 1u64
     }
-    if op_cnt != 1u32 || other_stmt_cnt != 0u32 || (wp_cnt != 0u32 && wp_cnt != 1u32) { return .None }
+    let op_cnt = op_starts.len().to_u32()
+    if op_cnt == 0u32 || other_stmt_cnt != 0u32 || (wp_cnt != 0u32 && wp_cnt != 1u32) { return .None }
+    if has_pt && has_cont { return .None }
+    if has_pt && op_cnt != 1u32 { return .None }
     let has_wp = wp_cnt == 1u32
     let wp_pref = ""
     let wp_hdr = ""
@@ -925,47 +1003,67 @@ priv fn try_parse_simple_wp_step(lines: [str], setup_id: u32, sline: u64, eline:
             wp_after = aft
         }
     }
-    let op_hdr = trim_s(lines[op_start])
-    let sp_op = find_sub_from(op_hdr, " ", 0u64)
-    let op_kind = if sp_op > 0i64 { op_hdr[0u64..sp_op.to_u64()].clone() } else { op_hdr.clone() }
+    let op_kind = ""
     let boundary_kw = ""
     let boundary_name = ""
+    let boundary_refs: u32 = 0u32
     let pt_x = 0.0
     let pt_y = 0.0
     let at_is_list = false
     let found_pt = false
     let has_islands = false
-    let op_sig = "${op_kind}|"
+    let op_sig = ""
     let op_lines: Vec<str> = []
-    for li in op_start..op_end {
-        let tl = trim_s(lines[li])
-        if tl.starts_with("islands:") { has_islands = true }
-        if is_pt_op && tl.starts_with("at:") {
-            let .Some((_, pts, is_lst)) = parse_at_line_pts(tl.clone()) else { return .None }
-            if pts.len() != 1u64 { return .None }
-            pt_x = pts[0u64].0
-            pt_y = pts[0u64].1
-            at_is_list = is_lst
-            found_pt = true
-            op_lines.push("__AT__")
-        } else if !is_pt_op && tl.starts_with("boundary:") {
-            boundary_kw = "boundary:"
-            boundary_name = trim_s(tl[9u64..tl.len()]).clone()
-            op_lines.push("__BOUNDARY__")
-        } else if !is_pt_op && tl.starts_with("path:") {
-            boundary_kw = "path:"
-            boundary_name = trim_s(tl[5u64..tl.len()]).clone()
-            op_lines.push("__BOUNDARY__")
-        } else if !is_pt_op && tl.starts_with("contour:") {
-            boundary_kw = "contour:"
-            boundary_name = trim_s(tl[8u64..tl.len()]).clone()
-            op_lines.push("__BOUNDARY__")
-        } else {
-            op_sig.push(tl)
-            op_sig.push("|")
-            op_lines.push(tl.clone())
+    for oi in 0..op_starts.len() {
+        let os = op_starts[oi]
+        let oe = op_ends[oi]
+        let op_hdr = trim_s(lines[os])
+        let sp_op = find_sub_from(op_hdr, " ", 0u64)
+        let cur_kind = if sp_op > 0i64 { op_hdr[0u64..sp_op.to_u64()].clone() } else { op_hdr.clone() }
+        if oi == 0u64 {
+            op_kind = cur_kind.clone()
+        } else if cur_kind != op_kind {
+            return .None
         }
+        op_sig.push("${cur_kind}|")
+        let saw_bnd_here = false
+        for li in os..oe {
+            let tl = trim_s(lines[li])
+            if tl.starts_with("islands:") { has_islands = true }
+            if is_pt_op && tl.starts_with("at:") {
+                let .Some((_, pts, is_lst)) = parse_at_line_pts(tl.clone()) else { return .None }
+                if pts.len() != 1u64 { return .None }
+                pt_x = pts[0u64].0
+                pt_y = pts[0u64].1
+                at_is_list = is_lst
+                found_pt = true
+                op_lines.push("__AT__")
+            } else if !is_pt_op && (tl.starts_with("boundary:") || tl.starts_with("path:") || tl.starts_with("contour:")) {
+                let (ckw, cname_here) = if tl.starts_with("boundary:") {
+                    ("boundary:", trim_s(tl[9u64..tl.len()]).clone())
+                } else if tl.starts_with("path:") {
+                    ("path:", trim_s(tl[5u64..tl.len()]).clone())
+                } else {
+                    ("contour:", trim_s(tl[8u64..tl.len()]).clone())
+                }
+                if boundary_name.is_empty() {
+                    boundary_kw = ckw.clone()
+                    boundary_name = cname_here
+                } else if cname_here != boundary_name || ckw != boundary_kw {
+                    return .None
+                }
+                saw_bnd_here = true
+                boundary_refs += 1u32
+                op_lines.push("__BOUNDARY__")
+            } else {
+                op_sig.push(tl)
+                op_sig.push("|")
+                op_lines.push(tl.clone())
+            }
+        }
+        if !is_pt_op && op_cnt > 1u32 && !saw_bnd_here { return .None }
     }
+    if op_cnt > 1u32 && (has_islands || boundary_name.is_empty()) { return .None }
     if is_pt_op && !found_pt { return .None }
     let raw: Vec<str> = []
     for li in sline..eline { raw.push(lines[li].clone()) }
@@ -980,6 +1078,7 @@ priv fn try_parse_simple_wp_step(lines: [str], setup_id: u32, sline: u64, eline:
         op_kind,
         boundary_kw,
         boundary_name,
+        boundary_ref_count: if boundary_refs > 0u32 { boundary_refs } else { 1u32 },
         is_point_op: is_pt_op,
         pt_x,
         pt_y,
@@ -1871,12 +1970,13 @@ priv fn fold_sibling_steps(lines: [str], mut stats: PatternFoldStats) -> Vec<str
         let su_idx = if sa.setup_id > 0u32 { (sa.setup_id - 1u32).to_u64() } else { 0u64 }
         let su_lo = if su_idx < setup_starts.len() { setup_starts[su_idx] } else { 0u64 }
         let su_hi = if su_idx < setup_ends.len() { setup_ends[su_idx] } else { n }
+        let is_open_eb_a = sa.op_sig_no_boundary.contains("closed: false") || sa.op_sig_no_boundary.contains("closed:false")
         let cia: i64 = if sa.is_point_op { -1i64 } else { find_contour_idx(decls.view_of(), sa.boundary_name) }
         if !sa.is_point_op {
             if cia < 0i64 { continue }
             let da_chk = decls[cia.to_u64()]
             if !da_chk.has_xy_pts || da_chk.rel_shape_key.is_empty() { continue }
-            if count_ident_refs(lines[su_lo..su_hi], sa.boundary_name) != 1u32 { continue }
+            if count_ident_refs(lines[su_lo..su_hi], sa.boundary_name) != sa.boundary_ref_count { continue }
         }
         let wpa = strip_wp_keyword(sa.wp_header_prefix)
         let grp: Vec<u64> = [a]
@@ -1910,7 +2010,8 @@ priv fn fold_sibling_steps(lines: [str], mut stats: PatternFoldStats) -> Vec<str
                 if cib < 0i64 { continue }
                 let db = decls[cib.to_u64()]
                 if !db.has_xy_pts || db.rel_shape_key != decls[cia.to_u64()].rel_shape_key { continue }
-                if count_ident_refs(lines[su_lo..su_hi], sb.boundary_name) != 1u32 { continue }
+                if !polygons_match_translated(decls[cia.to_u64()], db, !is_open_eb_a, 0.005) { continue }
+                if count_ident_refs(lines[su_lo..su_hi], sb.boundary_name) != sb.boundary_ref_count { continue }
                 grp.push(b)
                 ctrs.push((db.cx, db.cy))
                 cidxs.push(cib.to_u64())
@@ -2110,7 +2211,7 @@ priv fn fold_sibling_steps(lines: [str], mut stats: PatternFoldStats) -> Vec<str
         if cia < 0i64 { continue }
         let da = decls[cia.to_u64()]
         if !da.has_xy_pts || (da.rel_pts.is_empty() && da.rel_arc_segs.is_empty()) { continue }
-        if count_ident_refs(lines, sa.boundary_name) != 1u32 { continue }
+        if count_ident_refs(lines, sa.boundary_name) != sa.boundary_ref_count { continue }
         let grp: Vec<u64> = [a]
         let cidxs: Vec<u64> = [cia.to_u64()]
         for b in (a + 1u64)..steps.len() {
@@ -2133,7 +2234,7 @@ priv fn fold_sibling_steps(lines: [str], mut stats: PatternFoldStats) -> Vec<str
             let db = decls[cib.to_u64()]
             if !db.has_xy_pts { continue }
             if db.rel_pts.len() != da.rel_pts.len() || db.rel_arc_segs.len() != da.rel_arc_segs.len() { continue }
-            if count_ident_refs(lines, sb.boundary_name) != 1u32 { continue }
+            if count_ident_refs(lines, sb.boundary_name) != sb.boundary_ref_count { continue }
             grp.push(b)
             cidxs.push(cib.to_u64())
         }
@@ -2582,6 +2683,7 @@ priv fn fold_sibling_wp_ops(lines: [str], mut stats: PatternFoldStats) -> Vec<st
         let sa = ops[a]
         if sa.has_islands { continue }
         if !sa.is_point_op && sa.boundary_name.is_empty() { continue }
+        let is_open_eb_wp = sa.op_sig_no_boundary.contains("closed: false") || sa.op_sig_no_boundary.contains("closed:false")
         let cia: i64 = if sa.is_point_op { -1i64 } else { find_contour_idx(decls.view_of(), sa.boundary_name) }
         if !sa.is_point_op {
             if cia < 0i64 { continue }
@@ -2616,6 +2718,7 @@ priv fn fold_sibling_wp_ops(lines: [str], mut stats: PatternFoldStats) -> Vec<st
                 if cib < 0i64 { continue }
                 let db = decls[cib.to_u64()]
                 if !db.has_xy_pts || db.rel_shape_key != decls[cia.to_u64()].rel_shape_key { continue }
+                if !polygons_match_translated(decls[cia.to_u64()], db, !is_open_eb_wp, 0.005) { continue }
                 if count_ident_refs(lines, sb.boundary_name) != 1u32 { continue }
                 grp.push(b)
                 ctrs.push((db.cx, db.cy))
@@ -3382,7 +3485,8 @@ pub fn fold_clearnc_patterns_with_stats(src: str) -> (str, PatternFoldStats) {
     }
     let lines = split_lines_keep(src)
     let pass1 = fold_at_lists_in_lines(lines.view_of(), mut stats)
-    let pass2 = fold_sibling_steps(pass1.view_of(), mut stats)
+    let (pass2m, pkt_merged) = fold_adjacent_same_boundary_pockets(pass1.view_of())
+    let pass2 = fold_sibling_steps(pass2m.view_of(), mut stats)
     let pass2p = fold_p2b_surface_steps(pass2.view_of(), mut stats)
     let pass2b = fold_bspline_surface_steps(pass2p.view_of(), mut stats)
     let pass2h = fold_heightfield_surface_steps(pass2b.view_of(), mut stats)
@@ -3390,9 +3494,9 @@ pub fn fold_clearnc_patterns_with_stats(src: str) -> (str, PatternFoldStats) {
     let pass2f = fold_nested_apply_steps(pass2l.view_of(), mut stats)
     let pass2r = fold_adjacent_repeat_steps(pass2f.view_of())
     let (pass2w, wp_merged) = fold_adjacent_work_plane_steps(pass2r.view_of())
-    let (pass2m, pkt_merged) = fold_adjacent_same_boundary_pockets(pass2w.view_of())
-    let (pass2s, sf_merged) = fold_adjacent_surface_finish_steps(pass2m.view_of())
-    let pass3 = fold_sibling_wp_ops(pass2s.view_of(), mut stats)
+    let (pass2s, sf_merged) = fold_adjacent_surface_finish_steps(pass2w.view_of())
+    let (pass2pkt, bare_pkt_merged) = fold_adjacent_pocket_steps(pass2s.view_of())
+    let pass3 = fold_sibling_wp_ops(pass2pkt.view_of(), mut stats)
     let (pass3d, dup_cnt) = fold_duplicate_contours(pass3.view_of())
     let (pass3p, pr_cnt) = fold_polar_repeat_contours(pass3d.view_of())
     let pre_off = join_lines(pass3p.view_of())
@@ -3410,6 +3514,7 @@ pub fn fold_clearnc_patterns_with_stats(src: str) -> (str, PatternFoldStats) {
         || wp_merged > 0u32
         || pkt_merged > 0u32
         || sf_merged > 0u32
+        || bare_pkt_merged > 0u32
         || dup_cnt > 0u32
         || pr_cnt > 0u32
     let folded = if any_folded { collapse_blank_lines(folded_raw) } else { folded_raw }
@@ -6709,6 +6814,191 @@ priv fn fold_adjacent_surface_finish_steps(lines: [str]) -> (Vec<str>, u32) {
 }
 
 // ---------------------------------------------------------------------------
+// Pass 2P: Adjacent Same-Stage Bare Pure-`pocket` Step Consolidation
+// ---------------------------------------------------------------------------
+
+priv struct AdjBarePocketStep {
+    setup_id: u32
+    start_line: u64
+    end_line: u64
+    hdr_line: str
+    indent: str
+    stage_prefix: str
+    inner_lines: Vec<str>
+}
+
+/// Extracts the first two whitespace-separated words of a `step "<title>" {` header
+/// (e.g. `"Residual Op1"`, `"Residual Op2"`, `"Compound Op1"`), guaranteeing Stage A steps
+/// NEVER merge across appended Stage 2B boundaries (`--resume-from` safe!).
+priv fn extract_step_stage_prefix(hdr: str) -> str {
+    let q0 = find_sub_from(hdr, "\"", 0u64)
+    if q0 < 0i64 { return "" }
+    let q1 = find_sub_from(hdr, "\"", q0.to_u64() + 1u64)
+    if q1 <= q0 + 1i64 { return "" }
+    let title = trim_s(hdr[q0.to_u64() + 1u64..q1.to_u64()])
+    if title.is_empty() { return "" }
+    let sp1 = find_sub_from(title, " ", 0u64)
+    if sp1 < 0i64 { return title.clone() }
+    let w1 = title[0u64..sp1.to_u64()]
+    // Skip already-folded pattern/mirror/repeat steps.
+    if w1 == "Patterned" || w1 == "Mirrored" || w1 == "Axial" || w1 == "Polar" {
+        return ""
+    }
+    let rest = trim_s(title[sp1.to_u64() + 1u64..title.len()])
+    if rest.is_empty() { return w1.clone() }
+    let sp2 = find_sub_from(rest, " ", 0u64)
+    let w2 = if sp2 < 0i64 { rest } else { rest[0u64..sp2.to_u64()] }
+    "${w1} ${w2}"
+}
+
+priv fn parse_adj_bare_pocket_step(lines: [str], setup_id: u32, sline: u64, eline: u64) -> Option<AdjBarePocketStep> {
+    if eline <= sline + 4u64 { return .None }
+    let t0 = trim_s(lines[sline])
+    if !t0.starts_with("step ") || !t0.ends_with("{") { return .None }
+    let stage_pref = extract_step_stage_prefix(t0.clone()).clone()
+    if stage_pref.is_empty() { return .None }
+    let inner: Vec<str> = []
+    let pkt_cnt: u32 = 0u32
+    let k = sline + 1u64
+    let end_body = eline - 1u64
+    while k < end_body {
+        let tk = trim_s(lines[k])
+        if tk.is_empty() || tk.starts_with("//") {
+            k += 1u64
+            continue
+        }
+        if tk.starts_with("pocket") && tk.ends_with("{") {
+            let bd: i64 = brace_delta(lines[k])
+            let m = k + 1u64
+            while m < end_body && bd > 0i64 {
+                bd += brace_delta(lines[m])
+                m += 1u64
+            }
+            if bd != 0i64 { return .None }
+            for li in k..m { inner.push(lines[li].clone()) }
+            pkt_cnt += 1u32
+            k = m
+            continue
+        }
+        return .None
+    }
+    if pkt_cnt == 0u32 { return .None }
+    .Some(AdjBarePocketStep {
+        setup_id,
+        start_line: sline,
+        end_line: eline,
+        hdr_line: lines[sline].clone(),
+        indent: leading_spaces(lines[sline]).clone(),
+        stage_prefix: stage_pref,
+        inner_lines: inner,
+    })
+}
+
+/// Consolidates directly adjacent bare pure-`pocket` steps inside the same `setup` that share
+/// an identical 2-word stage prefix (e.g. `"Residual Op1"`), preserving exact execution order,
+/// first step header verbatim, and Stage A / Stage 2B `--resume-from` prefix alignment.
+priv fn fold_adjacent_pocket_steps(lines: [str]) -> (Vec<str>, u32) {
+    let blks: Vec<AdjBarePocketStep> = []
+    let n = lines.len()
+    let i: u64 = 0u64
+    let cur_setup_id: u32 = 0u32
+    let setup_depth: i64 = 0i64
+    while i < n {
+        let t = trim_s(lines[i])
+        if setup_depth == 0i64 && t.starts_with("setup ") && t.ends_with("{") {
+            cur_setup_id += 1u32
+            setup_depth = brace_delta(lines[i])
+            i += 1u64
+            continue
+        }
+        if setup_depth == 1i64 && t.starts_with("step ") && t.ends_with("{") {
+            let j = i + 1u64
+            let bd: i64 = brace_delta(lines[i])
+            while j < n && bd > 0i64 {
+                bd += brace_delta(lines[j])
+                j += 1u64
+            }
+            if bd == 0i64 {
+                if parse_adj_bare_pocket_step(lines, cur_setup_id, i, j) is .Some(b) {
+                    blks.push(b)
+                }
+                i = j
+                continue
+            }
+        }
+        if setup_depth > 0i64 {
+            setup_depth += brace_delta(lines[i])
+            if setup_depth < 0i64 { setup_depth = 0i64 }
+        }
+        i += 1u64
+    }
+    if blks.len() < 2u64 { return (copy_lines(lines), 0u32) }
+
+    let line_skip: Vec<bool> = []
+    for _ in 0..n { line_skip.push(false) }
+    let repl_lines: Vec<Vec<str>> = []
+    for _ in 0..blks.len() { repl_lines.push([]) }
+    let has_repl: Vec<bool> = []
+    for _ in 0..blks.len() { has_repl.push(false) }
+    let merged_cnt: u32 = 0u32
+
+    let a: u64 = 0u64
+    while a < blks.len() {
+        let ba = blks[a]
+        let run: Vec<u64> = [a]
+        let cur_end = ba.end_line
+        let b = a + 1u64
+        while b < blks.len() {
+            let bb = blks[b]
+            if bb.setup_id != ba.setup_id || bb.stage_prefix != ba.stage_prefix { break }
+            let adj_ok = true
+            for li in cur_end..bb.start_line {
+                let tl = trim_s(lines[li])
+                if !tl.is_empty() && !tl.starts_with("//") { adj_ok = false; break }
+            }
+            if !adj_ok { break }
+            run.push(b)
+            cur_end = bb.end_line
+            b += 1u64
+        }
+        if run.len() >= 2u64 {
+            let repl: Vec<str> = [ba.hdr_line.clone()]
+            for ri in run {
+                for il in blks[ri].inner_lines { repl.push(il.clone()) }
+            }
+            repl.push("${ba.indent}}")
+            repl_lines[a] = repl
+            has_repl[a] = true
+            for k in 1..run.len() {
+                let ri = run[k]
+                for li in blks[ri].start_line..blks[ri].end_line { line_skip[li] = true }
+            }
+            merged_cnt += (run.len() - 1u64).to_u32()
+        }
+        a = b
+    }
+
+    if merged_cnt == 0u32 { return (copy_lines(lines), 0u32) }
+    let out: Vec<str> = []
+    let li: u64 = 0u64
+    while li < n {
+        let rpl = false
+        for bi in 0..blks.len() {
+            if has_repl[bi] && blks[bi].start_line == li {
+                for rl in repl_lines[bi] { out.push(rl.clone()) }
+                li = blks[bi].end_line
+                rpl = true
+                break
+            }
+        }
+        if rpl { continue }
+        if !line_skip[li] { out.push(lines[li].clone()) }
+        li += 1u64
+    }
+    (out, merged_cnt)
+}
+
+// ---------------------------------------------------------------------------
 // Pass 3D: Exact Duplicate Plain Contour Deduplication
 // ---------------------------------------------------------------------------
 
@@ -6755,8 +7045,60 @@ priv fn replace_ident_tokens_in_line(line: str, rename_map: Map<str, str>) -> st
     out
 }
 
+/// Canonicalizes exact `polygon points: [...]` point strings by cyclic rotation to the
+/// lexicographically smallest point string (`0.000mm` exact match — zero rounding drift!).
+priv fn canon_exact_polygon_body_key(lines: [str], lo: u64, hi: u64) -> Option<str> {
+    let joined = ""
+    let has_poly = false
+    for li in lo..hi {
+        let tl = trim_s(lines[li])
+        if tl.is_empty() || tl.starts_with("//") { continue }
+        if tl.starts_with("polygon ") { has_poly = true }
+        joined.push(tl)
+        joined.push(" ")
+    }
+    if !has_poly { return .None }
+    let lb = find_sub_from(joined, "[", 0u64)
+    let rb = find_sub_from(joined, "]", 0u64)
+    if lb < 0i64 || rb <= lb { return .None }
+    let inner = joined[lb.to_u64() + 1u64..rb.to_u64()]
+    // Extract exact `(...)` point tokens in order.
+    let toks: Vec<str> = []
+    let p: u64 = 0u64
+    while p < inner.len() {
+        let lp = find_sub_from(inner, "(", p)
+        if lp < 0i64 { break }
+        let rp = find_sub_from(inner, ")", lp.to_u64() + 1u64)
+        if rp < 0i64 { return .None }
+        toks.push(trim_s(inner[lp.to_u64()..rp.to_u64() + 1u64]).clone())
+        p = rp.to_u64() + 1u64
+    }
+    let m = toks.len()
+    if m < 3u64 { return .None }
+    let best_sh: u64 = 0u64
+    for sh in 1..m {
+        let cmp: i32 = 0i32
+        for k in 0..m {
+            let a_s = toks[(sh + k) % m]
+            let b_s = toks[(best_sh + k) % m]
+            if a_s != b_s {
+                cmp = if a_s < b_s { -1i32 } else { 1i32 }
+                break
+            }
+        }
+        if cmp < 0i32 { best_sh = sh }
+    }
+    let key = "exact_poly:${m}:"
+    for k in 0..m {
+        key.push(toks[(best_sh + k) % m])
+        key.push(";")
+    }
+    .Some(key)
+}
+
 /// Deduplicates top-level plain `contour` declarations (no header modifiers) with identical
-/// normalized bodies, rewriting unquoted identifier references to the canonical first declaration.
+/// normalized bodies (including exact cyclic rotations of `polygon points: [...]`), rewriting
+/// unquoted identifier references to the canonical first declaration.
 priv fn fold_duplicate_contours(lines: [str]) -> (Vec<str>, u32) {
     let n = lines.len()
     let body_to_name: Map<str, str> = Map.new()
@@ -6786,15 +7128,19 @@ priv fn fold_duplicate_contours(lines: [str]) -> (Vec<str>, u32) {
                     body_key.push("\n")
                 }
                 if !body_key.is_empty() && !has_offset {
+                    let final_key = match canon_exact_polygon_body_key(lines, i + 1u64, j - 1u64) {
+                        .Some(pk) => pk
+                        .None => body_key
+                    }
                     let cname = hdr_rest.clone()
-                    if body_to_name.lookup(body_key) is .Some(canon) {
+                    if body_to_name.lookup(final_key) is .Some(canon) {
                         if canon != cname {
                             rename_map.insert(cname, canon.clone())
                             for li in i..j { line_skip[li] = true }
                             dup_cnt += 1u32
                         }
                     } else {
-                        body_to_name.insert(body_key, cname)
+                        body_to_name.insert(final_key, cname)
                     }
                 }
             }

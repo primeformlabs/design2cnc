@@ -626,3 +626,52 @@ test "pattern_fold Pass 2H folds tilted rotational heightfields conservatively a
     let (out_bad, _st_bad) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(hf_bad)
     assert !out_bad.contains("repeat 2 as i")
 }
+
+test "pattern_fold folds cyclic-rotated multi-op same-boundary polygon steps and Pass 2P preserves stage boundaries" {
+    // 1. 4 cyclically rotated identical diamond polygon contours on a 2x2 grid (dx=10, dy=8),
+    //    each machined by a 3-op rough+finish+corner step sharing the same boundary!
+    let src = "clearnc v1\n"
+    src.push("contour h1 {\n  polygon points: [\n    (0.000mm, 2.000mm),\n    (2.000mm, 0.000mm),\n    (0.000mm, -2.000mm),\n    (-2.000mm, 0.000mm)\n  ]\n}\n")
+    src.push("contour h2 {\n  polygon points: [\n    (12.000mm, 0.000mm),\n    (10.000mm, -2.000mm),\n    (8.000mm, 0.000mm),\n    (10.000mm, 2.000mm)\n  ]\n}\n")
+    src.push("contour h3 {\n  polygon points: [\n    (0.000mm, 6.000mm),\n    (-2.000mm, 8.000mm),\n    (0.000mm, 10.000mm),\n    (2.000mm, 8.000mm)\n  ]\n}\n")
+    src.push("contour h4 {\n  polygon points: [\n    (8.000mm, 8.000mm),\n    (10.000mm, 10.000mm),\n    (12.000mm, 8.000mm),\n    (10.000mm, 6.000mm)\n  ]\n}\n")
+    // Exact cyclic duplicate of `dup_a` at identical coordinates (`Pass 3D`).
+    src.push("contour dup_a {\n  polygon points: [\n    (30.000mm, 0.000mm),\n    (35.000mm, 0.000mm),\n    (35.000mm, 4.000mm),\n    (30.000mm, 4.000mm)\n  ]\n}\n")
+    src.push("contour dup_b {\n  polygon points: [\n    (35.000mm, 4.000mm),\n    (30.000mm, 4.000mm),\n    (30.000mm, 0.000mm),\n    (35.000mm, 0.000mm)\n  ]\n}\n")
+    src.push("setup \"Op1\" {\n")
+    let hnames: [str; 4] = ["h1", "h2", "h3", "h4"]
+    for hi in 0..4u64 {
+        let hn = hnames[hi]
+        src.push("  step \"Residual Op1 Hole ${hi + 1u64}\" {\n")
+        src.push("    pocket {\n      tool:      em_rs_2p5\n      boundary:  ${hn}\n      z_top:     -1.000mm\n      z_bottom:  -5.000mm\n    }\n")
+        src.push("    pocket {\n      tool:      em_rs_0p4\n      boundary:  ${hn}\n      z_top:     -1.000mm\n      z_bottom:  -5.000mm\n    }\n")
+        src.push("  }\n")
+    }
+    // 2. Pass 2P: 2 adjacent "Residual Op1" bare pocket steps followed by 2 adjacent "Compound Op1" steps:
+    //    must merge within each stage prefix, NEVER across the Stage A / Stage 2B boundary!
+    src.push("  step \"Residual Op1 Slab 1\" {\n    pocket {\n      tool:      em_rs_6\n      boundary:  dup_a\n      z_top:     0.000mm\n      z_bottom:  -2.000mm\n    }\n  }\n")
+    src.push("  step \"Residual Op1 Slab 2\" {\n    pocket {\n      tool:      em_rs_6\n      boundary:  dup_b\n      z_top:     -2.000mm\n      z_bottom:  -4.000mm\n    }\n  }\n")
+    src.push("  step \"Compound Op1 Pocket 1\" {\n    pocket {\n      tool:      em_cb_6\n      boundary:  dup_a\n      z_top:     -4.000mm\n      z_bottom:  -6.000mm\n    }\n  }\n")
+    src.push("  step \"Compound Op1 Pocket 2\" {\n    pocket {\n      tool:      em_cb_6\n      boundary:  dup_b\n      z_top:     -6.000mm\n      z_bottom:  -8.000mm\n    }\n  }\n")
+    src.push("}\n")
+
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert st.grids_folded == 1u32
+    assert out.contains("apply grid(")
+    assert out.contains("tool:      em_rs_2p5")
+    assert out.contains("tool:      em_rs_0p4")
+    assert !out.contains("contour h1 {")
+    assert !out.contains("contour h4 {")
+    // Exact cyclic duplicate `dup_b` deduplicated to `dup_a`!
+    assert out.contains("contour dup_a {")
+    assert !out.contains("contour dup_b {")
+    // Pass 2P merged Residual Op1 Slab 1+2 and Compound Op1 Pocket 1+2 separately!
+    assert out.contains("step \"Residual Op1 Slab 1\" {")
+    assert !out.contains("step \"Residual Op1 Slab 2\" {")
+    assert out.contains("step \"Compound Op1 Pocket 1\" {")
+    assert !out.contains("step \"Compound Op1 Pocket 2\" {")
+    assert out.len() < src.len()
+    // Strict idempotency
+    let (out2, _st2) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+}
