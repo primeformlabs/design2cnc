@@ -420,6 +420,7 @@ pub fn rs_sanitize_loop_2d(
                 )
                 let drop_hp =
                     (dot < -0.980 && w_needle <= 0.045) ||
+                    (!is_keepout_ccw && dot < -0.998) ||
                     (is_keepout_ccw && cr < 0.0 && dot < -0.970 && w_needle <= 0.20) ||
                     (dot < -0.900 && std.f64.min(l0, l1) <= 0.06 && w_needle <= 0.015)
                 if drop_hp {
@@ -2777,8 +2778,6 @@ priv fn rs_emit_oblique_planar_ops(
         for pi in 0..passes.len() {
             let zt = passes[pi].0
             let zb = passes[pi].1
-            let pd = zt - zb
-            let sd = if pd <= 0.5 { pd } else { rs_clamp(std.f64.min(op.dia * 0.65, pd), 0.5, pd) }
             let suf = if passes.len() > 1u64 { " T${pi + 1}" } else { "" }
             let wp_suf = if passes.len() > 1u64 { "_T${pi + 1}" } else { "" }
             steps.push("\n  step \"Residual Oblique ${setup_tag} Face ${oi + 1}${suf} (A${rs_fmt_3(op.axis.tilt_a_deg)} C${rs_fmt_3(op.axis.rotate_c_deg)})\" {\n")
@@ -2796,8 +2795,6 @@ priv fn rs_emit_oblique_planar_ops(
             }
             steps.push("        z_top:     ${rs_fmt_3(zt)}mm\n")
             steps.push("        z_bottom:  ${rs_fmt_3(zb)}mm\n")
-            steps.push("        step_down: ${rs_fmt_3(sd)}mm\n")
-            steps.push("        step_over: 55%\n")
             steps.push("      }\n")
             steps.push("    }\n")
             steps.push("  }\n")
@@ -5472,6 +5469,9 @@ priv fn emit_island_contour_decl_cyls(
         out.push("}\n\n")
         return
     }
+    if rs_try_emit_axis_rect(mut out, name.clone(), uview) {
+        return
+    }
     if !brep_cyls.is_empty() {
         let snapped_dsl = d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(name.clone(), uview, brep_cyls)
         if !rs_dsl_is_polygon_fallback(snapped_dsl.clone()) && rs_dsl_matches_poly_safe(snapped_dsl.clone(), uview, 0.016) {
@@ -5528,6 +5528,9 @@ priv fn emit_contour_decl_cyls(
         out.push("}\n\n")
         return
     }
+    if rs_try_emit_axis_rect(mut out, name.clone(), uview) {
+        return
+    }
     if !brep_cyls.is_empty() {
         let snapped_dsl = d2cnc_defeature_cam.prismatic_analytical.render_analytical_contour_dsl(name.clone(), uview, brep_cyls)
         if !rs_dsl_is_polygon_fallback(snapped_dsl.clone()) && rs_dsl_matches_poly_safe(snapped_dsl.clone(), uview, 0.016) {
@@ -5558,14 +5561,205 @@ priv fn emit_poly_contour_decl(mut out: str, name: str, pts: [d2cnc_brep_core.ge
     out.push("}\n\n")
 }
 
+/// Folds any sharp 4-corner axis-aligned closed polygon into a single 1-line ClearNC `rect`
+/// primitive (omitting redundant `corner_rad: 0mm`). Rounded rectangles stay as exact B-Rep
+/// `start/line/arc` contours so curved corner discretization never loses arc fidelity.
+pub fn rs_try_emit_axis_rect(
+    mut out: str,
+    name: str,
+    pts: [d2cnc_brep_core.geom.Pt2],
+) -> bool {
+    let simp = rs_simplify_closed_collinear(pts, 0.002, 0.002)
+    if simp.len() != 4u64 { return false }
+    let bb = rs_pt2_bbox(simp.view_of())
+    let w = bb.1 - bb.0
+    let h = bb.3 - bb.2
+    if w < 0.05 || h < 0.05 { return false }
+    for p in simp {
+        let dx = std.f64.min((p.x - bb.0).abs(), (p.x - bb.1).abs())
+        let dy = std.f64.min((p.y - bb.2).abs(), (p.y - bb.3).abs())
+        if dx > 0.002 || dy > 0.002 { return false }
+    }
+    let area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of()).abs()
+    if (area - w * h).abs() > 0.005 * (w * h) + 0.01 { return false }
+    let cx = 0.5 * (bb.0 + bb.1)
+    let cy = 0.5 * (bb.2 + bb.3)
+    out.push("contour ${name} {\n")
+    out.push("  rect center: (${rs_fmt_4(cx)}mm, ${rs_fmt_4(cy)}mm), size: (${rs_fmt_4(w)}mm, ${rs_fmt_4(h)}mm)\n")
+    out.push("}\n\n")
+    true
+}
+
 priv fn emit_rect_contour(mut out: str, name: str, u0: f64, u1: f64, v0: f64, v1: f64) {
     let cx = 0.5 * (u0 + u1)
     let cy = 0.5 * (v0 + v1)
     let w = std.f64.max(u1 - u0, 1.0)
     let h = std.f64.max(v1 - v0, 1.0)
     out.push("contour ${name} {\n")
-    out.push("  rect center: (${rs_fmt_3(cx)}mm, ${rs_fmt_3(cy)}mm), size: (${rs_fmt_3(w)}mm, ${rs_fmt_3(h)}mm), corner_rad: 0mm\n")
+    out.push("  rect center: (${rs_fmt_3(cx)}mm, ${rs_fmt_3(cy)}mm), size: (${rs_fmt_3(w)}mm, ${rs_fmt_3(h)}mm)\n")
     out.push("}\n\n")
+}
+
+priv fn rs_fnv1a_bytes(bs: [u8], lo: u64, hi: u64) -> u64 {
+    let h: u64 = 2166136261u64
+    let i = lo
+    while i < hi {
+        let m = (h ^ bs[i].to_u64()) & 16777215u64
+        h = (m * 16777619u64) & 4294967295u64
+        i += 1u64
+    }
+    h
+}
+
+priv fn rs_slice_bytes_str(bs: [u8], lo: u64, hi: u64) -> str {
+    if hi <= lo { return "" }
+    let b = std.bytes.Bytes.with_capacity(hi - lo)
+    let i = lo
+    while i < hi {
+        b.push_byte(bs[i])
+        i += 1u64
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn rs_is_ident_byte(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+}
+
+priv fn rs_rewrite_step_contour_refs(
+    src: str,
+    alias_keys: [str],
+    alias_vals: [str],
+    alias_bkts: [Vec<u64>],
+) -> str {
+    if src.is_empty() || alias_keys.is_empty() { return src.clone() }
+    let bs = std.bytes.of_str(src)
+    let n = bs.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let in_str = false
+    while i < n {
+        let c = bs[i]
+        if c == 34u8 {
+            in_str = !in_str
+            out.push_byte(c)
+            i += 1u64
+            continue
+        }
+        if !in_str && rs_is_ident_byte(c) {
+            let start = i
+            while i < n && rs_is_ident_byte(bs[i]) { i += 1u64 }
+            let tok_len = i - start
+            if tok_len >= 3u64 {
+                let h = rs_fnv1a_bytes(bs, start, i)
+                let bi = h & 255u64
+                let hit = false
+                for idx in alias_bkts[bi] {
+                    let kbs = std.bytes.of_str(alias_keys[idx])
+                    if kbs.len() == tok_len {
+                        let eq = true
+                        for k in 0..tok_len {
+                            if bs[start + k] != kbs[k] { eq = false; break }
+                        }
+                        if eq {
+                            let vbs = std.bytes.of_str(alias_vals[idx])
+                            for k in 0..vbs.len() { out.push_byte(vbs[k]) }
+                            hit = true
+                            break
+                        }
+                    }
+                }
+                if hit { continue }
+            }
+            let j = start
+            while j < i { out.push_byte(bs[j]); j += 1u64 }
+            continue
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => src.clone() }
+}
+
+/// Canonical contour interning: deduplicates identical `contour <name> { <body> }` declarations
+/// in `contours` (e.g. repeated slab bounding rects and identical consecutive-slab islands) and
+/// rewrites all token-bounded references in `op1_steps` and `op2_steps` to the first canonical name.
+pub fn rs_intern_contours_dsl(
+    contours: str,
+    op1_steps: str,
+    op2_steps: str,
+) -> (str, str, str) {
+    if contours.is_empty() { return (contours.clone(), op1_steps.clone(), op2_steps.clone()) }
+    let bs = std.bytes.of_str(contours)
+    let n = bs.len()
+    let p_hdr = std.bytes.of_str("contour ")
+    let seen_bodies: Vec<str> = []
+    let seen_names: Vec<str> = []
+    let body_bkts: Vec<Vec<u64>> = Vec.with_capacity(256u64)
+    for _ in 0..256u64 { body_bkts.push([]) }
+    let alias_keys: Vec<str> = []
+    let alias_vals: Vec<str> = []
+    let alias_bkts: Vec<Vec<u64>> = Vec.with_capacity(256u64)
+    for _ in 0..256u64 { alias_bkts.push([]) }
+    let out_c = ""
+    let i: u64 = 0u64
+    while i < n {
+        let line_start = i
+        if rs_bytes_match_at(bs, i, p_hdr) {
+            let nm_lo = i + p_hdr.len()
+            let nm_hi = nm_lo
+            while nm_hi < n && rs_is_ident_byte(bs[nm_hi]) { nm_hi += 1u64 }
+            let brace = nm_hi
+            while brace < n && bs[brace] != 123u8 && bs[brace] != 10u8 { brace += 1u64 }
+            if nm_hi > nm_lo && brace < n && bs[brace] == 123u8 {
+                let end_b = brace + 1u64
+                while end_b < n && bs[end_b] != 125u8 { end_b += 1u64 }
+                if end_b < n && bs[end_b] == 125u8 {
+                    let blk_end = end_b + 1u64
+                    while blk_end < n && (bs[blk_end] == 10u8 || bs[blk_end] == 13u8) { blk_end += 1u64 }
+                    let body_h = rs_fnv1a_bytes(bs, brace + 1u64, end_b)
+                    let bi = body_h & 255u64
+                    let body_len = end_b - (brace + 1u64)
+                    let dup_of: str = ""
+                    for si in body_bkts[bi] {
+                        let sbs = std.bytes.of_str(seen_bodies[si])
+                        if sbs.len() == body_len {
+                            let eq = true
+                            for k in 0..body_len {
+                                if bs[brace + 1u64 + k] != sbs[k] { eq = false; break }
+                            }
+                            if eq { dup_of = seen_names[si].clone(); break }
+                        }
+                    }
+                    let nm_str = rs_slice_bytes_str(bs, nm_lo, nm_hi)
+                    if !dup_of.is_empty() && dup_of != nm_str {
+                        let ah = rs_fnv1a_bytes(bs, nm_lo, nm_hi) & 255u64
+                        let ai = alias_keys.len()
+                        alias_keys.push(nm_str)
+                        alias_vals.push(dup_of)
+                        alias_bkts[ah].push(ai)
+                    } else {
+                        let si = seen_bodies.len()
+                        seen_bodies.push(rs_slice_bytes_str(bs, brace + 1u64, end_b))
+                        seen_names.push(nm_str)
+                        body_bkts[bi].push(si)
+                        out_c.push(rs_slice_bytes_str(bs, line_start, blk_end))
+                    }
+                    i = blk_end
+                    continue
+                }
+            }
+        }
+        while i < n && bs[i] != 10u8 { i += 1u64 }
+        if i < n { i += 1u64 }
+        out_c.push(rs_slice_bytes_str(bs, line_start, i))
+    }
+    if alias_keys.is_empty() {
+        return (contours.clone(), op1_steps.clone(), op2_steps.clone())
+    }
+    let new_op1 = rs_rewrite_step_contour_refs(op1_steps, alias_keys.view_of(), alias_vals.view_of(), alias_bkts.view_of())
+    let new_op2 = rs_rewrite_step_contour_refs(op2_steps, alias_keys.view_of(), alias_vals.view_of(), alias_bkts.view_of())
+    (out_c, new_op1, new_op2)
 }
 
 priv fn ensure_tool(
@@ -6210,8 +6404,6 @@ priv fn rs_emit_hole_corner_finish(
         let fl_p = rs_clamp(0.25 * tdia, 0.10, 1.0)
         let req_fl = std.f64.min(td + fl_p, d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_FLUTE_LD * tdia)
         let ft = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, tdia, req_fl, trc)
-        let max_sd = std.f64.min(td, std.f64.max(req_fl - 0.05, 0.10))
-        let fsd = if td <= 0.5 { td } else { rs_clamp(std.f64.min(tdia * 0.55, max_sd), 0.5, max_sd) }
         steps_out.push("\n  step \"${label} Corner Finish (D${rs_fmt_2(tdia)}mm)\" {\n")
         if !wp_header.is_empty() {
             steps_out.push("    ${wp_header} {\n")
@@ -6228,8 +6420,6 @@ priv fn rs_emit_hole_corner_finish(
             }
             steps_out.push("        z_top:     ${rs_fmt_3(z_top)}mm\n")
             steps_out.push("        z_bottom:  ${rs_fmt_3(tbot)}mm\n")
-            steps_out.push("        step_down: ${rs_fmt_3(fsd)}mm\n")
-            steps_out.push("        step_over: 45%\n")
             steps_out.push("      }\n")
             steps_out.push("    }\n")
         } else {
@@ -6246,8 +6436,6 @@ priv fn rs_emit_hole_corner_finish(
             }
             steps_out.push("      z_top:     ${rs_fmt_3(z_top)}mm\n")
             steps_out.push("      z_bottom:  ${rs_fmt_3(tbot)}mm\n")
-            steps_out.push("      step_down: ${rs_fmt_3(fsd)}mm\n")
-            steps_out.push("      step_over: 45%\n")
             steps_out.push("    }\n")
         }
         steps_out.push("  }\n")
@@ -6341,8 +6529,6 @@ priv fn rs_emit_slab_rest_ops(
                 let fl_p = rs_clamp(0.25 * tdia, 0.10, 1.0)
                 let req_fl = std.f64.min(td + fl_p, d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_FLUTE_LD * tdia)
                 let rt = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, tdia, req_fl, trc)
-                let max_sd = std.f64.min(td, std.f64.max(req_fl - 0.05, 0.10))
-                let rsd = if td <= 0.5 { td } else { rs_clamp(std.f64.min(tdia * 0.6, max_sd), 0.5, max_sd) }
                 steps_out.push("\n  step \"${label_prefix} Rest Finish (D${rs_fmt_2(tdia)}mm)\" {\n")
                 if !wp_header.is_empty() {
                     steps_out.push("    ${wp_header} {\n")
@@ -6357,8 +6543,6 @@ priv fn rs_emit_slab_rest_ops(
                     steps_out.push("]\n")
                     steps_out.push("        z_top:     ${rs_fmt_3(z_top)}mm\n")
                     steps_out.push("        z_bottom:  ${rs_fmt_3(tbot)}mm\n")
-                    steps_out.push("        step_down: ${rs_fmt_3(rsd)}mm\n")
-                    steps_out.push("        step_over: 50%\n")
                     steps_out.push("      }\n")
                     steps_out.push("    }\n")
                 } else {
@@ -6373,8 +6557,6 @@ priv fn rs_emit_slab_rest_ops(
                     steps_out.push("]\n")
                     steps_out.push("      z_top:     ${rs_fmt_3(z_top)}mm\n")
                     steps_out.push("      z_bottom:  ${rs_fmt_3(tbot)}mm\n")
-                    steps_out.push("      step_down: ${rs_fmt_3(rsd)}mm\n")
-                    steps_out.push("      step_over: 50%\n")
                     steps_out.push("    }\n")
                 }
                 steps_out.push("  }\n")
@@ -6423,8 +6605,6 @@ priv fn rs_emit_slab_rest_ops(
         emit_rect_contour(mut contours, bnm.clone(), w.x0, w.x1, w.y0, w.y1)
         let req_fl_w = std.f64.min(depth + fl_p_w, d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_FLUTE_LD * loc_dia)
         let rt = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, loc_dia, req_fl_w, loc_rc)
-        let max_sd_w = std.f64.min(depth, std.f64.max(req_fl_w - 0.05, 0.10))
-        let rsd = if depth <= 0.5 { depth } else { rs_clamp(std.f64.min(loc_dia * 0.55, max_sd_w), 0.5, max_sd_w) }
         steps_out.push("\n  step \"${label_prefix} Rest ${wi + 1} (D${rs_fmt_2(loc_dia)}mm)\" {\n")
         if !wp_header.is_empty() {
             steps_out.push("    ${wp_header} {\n")
@@ -6439,8 +6619,6 @@ priv fn rs_emit_slab_rest_ops(
             steps_out.push("]\n")
             steps_out.push("        z_top:     ${rs_fmt_3(z_top)}mm\n")
             steps_out.push("        z_bottom:  ${rs_fmt_3(z_bot)}mm\n")
-            steps_out.push("        step_down: ${rs_fmt_3(rsd)}mm\n")
-            steps_out.push("        step_over: 45%\n")
             steps_out.push("      }\n")
             steps_out.push("    }\n")
         } else {
@@ -6455,8 +6633,6 @@ priv fn rs_emit_slab_rest_ops(
             steps_out.push("]\n")
             steps_out.push("      z_top:     ${rs_fmt_3(z_top)}mm\n")
             steps_out.push("      z_bottom:  ${rs_fmt_3(z_bot)}mm\n")
-            steps_out.push("      step_down: ${rs_fmt_3(rsd)}mm\n")
-            steps_out.push("      step_over: 45%\n")
             steps_out.push("    }\n")
         }
         steps_out.push("  }\n")
@@ -6761,7 +6937,6 @@ priv fn synthesize_residual_slicer_from_tris_impl(
             isl_names.push(inm)
             mut_summary.total_islands += 1u64
         }
-        let sd = if sl.depth <= 0.5 { sl.depth } else { rs_clamp(std.f64.min(slab_dia * 0.65, sl.depth), 0.5, sl.depth) }
         op1_steps.push("\n  step \"Residual Op1 Slab ${si + 1} (Z=${rs_fmt_3(sl.w_top)}..${rs_fmt_3(sl.w_bot)}mm)\" {\n")
         op1_steps.push("    pocket {\n")
         op1_steps.push("      tool:      ${ext_t}\n")
@@ -6776,8 +6951,6 @@ priv fn synthesize_residual_slicer_from_tris_impl(
         }
         op1_steps.push("      z_top:     ${rs_fmt_3(sl.w_top)}mm\n")
         op1_steps.push("      z_bottom:  ${rs_fmt_3(sl.w_bot)}mm\n")
-        op1_steps.push("      step_down: ${rs_fmt_3(sd)}mm\n")
-        op1_steps.push("      step_over: 55%\n")
         op1_steps.push("    }\n")
         op1_steps.push("  }\n")
         rs_emit_slab_rest_ops(
@@ -6818,8 +6991,6 @@ priv fn synthesize_residual_slicer_from_tris_impl(
         for pi in 0..passes.len() {
             let zt = passes[pi].0
             let zb = passes[pi].1
-            let pd = zt - zb
-            let hsd = if pd <= 0.5 { pd } else { rs_clamp(std.f64.min(ch.dia * 0.65, pd), 0.5, pd) }
             let suf = if passes.len() > 1u64 { " T${pi + 1}" } else { "" }
             op1_steps.push("\n  step \"Residual Op1 Hole ${hi + 1}${suf} (D${rs_fmt_2(ch.dia)}mm)\" {\n")
             op1_steps.push("    pocket {\n")
@@ -6835,8 +7006,6 @@ priv fn synthesize_residual_slicer_from_tris_impl(
             }
             op1_steps.push("      z_top:     ${rs_fmt_3(zt)}mm\n")
             op1_steps.push("      z_bottom:  ${rs_fmt_3(zb)}mm\n")
-            op1_steps.push("      step_down: ${rs_fmt_3(hsd)}mm\n")
-            op1_steps.push("      step_over: 55%\n")
             op1_steps.push("    }\n")
             op1_steps.push("  }\n")
         }
@@ -6879,7 +7048,6 @@ priv fn synthesize_residual_slicer_from_tris_impl(
                 isl_names.push(inm)
                 mut_summary.total_islands += 1u64
             }
-            let sd = if sl.depth <= 0.5 { sl.depth } else { rs_clamp(std.f64.min(slab_dia * 0.65, sl.depth), 0.5, sl.depth) }
             op1_steps.push("\n  step \"Residual 3+2 ${ax.name} Slab ${si + 1}\" {\n")
             op1_steps.push("    work_plane \"RS_${ax.name}_${si + 1}\" (tilt_a: ${rs_fmt_3(ax.tilt_a_deg)}deg, rotate_c: ${rs_fmt_3(ax.rotate_c_deg)}deg, origin: (${rs_fmt_3(wp_origin.x)}mm, ${rs_fmt_3(wp_origin.y)}mm, ${rs_fmt_3(wp_origin.z)}mm)) {\n")
             op1_steps.push("      pocket {\n")
@@ -6895,8 +7063,6 @@ priv fn synthesize_residual_slicer_from_tris_impl(
             }
             op1_steps.push("        z_top:     ${rs_fmt_3(sl.w_top)}mm\n")
             op1_steps.push("        z_bottom:  ${rs_fmt_3(sl.w_bot)}mm\n")
-            op1_steps.push("        step_down: ${rs_fmt_3(sd)}mm\n")
-            op1_steps.push("        step_over: 55%\n")
             op1_steps.push("      }\n")
             op1_steps.push("    }\n")
             op1_steps.push("  }\n")
@@ -6940,8 +7106,6 @@ priv fn synthesize_residual_slicer_from_tris_impl(
             for pi in 0..passes.len() {
                 let zt = passes[pi].0
                 let zb = passes[pi].1
-                let pd = zt - zb
-                let hsd = if pd <= 0.5 { pd } else { rs_clamp(std.f64.min(ch.dia * 0.65, pd), 0.5, pd) }
                 let suf = if passes.len() > 1u64 { " T${pi + 1}" } else { "" }
                 let wp_suf = if passes.len() > 1u64 { "_T${pi + 1}" } else { "" }
                 op1_steps.push("\n  step \"Residual 3+2 ${ax.name} Hole ${hi + 1}${suf} (D${rs_fmt_2(ch.dia)}mm)\" {\n")
@@ -6959,8 +7123,6 @@ priv fn synthesize_residual_slicer_from_tris_impl(
                 }
                 op1_steps.push("        z_top:     ${rs_fmt_3(zt)}mm\n")
                 op1_steps.push("        z_bottom:  ${rs_fmt_3(zb)}mm\n")
-                op1_steps.push("        step_down: ${rs_fmt_3(hsd)}mm\n")
-                op1_steps.push("        step_over: 55%\n")
                 op1_steps.push("      }\n")
                 op1_steps.push("    }\n")
                 op1_steps.push("  }\n")
@@ -7007,7 +7169,6 @@ priv fn synthesize_residual_slicer_from_tris_impl(
             isl_names.push(inm)
             mut_summary.total_islands += 1u64
         }
-        let sd = if d_eff <= 0.5 { d_eff } else { rs_clamp(std.f64.min(slab_dia * 0.65, d_eff), 0.5, d_eff) }
         op2_steps.push("\n  step \"Residual Op2 Slab ${si + 1} (Z=${rs_fmt_3(zt_eff)}..${rs_fmt_3(sl.w_bot)}mm)\" {\n")
         op2_steps.push("    pocket {\n")
         op2_steps.push("      tool:      ${ext_t}\n")
@@ -7022,8 +7183,6 @@ priv fn synthesize_residual_slicer_from_tris_impl(
         }
         op2_steps.push("      z_top:     ${rs_fmt_3(zt_eff)}mm\n")
         op2_steps.push("      z_bottom:  ${rs_fmt_3(sl.w_bot)}mm\n")
-        op2_steps.push("      step_down: ${rs_fmt_3(sd)}mm\n")
-        op2_steps.push("      step_over: 55%\n")
         op2_steps.push("    }\n")
         op2_steps.push("  }\n")
         rs_emit_slab_rest_ops(
@@ -7063,8 +7222,6 @@ priv fn synthesize_residual_slicer_from_tris_impl(
         for pi in 0..passes.len() {
             let zt = passes[pi].0
             let zb = passes[pi].1
-            let pd = zt - zb
-            let hsd = if pd <= 0.5 { pd } else { rs_clamp(std.f64.min(ch.dia * 0.65, pd), 0.5, pd) }
             let suf = if passes.len() > 1u64 { " T${pi + 1}" } else { "" }
             op2_steps.push("\n  step \"Residual Op2 Hole ${hi + 1}${suf} (D${rs_fmt_2(ch.dia)}mm)\" {\n")
             op2_steps.push("    pocket {\n")
@@ -7080,8 +7237,6 @@ priv fn synthesize_residual_slicer_from_tris_impl(
             }
             op2_steps.push("      z_top:     ${rs_fmt_3(zt)}mm\n")
             op2_steps.push("      z_bottom:  ${rs_fmt_3(zb)}mm\n")
-            op2_steps.push("      step_down: ${rs_fmt_3(hsd)}mm\n")
-            op2_steps.push("      step_over: 55%\n")
             op2_steps.push("    }\n")
             op2_steps.push("  }\n")
         }
@@ -7101,15 +7256,13 @@ priv fn synthesize_residual_slicer_from_tris_impl(
         )
     }
 
-    // Assemble complete ClearNC program.
+    let (contours_interned, op1_steps_interned, op2_steps_interned) = rs_intern_contours_dsl(contours, op1_steps, op2_steps)
+    // Assemble complete minimal intent-only ClearNC program.
     let src = "clearnc v1\n"
-    src.push("// Synthesized by Design2CNC Pure-Blood Phase 2 Pillar A Exact Residual Slicer\n")
     let flavor = if use_5x { "mill_5axis" } else { "mill_3axis" }
     src.push("\nprogram \"${part_name}_Residual\" {\n")
     src.push("  flavor:   ${flavor}\n")
-    src.push("  units:    metric\n")
-    src.push("  material: \"6061-T6\" (95 HB)\n")
-    src.push("  author:   design2cnc\n")
+    src.push("  material: \"6061-T6\"\n")
     src.push("}\n\n")
     src.push("stock {\n")
     src.push("  form: block\n")
@@ -7119,12 +7272,12 @@ priv fn synthesize_residual_slicer_from_tris_impl(
     for ti in 0..tool_names.len() {
         let d = tool_dias[ti]
         let (fl, rc) = d2cnc_defeature_cam.cam_common.law3_clamp_mill_lengths(d, tool_flutes[ti], tool_reaches[ti])
-        let gl = rc + 50.0
         let hd = std.f64.max(d + 2.0, 6.0)
-        src.push("  tool ${tool_names[ti]} { type: flat_end_mill, dia: ${rs_fmt_2(d)}mm, flutes: 3, flute_len: ${rs_fmt_2(fl)}mm, reach: ${rs_fmt_2(rc)}mm, shank_dia: ${rs_fmt_2(d)}mm, holder_dia: ${rs_fmt_2(hd)}mm, holder_len: 40mm, gauge_len: ${rs_fmt_2(gl)}mm, center_cutting: true }\n")
+        let hd_str = if hd < 32.0 { ", holder_dia: ${rs_fmt_2(hd)}mm" } else { "" }
+        src.push("  tool ${tool_names[ti]} { type: flat_end_mill, dia: ${rs_fmt_2(d)}mm, flute_len: ${rs_fmt_2(fl)}mm, reach: ${rs_fmt_2(rc)}mm${hd_str} }\n")
     }
     src.push("}\n\n")
-    src.push(contours)
+    src.push(contours_interned)
 
     let clr_rad = (0.5 * std.f64.hypot(stock_dx, stock_dy) + stock_dz + 25.0).ceil()
     if use_5x && gantry_tier >= 1u64 {
@@ -7151,24 +7304,21 @@ priv fn synthesize_residual_slicer_from_tris_impl(
     }
     src.push("  }\n")
     src.push("  datum {\n")
-    src.push("    work_offset: \"G54\"\n")
-    src.push("    x_zero:      stock_center\n")
-    src.push("    y_zero:      stock_center\n")
-    src.push("    z_zero:      stock_top\n")
+    src.push("    x_zero: stock_center\n")
+    src.push("    y_zero: stock_center\n")
+    src.push("    z_zero: stock_top\n")
     src.push("  }\n")
     src.push("  safety {\n")
-    src.push("    retract_z:     25mm\n")
-    src.push("    clearance_z:   2mm\n")
     if use_5x {
         src.push("    clearance_sphere_rad: ${rs_fmt_2(clr_rad)}mm\n")
     } else {
         src.push("    cut_direction: climb\n")
     }
     src.push("  }\n")
-    src.push(op1_steps)
+    src.push(op1_steps_interned)
     src.push("}\n")
 
-    if !op2_steps.is_empty() {
+    if !op2_steps_interned.is_empty() {
         let op2_vz = -stock_dz + 2.0
         src.push("\nsetup \"Op 2 — Residual Underside (Flipped)\" (axis: +Z) {\n")
         src.push("  workholding {\n")
@@ -7179,17 +7329,15 @@ priv fn synthesize_residual_slicer_from_tris_impl(
         src.push("    riser_height: 25mm\n")
         src.push("  }\n")
         src.push("  datum {\n")
-        src.push("    work_offset: \"G55\"\n")
-        src.push("    x_zero:      stock_center\n")
-        src.push("    y_zero:      stock_center\n")
-        src.push("    z_zero:      stock_top\n")
+        src.push("    x_zero: stock_center\n")
+        src.push("    y_zero: stock_center\n")
+        src.push("    z_zero: stock_top\n")
         src.push("  }\n")
         src.push("  safety {\n")
-        src.push("    retract_z:            25mm\n")
         src.push("    clearance_z:          3mm\n")
         src.push("    clearance_sphere_rad: ${rs_fmt_2(clr_rad)}mm\n")
         src.push("  }\n")
-        src.push(op2_steps)
+        src.push(op2_steps_interned)
         src.push("}\n")
     }
 
@@ -7512,7 +7660,6 @@ priv fn extract_compound_fragment_from_tris_impl(
             isl_names.push(inm)
             mut_summary.total_islands += 1u64
         }
-        let sd = if sl.depth <= 0.5 { sl.depth } else { rs_clamp(std.f64.min(slab_dia * 0.65, sl.depth), 0.5, sl.depth) }
         op1_steps.push("\n  step \"Compound Op1 Slab ${si + 1} (Z=${rs_fmt_3(sl.w_top)}..${rs_fmt_3(sl.w_bot)}mm)\" {\n")
         op1_steps.push("    pocket {\n")
         op1_steps.push("      tool:      ${ext_t}\n")
@@ -7527,8 +7674,6 @@ priv fn extract_compound_fragment_from_tris_impl(
         }
         op1_steps.push("      z_top:     ${rs_fmt_3(sl.w_top)}mm\n")
         op1_steps.push("      z_bottom:  ${rs_fmt_3(sl.w_bot)}mm\n")
-        op1_steps.push("      step_down: ${rs_fmt_3(sd)}mm\n")
-        op1_steps.push("      step_over: 55%\n")
         op1_steps.push("    }\n")
         op1_steps.push("  }\n")
         mut_summary.op1_slabs += 1u64
@@ -7554,8 +7699,7 @@ priv fn extract_compound_fragment_from_tris_impl(
             emit_contour_decl_cyls(mut contours, hnm.clone(), hp, op1_cyls)
             let ht = ensure_prefixed_tool(prefix.clone(), mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, hd, h_fl, h_rc)
             for pi in 0..passes.len() {
-                let zt = passes[pi].0; let zb = passes[pi].1; let pd = zt - zb
-                let hsd = if pd <= 0.5 { pd } else { rs_clamp(std.f64.min(hd * 0.65, pd), 0.5, pd) }
+                let zt = passes[pi].0; let zb = passes[pi].1
                 let suf = if passes.len() > 1u64 { " T${pi + 1}" } else { "" }
                 op1_steps.push("\n  step \"Compound Op1 Hole ${si + 1}.${hi + 1}${suf} (D${rs_fmt_2(hd)}mm)\" {\n")
                 op1_steps.push("    pocket {\n")
@@ -7563,8 +7707,6 @@ priv fn extract_compound_fragment_from_tris_impl(
                 op1_steps.push("      boundary:  ${hnm}\n")
                 op1_steps.push("      z_top:     ${rs_fmt_3(zt)}mm\n")
                 op1_steps.push("      z_bottom:  ${rs_fmt_3(zb)}mm\n")
-                op1_steps.push("      step_down: ${rs_fmt_3(hsd)}mm\n")
-                op1_steps.push("      step_over: 55%\n")
                 op1_steps.push("    }\n")
                 op1_steps.push("  }\n")
             }
@@ -7604,7 +7746,6 @@ priv fn extract_compound_fragment_from_tris_impl(
                 isl_names.push(inm)
                 mut_summary.total_islands += 1u64
             }
-            let sd = if sl.depth <= 0.5 { sl.depth } else { rs_clamp(std.f64.min(slab_dia * 0.65, sl.depth), 0.5, sl.depth) }
             op1_steps.push("\n  step \"Compound 3+2 ${ax.name} Slab ${si + 1}\" {\n")
             op1_steps.push("    work_plane \"${prefix}_${ax.name}_${si + 1}\" (tilt_a: ${rs_fmt_3(ax.tilt_a_deg)}deg, rotate_c: ${rs_fmt_3(ax.rotate_c_deg)}deg, origin: (${rs_fmt_3(wp_origin.x)}mm, ${rs_fmt_3(wp_origin.y)}mm, ${rs_fmt_3(wp_origin.z)}mm)) {\n")
             op1_steps.push("      pocket {\n")
@@ -7620,8 +7761,6 @@ priv fn extract_compound_fragment_from_tris_impl(
             }
             op1_steps.push("        z_top:     ${rs_fmt_3(sl.w_top)}mm\n")
             op1_steps.push("        z_bottom:  ${rs_fmt_3(sl.w_bot)}mm\n")
-            op1_steps.push("        step_down: ${rs_fmt_3(sd)}mm\n")
-            op1_steps.push("        step_over: 55%\n")
             op1_steps.push("      }\n")
             op1_steps.push("    }\n")
             op1_steps.push("  }\n")
@@ -7648,8 +7787,7 @@ priv fn extract_compound_fragment_from_tris_impl(
                 emit_contour_decl_cyls(mut contours, hnm.clone(), hp, ax_cyls.view_of())
                 let ht = ensure_prefixed_tool(prefix.clone(), mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, hd, h_fl, h_rc)
                 for pi in 0..passes.len() {
-                    let zt = passes[pi].0; let zb = passes[pi].1; let pd = zt - zb
-                    let hsd = if pd <= 0.5 { pd } else { rs_clamp(std.f64.min(hd * 0.65, pd), 0.5, pd) }
+                    let zt = passes[pi].0; let zb = passes[pi].1
                     let suf = if passes.len() > 1u64 { " T${pi + 1}" } else { "" }
                     let wp_suf = if passes.len() > 1u64 { "_T${pi + 1}" } else { "" }
                     op1_steps.push("\n  step \"Compound 3+2 ${ax.name} Hole ${si + 1}.${hi + 1}${suf} (D${rs_fmt_2(hd)}mm)\" {\n")
@@ -7659,8 +7797,6 @@ priv fn extract_compound_fragment_from_tris_impl(
                     op1_steps.push("        boundary:  ${hnm}\n")
                     op1_steps.push("        z_top:     ${rs_fmt_3(zt)}mm\n")
                     op1_steps.push("        z_bottom:  ${rs_fmt_3(zb)}mm\n")
-                    op1_steps.push("        step_down: ${rs_fmt_3(hsd)}mm\n")
-                    op1_steps.push("        step_over: 55%\n")
                     op1_steps.push("      }\n")
                     op1_steps.push("    }\n")
                     op1_steps.push("  }\n")
@@ -7703,7 +7839,6 @@ priv fn extract_compound_fragment_from_tris_impl(
                 isl_names.push(inm)
                 mut_summary.total_islands += 1u64
             }
-            let sd = if d_eff <= 0.5 { d_eff } else { rs_clamp(std.f64.min(slab_dia * 0.65, d_eff), 0.5, d_eff) }
             op2_steps.push("\n  step \"Compound Op2 Slab ${si + 1} (Z=${rs_fmt_3(zt_eff)}..${rs_fmt_3(sl.w_bot)}mm)\" {\n")
             op2_steps.push("    pocket {\n")
             op2_steps.push("      tool:      ${ext_t}\n")
@@ -7718,8 +7853,6 @@ priv fn extract_compound_fragment_from_tris_impl(
             }
             op2_steps.push("      z_top:     ${rs_fmt_3(zt_eff)}mm\n")
             op2_steps.push("      z_bottom:  ${rs_fmt_3(sl.w_bot)}mm\n")
-            op2_steps.push("      step_down: ${rs_fmt_3(sd)}mm\n")
-            op2_steps.push("      step_over: 55%\n")
             op2_steps.push("    }\n")
             op2_steps.push("  }\n")
             mut_summary.op2_slabs += 1u64
@@ -7745,8 +7878,7 @@ priv fn extract_compound_fragment_from_tris_impl(
                 emit_contour_decl_cyls(mut contours, hnm.clone(), hp, op2_cyls)
                 let ht = ensure_prefixed_tool(prefix.clone(), mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, hd, h_fl, h_rc)
                 for pi in 0..passes.len() {
-                    let zt = passes[pi].0; let zb = passes[pi].1; let pd = zt - zb
-                    let hsd = if pd <= 0.5 { pd } else { rs_clamp(std.f64.min(hd * 0.65, pd), 0.5, pd) }
+                    let zt = passes[pi].0; let zb = passes[pi].1
                     let suf = if passes.len() > 1u64 { " T${pi + 1}" } else { "" }
                     op2_steps.push("\n  step \"Compound Op2 Hole ${si + 1}.${hi + 1}${suf} (D${rs_fmt_2(hd)}mm)\" {\n")
                     op2_steps.push("    pocket {\n")
@@ -7754,8 +7886,6 @@ priv fn extract_compound_fragment_from_tris_impl(
                     op2_steps.push("      boundary:  ${hnm}\n")
                     op2_steps.push("      z_top:     ${rs_fmt_3(zt)}mm\n")
                     op2_steps.push("      z_bottom:  ${rs_fmt_3(zb)}mm\n")
-                    op2_steps.push("      step_down: ${rs_fmt_3(hsd)}mm\n")
-                    op2_steps.push("      step_over: 55%\n")
                     op2_steps.push("    }\n")
                     op2_steps.push("  }\n")
                 }
@@ -7764,20 +7894,21 @@ priv fn extract_compound_fragment_from_tris_impl(
         }
     }
 
+    let (contours_i, op1_steps_i, op2_steps_i) = rs_intern_contours_dsl(contours, op1_steps, op2_steps)
     let tools_dsl = ""
     for ti in 0..tool_names.len() {
         let d = tool_dias[ti]
         let (fl, rc) = d2cnc_defeature_cam.cam_common.law3_clamp_mill_lengths(d, tool_flutes[ti], tool_reaches[ti])
-        let gl = rc + 50.0
         let hd = std.f64.max(d + 2.0, 6.0)
-        tools_dsl.push("  tool ${tool_names[ti]} { type: flat_end_mill, dia: ${rs_fmt_2(d)}mm, flutes: 3, flute_len: ${rs_fmt_2(fl)}mm, reach: ${rs_fmt_2(rc)}mm, shank_dia: ${rs_fmt_2(d)}mm, holder_dia: ${rs_fmt_2(hd)}mm, holder_len: 40mm, gauge_len: ${rs_fmt_2(gl)}mm, center_cutting: true }\n")
+        let hd_str = if hd < 32.0 { ", holder_dia: ${rs_fmt_2(hd)}mm" } else { "" }
+        tools_dsl.push("  tool ${tool_names[ti]} { type: flat_end_mill, dia: ${rs_fmt_2(d)}mm, flute_len: ${rs_fmt_2(fl)}mm, reach: ${rs_fmt_2(rc)}mm${hd_str} }\n")
     }
-    mut_summary.cnc_bytes = tools_dsl.len() + contours.len() + op1_steps.len() + op2_steps.len()
+    mut_summary.cnc_bytes = tools_dsl.len() + contours_i.len() + op1_steps_i.len() + op2_steps_i.len()
     .Ok(CompoundSlicerFragment {
         tools_dsl,
-        contours_dsl: contours,
-        op1_steps_dsl: op1_steps,
-        op2_steps_dsl: op2_steps,
+        contours_dsl: contours_i,
+        op1_steps_dsl: op1_steps_i,
+        op2_steps_dsl: op2_steps_i,
         summary: mut_summary,
     })
 }
