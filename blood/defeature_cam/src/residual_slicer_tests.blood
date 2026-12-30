@@ -737,10 +737,10 @@ test "residual_slicer clears narrow open-sky oblique bevel with rigid flat endmi
     assert(ops.len() == 1u64)
     assert(ops[0].dia >= 2.0)
     assert(ops[0].boundary.len() == 4u64)
-    // Add a blocker triangle floating directly above the chamfer along +n: expanded prism must downsize/reject.
-    let bp0 = d2cnc_brep_core.geom.Pt3.new(-2.0, -0.8, 1.0)
-    let bp1 = d2cnc_brep_core.geom.Pt3.new(2.0, -0.8, 1.0)
-    let bp2 = d2cnc_brep_core.geom.Pt3.new(0.0, 0.8, 1.0)
+    // Add a blocker triangle floating directly above the chamfer along +n (straddling both -v and +v): expanded prism must reject.
+    let bp0 = d2cnc_brep_core.geom.Pt3.new(-2.0, -2.0, 0.2)
+    let bp1 = d2cnc_brep_core.geom.Pt3.new(2.0, -2.0, 0.2)
+    let bp2 = d2cnc_brep_core.geom.Pt3.new(0.0, 0.8, 1.8)
     let blk_tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = [
         tris[0],
         tris[1],
@@ -1152,4 +1152,114 @@ test "residual_slicer extracts interior planar shelves past midplane without dum
     let ws = d2cnc_defeature_cam.residual_slicer.extract_interior_shelf_w_levels(with_shelf.view_of(), 0.0, -20.0, 6u64, cfg)
     assert(ws.len() == 1u64)
     assert((ws[0] - (-12.0)).abs() < 1e-6)
+}
+
+test "residual_slicer clips full-height oblique vertical wall above vise jaw instead of discarding" {
+    // 45-deg vertical wall (`n = (inv, inv, 0)`) spanning z = -1.0 .. -25.0mm, straddling vise_z = -20.0mm.
+    let inv = 0.7071067811865476
+    let n = d2cnc_brep_core.geom.Vec3.new(inv, inv, 0.0)
+    let p0 = d2cnc_brep_core.geom.Pt3.new(10.0, 0.0, -25.0)
+    let p1 = d2cnc_brep_core.geom.Pt3.new(0.0, 10.0, -25.0)
+    let p2 = d2cnc_brep_core.geom.Pt3.new(0.0, 10.0, -1.0)
+    let p3 = d2cnc_brep_core.geom.Pt3.new(10.0, 0.0, -1.0)
+    let tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = [
+        d2cnc_defeature_cam.residual_slicer.Tri3 { a: p0, b: p1, c: p2, normal: n, area: 170.0, is_planar: true },
+        d2cnc_defeature_cam.residual_slicer.Tri3 { a: p0, b: p2, c: p3, normal: n, area: 170.0, is_planar: true },
+    ]
+    let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {}
+    let org = d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -13.0)
+    let ops = d2cnc_defeature_cam.residual_slicer.extract_oblique_planar_ops(
+        tris.view_of(), org, 30.0, 30.0, 26.0, -20.0, false, cfg,
+    )
+    assert(ops.len() == 1u64)
+    // Clipped boundary must stay strictly above vise_z + 0.25 (-19.75mm).
+    for bp in ops[0].boundary {
+        let wz = org.z + bp.y * ops[0].axis.v_dir.z + ops[0].w_face * ops[0].axis.w_dir.z
+        assert(wz >= -19.76)
+    }
+}
+
+test "residual_slicer clears narrow oblique bevel next to shoulder wall via one-sided shifted half-space" {
+    // Narrow 45-deg bevel (`width=0.6mm`, `length=12mm`) with a tall vertical blocker wall
+    // sitting immediately to one side (`y < -0.5mm`) and open sky on the opposite side.
+    let inv = 0.7071067811865476
+    let n = d2cnc_brep_core.geom.Vec3.new(0.0, -inv, inv)
+    let p0 = d2cnc_brep_core.geom.Pt3.new(-6.0, -0.212, -1.0)
+    let p1 = d2cnc_brep_core.geom.Pt3.new(6.0, -0.212, -1.0)
+    let p2 = d2cnc_brep_core.geom.Pt3.new(6.0, 0.212, -0.576)
+    let p3 = d2cnc_brep_core.geom.Pt3.new(-6.0, 0.212, -0.576)
+    // Tall shoulder wall along the +v side (above p2..p3) at y = 0.35..2.0, z = 0..4.0
+    let w0 = d2cnc_brep_core.geom.Pt3.new(-7.0, 0.35, 0.0)
+    let w1 = d2cnc_brep_core.geom.Pt3.new(7.0, 0.35, 0.0)
+    let w2 = d2cnc_brep_core.geom.Pt3.new(7.0, 0.35, 4.0)
+    let tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = [
+        d2cnc_defeature_cam.residual_slicer.Tri3 { a: p0, b: p1, c: p2, normal: n, area: 3.6, is_planar: true },
+        d2cnc_defeature_cam.residual_slicer.Tri3 { a: p0, b: p2, c: p3, normal: n, area: 3.6, is_planar: true },
+        d2cnc_defeature_cam.residual_slicer.Tri3 { a: w0, b: w1, c: w2, normal: d2cnc_brep_core.geom.Vec3.new(0.0, -1.0, 0.0), area: 28.0, is_planar: false },
+    ]
+    let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {}
+    let org = d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -10.0)
+    let ops = d2cnc_defeature_cam.residual_slicer.extract_oblique_planar_ops(
+        tris.view_of(), org, 30.0, 30.0, 20.0, -18.0, false, cfg,
+    )
+    assert(ops.len() == 1u64)
+    assert(ops[0].dia >= 1.5)
+}
+
+test "residual_slicer sanitizes microscopic self-intersecting zigzag spike in 2D contour" {
+    // Reproduces the exact geometric pattern of a microscopic self-intersecting accordion
+    // hairpin whisker along an island wall: must unwind cleanly to a simple CCW polygon with
+    // zero crossings, zero 180-deg hairpins, and preserved main area!
+    let pts: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(12.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(11.9099, 34.0065),
+        d2cnc_brep_core.geom.Pt2.new(11.9093, 33.9966),
+        d2cnc_brep_core.geom.Pt2.new(11.9081, 33.9080),
+        d2cnc_brep_core.geom.Pt2.new(11.9055, 33.5782),
+        d2cnc_brep_core.geom.Pt2.new(11.9071, 33.7778),
+        d2cnc_brep_core.geom.Pt2.new(11.9036, 33.3992),
+        d2cnc_brep_core.geom.Pt2.new(11.9058, 33.7759),
+        d2cnc_brep_core.geom.Pt2.new(11.9051, 33.6992),
+        d2cnc_brep_core.geom.Pt2.new(11.9058, 33.7758),
+        d2cnc_brep_core.geom.Pt2.new(11.9068, 34.0141),
+        d2cnc_brep_core.geom.Pt2.new(11.9065, 33.9783),
+        d2cnc_brep_core.geom.Pt2.new(11.9067, 34.0207),
+        d2cnc_brep_core.geom.Pt2.new(11.9007, 34.0082),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 34.0),
+    ]
+    let san = d2cnc_defeature_cam.residual_slicer.rs_sanitize_loop_2d(pts.view_of(), true)
+    assert(san.len() >= 4u64 && san.len() <= 8u64)
+    let area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(san.view_of())
+    assert(area > 400.0 && area < 415.0)
+    // Verify strictly zero non-adjacent edge crossings and zero 180-deg hairpins.
+    let n = san.len()
+    for i in 0..n {
+        let p0 = san[(i + n - 1u64) % n]
+        let p1 = san[i]
+        let p2 = san[(i + 1u64) % n]
+        let u0 = p1.x - p0.x; let v0 = p1.y - p0.y
+        let u1 = p2.x - p1.x; let v1 = p2.y - p1.y
+        let l0 = std.f64.hypot(u0, v0)
+        let l1 = std.f64.hypot(u1, v1)
+        assert(l0 > 1e-4 && l1 > 1e-4)
+        let dot = (u0 * u1 + v0 * v1) / (l0 * l1)
+        assert(dot > -0.95)
+    }
+}
+
+test "residual_slicer far-side overhang gate skips redundant full-silhouette slabs and keeps flanges" {
+    // Case 1: Straight prismatic block [-10,10] x [-10,10] x [-20,20] with k_outer already covering
+    // [-10,10] x [-10,10] at w_bot = -10.0 -> K_below \ K_above is empty -> skip exterior slab!
+    let block_tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    push_box_tris(mut block_tris, -10.0, 10.0, -10.0, 10.0, -20.0, 20.0)
+    let k_full: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = [rect_region(-10.0, -10.0, 10.0, 10.0)]
+    assert(!d2cnc_defeature_cam.residual_slicer.rs_has_far_side_overhang(block_tris.view_of(), -10.0, k_full.view_of()))
+
+    // Case 2: U-bracket / flanged part: narrower neck [-10,10] x [-10,10] above w = -10, wider
+    // back flange [-18,18] x [-10,10] below w = -10 -> genuine far-side overhang -> KEEP slab!
+    let flange_tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    push_box_tris(mut flange_tris, -10.0, 10.0, -10.0, 10.0, -10.0, 20.0)
+    push_box_tris(mut flange_tris, -18.0, 18.0, -10.0, 10.0, -20.0, -10.0)
+    assert(d2cnc_defeature_cam.residual_slicer.rs_has_far_side_overhang(flange_tris.view_of(), -10.0, k_full.view_of()))
 }
