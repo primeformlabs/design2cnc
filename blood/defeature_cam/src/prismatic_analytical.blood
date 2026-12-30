@@ -490,7 +490,7 @@ priv fn pa_append_oblique_hole_axes(
                 let merged = false
                 for ci in 0..c_dirs.len() {
                     let dot_c = (c_dirs[ci]).dot(dir_c)
-                    let match_c = if is_h { dot_c.abs() >= 0.9998 } else { dot_c >= 0.9998 }
+                    let match_c = if is_h { dot_c.abs() >= 0.99998 } else { dot_c >= 0.99998 }
                     if match_c {
                         c_cnts[ci] += 1u64
                         c_areas[ci] += f_area
@@ -5136,11 +5136,29 @@ priv fn pa_stage_planar_pockets(
         if sid >= snap.surfaces.len() { continue }
         let .Plane { frame: pf } = snap.surfaces[sid] else { continue }
 
-        let n = pa_world_to_frame_vec(stock_to_op1, pf.z_dir)
+        let n = pa_unit(pa_world_to_frame_vec(stock_to_op1, pf.z_dir))
         if !fr.forward { n = (n).neg() }
         let .Some(ax_i) = pa_match_axis(n, axes, cfg.axis_cos_tol) else { continue }
         let ca = axes[ax_i.to_u64()]
         if !cfg.enable_side_axes && !ca.is_op1_z && !ca.is_op2_z { continue }
+        // Strict normal & flatness check on oblique 3+2 axes (`ax_i >= 6`): a `1.2°` tilt mismatch
+        // between face normal and `ca.w` gouges a sloped pad by `W * sin(theta) > 0.008mm`!
+        let obl_w_mid = 0.0
+        let has_obl_w = false
+        if ax_i >= 6u8 {
+            if (n).dot(ca.w) < 0.9999 { continue }
+            if fi < cloud.face_pts_op1.len() && !cloud.face_pts_op1[fi].is_empty() {
+                let w_fmin = 1e30; let w_fmax = -1e30
+                for pw_f in cloud.face_pts_op1[fi] {
+                    let wf = pw_f.x * ca.w.x + pw_f.y * ca.w.y + pw_f.z * ca.w.z
+                    if wf < w_fmin { w_fmin = wf }
+                    if wf > w_fmax { w_fmax = wf }
+                }
+                if w_fmax - w_fmin > 0.010 { continue }
+                obl_w_mid = 0.5 * (w_fmin + w_fmax)
+                has_obl_w = true
+            }
+        }
 
         let ol_idx = fr.outer_loop.to_u64()
         let used_obl_bbox = false
@@ -5198,7 +5216,11 @@ priv fn pa_stage_planar_pockets(
         if (ol_lp.signed_area).abs() < cfg.min_pocket_area_mm2 { continue }
 
         let po = pa_world_to_frame_pt(stock_to_op1, pf.origin)
-        let z_bot_p = po.x * ca.w.x + po.y * ca.w.y + po.z * ca.w.z
+        let z_bot_p = if has_obl_w {
+            obl_w_mid
+        } else {
+            po.x * ca.w.x + po.y * ca.w.y + po.z * ca.w.z
+        }
         // Stock exterior bound along this axis (use exact local ray-AABB exit for oblique 3+2 pads!).
         let (_, z_ext_glob) = pa_axis_stock_bounds(ca.w, stock_half_x, stock_half_y, op1_z_top, op1_z_bot)
         let z_ext = if ax_i >= 6u8 {
