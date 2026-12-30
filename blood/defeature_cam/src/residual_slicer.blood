@@ -6907,13 +6907,13 @@ priv fn rs_emit_hole_corner_finish(
     tri_grid: RsTriGrid2D,
     cfg: ResidualSlicerConfig,
 ) {
-    if !cfg.enable_micro_rest_machining || rough_dia <= 1.1 { return }
+    if !cfg.enable_micro_rest_machining || rough_dia <= 0.35 { return }
     let depth = z_top - z_bot
     if depth < 0.08 { return }
     let cusp = rs_hole_max_concave_cusp(outer, rough_dia)
     if cusp <= 0.04 { return }
     let hbb = rs_pt2_bbox(outer)
-    let eff_min_f = if depth <= 1.2 { std.f64.min(cfg.min_tool_dia_mm, 0.3) } else { cfg.min_tool_dia_mm }
+    let eff_min_f = if depth <= 3.0 { std.f64.min(cfg.min_tool_dia_mm, 0.3) } else { cfg.min_tool_dia_mm }
     let global_cap = std.f64.max(req_rc, depth)
     let cands: [f64; 14] = [0.3, 0.4, 0.5, 0.8, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0]
     let f_dia: f64 = 0.0
@@ -6938,13 +6938,13 @@ priv fn rs_emit_hole_corner_finish(
     let t_rcs: Vec<f64> = [fin_rc]
     // Progressive upper-zone rigid corner cleanup under Law 3 Option A (`reach <= 8×D`, up to 2 tiers).
     if depth > 1.2 && rs_hole_max_concave_cusp(outer, f_dia) > 0.04 {
-        let u_cands: [f64; 9] = [6.0, 5.0, 4.0, 3.0, 2.0, 1.5, 1.0, 0.8, 0.5]
+        let u_cands: [f64; 11] = [6.0, 5.0, 4.0, 3.0, 2.0, 1.5, 1.0, 0.8, 0.5, 0.4, 0.3]
         let cur_dia = f_dia
         let tiers_added: u64 = 0u64
         for cd in u_cands {
             if tiers_added >= 2u64 { break }
-            if cd < cfg.min_tool_dia_mm { continue }
-            if cd >= cur_dia - 0.15 { continue }
+            if cd < 0.3 { continue }
+            if cd >= cur_dia - 0.10 { continue }
             let loc_obs = rs_local_holder_obstacle_w_grid(tris, tri_grid, hbb, outer, z_top, cd)
             let top_clr = std.f64.max(loc_obs - z_top, 0.0)
             let rc_p = rs_law3_rc_pad(cd)
@@ -7044,11 +7044,12 @@ priv fn rs_emit_slab_rest_ops(
     // rather than raw cleared-air stock height.
     if rough_dia >= 5.0 && ux0.is_finite() && (islands.len() >= 2u64 || !extract_concave_corner_rest_windows(islands, rough_dia, depth + 1.0, 1u64).is_empty()) {
         let ubb = (ux0, ux1, uy0, uy1)
-        let cands: [f64; 14] = [0.5, 0.8, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0]
+        let eff_min_s = if depth <= 3.0 { std.f64.min(cfg.min_tool_dia_mm, 0.3) } else { cfg.min_tool_dia_mm }
+        let cands: [f64; 16] = [0.3, 0.4, 0.5, 0.8, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0]
         let f_dia: f64 = 0.0
         let f_base_rc: f64 = depth
         for cd in cands {
-            if cd < cfg.min_tool_dia_mm { continue }
+            if cd < eff_min_s { continue }
             if cd >= rough_dia - 0.5 { continue }
             let rc_p = rs_law3_rc_pad(cd)
             if depth + rc_p > d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * cd { continue }
@@ -7062,7 +7063,7 @@ priv fn rs_emit_slab_rest_ops(
         if f_dia > 0.0 {
             emitted_f_dia = f_dia
             let fin_rc = f_base_rc + rs_law3_rc_pad(f_dia)
-            let pad = f_dia + 0.5
+            let pad = std.f64.max(f_dia, 0.5) + 0.5
             let bnm = "${id_prefix}_rf"
             emit_rect_contour(mut contours, bnm.clone(), ux0 - pad, ux1 + pad, uy0 - pad, uy1 + pad)
             let t_dias: Vec<f64> = [f_dia]
@@ -7140,7 +7141,8 @@ priv fn rs_emit_slab_rest_ops(
     if wins.is_empty() { return }
     let isl_bbs: Vec<(f64, f64, f64, f64)> = Vec.with_capacity(islands.len())
     for ii in 0..islands.len() { isl_bbs.push(rs_pt2_bbox(islands[ii].outer.view_of())) }
-    let w_cands: [f64; 10] = [0.5, 0.8, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0]
+    let w_cands: [f64; 12] = [0.3, 0.4, 0.5, 0.8, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0]
+    let eff_min_w = if depth <= 3.0 { std.f64.min(cfg.min_tool_dia_mm, 0.3) } else { cfg.min_tool_dia_mm }
     for wi in 0..wins.len() {
         let w = wins[wi]
         let wbb = (w.x0, w.x1, w.y0, w.y1)
@@ -7154,7 +7156,7 @@ priv fn rs_emit_slab_rest_ops(
         let loc_dia: f64 = 0.0
         let loc_rc: f64 = depth
         for cd in w_cands {
-            if cd < cfg.min_tool_dia_mm { continue }
+            if cd < eff_min_w { continue }
             if cd >= eff_rough - 0.35 { continue }
             let rc_p_w = rs_law3_rc_pad(cd)
             if depth + rc_p_w > d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * cd { continue }
