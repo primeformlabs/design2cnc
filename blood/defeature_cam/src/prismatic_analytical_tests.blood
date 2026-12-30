@@ -146,3 +146,47 @@ test "prismatic_analytical dense contour snapping and covered_mask parity" {
     )
     assert dsl.contains("circle center: (-4.0000mm, 6.0000mm), dia: 24.0000mm")
 }
+
+test "prismatic_analytical pre-tessellated mesh reuse matches internal tessellation" {
+    let raw = d2cnc_brep_core.topo.make_unit_box_unchecked(50.0, 35.0, 14.0)
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let vbrep = match d2cnc_brep_core.validate.validate_brep(move raw, .Full, mut fuel) {
+        .Ok(v) => move v,
+        .Err((bad, _)) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move bad)
+            assert false
+            return
+        }
+    }
+    let .Ok(bb) = d2cnc_brep_core.measure.compute_bbox(vbrep, true) else {
+        assert false
+        return
+    }
+    let tol = d2cnc_tess_core.mesh.MeshTolerance {
+        linear_deflection_mm: 0.015,
+        angular_deflection_rad: 0.08,
+        relative: false,
+    }
+    let .Ok(tp) = d2cnc_tess_core.mesh.plan_tessellation(vbrep, tol, bb.diagonal()) else {
+        assert false
+        return
+    }
+    let .Ok(cert) = d2cnc_tess_core.mesh.evaluate_tessellation(move tp, mut fuel) else {
+        assert false
+        return
+    }
+    let frame = d2cnc_defeature_cam.prismatic_analytical.choose_prismatic_frame(vbrep.snap)
+    let cfg = d2cnc_defeature_cam.prismatic_analytical.AnalyticalPrismaticConfig {
+        program_name: "PreMeshBox",
+    }
+    let res_int = d2cnc_defeature_cam.prismatic_analytical.synthesize_analytical_prismatic(vbrep.snap, frame, cfg)
+    let res_ext = d2cnc_defeature_cam.prismatic_analytical.synthesize_analytical_prismatic_with_mesh(vbrep.snap, frame, cfg, cert.mesh)
+    assert res_ext.total_faces == res_int.total_faces
+    assert res_ext.covered_faces == res_int.covered_faces
+    assert res_ext.outer_tier_count == res_int.outer_tier_count
+    assert res_ext.dsl == res_int.dsl
+    // Intent-only ClearNC: boilerplate speed/feed/coolant omitted (`auto_params` populates them).
+    assert !res_int.dsl.contains("speed:")
+    assert !res_int.dsl.contains("feed:")
+    assert !res_int.dsl.contains("coolant:")
+}

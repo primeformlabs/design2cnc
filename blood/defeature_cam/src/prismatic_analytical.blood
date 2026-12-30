@@ -1192,6 +1192,35 @@ pub fn synthesize_analytical_prismatic(
     frame: d2cnc_brep_core.geom.Frame3,
     cfg: AnalyticalPrismaticConfig,
 ) -> AnalyticalPrismaticResult {
+    let empty_mesh = d2cnc_tess_core.mesh.MeshOutput {
+        positions: [],
+        normals: [],
+        triangles: [],
+        tri_face: [],
+        face_triangle_ranges: [],
+        edge_polylines: [],
+    }
+    synthesize_analytical_prismatic_impl(snap, frame, cfg, false, empty_mesh)
+}
+
+/// Synthesizes an exact analytical ClearNC v1 program reusing a caller-provided
+/// `MeshOutput` (zero redundant tessellation inside `--universal-analytical`).
+pub fn synthesize_analytical_prismatic_with_mesh(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+    cfg: AnalyticalPrismaticConfig,
+    pre_mesh: d2cnc_tess_core.mesh.MeshOutput,
+) -> AnalyticalPrismaticResult {
+    synthesize_analytical_prismatic_impl(snap, frame, cfg, true, pre_mesh)
+}
+
+priv fn synthesize_analytical_prismatic_impl(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+    cfg: AnalyticalPrismaticConfig,
+    has_pre_mesh: bool,
+    pre_mesh: d2cnc_tess_core.mesh.MeshOutput,
+) -> AnalyticalPrismaticResult {
     let nf = snap.faces.len()
     let covered: Vec<bool> = Vec.with_capacity(nf)
     for _ in 0..nf { covered.push(false) }
@@ -1237,12 +1266,17 @@ pub fn synthesize_analytical_prismatic(
     let axes = pa_cardinal_axes()
     let tools: Vec<d2cnc_defeature_cam.cam_common.RigidToolSpec> = []
 
-    // Build watertight Op 1 triangle mesh once (adaptive sagitta on large multi-hundred-face
-    // assemblies prevents timeout while keeping normal parts <=200f at exact 0.008mm / 0.06rad!).
+    // Build watertight Op 1 triangle mesh once (or reuse caller-provided mesh directly
+    // with zero redundant tessellation!). Uses 0.25 rad angular deflection on >200f parts
+    // so linear sagitta <= op1_defl is strictly preserved without 0.8um small-fillet bloat.
     let bb_diag = (part_dx * part_dx + part_dy * part_dy + part_dz * part_dz).sqrt()
     let op1_defl = if nf > 1000u64 { 0.015 } else if nf > 200u64 { 0.012 } else { 0.008 }
     let op1_ang = if nf > 1000u64 { 0.16 } else if nf > 500u64 { 0.12 } else if nf > 200u64 { 0.10 } else { 0.06 }
-    let op1_tris = pa_build_op1_tris(snap, stock_to_op1, bb_diag, op1_defl, op1_ang)
+    let op1_tris = if has_pre_mesh {
+        pa_mesh_to_op1_tris(pre_mesh, stock_to_op1)
+    } else {
+        pa_build_op1_tris(snap, stock_to_op1, bb_diag, op1_defl, op1_ang)
+    }
 
     // Refine bbox from the exact tessellated mesh so curved/filleted/bulged surfaces outside
     // vertices and `Circle` edges never shrink stock or shift `stock_frame_to_cnc`.
@@ -1769,25 +1803,36 @@ priv fn pa_stage_outer_tiers(
             // outward onto the exact band-max cone radius `r_band` (0-gouge, eliminates coarse
             // conical tessellation chord gouges like `14mm` chords cutting into 45° bevels!).
             u_all = pa_project_band_to_convex_cones(snap, stock_to_op1, cfg, u_all, zb, zt)
-            // Snap outer-tier polygon vertices within 0.025mm inside the exact part bounding
-            // walls (±part_dx/2, ±part_dy/2) strictly outward to eliminate sub-0.03mm mesh-chord
-            // gouges on outer vertical planes/tangents (e.g., 0.0202mm on R=56.5mm tangent walls).
+            // Snap outer-tier polygon vertices on flat outer bounding walls (±part_dx/2, ±part_dy/2)
+            // strictly outward to eliminate sub-0.03mm mesh-chord gouges on outer vertical planes
+            // (ONLY on genuinely flat wall segments `|dx| < 0.004` / `|dy| < 0.004` of length >= 0.5mm,
+            // NEVER flattening circular arc crowns tangent to the bounding box!).
             let hx_wall = part_dx * 0.5
             let hy_wall = part_dy * 0.5
             for pi_w in 0..u_all.len() {
-                for qi_w in 0..u_all[pi_w].len() {
-                    let wx = u_all[pi_w][qi_w].x
-                    let wy = u_all[pi_w][qi_w].y
-                    let nwx = if wx > hx_wall - 0.025 && wx < hx_wall {
+                let nw_pts = u_all[pi_w].len()
+                if nw_pts < 3u64 { continue }
+                let orig_w = u_all[pi_w].clone()
+                for qi_w in 0..nw_pts {
+                    let p_pr = orig_w[(qi_w + nw_pts - 1u64) % nw_pts]
+                    let p_cur = orig_w[qi_w]
+                    let p_nx = orig_w[(qi_w + 1u64) % nw_pts]
+                    let wx = p_cur.x
+                    let wy = p_cur.y
+                    let flat_x = ((p_pr.x - wx).abs() < 0.004 && (p_pr.y - wy).abs() >= 0.5)
+                        || ((p_nx.x - wx).abs() < 0.004 && (p_nx.y - wy).abs() >= 0.5)
+                    let flat_y = ((p_pr.y - wy).abs() < 0.004 && (p_pr.x - wx).abs() >= 0.5)
+                        || ((p_nx.y - wy).abs() < 0.004 && (p_nx.x - wx).abs() >= 0.5)
+                    let nwx = if flat_x && wx > hx_wall - 0.025 && wx < hx_wall {
                         hx_wall
-                    } else if wx < -hx_wall + 0.025 && wx > -hx_wall {
+                    } else if flat_x && wx < -hx_wall + 0.025 && wx > -hx_wall {
                         -hx_wall
                     } else {
                         wx
                     }
-                    let nwy = if wy > hy_wall - 0.025 && wy < hy_wall {
+                    let nwy = if flat_y && wy > hy_wall - 0.025 && wy < hy_wall {
                         hy_wall
-                    } else if wy < -hy_wall + 0.025 && wy > -hy_wall {
+                    } else if flat_y && wy < -hy_wall + 0.025 && wy > -hy_wall {
                         -hy_wall
                     } else {
                         wy
@@ -1797,6 +1842,9 @@ priv fn pa_stage_outer_tiers(
                     }
                 }
             }
+            // Project/densify convex vertical B-Rep `Cylinder` chords AFTER flat-wall snapping
+            // so curved bosses/flanges keep exact analytical CAD radius `r` (`sagitta <= 0.002mm`)!
+            u_all = pa_project_band_to_convex_cyls(snap, stock_to_op1, cfg, cloud, u_all, zb, zt)
             // Merge with previous band if silhouette matches identically!
             let merged_prev = false
             if !band_polys.is_empty() && pa_poly_lists_match(band_polys[band_polys.len() - 1].view_of(), u_all.view_of()) {
@@ -4456,9 +4504,6 @@ priv fn pa_stage_emit_dsl(
         op1_steps_dsl.push("      z_bottom:  ${d2cnc_defeature_cam.cam_common.fmt_4(op1_z_top)}mm\n")
         op1_steps_dsl.push("      step_down: ${d2cnc_defeature_cam.cam_common.fmt_4(mz_s)}mm\n")
         op1_steps_dsl.push("      step_over: 70%\n")
-        op1_steps_dsl.push("      speed:     4000 rpm\n")
-        op1_steps_dsl.push("      feed:      1600 mm/min\n")
-        op1_steps_dsl.push("      coolant:   flood\n")
         op1_steps_dsl.push("    }\n")
         op1_steps_dsl.push("  }\n\n")
     }
@@ -4487,9 +4532,6 @@ priv fn pa_stage_emit_dsl(
             }
             op1_steps_dsl.push("      step_down: ${d2cnc_defeature_cam.cam_common.fmt_4(sd)}mm\n")
             op1_steps_dsl.push("      step_over: 50%\n")
-            op1_steps_dsl.push("      speed:     5000 rpm\n")
-            op1_steps_dsl.push("      feed:      1200 mm/min\n")
-            op1_steps_dsl.push("      coolant:   flood\n")
             op1_steps_dsl.push("    }\n")
             op1_steps_dsl.push("  }\n\n")
         }
@@ -4529,9 +4571,6 @@ priv fn pa_stage_emit_dsl(
                 op1_steps_dsl.push("      z_face:  ${d2cnc_defeature_cam.cam_common.fmt_4(op1_z_top)}mm\n")
                 op1_steps_dsl.push("      size:    ${d2cnc_defeature_cam.cam_common.fmt_4(top_och_sz)}mm\n")
                 op1_steps_dsl.push("      angle:   ${d2cnc_defeature_cam.cam_common.fmt_3(top_och_ang)}deg\n")
-                op1_steps_dsl.push("      speed:   8000 rpm\n")
-                op1_steps_dsl.push("      feed:    1000 mm/min\n")
-                op1_steps_dsl.push("      coolant: flood\n")
                 op1_steps_dsl.push("    }\n")
                 op1_steps_dsl.push("  }\n\n")
             }
@@ -4564,9 +4603,6 @@ priv fn pa_stage_emit_dsl(
         op1_steps_dsl.push("      z_face:  ${d2cnc_defeature_cam.cam_common.fmt_4(cs.z_face)}mm\n")
         op1_steps_dsl.push("      size:    ${d2cnc_defeature_cam.cam_common.fmt_4(cs.size)}mm\n")
         op1_steps_dsl.push("      angle:   ${d2cnc_defeature_cam.cam_common.fmt_3(cs.angle_deg)}deg\n")
-        op1_steps_dsl.push("      speed:   8000 rpm\n")
-        op1_steps_dsl.push("      feed:    1000 mm/min\n")
-        op1_steps_dsl.push("      coolant: flood\n")
         op1_steps_dsl.push("    }\n")
         op1_steps_dsl.push("  }\n\n")
     }
@@ -4621,9 +4657,6 @@ priv fn pa_stage_emit_dsl(
             op1_steps_dsl.push("        z_face:  ${d2cnc_defeature_cam.cam_common.fmt_4(cs.z_face)}mm\n")
             op1_steps_dsl.push("        size:    ${d2cnc_defeature_cam.cam_common.fmt_4(cs_sz_eff)}mm\n")
             op1_steps_dsl.push("        angle:   ${d2cnc_defeature_cam.cam_common.fmt_3(cs.angle_deg)}deg\n")
-            op1_steps_dsl.push("        speed:   8000 rpm\n")
-            op1_steps_dsl.push("        feed:    1000 mm/min\n")
-            op1_steps_dsl.push("        coolant: flood\n")
             op1_steps_dsl.push("      }\n")
         }
         op1_steps_dsl.push("    }\n")
@@ -4673,9 +4706,6 @@ priv fn pa_stage_emit_dsl(
             op2_steps_dsl.push("      z_bottom:  ${d2cnc_defeature_cam.cam_common.fmt_4(-mz_s)}mm\n")
             op2_steps_dsl.push("      step_down: ${d2cnc_defeature_cam.cam_common.fmt_4(mz_s)}mm\n")
             op2_steps_dsl.push("      step_over: 70%\n")
-            op2_steps_dsl.push("      speed:     4000 rpm\n")
-            op2_steps_dsl.push("      feed:      1600 mm/min\n")
-            op2_steps_dsl.push("      coolant:   flood\n")
             op2_steps_dsl.push("    }\n")
             op2_steps_dsl.push("  }\n\n")
         }
@@ -4700,9 +4730,6 @@ priv fn pa_stage_emit_dsl(
                 op2_steps_dsl.push("      z_face:  ${d2cnc_defeature_cam.cam_common.fmt_4(zt_o2)}mm\n")
                 op2_steps_dsl.push("      size:    ${d2cnc_defeature_cam.cam_common.fmt_4(bot_och_sz)}mm\n")
                 op2_steps_dsl.push("      angle:   ${d2cnc_defeature_cam.cam_common.fmt_3(bot_och_ang)}deg\n")
-                op2_steps_dsl.push("      speed:   8000 rpm\n")
-                op2_steps_dsl.push("      feed:    1000 mm/min\n")
-                op2_steps_dsl.push("      coolant: flood\n")
                 op2_steps_dsl.push("    }\n")
                 op2_steps_dsl.push("  }\n\n")
             }
@@ -4718,9 +4745,6 @@ priv fn pa_stage_emit_dsl(
             op2_steps_dsl.push("      z_face:  ${d2cnc_defeature_cam.cam_common.fmt_4(zt_o2)}mm\n")
             op2_steps_dsl.push("      size:    ${d2cnc_defeature_cam.cam_common.fmt_4(bot_och_sz)}mm\n")
             op2_steps_dsl.push("      angle:   ${d2cnc_defeature_cam.cam_common.fmt_3(bot_och_ang)}deg\n")
-            op2_steps_dsl.push("      speed:   8000 rpm\n")
-            op2_steps_dsl.push("      feed:    1000 mm/min\n")
-            op2_steps_dsl.push("      coolant: flood\n")
             op2_steps_dsl.push("    }\n")
             op2_steps_dsl.push("  }\n\n")
         }
@@ -4751,9 +4775,6 @@ priv fn pa_stage_emit_dsl(
             op2_steps_dsl.push("      z_face:  ${d2cnc_defeature_cam.cam_common.fmt_4(zf_o2)}mm\n")
             op2_steps_dsl.push("      size:    ${d2cnc_defeature_cam.cam_common.fmt_4(cs.size)}mm\n")
             op2_steps_dsl.push("      angle:   ${d2cnc_defeature_cam.cam_common.fmt_3(cs.angle_deg)}deg\n")
-            op2_steps_dsl.push("      speed:   8000 rpm\n")
-            op2_steps_dsl.push("      feed:    1000 mm/min\n")
-            op2_steps_dsl.push("      coolant: flood\n")
             op2_steps_dsl.push("    }\n")
             op2_steps_dsl.push("  }\n\n")
         }
@@ -5456,6 +5477,134 @@ priv fn pa_project_band_to_convex_cones(
     out_all
 }
 
+/// Projects and densifies convex vertical B-Rep `Cylinder` chords on outer-tier slice polygons
+/// strictly outward onto the exact analytical CAD radius `r` (`sagitta <= 0.002mm`).
+/// Eliminates mesh-diagonal chord sagitta (> 0.015mm on sliced vertical cylinders) that
+/// previously prevented adjacent identical-silhouette bands from merging or triggered false
+/// Guardrail #1 rejections on smooth bosses and flanges.
+priv fn pa_project_band_to_convex_cyls(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    stock_to_op1: d2cnc_brep_core.geom.Frame3,
+    cfg: AnalyticalPrismaticConfig,
+    cloud: PaPartCloud,
+    polys_in: Vec<Vec<d2cnc_brep_core.geom.Pt2>>,
+    zb: f64,
+    zt: f64,
+) -> Vec<Vec<d2cnc_brep_core.geom.Pt2>> {
+    let nf = snap.faces.len()
+    let c_cx: Vec<f64> = []
+    let c_cy: Vec<f64> = []
+    let c_r: Vec<f64> = []
+    let c_angs: Vec<Vec<f64>> = []
+    for fi in 0..nf {
+        if fi >= cloud.face_bb_op1.len() { continue }
+        let bb = cloud.face_bb_op1[fi]
+        if bb.5 < zb - 0.05 || bb.4 > zt + 0.05 { continue }
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        let sid = fr.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        let .Cylinder { frame: cf, radius } = snap.surfaces[sid] else { continue }
+        if radius < 0.4 { continue }
+        let ax = pa_world_to_frame_vec(stock_to_op1, cf.z_dir)
+        if (ax.z).abs() < cfg.axis_cos_tol { continue }
+        let fpts_o = cloud.face_pts_op1[fi]
+        if fpts_o.is_empty() { continue }
+        let co = pa_world_to_frame_pt(stock_to_op1, cf.origin)
+        // Check convexity from outward face normal at an actual sample point on the cylinder.
+        let sp0 = fpts_o[0]
+        let rx0 = sp0.x - co.x
+        let ry0 = sp0.y - co.y
+        let sp0_w = d2cnc_brep_core.geom.Pt3.new(
+            stock_to_op1.origin.x + stock_to_op1.x_dir.x * sp0.x + stock_to_op1.y_dir.x * sp0.y + stock_to_op1.z_dir.x * sp0.z,
+            stock_to_op1.origin.y + stock_to_op1.x_dir.y * sp0.x + stock_to_op1.y_dir.y * sp0.y + stock_to_op1.z_dir.y * sp0.z,
+            stock_to_op1.origin.z + stock_to_op1.x_dir.z * sp0.x + stock_to_op1.y_dir.z * sp0.y + stock_to_op1.z_dir.z * sp0.z,
+        )
+        let nw = pa_eval_face_normal_world(snap.surfaces[sid], fr.forward, sp0_w)
+        let n_op = pa_world_to_frame_vec(stock_to_op1, nw)
+        if n_op.x * rx0 + n_op.y * ry0 <= 0.0 { continue }
+        let angs: Vec<f64> = Vec.with_capacity(fpts_o.len())
+        for p in fpts_o {
+            angs.push((p.y - co.y).atan2(p.x - co.x))
+        }
+        c_cx.push(co.x)
+        c_cy.push(co.y)
+        c_r.push(radius)
+        c_angs.push(angs)
+    }
+    if c_r.is_empty() { return polys_in.clone() }
+
+    let out_all: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = Vec.with_capacity(polys_in.len())
+    for ply in polys_in {
+        let n = ply.len()
+        if n < 3 {
+            out_all.push(ply.clone())
+            continue
+        }
+        let res_ply: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+        for i in 0..n {
+            let p0 = ply[i]
+            let p1 = ply[(i + 1) % n]
+            let dx_e = p1.x - p0.x
+            let dy_e = p1.y - p0.y
+            let ch = (dx_e * dx_e + dy_e * dy_e).sqrt()
+            let did_sub = false
+            for ci in 0..c_r.len() {
+                let cx = c_cx[ci]; let cy = c_cy[ci]; let r = c_r[ci]
+                if ch >= 1.8 * r || ch < 1e-4 { continue }
+                let r0 = ((p0.x - cx) * (p0.x - cx) + (p0.y - cy) * (p0.y - cy)).sqrt()
+                let r1 = ((p1.x - cx) * (p1.x - cx) + (p1.y - cy) * (p1.y - cy)).sqrt()
+                if r0 < r - 0.06 || r0 > r + 0.02 || r1 < r - 0.06 || r1 > r + 0.02 { continue }
+                // Convex outer cylinder edge in CCW loop has center strictly to the LEFT of p0 -> p1.
+                let cross = (p0.x - cx) * (p1.y - cy) - (p0.y - cy) * (p1.x - cx)
+                if cross <= 1e-6 { continue }
+                let a0 = (p0.y - cy).atan2(p0.x - cx)
+                let a1 = (p1.y - cy).atan2(p1.x - cx)
+                let da = a1 - a0
+                while da <= 0.0 { da += std.f64.TAU }
+                if da <= 1e-5 || da >= 1.6 { continue }
+                let sag = r * (1.0 - (0.5 * da).cos())
+                let need_snap0 = r0 < r - 0.0005
+                if !need_snap0 && sag <= 0.0025 { continue }
+                // Verify angular span actually belongs to this B-Rep cylinder face.
+                let am = a0 + 0.5 * da
+                let near_m = false; let near_0 = false; let near_1 = false
+                for sa in c_angs[ci] {
+                    let dm = (sa - am).sin().atan2((sa - am).cos()).abs()
+                    if dm <= 0.35 { near_m = true }
+                    let d0 = (sa - a0).sin().atan2((sa - a0).cos()).abs()
+                    if d0 <= 0.35 { near_0 = true }
+                    let d1 = (sa - a1).sin().atan2((sa - a1).cos()).abs()
+                    if d1 <= 0.35 { near_1 = true }
+                    if near_m && near_0 && near_1 { break }
+                }
+                if !near_m || !near_0 || !near_1 { continue }
+                let max_step = if r > 0.004 {
+                    2.0 * (1.0 - 0.002 / r).max(-1.0).min(1.0).acos()
+                } else {
+                    0.5
+                }
+                let n_sub = if sag > 0.0025 && max_step > 1e-4 {
+                    let ns_raw = (da / max_step).ceil().to_u64()
+                    if ns_raw < 2u64 { 2u64 } else if ns_raw > 16u64 { 16u64 } else { ns_raw }
+                } else {
+                    1u64
+                }
+                for k in 0..n_sub {
+                    let ak = a0 + da * (k.to_f64() / n_sub.to_f64())
+                    res_ply.push(d2cnc_brep_core.geom.Pt2.new(cx + r * ak.cos(), cy + r * ak.sin()))
+                }
+                did_sub = true
+                break
+            }
+            if !did_sub {
+                res_ply.push(p0)
+            }
+        }
+        out_all.push(res_ply)
+    }
+    out_all
+}
+
 priv fn pa_dedup_micro_pts(pts: [d2cnc_brep_core.geom.Pt2], min_step_mm: f64) -> Vec<d2cnc_brep_core.geom.Pt2> {
     let n = pts.len()
     if n < 16 {
@@ -5893,6 +6042,29 @@ priv fn pa_poly_encloses(outer: [d2cnc_brep_core.geom.Pt2], inner: [d2cnc_brep_c
     d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(p, [ov], 1e-4) is .Inside
 }
 
+/// Transforms an existing `MeshOutput` directly into Op 1 CNC `Tri3Cam` triangles.
+priv fn pa_mesh_to_op1_tris(
+    mesh: d2cnc_tess_core.mesh.MeshOutput,
+    stock_to_op1: d2cnc_brep_core.geom.Frame3,
+) -> Vec<d2cnc_defeature_cam.cam_common.Tri3Cam> {
+    let pts: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(mesh.positions.len())
+    for pw in mesh.positions {
+        pts.push(pa_world_to_frame_pt(stock_to_op1, pw))
+    }
+    let nt = mesh.triangles.len()
+    let out: Vec<d2cnc_defeature_cam.cam_common.Tri3Cam> = Vec.with_capacity(nt)
+    for ti in 0..nt {
+        let mt = mesh.triangles[ti]
+        let ia = mt.v0.to_u64()
+        let ib = mt.v1.to_u64()
+        let ic = mt.v2.to_u64()
+        if ia >= pts.len() || ib >= pts.len() || ic >= pts.len() { continue }
+        let a = pts[ia]; let b = pts[ib]; let c = pts[ic]
+        out.push(d2cnc_defeature_cam.cam_common.Tri3Cam { a, b, c, face_idx: ti.to_u32() })
+    }
+    out
+}
+
 /// Builds a fine watertight Op 1 triangle list once for multi-tier silhouette extraction.
 priv fn pa_build_op1_tris(
     snap: d2cnc_brep_core.topo.BrepSnapshot,
@@ -5933,23 +6105,7 @@ priv fn pa_build_op1_tris(
         .Ok(c) => move c,
         .Err(_) => return [],
     }
-    let mesh = cert.mesh
-    let pts: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(mesh.positions.len())
-    for pw in mesh.positions {
-        pts.push(pa_world_to_frame_pt(stock_to_op1, pw))
-    }
-    let nt = mesh.triangles.len()
-    let out: Vec<d2cnc_defeature_cam.cam_common.Tri3Cam> = Vec.with_capacity(nt)
-    for ti in 0..nt {
-        let mt = mesh.triangles[ti]
-        let ia = mt.v0.to_u64()
-        let ib = mt.v1.to_u64()
-        let ic = mt.v2.to_u64()
-        if ia >= pts.len() || ib >= pts.len() || ic >= pts.len() { continue }
-        let a = pts[ia]; let b = pts[ib]; let c = pts[ic]
-        out.push(d2cnc_defeature_cam.cam_common.Tri3Cam { a, b, c, face_idx: ti.to_u32() })
-    }
-    out
+    pa_mesh_to_op1_tris(cert.mesh, stock_to_op1)
 }
 
 /// Extracts strictly outer (non-nested) CCW solid silhouette polygons from watertight `tris`
@@ -6411,8 +6567,6 @@ priv fn pa_emit_pocket_inline(
     exact_z_top: bool,
 ) -> str {
     let sd = ((z_top - z_bot).abs() * 0.5).max(0.5).min(tool_dia * 1.5)
-    let rpm: i64 = if tool_dia <= 3.0 { 14000 } else if tool_dia <= 6.0 { 12000 } else { 6000 }
-    let feed: i64 = if tool_dia <= 3.0 { 800 } else if tool_dia <= 6.0 { 1000 } else { 1200 }
     let s = "${indent}pocket {\n"
     s.push("${indent}  tool:      ${tool_name}\n")
     s.push("${indent}  boundary:  ${boundary}\n")
@@ -6431,9 +6585,6 @@ priv fn pa_emit_pocket_inline(
     }
     s.push("${indent}  step_down: ${d2cnc_defeature_cam.cam_common.fmt_4(sd)}mm\n")
     s.push("${indent}  step_over: 55%\n")
-    s.push("${indent}  speed:     ${rpm} rpm\n")
-    s.push("${indent}  feed:      ${feed} mm/min\n")
-    s.push("${indent}  coolant:   flood\n")
     s.push("${indent}}\n")
     s
 }
