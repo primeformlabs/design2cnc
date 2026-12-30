@@ -10180,6 +10180,100 @@ priv fn pa_translate_loop2(
     d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam { segs: sh_segs })
 }
 
+/// Strict vertex + edge-midpoint + multi-W-slice prism intrusion check complementing
+/// `cam_common.tris_block_prism` (catches protruding corner vertices and long narrow
+/// walls whose triangle centroids lie outside `outer` and miss the 5x5 grid / single mid-plane).
+priv fn pa_pt_in_cut_region(
+    outer: d2cnc_defeature_cam.cam_common.Loop2Cam,
+    islands: [d2cnc_defeature_cam.cam_common.Loop2Cam],
+    qx: f64,
+    qy: f64,
+    tol: f64,
+) -> bool {
+    if !d2cnc_defeature_cam.cam_common.loop2_contains_pt(outer, qx, qy) { return false }
+    if d2cnc_defeature_cam.cam_common.loop2_boundary_dist(outer, qx, qy) <= tol { return false }
+    for il in islands {
+        if d2cnc_defeature_cam.cam_common.loop2_contains_pt(il, qx, qy)
+            || d2cnc_defeature_cam.cam_common.loop2_boundary_dist(il, qx, qy) <= tol
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pa_tris_intrude_prism_strict(
+    tris: [d2cnc_defeature_cam.cam_common.Tri3Cam],
+    outer: d2cnc_defeature_cam.cam_common.Loop2Cam,
+    islands: [d2cnc_defeature_cam.cam_common.Loop2Cam],
+    u: d2cnc_brep_core.geom.Vec3,
+    v: d2cnc_brep_core.geom.Vec3,
+    w: d2cnc_brep_core.geom.Vec3,
+    w_bot: f64,
+    w_top: f64,
+    tol: f64,
+) -> bool {
+    let z_lo = w_bot + tol
+    let z_hi = w_top - tol
+    if z_hi <= z_lo { return false }
+    let dw = z_hi - z_lo
+    let w_lvls: [f64; 3] = [z_lo + 0.15 * dw, z_lo + 0.50 * dw, z_lo + 0.85 * dw]
+    let u0 = outer.min_x + tol; let u1 = outer.max_x - tol
+    let v0 = outer.min_y + tol; let v1 = outer.max_y - tol
+    if u1 <= u0 || v1 <= v0 { return false }
+    for t in tris {
+        let aw = t.a.x * w.x + t.a.y * w.y + t.a.z * w.z
+        let bw = t.b.x * w.x + t.b.y * w.y + t.b.z * w.z
+        let cw = t.c.x * w.x + t.c.y * w.y + t.c.z * w.z
+        let tw_min = aw.min(bw).min(cw)
+        let tw_max = aw.max(bw).max(cw)
+        if tw_max <= z_lo || tw_min >= z_hi { continue }
+        let au = t.a.x * u.x + t.a.y * u.y + t.a.z * u.z
+        let bu = t.b.x * u.x + t.b.y * u.y + t.b.z * u.z
+        let cu = t.c.x * u.x + t.c.y * u.y + t.c.z * u.z
+        if au.max(bu).max(cu) <= u0 || au.min(bu).min(cu) >= u1 { continue }
+        let av = t.a.x * v.x + t.a.y * v.y + t.a.z * v.z
+        let bv = t.b.x * v.x + t.b.y * v.y + t.b.z * v.z
+        let cv = t.c.x * v.x + t.c.y * v.y + t.c.z * v.z
+        if av.max(bv).max(cv) <= v0 || av.min(bv).min(cv) >= v1 { continue }
+        let pts = [(au, av, aw), (bu, bv, bw), (cu, cv, cw)]
+        for p in pts {
+            if p.2 > z_lo && p.2 < z_hi && p.0 > u0 && p.0 < u1 && p.1 > v0 && p.1 < v1 {
+                if pa_pt_in_cut_region(outer, islands, p.0, p.1, tol) { return true }
+            }
+        }
+        let edges = [(au, av, aw, bu, bv, bw), (bu, bv, bw, cu, cv, cw), (cu, cv, cw, au, av, aw)]
+        for e in edges {
+            let mw = 0.5 * (e.2 + e.5)
+            if mw > z_lo && mw < z_hi {
+                let mu = 0.5 * (e.0 + e.3)
+                let mv = 0.5 * (e.1 + e.4)
+                if mu > u0 && mu < u1 && mv > v0 && mv < v1
+                    && pa_pt_in_cut_region(outer, islands, mu, mv, tol)
+                {
+                    return true
+                }
+            }
+            for wq in w_lvls {
+                if (e.2 <= wq && e.5 >= wq) || (e.5 <= wq && e.2 >= wq) {
+                    let de = e.5 - e.2
+                    if de.abs() > 1e-9 {
+                        let f = (wq - e.2) / de
+                        let hu = e.0 + (e.3 - e.0) * f
+                        let hv = e.1 + (e.4 - e.1) * f
+                        if hu > u0 && hu < u1 && hv > v0 && hv < v1
+                            && pa_pt_in_cut_region(outer, islands, hu, hv, tol)
+                        {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 priv fn pa_stage_oblique_bevels(
     snap: d2cnc_brep_core.topo.BrepSnapshot,
     stock_to_op1: d2cnc_brep_core.geom.Frame3,
@@ -10335,14 +10429,19 @@ priv fn pa_stage_oblique_bevels(
                         if !isls_ok { continue }
                         let s_gtol = if used_s_bbox { 0.015 } else { 0.05 }
                         let s_wpad = if used_s_bbox { 0.02 } else { 0.05 }
-                        if w_ext_s > w_f + 0.08 && !d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, s_lp, s_isls.view_of(), u_s, v_s, n_s, w_f + s_wpad, w_ext_s - 0.05, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: s_gtol }) {
+                        if w_ext_s > w_f + 0.08
+                            && !d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, s_lp, s_isls.view_of(), u_s, v_s, n_s, w_f + s_wpad, w_ext_s - 0.05, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: s_gtol })
+                            && !pa_tris_intrude_prism_strict(op1_tris, s_lp, s_isls.view_of(), u_s, v_s, n_s, w_f + s_wpad, w_ext_s - 0.05, s_gtol)
+                        {
                             let depth_s = (w_ext_s - w_f).max(0.5)
                             let span_s = (s_lp.max_x - s_lp.min_x).min(s_lp.max_y - s_lp.min_y)
                             let td_s = pa_pick_rigid_for_depth((span_s * 0.80).min(6.0).max(0.5), 0.0, depth_s)
                             let s_lp_orig = s_lp.clone()
                             for pad_b in [td_s + 0.5, td_s * 0.5 + 0.25] {
                                 let s_lp_ext = d2cnc_defeature_cam.cam_common.extend_open_edges_clear_sky(op1_tris, u_s, v_s, n_s, w_f, w_ext_s, s_lp, pad_b, d2cnc_defeature_cam.cam_common.TolerancePolicy.default_cnc()).extended_loop
-                                if !d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, s_lp_ext, s_isls.view_of(), u_s, v_s, n_s, w_f + 0.02, w_ext_s - 0.02, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.005 }) {
+                                if !d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, s_lp_ext, s_isls.view_of(), u_s, v_s, n_s, w_f + 0.02, w_ext_s - 0.02, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.005 })
+                                    && !pa_tris_intrude_prism_strict(op1_tris, s_lp_ext, s_isls.view_of(), u_s, v_s, n_s, w_f + 0.02, w_ext_s - 0.02, 0.015)
+                                {
                                     s_lp = s_lp_ext
                                     break
                                 }
@@ -10511,7 +10610,9 @@ priv fn pa_stage_oblique_bevels(
                     d2cnc_defeature_cam.cam_common.Seg2Cam { x0: u0, y0: v1, x1: u0, y1: v0, is_arc: false },
                 ]
                 let r_lp = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam { segs: rect_segs })
-                if d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, r_lp, [], u_op, v_op, w_op, w0 + 0.08, w_ext - 0.05, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.05 }) {
+                if d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, r_lp, [], u_op, v_op, w_op, w0 + 0.08, w_ext - 0.05, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.05 })
+                    || pa_tris_intrude_prism_strict(op1_tris, r_lp, [], u_op, v_op, w_op, w0 + 0.08, w_ext - 0.05, 0.05)
+                {
                     continue
                 }
                 let depth_o = (w_ext - w0).max(0.5)
@@ -10581,7 +10682,9 @@ priv fn pa_stage_oblique_bevels(
                             d2cnc_defeature_cam.cam_common.Seg2Cam { x0: u1_m, y0: v1_m, x1: u0_m, y1: v1_m, is_arc: false },
                             d2cnc_defeature_cam.cam_common.Seg2Cam { x0: u0_m, y0: v1_m, x1: u0_m, y1: v0_m, is_arc: false },
                         ]})
-                        if d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, uni_lp, [], ax_a.u, ax_a.v, ax_a.w, w_f_m + 0.05, w_ext_m - 0.05, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.05 }) {
+                        if d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, uni_lp, [], ax_a.u, ax_a.v, ax_a.w, w_f_m + 0.05, w_ext_m - 0.05, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.05 })
+                            || pa_tris_intrude_prism_strict(op1_tris, uni_lp, [], ax_a.u, ax_a.v, ax_a.w, w_f_m + 0.05, w_ext_m - 0.05, 0.05)
+                        {
                             continue
                         }
                         let depth_m = (w_ext_m - w_f_m).max(0.5)
@@ -10590,7 +10693,14 @@ priv fn pa_stage_oblique_bevels(
                         // Re-pad open-air edges for the delta to the larger merged tool radius (unified helper).
                         let prev_td = obl_pockets[ai].tool_dia.max(obl_pockets[bi].tool_dia)
                         let pad_delta = ((td_m - prev_td) * 0.5).max(0.0)
-                        uni_lp = d2cnc_defeature_cam.cam_common.extend_open_edges_clear_sky(op1_tris, ax_a.u, ax_a.v, ax_a.w, w_f_m, w_ext_m, uni_lp, pad_delta, d2cnc_defeature_cam.cam_common.TolerancePolicy.default_cnc()).extended_loop
+                        if pad_delta > 1e-4 {
+                            let uni_ext = d2cnc_defeature_cam.cam_common.extend_open_edges_clear_sky(op1_tris, ax_a.u, ax_a.v, ax_a.w, w_f_m, w_ext_m, uni_lp, pad_delta, d2cnc_defeature_cam.cam_common.TolerancePolicy.default_cnc()).extended_loop
+                            if !d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, uni_ext, [], ax_a.u, ax_a.v, ax_a.w, w_f_m + 0.02, w_ext_m - 0.02, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.015 })
+                                && !pa_tris_intrude_prism_strict(op1_tris, uni_ext, [], ax_a.u, ax_a.v, ax_a.w, w_f_m + 0.02, w_ext_m - 0.02, 0.015)
+                            {
+                                uni_lp = uni_ext
+                            }
+                        }
                         if (uni_lp.max_x - uni_lp.min_x).min(uni_lp.max_y - uni_lp.min_y) < td_m * 1.02 { continue }
                         let tn_m = pa_register_tool(mut tools, td_m, depth_m)
                         obl_pockets[ai].outer = uni_lp
