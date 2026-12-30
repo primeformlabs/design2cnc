@@ -1036,6 +1036,147 @@ priv fn emit_canon_contour_decl(cname: str, da: ContourDecl) -> str {
     }
 }
 
+priv fn fmt_pf4(v: f64) -> str {
+    if v.is_nan() || v.is_infinite() { return "0" }
+    let clean = if v.abs() < 0.00005 { 0.0 } else { v }
+    let neg = clean < 0.0
+    let scaled = (clean.abs() * 10000.0 + 0.5).floor().to_u64()
+    if scaled == 0u64 { return "0" }
+    let whole = scaled / 10000u64
+    let frac = scaled % 10000u64
+    let s = if neg { "-${whole}" } else { "${whole}" }
+    if frac == 0u64 { return s }
+    let d1 = frac / 1000u64
+    let d2 = (frac / 100u64) % 10u64
+    let d3 = (frac / 10u64) % 10u64
+    let d4 = frac % 10u64
+    if d4 != 0u64 { "${s}.${d1}${d2}${d3}${d4}" }
+    else if d3 != 0u64 { "${s}.${d1}${d2}${d3}" }
+    else if d2 != 0u64 { "${s}.${d1}${d2}" }
+    else { "${s}.${d1}" }
+}
+
+priv fn rot_2d_deg(x: f64, y: f64, cx: f64, cy: f64, deg: f64) -> (f64, f64) {
+    let rad = deg * (std.f64.PI / 180.0)
+    let c = rad.cos()
+    let s = rad.sin()
+    let dx = x - cx
+    let dy = y - cy
+    (cx + dx * c - dy * s, cy + dx * s + dy * c)
+}
+
+/// Checks whether contour `db` is an exact rigid 2D rotation of `da` by `deg` around `(cx, cy)`
+/// within `tol_mm` (allowing arbitrary cyclic shift for closed polygons or closed `start/line/arc` loops).
+priv fn contours_match_rotated_deg(
+    da: ContourDecl,
+    db: ContourDecl,
+    cx: f64,
+    cy: f64,
+    deg: f64,
+    tol_mm: f64,
+) -> bool {
+    // Branch 1: pure polygons
+    if !da.rel_pts.is_empty() && !db.rel_pts.is_empty() {
+        let m = da.rel_pts.len()
+        if db.rel_pts.len() != m || m < 3u64 { return false }
+        for sh in 0..m {
+            let ok = true
+            for i in 0..m {
+                let ax = da.cx + da.rel_pts[i].0
+                let ay = da.cy + da.rel_pts[i].1
+                let (rx, ry) = rot_2d_deg(ax, ay, cx, cy, deg)
+                let j = (i + sh) % m
+                let bx = db.cx + db.rel_pts[j].0
+                let by = db.cy + db.rel_pts[j].1
+                if std.f64.hypot(rx - bx, ry - by) > tol_mm {
+                    ok = false
+                    break
+                }
+            }
+            if ok { return true }
+        }
+        return false
+    }
+    // Branch 2: closed `start` + `line`/`arc` loops
+    if !da.rel_arc_segs.is_empty() && !db.rel_arc_segs.is_empty() {
+        let n = da.rel_arc_segs.len()
+        if db.rel_arc_segs.len() != n || n < 3u64 { return false }
+        let a_sx = da.cx + da.rel_arc_segs[0u64].1
+        let a_sy = da.cy + da.rel_arc_segs[0u64].2
+        let a_ex = da.cx + da.rel_arc_segs[n - 1u64].1
+        let a_ey = da.cy + da.rel_arc_segs[n - 1u64].2
+        if std.f64.hypot(a_ex - a_sx, a_ey - a_sy) > 0.02 { return false }
+        let b_sx = db.cx + db.rel_arc_segs[0u64].1
+        let b_sy = db.cy + db.rel_arc_segs[0u64].2
+        let b_ex = db.cx + db.rel_arc_segs[n - 1u64].1
+        let b_ey = db.cy + db.rel_arc_segs[n - 1u64].2
+        if std.f64.hypot(b_ex - b_sx, b_ey - b_sy) > 0.02 { return false }
+        let m = n - 1u64
+        for sh in 0..m {
+            let ok = true
+            for i in 0..m {
+                let sa = da.rel_arc_segs[i + 1u64]
+                let j = (i + sh) % m
+                let sb = db.rel_arc_segs[j + 1u64]
+                if sa.0 != sb.0 || sa.4 != sb.4 || (sa.3 - sb.3).abs() > tol_mm {
+                    ok = false
+                    break
+                }
+                let (rx, ry) = rot_2d_deg(da.cx + sa.1, da.cy + sa.2, cx, cy, deg)
+                let bx = db.cx + sb.1
+                let by = db.cy + sb.2
+                if std.f64.hypot(rx - bx, ry - by) > tol_mm {
+                    ok = false
+                    break
+                }
+            }
+            if ok { return true }
+        }
+        return false
+    }
+    false
+}
+
+priv fn emit_rot_canon_contour_decl(cname: str, da: ContourDecl, cx: f64, cy: f64) -> str {
+    if !da.rel_arc_segs.is_empty() {
+        let c_src = "contour ${cname} {\n"
+        for sg in da.rel_arc_segs {
+            let px = da.cx + sg.1 - cx
+            let py = da.cy + sg.2 - cy
+            if da.arc_use_to_semi {
+                if sg.0 == 0u8 {
+                    c_src.push("  start (${fmt_pf4(px)}mm, ${fmt_pf4(py)}mm);\n")
+                } else if sg.0 == 1u8 {
+                    c_src.push("  line to (${fmt_pf4(px)}mm, ${fmt_pf4(py)}mm);\n")
+                } else {
+                    let dw = if sg.4 { "cw" } else { "ccw" }
+                    c_src.push("  arc to (${fmt_pf4(px)}mm, ${fmt_pf4(py)}mm) rad ${fmt_pf4(sg.3)}mm ${dw};\n")
+                }
+            } else {
+                if sg.0 == 0u8 {
+                    c_src.push("  start (${fmt_pf4(px)}mm, ${fmt_pf4(py)}mm)\n")
+                } else if sg.0 == 1u8 {
+                    c_src.push("  line  (${fmt_pf4(px)}mm, ${fmt_pf4(py)}mm)\n")
+                } else {
+                    let dw = if sg.4 { "cw" } else { "ccw" }
+                    c_src.push("  arc   (${fmt_pf4(px)}mm, ${fmt_pf4(py)}mm), rad: ${fmt_pf4(sg.3)}mm, ${dw}\n")
+                }
+            }
+        }
+        c_src.push("}\n")
+        return c_src
+    }
+    let pts_s = "["
+    for i in 0..da.rel_pts.len() {
+        if i > 0u64 { pts_s.push(", ") }
+        let px = da.cx + da.rel_pts[i].0 - cx
+        let py = da.cy + da.rel_pts[i].1 - cy
+        pts_s.push("(${fmt_pf4(px)}mm, ${fmt_pf4(py)}mm)")
+    }
+    pts_s.push("]")
+    "contour ${cname} {\n  polygon points: ${pts_s}\n}\n"
+}
+
 priv fn fold_sibling_steps(lines: [str], mut stats: PatternFoldStats) -> Vec<str> {
     let decls = parse_contour_decls(lines)
     // Locate top-level `step "..." { ... }` blocks scoped strictly inside their enclosing `setup` block.
@@ -1323,6 +1464,139 @@ priv fn fold_sibling_steps(lines: [str], mut stats: PatternFoldStats) -> Vec<str
                 }
                 stats.polar_repeats_folded += 1u32
                 stats.ops_collapsed += (cnt - 1u32)
+            }
+        }
+    }
+
+    // 2D. Fold N >= 3 same-setup rotated-copy contours (polygons or closed `start/line/arc` loops,
+    //     no islands, identical tool & Z) into 1 canonical contour + `repeat N as i { work_plane (rotate_c: ...) }`.
+    let rot_seq: u32 = max_existing_canon_seq(decls.view_of(), "pf_rot_")
+    for a in 0..steps.len() {
+        if step_skip[a] { continue }
+        let sa = steps[a]
+        if sa.has_islands || sa.boundary_name.is_empty() { continue }
+        if sa.has_wp && sa.has_rot_c && sa.rotate_c_deg.abs() > 0.05 { continue }
+        let cia = find_contour_idx(decls.view_of(), sa.boundary_name)
+        if cia < 0i64 { continue }
+        let da = decls[cia.to_u64()]
+        if !da.has_xy_pts || (da.rel_pts.is_empty() && da.rel_arc_segs.is_empty()) { continue }
+        if count_ident_refs(lines, sa.boundary_name) != 1u32 { continue }
+        let grp: Vec<u64> = [a]
+        let cidxs: Vec<u64> = [cia.to_u64()]
+        for b in (a + 1u64)..steps.len() {
+            if step_skip[b] { continue }
+            let sb = steps[b]
+            if sb.has_islands || sb.boundary_name.is_empty() { continue }
+            if sb.setup_id != sa.setup_id
+                || sb.has_wp != sa.has_wp
+                || sb.wp_header_prefix != sa.wp_header_prefix
+                || (sb.ox - sa.ox).abs() > FOLD_POS_TOL_MM
+                || (sb.oy - sa.oy).abs() > FOLD_POS_TOL_MM
+                || (sb.oz - sa.oz).abs() > FOLD_POS_TOL_MM
+                || sb.op_sig_no_boundary != sa.op_sig_no_boundary
+            {
+                continue
+            }
+            if sb.has_wp && sb.has_rot_c && sb.rotate_c_deg.abs() > 0.05 { continue }
+            let cib = find_contour_idx(decls.view_of(), sb.boundary_name)
+            if cib < 0i64 { continue }
+            let db = decls[cib.to_u64()]
+            if !db.has_xy_pts { continue }
+            if db.rel_pts.len() != da.rel_pts.len() || db.rel_arc_segs.len() != da.rel_arc_segs.len() { continue }
+            if count_ident_refs(lines, sb.boundary_name) != 1u32 { continue }
+            grp.push(b)
+            cidxs.push(cib.to_u64())
+        }
+        if grp.len() >= 3u64 {
+            // Exact rotation center is the centroid of the N equally spaced orbit centroids.
+            let rcx: f64 = 0.0
+            let rcy: f64 = 0.0
+            for ci_g in cidxs {
+                rcx += decls[ci_g].cx
+                rcy += decls[ci_g].cy
+            }
+            rcx /= cidxs.len().to_f64()
+            rcy /= cidxs.len().to_f64()
+            if rcx.abs() < 0.005 { rcx = 0.0 }
+            if rcy.abs() < 0.005 { rcy = 0.0 }
+            let r_sum: f64 = 0.0
+            let angs: Vec<f64> = []
+            for ci_g in cidxs {
+                let d_g = decls[ci_g]
+                let rx = d_g.cx - rcx
+                let ry = d_g.cy - rcy
+                r_sum += std.f64.hypot(rx, ry)
+                angs.push(std.f64.atan2(ry, rx) * (180.0 / std.f64.PI))
+            }
+            let r_mean = r_sum / cidxs.len().to_f64()
+            let radii_ok = r_mean >= 0.5
+            if radii_ok {
+                for ci_g in cidxs {
+                    let d_g = decls[ci_g]
+                    if (std.f64.hypot(d_g.cx - rcx, d_g.cy - rcy) - r_mean).abs() > 0.05 {
+                        radii_ok = false
+                        break
+                    }
+                }
+            }
+            if radii_ok {
+                if d2cnc_defeature_cam.pattern_intent.detect_bolt_circle_angles(angs.view_of(), FOLD_ANG_TOL_DEG, false) is .Some((cnt, _pitch, _start_d, _is_p, _err)) {
+                    if cnt.to_u64() == grp.len() {
+                        let a0 = angs[0u64]
+                        let all_rot_ok = true
+                        for k in 1..cidxs.len() {
+                            let ddeg = angs[k] - a0
+                            if !contours_match_rotated_deg(da, decls[cidxs[k]], rcx, rcy, ddeg, 0.015) {
+                                all_rot_ok = false
+                                break
+                            }
+                        }
+                        if all_rot_ok {
+                            rot_seq += 1u32
+                            let cname = "pf_rot_${rot_seq}"
+                            let org_x = if sa.has_wp { sa.ox + rcx } else { rcx }
+                            let org_y = if sa.has_wp { sa.oy + rcy } else { rcy }
+                            let org_z = if sa.has_wp { sa.oz } else { 0.0 }
+                            extra_contours.push(emit_rot_canon_contour_decl(cname, da, rcx, rcy))
+                            let ind = sa.indent
+                            let wp_open = if sa.has_wp {
+                                let wp_base = strip_wp_keyword(sa.wp_tilt_rot_before)
+                                "${ind}    work_plane (${wp_base}rotate_c: i * (360deg / ${cnt}), ${sa.wp_tilt_rot_after}origin: (${fmt_pf4(org_x)}mm, ${fmt_pf4(org_y)}mm, ${fmt_pf4(org_z)}mm)) {"
+                            } else {
+                                "${ind}    work_plane (rotate_c: i * (360deg / ${cnt}), origin: (${fmt_pf4(org_x)}mm, ${fmt_pf4(org_y)}mm, ${fmt_pf4(org_z)}mm)) {"
+                            }
+                            let repl: Vec<str> = [
+                                "${ind}step \"Polar Rotated Pattern (${cnt}x)\" {",
+                                "${ind}  repeat ${cnt} as i {",
+                                wp_open,
+                            ]
+                            for ol in sa.op_lines_no_boundary {
+                                if ol == "__BOUNDARY__" {
+                                    let kw = if sa.op_kind == "pocket" { "boundary:" } else { "path:" }
+                                    repl.push("${ind}        ${kw} ${cname}")
+                                } else {
+                                    repl.push("${ind}      ${ol}")
+                                }
+                            }
+                            repl.push("${ind}    }")
+                            repl.push("${ind}  }")
+                            repl.push("${ind}}")
+                            step_repl_lines[grp[0]] = repl
+                            step_has_repl[grp[0]] = true
+                            step_skip[grp[0]] = true
+                            for k in 1..grp.len() {
+                                step_skip[grp[k]] = true
+                                for li in steps[grp[k]].start_line..steps[grp[k]].end_line { line_skip[li] = true }
+                            }
+                            for ci_rm in cidxs {
+                                let d_rm = decls[ci_rm]
+                                for li in d_rm.start_line..d_rm.end_line { line_skip[li] = true }
+                            }
+                            stats.polar_repeats_folded += 1u32
+                            stats.ops_collapsed += (cnt - 1u32)
+                        }
+                    }
+                }
             }
         }
     }
