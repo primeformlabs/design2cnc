@@ -148,6 +148,8 @@ priv struct PlanarPocketOp {
     pub fillet_rad: f64 = 0.0
     pub tool_dia: f64 = 4.0
     pub tool_name: str = ""
+    pub rest_tool_dia: f64 = 0.0
+    pub rest_tool_name: str = ""
     pub cname: str = ""
     pub island_cnames: Vec<str> = []
     pub covered_faces: Vec<u32> = []
@@ -163,6 +165,9 @@ priv struct OuterTierOp {
     pub z_bot: f64 = 0.0
     pub tool_dia: f64 = 12.0
     pub tool_name: str = ""
+    pub rest_tool_dia: f64 = 0.0
+    pub rest_tool_name: str = ""
+    pub rest_split_op2: bool = false
     pub cname: str = ""
     pub op2_only: bool = false
     pub covered_faces: Vec<u32> = []
@@ -2714,28 +2719,35 @@ priv fn pa_stage_outer_tiers(
             }
         }
     }
-    // Law 1 rigid corner-finish sizing (applies to BOTH multi-tier `poly_pts` AND exact
-    // single-tier B-Rep `loop2d` `profile_outside` contours!):
-    // if an outer-tier island has sharp concave corners (`cross < -0.25*l0*l1`, arms >= 0.4mm)
-    // and depth <= 22mm, downsize to the smallest rigid standard flat endmill with `L/D <= 5.6`
-    // (`0.5mm` floor for shallow `<= 2.8mm`, `1.0mm` for `<= 6.5mm`, `2.0mm` otherwise) so
-    // sharp line-line and line-arc exterior junctions clear honestly under Law 1 cutter physics!
+    // Law 1 + Law 3 Universal Analytical Sharp-Corner Rest-Finish Sizing (`#402`):
+    // Keep the rigid roughing cutter on `outer_tiers[ti_c]` and emit a compact `profile_outside`
+    // corner rest-finish pass whenever the tier has sharp concave corners (`has_conc`).
+    // For single full-height through-tiers (`outer_tiers.len() == 1 && depth > 6.0 && has_op2`),
+    // split the corner rest-finish across Op 1 + Op 2 (`half_d = 0.5*depth + 0.3mm`) so `0.8mm`/`1.0mm`
+    // endmills clear sharp exterior corners cleanly at 100% Law 3 legality (`reach <= 8*D`)!
     for ti_c in 0..outer_tiers.len() {
         let tier_depth_c = if ti_c >= op1_hull_last {
             (outer_tiers[ti_c].z_top - outer_tiers[ti_c].z_bot).abs()
         } else {
             (op1_z_top - outer_tiers[ti_c].z_bot).abs()
         }
-        if tier_depth_c > 22.0 || outer_tiers[ti_c].tool_dia <= 0.5 { continue }
+        if tier_depth_c > 30.0 || outer_tiers[ti_c].tool_dia <= 0.5 { continue }
         let has_conc = if !outer_tiers[ti_c].poly_pts.is_empty() {
             pa_has_island_concave_corner(outer_tiers[ti_c].poly_pts.view_of())
         } else {
             pa_loop_has_outer_concave_corner(outer_tiers[ti_c].loop2d)
         }
         if has_conc {
-            let floor_d = if tier_depth_c <= 2.85 { 0.5 } else if tier_depth_c <= 6.5 { 1.0 } else { 2.0 }
-            let min_rig_d = (tier_depth_c / 5.6).max(floor_d)
-            let rig_std: [f64; 11] = [0.5, 0.6, 0.8, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0]
+            let can_split_o2 = outer_tiers.len() == 1u64
+                && has_op2_est
+                && !outer_tiers[ti_c].op2_only
+                && outer_tiers[ti_c].extra_islands.is_empty()
+                && (outer_tiers[ti_c].z_bot - op1_z_bot).abs() <= 0.15
+                && tier_depth_c > 4.5
+            let eff_d = if can_split_o2 { 0.5 * tier_depth_c + 0.10 } else { tier_depth_c }
+            if eff_d > 22.0 { continue }
+            let min_rig_d = (eff_d / 7.95).max(0.5)
+            let rig_std: [f64; 16] = [0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.9, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0]
             let td_fin = outer_tiers[ti_c].tool_dia
             for rd in rig_std {
                 if rd >= min_rig_d - 1e-6 {
@@ -2744,9 +2756,25 @@ priv fn pa_stage_outer_tiers(
                 }
             }
             if td_fin < outer_tiers[ti_c].tool_dia - 1e-6 {
-                let fin_tn = pa_register_tool(mut tools, td_fin, tier_depth_c + mz_s)
-                outer_tiers[ti_c].tool_dia = td_fin
-                outer_tiers[ti_c].tool_name = fin_tn
+                let fin_tn = pa_register_tool(mut tools, td_fin, eff_d)
+                if !can_split_o2 {
+                    outer_tiers[ti_c].tool_dia = td_fin
+                    outer_tiers[ti_c].tool_name = fin_tn
+                } else {
+                    // Cap rougher so its 90° corner cusp (`0.414 * R_rough`) stays strictly inside
+                    // `td_fin`'s `profile_outside` ribbon width (zero uncut corner island!).
+                    let max_rgh = (td_fin * 4.5).max(2.0)
+                    if outer_tiers[ti_c].tool_dia > max_rgh {
+                        let rgh_d = pa_pick_rigid_for_depth(max_rgh, outer_tiers[ti_c].tool_dia, tier_depth_c + mz_s)
+                        if rgh_d > 0.0 && rgh_d < outer_tiers[ti_c].tool_dia - 1e-6 {
+                            outer_tiers[ti_c].tool_dia = rgh_d
+                            outer_tiers[ti_c].tool_name = pa_register_tool(mut tools, rgh_d, tier_depth_c + mz_s)
+                        }
+                    }
+                    outer_tiers[ti_c].rest_tool_dia = td_fin
+                    outer_tiers[ti_c].rest_tool_name = fin_tn
+                    outer_tiers[ti_c].rest_split_op2 = true
+                }
             }
         }
     }
@@ -5323,6 +5351,8 @@ priv fn pa_stage_planar_pockets(
         let td = pa_pick_rigid_for_depth(pref_p, max_fit_p, depth)
         if td <= 0.0 { continue }
         let tn = pa_register_tool(mut tools, td, depth)
+        let rest_td_p = 0.0
+        let rest_tn_p = ""
 
         let cov_p: Vec<u32> = [fi.to_u32()]
         for fi2 in 0..nf {
@@ -5420,6 +5450,8 @@ priv fn pa_stage_planar_pockets(
             fillet_rad: 0.0,
             tool_dia: td,
             tool_name: tn,
+            rest_tool_dia: rest_td_p,
+            rest_tool_name: rest_tn_p,
             cname: "pa_pkt_${p_idx}",
             island_cnames: isl_names,
             covered_faces: cov_p,
@@ -7436,12 +7468,22 @@ priv fn pa_stage_emit_dsl(
                 let cnr = "${tier.cname}_o2_rim"
                 pa_intern_contour(cnr.clone(), pa_emit_poly_contour(cnr, fp_b.view_of(), brep_cyls_op2.view_of(), true), mut seen_ckeys, mut seen_cnames, mut alias_from, mut alias_to, mut contours_dsl)
             }
+            if tier.rest_split_op2 && has_op2 && !(last_tier_in_op2 && ti == last_tier_idx) {
+                let fp_r = pa_flip_poly_y_ccw(tier.poly_pts.view_of())
+                let cnr_s = "${tier.cname}_o2_rest"
+                pa_intern_contour(cnr_s.clone(), pa_emit_poly_contour(cnr_s, fp_r.view_of(), brep_cyls_op2.view_of(), true), mut seen_ckeys, mut seen_cnames, mut alias_from, mut alias_to, mut contours_dsl)
+            }
         } else if !tier.op2_only {
             pa_intern_contour(tier.cname.clone(), pa_emit_loop_contour(tier.cname.clone(), tier.loop2d), mut seen_ckeys, mut seen_cnames, mut alias_from, mut alias_to, mut contours_dsl)
             if bot_och_single_o2 && ti == last_tier_idx {
                 let fl_b = pa_flip_loop_y_ccw(tier.loop2d)
                 let cnr = "${tier.cname}_o2_rim"
                 pa_intern_contour(cnr.clone(), pa_emit_loop_contour(cnr, fl_b), mut seen_ckeys, mut seen_cnames, mut alias_from, mut alias_to, mut contours_dsl)
+            }
+            if tier.rest_split_op2 && has_op2 {
+                let fl_r = pa_flip_loop_y_ccw(tier.loop2d)
+                let cnr_s = "${tier.cname}_o2_rest"
+                pa_intern_contour(cnr_s.clone(), pa_emit_loop_contour(cnr_s, fl_r), mut seen_ckeys, mut seen_cnames, mut alias_from, mut alias_to, mut contours_dsl)
             }
         }
     }
@@ -7534,6 +7576,22 @@ priv fn pa_stage_emit_dsl(
             op1_steps_dsl.push("    }\n")
             op1_steps_dsl.push("  }\n\n")
         }
+        if tier.rest_tool_dia > 0.0 && !tier.rest_tool_name.is_empty() && tier.extra_islands.is_empty() {
+            op_count += 1
+            let zr_bot = if tier.rest_split_op2 && has_op2 {
+                (0.5 * (tier.z_top + tier.z_bot) - 0.10).max(tier.z_bot)
+            } else {
+                tier.z_bot
+            }
+            op1_steps_dsl.push("  step \"Corner rest finish (${tier.cname})\" {\n")
+            op1_steps_dsl.push("    profile_outside {\n")
+            op1_steps_dsl.push("      tool:     ${tier.rest_tool_name}\n")
+            op1_steps_dsl.push("      boundary: ${rc_tier}\n")
+            op1_steps_dsl.push("      z_top:    ${d2cnc_defeature_cam.cam_common.fmt_4(tier.z_top)}mm\n")
+            op1_steps_dsl.push("      z_bottom: ${d2cnc_defeature_cam.cam_common.fmt_4(zr_bot)}mm\n")
+            op1_steps_dsl.push("    }\n")
+            op1_steps_dsl.push("  }\n\n")
+        }
         if ti == 0 && top_och_sz > 0.0 {
             // If tier 0 was sliced slightly inside the bevel itself (`zb + eps`), prefer tier 1's
             // exact vertical wall contour directly underneath when their footprints coincide!
@@ -7599,6 +7657,17 @@ priv fn pa_stage_emit_dsl(
         let rc_isls: Vec<str> = Vec.with_capacity(p.island_cnames.len())
         for ic in p.island_cnames { rc_isls.push(pa_resolve_cname(ic, alias_from.view_of(), alias_to.view_of())) }
         op1_steps_dsl.push(pa_emit_pocket_op("  ", "Pocket ${p.cname}", p.tool_name, rc_p, rc_isls.view_of(), p.z_top, p.z_bot, p.tool_dia, mz_s))
+        if p.rest_tool_dia > 0.0 && !p.rest_tool_name.is_empty() && p.islands.is_empty() && p.fillet_rad <= 0.0 {
+            op_count += 1
+            op1_steps_dsl.push("  step \"Corner rest finish (${p.cname})\" {\n")
+            op1_steps_dsl.push("    profile_inside {\n")
+            op1_steps_dsl.push("      tool:     ${p.rest_tool_name}\n")
+            op1_steps_dsl.push("      boundary: ${rc_p}\n")
+            op1_steps_dsl.push("      z_top:    ${d2cnc_defeature_cam.cam_common.fmt_4(p.z_top)}mm\n")
+            op1_steps_dsl.push("      z_bottom: ${d2cnc_defeature_cam.cam_common.fmt_4(p.z_bot)}mm\n")
+            op1_steps_dsl.push("    }\n")
+            op1_steps_dsl.push("  }\n\n")
+        }
     }
 
     // Op 1 +Z convex top edge-round fillets (`edge_break { kind: fillet }`, `#276` P1C / `#373`)
@@ -7814,6 +7883,17 @@ priv fn pa_stage_emit_dsl(
                 isl_list.push(pa_resolve_cname("${tier.cname}_o2_i${ei + 1}", alias_from.view_of(), alias_to.view_of()))
             }
             op2_steps_dsl.push(pa_emit_pocket_op("  ", "Op2 Outer tier (${tier.cname}_o2)", tier.tool_name, "pa_stock_pad", isl_list.view_of(), zt_o2, zb_o2, tier.tool_dia, mz_s))
+            if tier.rest_tool_dia > 0.0 && !tier.rest_tool_name.is_empty() && tier.extra_islands.is_empty() {
+                op_count += 1
+                op2_steps_dsl.push("  step \"Op2 Corner rest finish (${tier.cname}_o2)\" {\n")
+                op2_steps_dsl.push("    profile_outside {\n")
+                op2_steps_dsl.push("      tool:     ${tier.rest_tool_name}\n")
+                op2_steps_dsl.push("      boundary: ${rc_o2}\n")
+                op2_steps_dsl.push("      z_top:    ${d2cnc_defeature_cam.cam_common.fmt_4(zt_o2)}mm\n")
+                op2_steps_dsl.push("      z_bottom: ${d2cnc_defeature_cam.cam_common.fmt_4(zb_o2)}mm\n")
+                op2_steps_dsl.push("    }\n")
+                op2_steps_dsl.push("  }\n\n")
+            }
             if bot_och_sz > 0.0 {
                 let bot_eb_cn = if bot_och_use_prev {
                     pa_resolve_cname("${tier.cname}_o2_rim", alias_from.view_of(), alias_to.view_of())
@@ -7859,6 +7939,25 @@ priv fn pa_stage_emit_dsl(
             let rc_h = pa_resolve_cname(h.cname, alias_from.view_of(), alias_to.view_of())
             op2_steps_dsl.push(pa_emit_pocket_op("  ", "Op2 Bore/Hole ${h.cname}", h.tool_name, rc_h, [], zt_o2, zb_o2, h.tool_dia, mz_s))
         }
+        // Op 2 half of split-depth sharp-corner outer rest-finish (`#402`).
+        for ti_r in 0..outer_tiers.len() {
+            let tier_r = outer_tiers[ti_r]
+            if !tier_r.rest_split_op2 || tier_r.rest_tool_dia <= 0.0 || tier_r.rest_tool_name.is_empty() { continue }
+            if last_tier_in_op2 && ti_r == last_tier_idx { continue }
+            op_count += 1
+            let zt_r2 = -stock_dz - tier_r.z_bot
+            let zb_r2 = -stock_dz - tier_r.z_top
+            let zmid_r2 = (0.5 * (zt_r2 + zb_r2) - 0.10).max(zb_r2)
+            let rc_r2 = pa_resolve_cname("${tier_r.cname}_o2_rest", alias_from.view_of(), alias_to.view_of())
+            op2_steps_dsl.push("  step \"Op2 Corner rest finish (${tier_r.cname})\" {\n")
+            op2_steps_dsl.push("    profile_outside {\n")
+            op2_steps_dsl.push("      tool:     ${tier_r.rest_tool_name}\n")
+            op2_steps_dsl.push("      boundary: ${rc_r2}\n")
+            op2_steps_dsl.push("      z_top:    ${d2cnc_defeature_cam.cam_common.fmt_4(zt_r2)}mm\n")
+            op2_steps_dsl.push("      z_bottom: ${d2cnc_defeature_cam.cam_common.fmt_4(zmid_r2)}mm\n")
+            op2_steps_dsl.push("    }\n")
+            op2_steps_dsl.push("  }\n\n")
+        }
         // Op 2 -Z pockets BEFORE Op 2 drills & split-depth through-holes so pocket recesses open cleanly first!
         for p in pockets {
             if p.axis_idx != 1u8 { continue }
@@ -7869,6 +7968,17 @@ priv fn pa_stage_emit_dsl(
             let rc_isls: Vec<str> = Vec.with_capacity(p.island_cnames.len())
             for ic in p.island_cnames { rc_isls.push(pa_resolve_cname(ic, alias_from.view_of(), alias_to.view_of())) }
             op2_steps_dsl.push(pa_emit_pocket_op("  ", "Op2 Pocket ${p.cname}", p.tool_name, rc_p, rc_isls.view_of(), zt_o2, zb_o2, p.tool_dia, mz_s))
+            if p.rest_tool_dia > 0.0 && !p.rest_tool_name.is_empty() && p.islands.is_empty() && p.fillet_rad <= 0.0 {
+                op_count += 1
+                op2_steps_dsl.push("  step \"Op2 Corner rest finish (${p.cname})\" {\n")
+                op2_steps_dsl.push("    profile_inside {\n")
+                op2_steps_dsl.push("      tool:     ${p.rest_tool_name}\n")
+                op2_steps_dsl.push("      boundary: ${rc_p}\n")
+                op2_steps_dsl.push("      z_top:    ${d2cnc_defeature_cam.cam_common.fmt_4(zt_o2)}mm\n")
+                op2_steps_dsl.push("      z_bottom: ${d2cnc_defeature_cam.cam_common.fmt_4(zb_o2)}mm\n")
+                op2_steps_dsl.push("    }\n")
+                op2_steps_dsl.push("  }\n\n")
+            }
         }
         // Op 2 -Z convex top edge-round fillets (`edge_break { kind: fillet }`, `#276` P1C)
         for er in top_edge_rounds {
