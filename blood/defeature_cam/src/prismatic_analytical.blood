@@ -10466,10 +10466,24 @@ priv fn pa_stage_drafted_bosses_and_cones(
         let cu = co.x * ca.u.x + co.y * ca.u.y + co.z * ca.u.z
         let cv = co.x * ca.v.x + co.y * ca.v.y + co.z * ca.v.z
 
-        // Group split half-cone faces sharing identical axis `(cu, cv)` and `(alpha, w_lo, w_hi)`.
+        // Group split half-cone faces sharing identical axis `(cu, cv)`, `(alpha, w_lo, w_hi)`,
+        // radial band `[r_min_i, r_max_i]`, normal facing (`nw · ca.w >= 0.026`), and convexity
+        // so concentric inner/outer bevels at the same Z never swallow each other!
         let (w_lo, w_hi) = pa_face_w_bounds(snap, stock_to_op1, cloud, fi, ca)
         let h_c = w_hi - w_lo
         if h_c < 0.40 { continue }
+        let sp0_o = pa_world_to_frame_pt(stock_to_op1, fpts_w0[0u64])
+        let rad0_u = sp0_o.x * ca.u.x + sp0_o.y * ca.u.y + sp0_o.z * ca.u.z - cu
+        let rad0_v = sp0_o.x * ca.v.x + sp0_o.y * ca.v.y + sp0_o.z * ca.v.z - cv
+        let is_conv_i = nw0.dot(ca.u) * rad0_u + nw0.dot(ca.v) * rad0_v > 0.0
+        let r_min_i = 1e30; let r_max_i = -1e30
+        for fp_i in cloud.face_pts_op1[fi] {
+            let du_i = fp_i.x * ca.u.x + fp_i.y * ca.u.y + fp_i.z * ca.u.z - cu
+            let dv_i = fp_i.x * ca.v.x + fp_i.y * ca.v.y + fp_i.z * ca.v.z - cv
+            let rr_i = (du_i * du_i + dv_i * dv_i).sqrt()
+            if rr_i < r_min_i { r_min_i = rr_i }
+            if rr_i > r_max_i { r_max_i = rr_i }
+        }
         let grp_c: Vec<u64> = [fi]
         cone_done[fi] = true
         for fj in (fi + 1u64)..nf {
@@ -10486,7 +10500,25 @@ priv fn pa_stage_drafted_bosses_and_cones(
             let cvj = coj.x * ca.v.x + coj.y * ca.v.y + coj.z * ca.v.z
             if (cuj - cu) * (cuj - cu) + (cvj - cv) * (cvj - cv) > 0.01 { continue }
             let (wlj, whj) = pa_face_w_bounds(snap, stock_to_op1, cloud, fj, ca)
-            if (wlj - w_lo).abs() <= 0.10 && (whj - w_hi).abs() <= 0.10 {
+            if (wlj - w_lo).abs() > 0.10 || (whj - w_hi).abs() > 0.10 { continue }
+            let fpts_wj = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fj.to_u32())
+            if fpts_wj.is_empty() { continue }
+            let nwj = pa_unit(pa_world_to_frame_vec(stock_to_op1, pa_eval_face_normal_world(snap.surfaces[sidj], frj.forward, fpts_wj[0u64])))
+            if nwj.dot(ca.w) < 0.026 { continue }
+            let spj_o = pa_world_to_frame_pt(stock_to_op1, fpts_wj[0u64])
+            let radj_u = spj_o.x * ca.u.x + spj_o.y * ca.u.y + spj_o.z * ca.u.z - cu
+            let radj_v = spj_o.x * ca.v.x + spj_o.y * ca.v.y + spj_o.z * ca.v.z - cv
+            let is_conv_j = nwj.dot(ca.u) * radj_u + nwj.dot(ca.v) * radj_v > 0.0
+            if is_conv_j != is_conv_i { continue }
+            let r_min_j = 1e30; let r_max_j = -1e30
+            for fp_j in cloud.face_pts_op1[fj] {
+                let du_j = fp_j.x * ca.u.x + fp_j.y * ca.u.y + fp_j.z * ca.u.z - cu
+                let dv_j = fp_j.x * ca.v.x + fp_j.y * ca.v.y + fp_j.z * ca.v.z - cv
+                let rr_j = (du_j * du_j + dv_j * dv_j).sqrt()
+                if rr_j < r_min_j { r_min_j = rr_j }
+                if rr_j > r_max_j { r_max_j = rr_j }
+            }
+            if (r_min_j - r_min_i).abs() <= 0.15 && (r_max_j - r_max_i).abs() <= 0.15 {
                 cone_done[fj] = true
                 grp_c.push(fj)
             }
