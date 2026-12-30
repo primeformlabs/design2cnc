@@ -5689,6 +5689,7 @@ priv fn pa_stage_planar_pockets(
         //    or `0.0`), guard with 3D `tris_block_prism`, emit Law-3-legal `bull_end_mill`, and mark
         //    all matched floor-fillet + corner-sphere + vertical-wall faces `covered = true`!
         let bn_emitted_any = false
+        let bn_need_full_sharp_fallthrough = false
         let ol_conv_r_max = 0.0
         let ol_has_up_wall = false
         if !used_obl_bbox {
@@ -5903,9 +5904,10 @@ priv fn pa_stage_planar_pockets(
                         }
                     }
                     let .Some(exp_ol) = exp_ol_opt else { continue }
-                    // Guard against partial-fillet / multi-R pockets with sharp perimeter corners
-                    // (including arc-line 90° junctions on annular sectors): a bull-nose cutter
-                    // (`D >= 2*r_g + 0.5`) leaves >0.4mm corner cusps in sharp corners when no island exists.
+                    // Partial-fillet / multi-R pockets with sharp perimeter corners (including
+                    // arc-line 90° junctions on annular sectors): for single-radius partial fillets,
+                    // still emit the bull-nose pass on `exp_ol` and fall through to the full
+                    // sharp-corner flat end-mill + rest-profile pass on unmodified `ol_lp`!
                     if (tot_sharp > 0.35 * (tot_fil + tot_sharp) || r_groups.len() >= 2u64) && isls.is_empty() && !exp_ol.is_full_circle {
                         let has_sharp_c = false
                         let n_se = exp_ol.segs.len()
@@ -5930,7 +5932,13 @@ priv fn pa_stage_planar_pockets(
                             }
                             if t0x * t1x + t0y * t1y < 0.85 { has_sharp_c = true; break }
                         }
-                        if has_sharp_c { continue }
+                        if has_sharp_c {
+                            if ax_i <= 1u8 && r_groups.len() == 1u64 && tot_fil > 0.5 && tot_sharp > 0.5 {
+                                bn_need_full_sharp_fallthrough = true
+                            } else {
+                                continue
+                            }
+                        }
                     }
                     // Compute exact per-edge offset for every island `ii` (slot `ii + 1`):
                     // `-r_g` ONLY on `r_g`-filleted edges; `0.0` on sharp AND other-R edges!
@@ -6044,8 +6052,11 @@ priv fn pa_stage_planar_pockets(
                             }
                         }
                     }
-                    // Mark matching vertical walls above `z_bot_p + r_g - 0.10` covered too!
+                    // Mark matching vertical walls above `z_bot_p + r_g - 0.10` covered too
+                    // (skipped on partial-fillet sharp fallthrough so the companion flat end mill
+                    // marks only its own exact `ol_lp` walls without stealing adjacent pockets!).
                     let wall_z_lo_bn = z_bot_p + r_g - 0.10
+                    if !bn_need_full_sharp_fallthrough {
                     for fi2 in 0..nf {
                         if covered[fi2] || fi2 == fi { continue }
                         let wall_hit = if exp_ol.is_full_circle {
@@ -6067,6 +6078,7 @@ priv fn pa_stage_planar_pockets(
                             pa_push_unique_u32(mut cov_bn, fi2.to_u32())
                         }
                     }
+                    }
                     let p_idx_bn = pockets.len() + 1
                     let isl_names_bn: Vec<str> = []
                     for ii_n in 0..exp_isls.len() {
@@ -6086,11 +6098,9 @@ priv fn pa_stage_planar_pockets(
                             let is_fil_s = false
                             let dx_m = s_m.x1 - s_m.x0; let dy_m = s_m.y1 - s_m.y0
                             let sl_m = (dx_m * dx_m + dy_m * dy_m).sqrt()
-                            if !s_m.is_arc {
-                                for fk in 0..fil_edge_slot.len() {
-                                    if fil_edge_slot[fk] == 0u64 && pa_seg2_pt_dist(s_m, fil_edge_u[fk], fil_edge_v[fk]) <= r_g + 0.35 {
-                                        is_fil_s = true; break
-                                    }
+                            for fk in 0..fil_edge_slot.len() {
+                                if fil_edge_slot[fk] == 0u64 && pa_seg2_pt_dist(s_m, fil_edge_u[fk], fil_edge_v[fk]) <= r_g + 0.35 {
+                                    is_fil_s = true; break
                                 }
                             }
                             let open_ok_m = false
@@ -6122,6 +6132,46 @@ priv fn pa_stage_planar_pockets(
                                 ) {
                                     open_ok_m = true
                                 }
+                            } else if s_m.is_arc && !is_fil_s && s_m.rad >= 1.0 {
+                                let is_conv_m = (s_ccw_m > 0.0 && !s_m.cw) || (s_ccw_m < 0.0 && s_m.cw)
+                                if is_conv_m {
+                                    let a0_m = (s_m.y0 - s_m.cy).atan2(s_m.x0 - s_m.cx)
+                                    let a1_m = (s_m.y1 - s_m.cy).atan2(s_m.x1 - s_m.cx)
+                                    let sw_m = if s_m.cw { a0_m - a1_m } else { a1_m - a0_m }
+                                    while sw_m < 0.0 { sw_m += std.f64.TAU }
+                                    while sw_m >= std.f64.TAU { sw_m -= std.f64.TAU }
+                                    if sw_m >= 0.12 && sw_m <= 2.80 {
+                                        let trim_a = ((r_g + 0.15) / s_m.rad).min(sw_m * 0.30)
+                                        let dir_a = if s_m.cw { -1.0 } else { 1.0 }
+                                        let r_in_m = (s_m.rad - 0.08).max(0.2)
+                                        let r_out_m = s_m.rad + pad_mouth
+                                        let n_sub_m = 4u64
+                                        let p_pts: Vec<(f64, f64)> = []
+                                        for si_m in 0..(n_sub_m + 1u64) {
+                                            let ang = a0_m + dir_a * (trim_a + (sw_m - 2.0 * trim_a) * (si_m.to_f64() / n_sub_m.to_f64()))
+                                            p_pts.push((s_m.cx + r_in_m * ang.cos(), s_m.cy + r_in_m * ang.sin()))
+                                        }
+                                        for si_m in 0..(n_sub_m + 1u64) {
+                                            let rev_i = n_sub_m - si_m
+                                            let ang = a0_m + dir_a * (trim_a + (sw_m - 2.0 * trim_a) * (rev_i.to_f64() / n_sub_m.to_f64()))
+                                            p_pts.push((s_m.cx + r_out_m * ang.cos(), s_m.cy + r_out_m * ang.sin()))
+                                        }
+                                        let psegs_m: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = []
+                                        let np_m = p_pts.len()
+                                        for pi_m in 0..np_m {
+                                            let q0 = p_pts[pi_m]; let q1 = p_pts[(pi_m + 1u64) % np_m]
+                                            psegs_m.push(d2cnc_defeature_cam.cam_common.Seg2Cam { x0: q0.0, y0: q0.1, x1: q1.0, y1: q1.1, is_arc: false })
+                                        }
+                                        let probe_arc = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam { segs: psegs_m })
+                                        if !d2cnc_defeature_cam.cam_common.tris_block_prism(
+                                            op1_tris, probe_arc, [], ca.u, ca.v, ca.w,
+                                            z_bot_p + 0.03, z_ext - 0.03,
+                                            d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.02 },
+                                        ) {
+                                            open_ok_m = true
+                                        }
+                                    }
+                                }
                             }
                             if open_ok_m {
                                 ext_ds.push(pad_mouth)
@@ -6139,6 +6189,7 @@ priv fn pa_stage_planar_pockets(
                                         z_bot_p + 0.03, z_ext - 0.03,
                                         d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.02 },
                                     )
+                                    && !pa_tris_intrude_prism_strict(op1_tris, cand_m, old_isl, ca.u, ca.v, ca.w, z_bot_p + 0.03, z_ext - 0.03, 0.02)
                                 {
                                     bn_outer_final = cand_m
                                 }
@@ -6165,7 +6216,7 @@ priv fn pa_stage_planar_pockets(
                 // (`> 35%` of perimeter) alongside its concave floor fillet(s), emit ONE unmodified
                 // `(ol_lp, isls)` flat end-mill pass right after the bull-nose pass(es) to square every
                 // sharp wall to 90° while stopping tangent at `e_floor` on every filleted edge (`0.000mm` gouge!).
-                if bn_emitted_any && tot_sharp > 0.35 * (tot_fil + tot_sharp) && tot_sharp > 0.5 {
+                if bn_emitted_any && !bn_need_full_sharp_fallthrough && tot_sharp > 0.35 * (tot_fil + tot_sharp) && tot_sharp > 0.5 {
                     bn_need_sharp_cleanup = true
                 }
             }
@@ -6223,7 +6274,7 @@ priv fn pa_stage_planar_pockets(
                 }
             }
         }
-        if bn_emitted_any { continue }
+        if bn_emitted_any && !bn_need_full_sharp_fallthrough { continue }
 
         // F5a Case 1 (`#448`): Universal Drafted Planar Pocket (`draft_angle:` on `pocket`).
         // Supports both island-free pockets AND pockets with drafted islands (`isls.len() <= 8`),
@@ -6234,7 +6285,7 @@ priv fn pa_stage_planar_pockets(
         // `z_top: z_wall_top`, `z_bottom: z_bot_p`, `draft_angle: alpha`) and mark both `fi` AND all
         // drafted wall faces `covered = true`!
         let emitted_draft_pkt = false
-        if !used_obl_bbox && isls.len() <= 8u64 && ax_i < 6u8 && !op1_tris.is_empty() && ol_idx < snap.loops.len() {
+        if !bn_emitted_any && !used_obl_bbox && isls.len() <= 8u64 && ax_i < 6u8 && !op1_tris.is_empty() && ol_idx < snap.loops.len() {
             let lp_dr = snap.loops[ol_idx]
             let us_d = lp_dr.use_start.to_u64()
             let uc_d = lp_dr.use_count.to_u64()
