@@ -2520,7 +2520,7 @@ pub fn extract_interior_shelf_w_levels(
     let raw_w: Vec<f64> = []
     let raw_a: Vec<f64> = []
     for t in tris {
-        if !t.is_planar || t.area < 0.05 || t.normal.z <= 0.995 { continue }
+        if !t.is_planar || t.area <= 1e-4 || t.normal.z <= 0.995 { continue }
         let wz = (t.a.z + t.b.z + t.c.z) / 3.0
         if wz <= w_lo || wz >= w_hi - cfg.min_slab_depth_mm { continue }
         let merged = false
@@ -6880,7 +6880,26 @@ priv fn build_slabs_for_axis(
     w_min_cut: f64,
     cfg: ResidualSlicerConfig,
 ) -> Vec<SlabPlan> {
-    let levels = extract_critical_w_levels(axis_tris, w_top_stock, w_min_cut, cfg)
+    build_slabs_for_axis_with_extra(axis_tris, w_top_stock, w_min_cut, [], cfg)
+}
+
+priv fn build_slabs_for_axis_with_extra(
+    axis_tris: [Tri3],
+    w_top_stock: f64,
+    w_min_cut: f64,
+    extra_below: [f64],
+    cfg: ResidualSlicerConfig,
+) -> Vec<SlabPlan> {
+    let raw_levels = extract_critical_w_levels(axis_tris, w_top_stock, w_min_cut, cfg)
+    let levels: Vec<f64> = []
+    if !extra_below.is_empty() {
+        let drop_last = !raw_levels.is_empty() && (raw_levels[raw_levels.len() - 1u64] - extra_below[0]).abs() < 0.15
+        let keep_n = if drop_last { raw_levels.len() - 1u64 } else { raw_levels.len() }
+        for i in 0..keep_n { levels.push(raw_levels[i]) }
+        for ew in extra_below { levels.push(ew) }
+    } else {
+        levels = raw_levels
+    }
     let slabs: Vec<SlabPlan> = []
     let prev_w = w_top_stock
     let prev_k: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
@@ -9336,7 +9355,26 @@ priv fn synthesize_residual_slicer_from_tris_impl(
         }
     }
 
-    let op1_slabs = build_slabs_for_axis(op1_tris, 0.0, op1_w_min, cfg)
+    // Adaptive low-profile Op 1 dovetail vise grip (`>= 2.0mm`, matching Op 2): when genuine
+    // upward-facing `+Z` planar shelves (`area >= 1.0mm²`) sit strictly below `op1_w_min` and
+    // above `-stock_dz + 2.05`, preserve all levels above `op1_w_min` bit-identically, append
+    // those deep `+Z` shelves, and lower `op1_vise_z` to `deepest_w - 0.02` (`>= -stock_dz + 2.0`).
+    let op1_extra_below: Vec<f64> = []
+    if cfg.enable_op2_flip && !is_long_shaft && op1_vise_z > -stock_dz + 2.05 {
+        let low_shelves = extract_interior_shelf_w_levels(
+            op1_tris, op1_w_min + cfg.min_slab_depth_mm, -stock_dz + 2.05, 4u64, cfg,
+        )
+        for sw in low_shelves {
+            if sw < op1_w_min - 0.05 {
+                op1_extra_below.push(sw)
+            }
+        }
+        if !op1_extra_below.is_empty() {
+            let deepest_w = op1_extra_below[op1_extra_below.len() - 1u64]
+            op1_vise_z = rs_clamp(deepest_w - 0.02, -stock_dz + 2.0, op1_vise_z)
+        }
+    }
+    let op1_slabs = build_slabs_for_axis_with_extra(op1_tris, 0.0, op1_w_min, op1_extra_below.view_of(), cfg)
     mut_summary.op1_slabs = op1_slabs.len()
 
     // Plan 3+2 side & tilted axes (in Op 1 setup) with exact travel-envelope check.
