@@ -770,6 +770,34 @@ priv fn pick_standard_end_mill_dia_at_least(min_required_mm: f64) -> f64 {
     20.0
 }
 
+pub fn rc_calc_sub_grip_len(part_len: f64) -> f64 {
+    if part_len >= 22.0 {
+        clamp_f(part_len * 0.25, 15.0, 25.0)
+    } else {
+        clamp_f(part_len * 0.45, 5.0, 15.0)
+    }
+}
+
+pub fn rc_pick_rigid_axial_gear_dia(
+    base_dia: f64,
+    req_depth: f64,
+    ax_min_span: f64,
+    slot_w: f64,
+) -> f64 {
+    if req_depth <= 8.0 * base_dia - 0.6 {
+        return base_dia
+    }
+    let min_rigid = (req_depth + 0.6) / 8.0
+    let cand = pick_standard_end_mill_dia_at_least(min_rigid)
+    if cand > base_dia
+        && cand <= 0.96 * ax_min_span
+        && (slot_w <= 0.2 || cand <= 1.02 * slot_w)
+    {
+        return cand
+    }
+    base_dia
+}
+
 priv fn render_tool_decl(t: PlannedTool) -> str {
     let hd_opt = if t.holder_dia_mm < 32.0 {
         ", holder_dia: ${fmt_num(t.holder_dia_mm)}mm"
@@ -4653,7 +4681,7 @@ priv fn rc_emit_mill_turn(
         }
         let rear_od_pts: Vec<ProfilePt> = []
         if use_sub_spindle {
-            let sub_grip_pre = clamp_f(part_len * 0.25, 15.0, 25.0)
+            let sub_grip_pre = rc_calc_sub_grip_len(part_len)
             let rear_bore_end_d: f64 = 0.0
             for rb in rear_bores {
                 if rb.z_back_mach <= -part_len + 2.0 && rb.dia_mm > rear_bore_end_d {
@@ -4661,7 +4689,7 @@ priv fn rc_emit_mill_turn(
                 }
             }
             let min_rear_od_fl = if rear_bore_end_d > 0.0 { rear_bore_end_d + 2.0 } else { 0.0 }
-            let max_rear_od_z = if part_len <= 22.0 && part_len > sub_grip_pre + 0.5 {
+            let max_rear_od_z = if part_len <= 22.0 && part_len > sub_grip_pre + 0.8 {
                 -(sub_grip_pre + 0.4)
             } else {
                 -(sub_grip_pre + jaw_margin + 2.0)
@@ -7017,7 +7045,7 @@ priv fn rc_emit_mill_turn(
 
         // Stage 8: Automated Sub-Spindle Handoff + Op 2 Back-Face, Rear Stepped Bore & Rear-Face Holes
         if use_sub_spindle {
-            let sub_grip = clamp_f(part_len * 0.25, 15.0, 25.0)
+            let sub_grip = rc_calc_sub_grip_len(part_len)
             let raw_cutoff_z = -(part_len + 1.5)
             let safe_cutoff_z = std.f64.max(raw_cutoff_z, jaw_face_z + jaw_margin + 0.5)
             src.push("\n  step \"Automated Sub-Spindle Handoff & Part-Off\" {\n")
@@ -7224,7 +7252,8 @@ priv fn rc_emit_mill_turn(
                         break
                     }
                 }
-                let max_z_bot_rc = std.f64.max(0.5, t_rc_rc - 1.1)
+                let z_top_rc = if z_bot_rc > t_rc_rc - 1.1 && z_bot_rc <= t_rc_rc - 0.55 { 0.5 } else { 1.0 }
+                let max_z_bot_rc = std.f64.max(0.5, t_rc_rc - z_top_rc - 0.05)
                 if z_bot_rc > max_z_bot_rc { z_bot_rc = max_z_bot_rc }
                 if sd_rc > t_fl_rc { sd_rc = t_fl_rc }
                 let ig_org_expr = if is_rot_centered_ig {
@@ -7255,7 +7284,7 @@ priv fn rc_emit_mill_turn(
                     src.push("      pocket {\n")
                     src.push("        tool:      ${c.tool_name}\n")
                     src.push("        boundary:  ${c.contour_name}\n")
-                    src.push("        z_top:     1mm\n")
+                    src.push("        z_top:     ${fmt_2(z_top_rc)}mm\n")
                     src.push("        z_bottom:  ${fmt_2(-z_bot_rc)}mm\n")
                     src.push("        entry:     helix\n")
                     src.push("      }\n")
@@ -7277,7 +7306,7 @@ priv fn rc_emit_mill_turn(
                 src.push("        pocket {\n")
                 src.push("          tool:      ${c.tool_name}\n")
                 src.push("          boundary:  ${c.contour_name}\n")
-                src.push("          z_top:     1mm\n")
+                src.push("          z_top:     ${fmt_2(z_top_rc)}mm\n")
                 src.push("          z_bottom:  ${fmt_2(-z_bot_rc)}mm\n")
                 src.push("          entry:     helix\n")
                 src.push("        }\n")
@@ -13196,7 +13225,22 @@ pub fn synthesize_reverse_cam(
             }
         }
     }
-    let use_sub_spindle = flavor == "mill_turn" && (!rear_bores.is_empty() || has_rear_internal_notch || has_rear_csk || has_rear_od_crown || has_rear_rcb || has_rear_poly_pkt || has_rear_acb || has_rear_ars || has_rear_fg || has_rear_df) && part_len <= 400.0
+    let has_rear_od_step = false
+    if flavor == "mill_turn" && is_cyl && part_len >= 12.0 && part_len <= 60.0 && grooves.is_empty() {
+        let d_rear_end_chk = od_at_z_mach(target_od_bins.view_of(), part_len, -part_len + 0.5, part_dia)
+        if d_rear_end_chk < part_dia - 1.5 {
+            let sg_chk = rc_calc_sub_grip_len(part_len)
+            let max_rz_chk = if part_len <= 22.0 && part_len > sg_chk + 0.8 {
+                -(sg_chk + 0.4)
+            } else {
+                -(sg_chk + 4.0)
+            }
+            if max_rz_chk > -part_len + 0.8 {
+                has_rear_od_step = true
+            }
+        }
+    }
+    let use_sub_spindle = flavor == "mill_turn" && (!rear_bores.is_empty() || has_rear_internal_notch || has_rear_csk || has_rear_od_crown || has_rear_rcb || has_rear_poly_pkt || has_rear_acb || has_rear_ars || has_rear_fg || has_rear_df || has_rear_od_step) && part_len <= 400.0
 
     // Bridge axial gaps between deep coaxial front_bore and Op 2 rear_bore (<= 12mm generally,
     // or <= 35mm when matching diameters indicate a split through-bore truncated by a rear shelf)
@@ -14097,6 +14141,14 @@ pub fn synthesize_reverse_cam(
             let ax_d = if max_ax_dia <= 1.5 { round_01(std.f64.max(max_ax_dia, 0.4)) } else { pick_standard_end_mill_dia(max_ax_dia, true) }
             let ax_int_n = if c.is_internal_axial_gear && c.internal_gear_tooth_count >= 8u32 { c.internal_gear_tooth_count } else { 0u32 }
             let dz_ax = std.f64.max(c.z_max_mach - c.z_min_mach, 2.0)
+            if c.is_internal_axial_gear {
+                let req_depth_ax = if c.axial_access_from_rear {
+                    (c.z_max_mach - (-part_len)).abs()
+                } else {
+                    c.z_min_mach.abs()
+                }
+                ax_d = rc_pick_rigid_axial_gear_dia(ax_d, req_depth_ax, ax_min_span, c.internal_gear_slot_width_mm)
+            }
             let ax_reach = if c.axial_access_from_rear {
                 clamp_f((-part_len - c.z_max_mach).abs() + 4.0, dz_ax + 6.0, part_len)
             } else {
