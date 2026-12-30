@@ -130,18 +130,33 @@ priv fn clean_closed_loop_2d(loop_pts: [d2cnc_brep_core.geom.Pt2], eps: f64) -> 
     out
 }
 
+priv fn point_to_seg_dist_sq_2d(
+    p: d2cnc_brep_core.geom.Pt2,
+    a: d2cnc_brep_core.geom.Pt2,
+    b: d2cnc_brep_core.geom.Pt2,
+) -> f64 {
+    let abx = b.x - a.x
+    let aby = b.y - a.y
+    let len_sq = abx * abx + aby * aby
+    if len_sq <= 1e-30 {
+        let dx = p.x - a.x
+        let dy = p.y - a.y
+        return dx * dx + dy * dy
+    }
+    let pax = p.x - a.x
+    let pay = p.y - a.y
+    let t = std.f64.clamp((pax * abx + pay * aby) / len_sq, 0.0, 1.0)
+    let dx = pax - t * abx
+    let dy = pay - t * aby
+    dx * dx + dy * dy
+}
+
 priv fn point_to_seg_dist_2d(
     p: d2cnc_brep_core.geom.Pt2,
     a: d2cnc_brep_core.geom.Pt2,
     b: d2cnc_brep_core.geom.Pt2,
 ) -> f64 {
-    let ab = b.sub_pt(a)
-    let len_sq = ab.norm_sq()
-    if len_sq <= 1e-30 {
-        return p.distance(a)
-    }
-    let t = std.f64.clamp(p.sub_pt(a).dot(ab) / len_sq, 0.0, 1.0)
-    p.distance(a.add_vec(ab.scale(t)))
+    point_to_seg_dist_sq_2d(p, a, b).sqrt()
 }
 
 priv fn loop_boundary_and_crossings_exact(
@@ -153,17 +168,33 @@ priv fn loop_boundary_and_crossings_exact(
     if n < 3 {
         return (false, 0i64)
     }
+    let tol_sq = tol * tol
     let crossings: i64 = 0
     for i in 0..n {
         let a = loop_pts[i]
         let b = loop_pts[(i + 1) % n]
-        if tol > 0.0 && point_to_seg_dist_2d(p, a, b) <= tol {
-            return (true, 0i64)
+        if tol > 0.0 {
+            let min_ex = std.f64.min(a.x, b.x) - tol
+            let max_ex = std.f64.max(a.x, b.x) + tol
+            if p.x >= min_ex && p.x <= max_ex {
+                let min_ey = std.f64.min(a.y, b.y) - tol
+                let max_ey = std.f64.max(a.y, b.y) + tol
+                if p.y >= min_ey && p.y <= max_ey && point_to_seg_dist_sq_2d(p, a, b) <= tol_sq {
+                    return (true, 0i64)
+                }
+            }
         }
         let a_le = a.y <= p.y
         let b_le = b.y <= p.y
         if a_le != b_le {
-            if a.y < b.y {
+            let max_x = std.f64.max(a.x, b.x)
+            if max_x <= p.x {
+                continue
+            }
+            let min_x = std.f64.min(a.x, b.x)
+            if min_x > p.x {
+                crossings += 1
+            } else if a.y < b.y {
                 if d2cnc_brep_core.robust_pred.orient2d_sign(a, b, p) > 0i8 {
                     crossings += 1
                 }
@@ -193,11 +224,33 @@ priv fn point_in_single_loop_2d(
     }
 }
 
+/// Zero-allocation exact point-in-single-loop test accepting a point slice `[Pt2]`.
+pub fn point_in_loop_slice_2d(
+    p: d2cnc_brep_core.geom.Pt2,
+    loop_pts: [d2cnc_brep_core.geom.Pt2],
+    tol: f64,
+) -> d2cnc_brep_core.query.PointClass {
+    if !p.is_finite() {
+        return .Outside
+    }
+    let eff_tol = if tol.is_finite() && tol >= 0.0 { tol } else { 0.0 }
+    point_in_single_loop_2d(p, loop_pts, eff_tol)
+}
+
 /// Exact `robust_pred.orient2d` ray-crossing point-in-polygon-set test.
 /// Supports multiple outer CCW rings and CW hole rings via exact even-odd parity.
 pub fn point_in_poly_set_2d(
     p: d2cnc_brep_core.geom.Pt2,
     loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>>,
+    tol: f64,
+) -> d2cnc_brep_core.query.PointClass {
+    point_in_poly_set_slice_2d(p, loops.view_of(), tol)
+}
+
+/// Zero-clone exact point-in-polygon-set test accepting a slice of loops `[Vec<Pt2>]`.
+pub fn point_in_poly_set_slice_2d(
+    p: d2cnc_brep_core.geom.Pt2,
+    loops: [Vec<d2cnc_brep_core.geom.Pt2>],
     tol: f64,
 ) -> d2cnc_brep_core.query.PointClass {
     if !p.is_finite() {
@@ -219,9 +272,170 @@ pub fn point_in_poly_set_2d(
     }
 }
 
-priv fn point_in_poly_set_slice_2d(
+/// Precomputed horizontal Y-slab spatial index over a single closed 2D polygon loop.
+/// Guarantees bit-exact parity with `point_in_loop_slice_2d` in `O(1)` expected time per query.
+pub struct Loop2YGrid {
+    pub x0: f64
+    pub x1: f64
+    pub y0: f64
+    pub y1: f64
+    pub inv_dy: f64
+    pub n_buckets: u64
+    pub pts: Vec<d2cnc_brep_core.geom.Pt2>
+    pub buckets: Vec<Vec<u32>>
+}
+
+/// Builds a horizontal Y-slab spatial index for fast exact point-in-loop queries.
+pub fn build_loop2_ygrid(loop_pts: [d2cnc_brep_core.geom.Pt2]) -> Loop2YGrid {
+    let n = loop_pts.len()
+    let pts = clone_pt2_vec(loop_pts)
+    if n < 3u64 {
+        return Loop2YGrid {
+            x0: 0.0, x1: -1.0, y0: 0.0, y1: -1.0,
+            inv_dy: 0.0, n_buckets: 0u64, pts, buckets: [],
+        }
+    }
+    let x0 = pts[0].x; let x1 = pts[0].x
+    let y0 = pts[0].y; let y1 = pts[0].y
+    for i in 1..n {
+        let p = pts[i]
+        if p.x < x0 { x0 = p.x }
+        if p.x > x1 { x1 = p.x }
+        if p.y < y0 { y0 = p.y }
+        if p.y > y1 { y1 = p.y }
+    }
+    let dy = y1 - y0
+    if n < 16u64 || dy <= 1e-12 {
+        return Loop2YGrid {
+            x0, x1, y0, y1,
+            inv_dy: 0.0, n_buckets: 0u64, pts, buckets: [],
+        }
+    }
+    let nb_raw = n / 2u64
+    let nb: u64 = if nb_raw < 16u64 { 16u64 } else if nb_raw > 256u64 { 256u64 } else { nb_raw }
+    let inv_dy = nb.to_f64() / dy
+    let buckets: Vec<Vec<u32>> = Vec.with_capacity(nb)
+    for _ in 0..nb {
+        buckets.push([])
+    }
+    let nb_last = (nb - 1u64).to_f64()
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1u64) % n]
+        let ey0 = std.f64.min(a.y, b.y)
+        let ey1 = std.f64.max(a.y, b.y)
+        let b0_raw = std.f64.clamp(((ey0 - y0) * inv_dy).floor(), 0.0, nb_last).to_u64()
+        let b1_raw = std.f64.clamp(((ey1 - y0) * inv_dy).floor(), 0.0, nb_last).to_u64()
+        // ±1 bucket padding guarantees zero ULP boundary misses while keeping every edge unique per bucket.
+        let b0 = if b0_raw > 0u64 { b0_raw - 1u64 } else { 0u64 }
+        let b1 = if b1_raw + 1u64 < nb { b1_raw + 1u64 } else { nb - 1u64 }
+        let ei32 = i.to_u32()
+        for bi in b0..=b1 {
+            buckets[bi].push(ei32)
+        }
+    }
+    Loop2YGrid {
+        x0, x1, y0, y1,
+        inv_dy, n_buckets: nb, pts, buckets,
+    }
+}
+
+priv fn loop2_ygrid_boundary_and_crossings(
+    g: Loop2YGrid,
     p: d2cnc_brep_core.geom.Pt2,
-    loops: [Vec<d2cnc_brep_core.geom.Pt2>],
+    tol: f64,
+) -> (bool, i64) {
+    let n = g.pts.len()
+    if n < 3u64 {
+        return (false, 0i64)
+    }
+    if p.x < g.x0 - tol || p.x > g.x1 + tol || p.y < g.y0 - tol || p.y > g.y1 + tol {
+        return (false, 0i64)
+    }
+    if g.n_buckets == 0u64 {
+        return loop_boundary_and_crossings_exact(g.pts.view_of(), p, tol)
+    }
+    let nb_last = (g.n_buckets - 1u64).to_f64()
+    if tol > 0.0 {
+        let tol_sq = tol * tol
+        let b_lo = std.f64.clamp(((p.y - tol - g.y0) * g.inv_dy).floor(), 0.0, nb_last).to_u64()
+        let b_hi = std.f64.clamp(((p.y + tol - g.y0) * g.inv_dy).floor(), 0.0, nb_last).to_u64()
+        for bi in b_lo..=b_hi {
+            let bk = g.buckets[bi].view_of()
+            for k in 0..bk.len() {
+                let ei = bk[k].to_u64()
+                let a = g.pts[ei]
+                let b = g.pts[(ei + 1u64) % n]
+                let min_ex = std.f64.min(a.x, b.x) - tol
+                let max_ex = std.f64.max(a.x, b.x) + tol
+                if p.x >= min_ex && p.x <= max_ex {
+                    let min_ey = std.f64.min(a.y, b.y) - tol
+                    let max_ey = std.f64.max(a.y, b.y) + tol
+                    if p.y >= min_ey && p.y <= max_ey && point_to_seg_dist_sq_2d(p, a, b) <= tol_sq {
+                        return (true, 0i64)
+                    }
+                }
+            }
+        }
+    }
+    if p.y < g.y0 || p.y > g.y1 || p.x > g.x1 {
+        return (false, 0i64)
+    }
+    let b_mid = std.f64.clamp(((p.y - g.y0) * g.inv_dy).floor(), 0.0, nb_last).to_u64()
+    let bk_mid = g.buckets[b_mid].view_of()
+    let crossings: i64 = 0
+    for k in 0..bk_mid.len() {
+        let ei = bk_mid[k].to_u64()
+        let a = g.pts[ei]
+        let b = g.pts[(ei + 1u64) % n]
+        let a_le = a.y <= p.y
+        let b_le = b.y <= p.y
+        if a_le != b_le {
+            let max_x = std.f64.max(a.x, b.x)
+            if max_x <= p.x {
+                continue
+            }
+            let min_x = std.f64.min(a.x, b.x)
+            if min_x > p.x {
+                crossings += 1
+            } else if a.y < b.y {
+                if d2cnc_brep_core.robust_pred.orient2d_sign(a, b, p) > 0i8 {
+                    crossings += 1
+                }
+            } else {
+                if d2cnc_brep_core.robust_pred.orient2d_sign(b, a, p) > 0i8 {
+                    crossings += 1
+                }
+            }
+        }
+    }
+    (false, crossings)
+}
+
+/// Bit-exact `O(1)` expected-time point-in-loop query using a prebuilt `Loop2YGrid`.
+pub fn point_in_loop2_ygrid(
+    g: Loop2YGrid,
+    p: d2cnc_brep_core.geom.Pt2,
+    tol: f64,
+) -> d2cnc_brep_core.query.PointClass {
+    if !p.is_finite() {
+        return .Outside
+    }
+    let eff_tol = if tol.is_finite() && tol >= 0.0 { tol } else { 0.0 }
+    let (on_b, cross) = loop2_ygrid_boundary_and_crossings(g, p, eff_tol)
+    if on_b {
+        return .OnBoundary
+    }
+    if (cross & 1) == 1 {
+        .Inside
+    } else {
+        .Outside
+    }
+}
+
+priv fn point_in_ygrid_set(
+    grids: [Loop2YGrid],
+    p: d2cnc_brep_core.geom.Pt2,
     tol: f64,
 ) -> d2cnc_brep_core.query.PointClass {
     if !p.is_finite() {
@@ -229,8 +443,8 @@ priv fn point_in_poly_set_slice_2d(
     }
     let eff_tol = if tol.is_finite() && tol >= 0.0 { tol } else { 0.0 }
     let total_cross: i64 = 0
-    for i in 0..loops.len() {
-        let (on_b, cross) = loop_boundary_and_crossings_exact(loops[i].view_of(), p, eff_tol)
+    for i in 0..grids.len() {
+        let (on_b, cross) = loop2_ygrid_boundary_and_crossings(grids[i], p, eff_tol)
         if on_b {
             return .OnBoundary
         }
@@ -366,22 +580,60 @@ priv fn normalize_loop_set_winding(
     }
     let m = cleaned.len()
     let out: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = Vec.with_capacity(m)
+    if m == 1u64 {
+        let is_ccw = areas[0] > 0.0
+        if is_ccw {
+            out.push(clone_pt2_vec(cleaned[0].view_of()))
+        } else {
+            out.push(reverse_pt2_vec(cleaned[0].view_of()))
+        }
+        return out
+    }
+    let bbs: Vec<(f64, f64, f64, f64)> = Vec.with_capacity(m)
     for i in 0..m {
-        let sample = match interior_witness_point_2d(cleaned[i].view_of()) {
-            .Some(w) => w
-            .None => cleaned[i][0]
+        let lp = cleaned[i].view_of()
+        let lx0 = lp[0].x; let lx1 = lp[0].x
+        let ly0 = lp[0].y; let ly1 = lp[0].y
+        for k in 1..lp.len() {
+            let p = lp[k]
+            if p.x < lx0 { lx0 = p.x }
+            if p.x > lx1 { lx1 = p.x }
+            if p.y < ly0 { ly0 = p.y }
+            if p.y > ly1 { ly1 = p.y }
+        }
+        bbs.push((lx0, lx1, ly0, ly1))
+    }
+    for i in 0..m {
+        let abs_i = areas[i].abs()
+        let bbi = bbs[i]
+        let has_cand = false
+        for j in 0..m {
+            if i == j || areas[j].abs() <= abs_i {
+                continue
+            }
+            let bbj = bbs[j]
+            if bbj.1 >= bbi.0 && bbj.0 <= bbi.1 && bbj.3 >= bbi.2 && bbj.2 <= bbi.3 {
+                has_cand = true
+                break
+            }
         }
         let depth: i64 = 0
-        let abs_i = areas[i].abs()
-        for j in 0..m {
-            if i == j {
-                continue
+        if has_cand {
+            let sample = match interior_witness_point_2d(cleaned[i].view_of()) {
+                .Some(w) => w
+                .None => cleaned[i][0]
             }
-            if areas[j].abs() <= abs_i {
-                continue
-            }
-            if point_in_single_loop_2d(sample, cleaned[j].view_of(), 0.0) is .Inside {
-                depth += 1
+            for j in 0..m {
+                if i == j || areas[j].abs() <= abs_i {
+                    continue
+                }
+                let bbj = bbs[j]
+                if sample.x < bbj.0 || sample.x > bbj.1 || sample.y < bbj.2 || sample.y > bbj.3 {
+                    continue
+                }
+                if point_in_single_loop_2d(sample, cleaned[j].view_of(), 0.0) is .Inside {
+                    depth += 1
+                }
             }
         }
         let want_ccw = (depth & 1) == 0
@@ -618,6 +870,7 @@ priv fn build_split_arrangement(
     }
     sb2d_sort_idx_by_keys(seg_min_x.view_of(), mut order)
 
+    let snap_eps_sq = snap_eps * snap_eps
     for oi in 0..n {
         let i = order[oi]
         let a = segs[i].p0
@@ -637,42 +890,52 @@ priv fn build_split_arrangement(
             let c = segs[j].p0
             let d = segs[j].p1
 
-            let dc_ab = point_to_seg_dist_2d(c, a, b)
-            let dd_ab = point_to_seg_dist_2d(d, a, b)
-            let da_cd = point_to_seg_dist_2d(a, c, d)
-            let db_cd = point_to_seg_dist_2d(b, c, d)
-            let endpoint_near = dc_ab <= snap_eps || dd_ab <= snap_eps || da_cd <= snap_eps || db_cd <= snap_eps
+            let dc_ab_sq = point_to_seg_dist_sq_2d(c, a, b)
+            let dd_ab_sq = point_to_seg_dist_sq_2d(d, a, b)
+            let da_cd_sq = point_to_seg_dist_sq_2d(a, c, d)
+            let db_cd_sq = point_to_seg_dist_sq_2d(b, c, d)
+            let endpoint_near = dc_ab_sq <= snap_eps_sq
+                || dd_ab_sq <= snap_eps_sq
+                || da_cd_sq <= snap_eps_sq
+                || db_cd_sq <= snap_eps_sq
+
+            if endpoint_near {
+                // Endpoint-on-segment, T-junction, collinear overlap, or near-touch within snap_eps.
+                if dc_ab_sq <= snap_eps_sq {
+                    split_params[i].push(seg_param_clamped(c, a, b))
+                }
+                if dd_ab_sq <= snap_eps_sq {
+                    split_params[i].push(seg_param_clamped(d, a, b))
+                }
+                if da_cd_sq <= snap_eps_sq {
+                    split_params[j].push(seg_param_clamped(a, c, d))
+                }
+                if db_cd_sq <= snap_eps_sq {
+                    split_params[j].push(seg_param_clamped(b, c, d))
+                }
+                continue
+            }
 
             let o1 = d2cnc_brep_core.robust_pred.orient2d_sign(a, b, c)
             let o2 = d2cnc_brep_core.robust_pred.orient2d_sign(a, b, d)
+            if o1 * o2 >= 0i8 {
+                continue
+            }
             let o3 = d2cnc_brep_core.robust_pred.orient2d_sign(c, d, a)
             let o4 = d2cnc_brep_core.robust_pred.orient2d_sign(c, d, b)
+            if o3 * o4 >= 0i8 {
+                continue
+            }
 
             let ab = b.sub_pt(a)
             let cd = d.sub_pt(c)
             let denom = ab.cross(cd)
-            let cross_scale = ab.norm() * cd.norm()
-
-            if !endpoint_near && o1 * o2 < 0i8 && o3 * o4 < 0i8 && denom.abs() > 1e-12 * cross_scale {
+            if denom * denom > 1e-24 * ab.norm_sq() * cd.norm_sq() {
                 let ac = c.sub_pt(a)
                 let ta = std.f64.clamp(ac.cross(cd) / denom, 0.0, 1.0)
                 let tb = std.f64.clamp(ac.cross(ab) / denom, 0.0, 1.0)
                 split_params[i].push(ta)
                 split_params[j].push(tb)
-            } else {
-                // Endpoint-on-segment, T-junction, collinear overlap, or near-touch within snap_eps.
-                if dc_ab <= snap_eps {
-                    split_params[i].push(seg_param_clamped(c, a, b))
-                }
-                if dd_ab <= snap_eps {
-                    split_params[i].push(seg_param_clamped(d, a, b))
-                }
-                if da_cd <= snap_eps {
-                    split_params[j].push(seg_param_clamped(a, c, d))
-                }
-                if db_cd <= snap_eps {
-                    split_params[j].push(seg_param_clamped(b, c, d))
-                }
             }
         }
     }
@@ -1030,12 +1293,16 @@ priv fn nest_holes_into_regions(
 ) -> Vec<PolyRegion2D> {
     let regions: Vec<PolyRegion2D> = Vec.with_capacity(outers.len())
     let outer_areas: Vec<f64> = Vec.with_capacity(outers.len())
+    let outer_grids: Vec<Loop2YGrid> = Vec.with_capacity(outers.len())
     for i in 0..outers.len() {
         regions.push(PolyRegion2D {
             outer: clone_pt2_vec(outers[i].view_of()),
             holes: [],
         })
         outer_areas.push(polygon_signed_area_2d(outers[i].view_of()))
+        if !holes.is_empty() {
+            outer_grids.push(build_loop2_ygrid(outers[i].view_of()))
+        }
     }
     for hi in 0..holes.len() {
         let h_pts = holes[hi].view_of()
@@ -1051,7 +1318,7 @@ priv fn nest_holes_into_regions(
             if outer_areas[oi] <= h_area + rel_eps {
                 continue
             }
-            if point_in_single_loop_2d(witness, outers[oi].view_of(), 0.0) is .Inside {
+            if point_in_loop2_ygrid(outer_grids[oi], witness, 0.0) is .Inside {
                 if outer_areas[oi] < best_area {
                     best_area = outer_areas[oi]
                     best_oi = .Some(oi)
@@ -1154,6 +1421,14 @@ pub fn boolean_2d(
     }
 
     let (verts, edges) = build_split_arrangement(raw_segs.view_of(), snap_eps)
+    let subj_grids: Vec<Loop2YGrid> = Vec.with_capacity(subj_norm.len())
+    for i in 0..subj_norm.len() {
+        subj_grids.push(build_loop2_ygrid(subj_norm[i].view_of()))
+    }
+    let clip_grids: Vec<Loop2YGrid> = Vec.with_capacity(clip_norm.len())
+    for i in 0..clip_norm.len() {
+        clip_grids.push(build_loop2_ygrid(clip_norm[i].view_of()))
+    }
     let surviving: Vec<DirectedEdge2D> = []
 
     for ei in 0..edges.len() {
@@ -1184,7 +1459,7 @@ pub fn boolean_2d(
             }
         } else if s_on {
             let s_sgn = if e.subj_dir > 0i32 { 1i32 } else { -1i32 }
-            let c_cls = point_in_poly_set_slice_2d(mid, clip_norm.view_of(), 0.0)
+            let c_cls = point_in_ygrid_set(clip_grids.view_of(), mid, 0.0)
             let c_in = c_cls is .Inside
             let keep_dir = match op {
                 .Union => if c_in { 0i32 } else { s_sgn }
@@ -1199,7 +1474,7 @@ pub fn boolean_2d(
             }
         } else {
             let c_sgn = if e.clip_dir > 0i32 { 1i32 } else { -1i32 }
-            let s_cls = point_in_poly_set_slice_2d(mid, subj_norm.view_of(), 0.0)
+            let s_cls = point_in_ygrid_set(subj_grids.view_of(), mid, 0.0)
             let s_in = s_cls is .Inside
             let keep_dir = match op {
                 .Union => if s_in { 0i32 } else { c_sgn }

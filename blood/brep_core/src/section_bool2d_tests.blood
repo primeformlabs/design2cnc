@@ -386,3 +386,55 @@ test "section_plane slices 2-stepped lathe shaft along axial meridian plane to a
     let area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(loops[0].points.view_of()).abs()
     assert approx_abs(area, 780.0, 1e-4)
 }
+
+test "Loop2YGrid and point_in_loop_slice_2d match exact oracle across non-convex star and dense boolean_2d" {
+    // 128-vertex non-convex star polygon (tests multi-bucket Y-grid, boundary tolerance, and vertex-level rays).
+    let n: u64 = 128u64
+    let star: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+    for i in 0..n {
+        let ang = std.f64.TAU * (i.to_f64() / n.to_f64())
+        let r = if (i & 1u64) == 0u64 { 20.0 } else { 11.0 }
+        star.push(d2cnc_brep_core.geom.Pt2.new(r * ang.cos(), r * ang.sin()))
+    }
+    let grid = d2cnc_brep_core.section_bool2d.build_loop2_ygrid(star.view_of())
+    assert grid.n_buckets >= 16u64
+
+    // Exhaustive 21x21 sample grid + exact vertex & edge-midpoint probes verifying bit-exact parity.
+    for ix in 0..21u64 {
+        let x = -22.0 + 2.2 * ix.to_f64()
+        for iy in 0..21u64 {
+            let y = -22.0 + 2.2 * iy.to_f64()
+            let q = d2cnc_brep_core.geom.Pt2.new(x, y)
+            let c_exact = d2cnc_brep_core.section_bool2d.point_in_loop_slice_2d(q, star.view_of(), 0.0)
+            let c_grid = d2cnc_brep_core.section_bool2d.point_in_loop2_ygrid(grid, q, 0.0)
+            assert c_grid == c_exact
+            let b_exact = d2cnc_brep_core.section_bool2d.point_in_loop_slice_2d(q, star.view_of(), 0.05)
+            let b_grid = d2cnc_brep_core.section_bool2d.point_in_loop2_ygrid(grid, q, 0.05)
+            assert b_grid == b_exact
+        }
+    }
+    for i in 0..n {
+        let a = star[i]
+        let b = star[(i + 1u64) % n]
+        let mid = d2cnc_brep_core.geom.Pt2.lerp(a, b, 0.5)
+        assert d2cnc_brep_core.section_bool2d.point_in_loop2_ygrid(grid, a, 1e-6) is .OnBoundary
+        assert d2cnc_brep_core.section_bool2d.point_in_loop2_ygrid(grid, mid, 1e-6) is .OnBoundary
+    }
+
+    // Dense 128-gon vs 128-gon overlapping union & difference verifies Y-grid boolean_2d + area balance.
+    let star2: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+    for i in 0..n {
+        let ang = std.f64.TAU * (i.to_f64() / n.to_f64())
+        let r = if (i & 1u64) == 0u64 { 20.0 } else { 11.0 }
+        star2.push(d2cnc_brep_core.geom.Pt2.new(10.0 + r * ang.cos(), 4.0 + r * ang.sin()))
+    }
+    let a_star = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(star.view_of())
+    let .Ok(u) = d2cnc_brep_core.section_bool2d.boolean_2d([star.clone()], [star2.clone()], .Union) else { assert false; return }
+    let .Ok(inter) = d2cnc_brep_core.section_bool2d.boolean_2d([star.clone()], [star2.clone()], .Intersection) else { assert false; return }
+    let .Ok(diff) = d2cnc_brep_core.section_bool2d.boolean_2d([star.clone()], [star2.clone()], .Difference) else { assert false; return }
+    let au = total_regions_area(u.view_of())
+    let ai = total_regions_area(inter.view_of())
+    let ad = total_regions_area(diff.view_of())
+    assert approx_abs(au + ai, 2.0 * a_star, 1e-6)
+    assert approx_abs(ad + ai, a_star, 1e-6)
+}
