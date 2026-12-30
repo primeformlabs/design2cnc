@@ -401,11 +401,41 @@ test "pattern_fold W66 folds open line-path and closed:false edge_breaks via gri
     assert !out_o.contains("contour oc2 {")
     assert out_o.len() < src_open.len()
 
-    // 3. Mirror safety guard: open `closed: false` polygon pair MUST NOT emit `apply mirror_x`!
-    let src_guard = "clearnc v1\ncontour op_a {\n  polygon points: [(20mm, 10mm), (35mm, 10mm), (35mm, 25mm)]\n}\ncontour op_b {\n  polygon points: [(-35mm, 25mm), (-35mm, 10mm), (-20mm, 10mm)]\n}\nsetup \"Op1\" {\n  step \"G1\" {\n    edge_break {\n      tool: ch6\n      contour: op_a\n      closed: false\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n  step \"G2\" {\n    edge_break {\n      tool: ch6\n      contour: op_b\n      closed: false\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n}\n"
-    let (out_g, st_g) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src_guard)
-    assert st_g.mirrors_folded == 0u32
-    assert out_g == src_guard
+    // 3. Reversed-order open `closed: false` polygon pair folds into `apply mirror_x` (ClearNC 4d53ac4 reverses open reflected paths),
+    //    while forward-oriented (wrong-side!) open pair MUST NOT fold!
+    let src_rev_ok = "clearnc v1\ncontour op_a {\n  polygon points: [(20mm, 10mm), (35mm, 10mm), (35mm, 25mm)]\n}\ncontour op_b {\n  polygon points: [(-35mm, 25mm), (-35mm, 10mm), (-20mm, 10mm)]\n}\nsetup \"Op1\" {\n  step \"G1\" {\n    edge_break {\n      tool: ch6\n      contour: op_a\n      closed: false\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n  step \"G2\" {\n    edge_break {\n      tool: ch6\n      contour: op_b\n      closed: false\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n}\n"
+    let (out_rok, st_rok) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src_rev_ok)
+    assert st_rok.mirrors_folded == 1u32
+    assert out_rok.contains("apply mirror_x {")
+    assert out_rok.contains("contour: op_a")
+    assert !out_rok.contains("contour op_b {")
+
+    let src_fwd_bad = "clearnc v1\ncontour op_a {\n  polygon points: [(20mm, 10mm), (35mm, 10mm), (35mm, 25mm)]\n}\ncontour op_b {\n  polygon points: [(-20mm, 10mm), (-35mm, 10mm), (-35mm, 25mm)]\n}\nsetup \"Op1\" {\n  step \"G1\" {\n    edge_break {\n      tool: ch6\n      contour: op_a\n      closed: false\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n  step \"G2\" {\n    edge_break {\n      tool: ch6\n      contour: op_b\n      closed: false\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n}\n"
+    let (out_fb, st_fb) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src_fwd_bad)
+    assert st_fb.mirrors_folded == 0u32
+    assert out_fb == src_fwd_bad
+}
+
+test "pattern_fold W68 folds reversed open path:line and open arc/line chains via mirror_x/y and groups adjacent pairs" {
+    // Two adjacent reversed-mirror open `path: line` pairs -> folded by Pass 2L-C + grouped by Pass 2F-2!
+    let src = "clearnc v1\nsetup \"Op1\" {\n  step \"E1\" {\n    edge_break {\n      tool: ch6\n      path: line from (15mm, 0mm) to (15mm, 20mm)\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n  step \"E2\" {\n    edge_break {\n      tool: ch6\n      path: line from (-15mm, 20mm) to (-15mm, 0mm)\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n  step \"E3\" {\n    edge_break {\n      tool: ch6\n      path: line from (25mm, -5mm) to (25mm, 10mm)\n      side: outside\n      z_face: -3mm\n      size: 1mm\n    }\n  }\n  step \"E4\" {\n    edge_break {\n      tool: ch6\n      path: line from (-25mm, 10mm) to (-25mm, -5mm)\n      side: outside\n      z_face: -3mm\n      size: 1mm\n    }\n  }\n}\n"
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert st.mirrors_folded == 2u32
+    assert out.contains("step \"Mirrored edge_breaks (2x mirror_x)\" {")
+    assert out.contains("path:     line from (15mm, 0mm) to (15mm, 20mm)")
+    assert out.contains("path:     line from (25mm, -5mm) to (25mm, 10mm)")
+    assert out.len() < src.len()
+    // Re-running fold preserves the grouped Stage A title verbatim (--resume-from safe!).
+    let (out2, _st2) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+
+    // Open `start/line/arc` chain mirrored across Y=0 (same `cw` flag preserved after reflect + reverse!)
+    let src_arc = "clearnc v1\ncontour oa1 {\n  start (5mm, 10mm);\n  line to (15mm, 10mm);\n  arc to (15mm, 20mm) rad 5mm cw;\n}\ncontour oa2 {\n  start (15mm, -20mm);\n  arc to (15mm, -10mm) rad 5mm cw;\n  line to (5mm, -10mm);\n}\nsetup \"Op1\" {\n  step \"A1\" {\n    edge_break {\n      tool: ch6\n      contour: oa1\n      closed: false\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n  step \"A2\" {\n    edge_break {\n      tool: ch6\n      contour: oa2\n      closed: false\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n}\n"
+    let (out_a, st_a) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src_arc)
+    assert st_a.mirrors_folded == 1u32
+    assert out_a.contains("apply mirror_y {")
+    assert out_a.contains("contour: oa1")
+    assert !out_a.contains("contour oa2 {")
 }
 
 

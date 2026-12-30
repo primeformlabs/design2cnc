@@ -1265,6 +1265,7 @@ priv fn contours_match_mirrored(
     da: ContourDecl,
     db: ContourDecl,
     flip_x: bool,
+    is_open: bool,
     tol_mm: f64,
 ) -> bool {
     let ca = if flip_x { da.cx } else { da.cy }
@@ -1274,14 +1275,31 @@ priv fn contours_match_mirrored(
     let rx_c = if flip_x { -da.cx } else { da.cx }
     let ry_c = if flip_x { da.cy } else { -da.cy }
     if std.f64.hypot(rx_c - db.cx, ry_c - db.cy) > tol_mm { return false }
-    // Branch 1: circle or axis-aligned rect (both are intrinsically mirror-symmetric about their centers)
-    if da.rel_shape_key.starts_with("circle:") || da.rel_shape_key.starts_with("rect:") {
+    // Branch 1: circle or axis-aligned rect (closed shapes intrinsically mirror-symmetric about their centers)
+    if !is_open && (da.rel_shape_key.starts_with("circle:") || da.rel_shape_key.starts_with("rect:")) {
         return da.rel_shape_key == db.rel_shape_key
     }
-    // Branch 2: pure polygons (reflection reverses CCW <-> CW, check reversed and forward cyclic order)
+    // Branch 2: pure polygons.
+    // - Closed loops: reflection reverses CCW <-> CW, check reversed and forward cyclic order.
+    // - Open chains (`closed: false`): ClearNC reflects and reverses vertex order to keep `side: outside/inside`
+    //   invariant, so ONLY exact reversed vertex order (no cyclic shift, no forward order) matches!
     if !da.rel_pts.is_empty() && !db.rel_pts.is_empty() {
         let m = da.rel_pts.len()
-        if db.rel_pts.len() != m || m < 3u64 { return false }
+        let min_pts: u64 = if is_open { 2u64 } else { 3u64 }
+        if db.rel_pts.len() != m || m < min_pts { return false }
+        if is_open {
+            for i in 0..m {
+                let ax = da.cx + da.rel_pts[i].0
+                let ay = da.cy + da.rel_pts[i].1
+                let rx = if flip_x { -ax } else { ax }
+                let ry = if flip_x { ay } else { -ay }
+                let jr = m - 1u64 - i
+                let bx = db.cx + db.rel_pts[jr].0
+                let by = db.cy + db.rel_pts[jr].1
+                if std.f64.hypot(rx - bx, ry - by) > tol_mm { return false }
+            }
+            return true
+        }
         for sh in 0..m {
             let ok_rev = true
             let ok_fwd = true
@@ -1308,11 +1326,39 @@ priv fn contours_match_mirrored(
         }
         return false
     }
-    // Branch 3: closed `start` + `line`/`arc` loops.
+    // Branch 3: `start` + `line`/`arc` contours (closed loops or open `closed: false` chains).
     // Reflection + reversal flips arc winding TWICE -> same `cw` flag; forward reflection flips `cw`.
     if !da.rel_arc_segs.is_empty() && !db.rel_arc_segs.is_empty() {
         let n = da.rel_arc_segs.len()
-        if db.rel_arc_segs.len() != n || n < 3u64 { return false }
+        let min_n: u64 = if is_open { 2u64 } else { 3u64 }
+        if db.rel_arc_segs.len() != n || n < min_n { return false }
+        let m = n - 1u64
+        if is_open {
+            for i in 0..m {
+                let sa = da.rel_arc_segs[i + 1u64]
+                let a0x = da.cx + da.rel_arc_segs[i].1
+                let a0y = da.cy + da.rel_arc_segs[i].2
+                let a1x = da.cx + sa.1
+                let a1y = da.cy + sa.2
+                let r0x = if flip_x { -a0x } else { a0x }
+                let r0y = if flip_x { a0y } else { -a0y }
+                let r1x = if flip_x { -a1x } else { a1x }
+                let r1y = if flip_x { a1y } else { -a1y }
+                let jr = m - 1u64 - i
+                let sb = db.rel_arc_segs[jr + 1u64]
+                let b0x = db.cx + db.rel_arc_segs[jr].1
+                let b0y = db.cy + db.rel_arc_segs[jr].2
+                let b1x = db.cx + sb.1
+                let b1y = db.cy + sb.2
+                if sa.0 != sb.0 || (sa.3 - sb.3).abs() > tol_mm || (sa.0 == 2u8 && sa.4 != sb.4)
+                    || std.f64.hypot(r1x - b0x, r1y - b0y) > tol_mm
+                    || std.f64.hypot(r0x - b1x, r0y - b1y) > tol_mm
+                {
+                    return false
+                }
+            }
+            return true
+        }
         let a_sx = da.cx + da.rel_arc_segs[0u64].1
         let a_sy = da.cy + da.rel_arc_segs[0u64].2
         let a_ex = da.cx + da.rel_arc_segs[n - 1u64].1
@@ -1323,7 +1369,6 @@ priv fn contours_match_mirrored(
         let b_ex = db.cx + db.rel_arc_segs[n - 1u64].1
         let b_ey = db.cy + db.rel_arc_segs[n - 1u64].2
         if std.f64.hypot(b_ex - b_sx, b_ey - b_sy) > 0.02 { return false }
-        let m = n - 1u64
         for sh in 0..m {
             let ok_rev = true
             let ok_fwd = true
@@ -2196,7 +2241,7 @@ priv fn fold_sibling_steps(lines: [str], mut stats: PatternFoldStats) -> Vec<str
         if step_skip[a] { continue }
         let sa = steps[a]
         if sa.has_islands { continue }
-        if sa.op_sig_no_boundary.contains("closed: false") || sa.op_sig_no_boundary.contains("closed:false") { continue }
+        let is_open_eb = sa.op_sig_no_boundary.contains("closed: false") || sa.op_sig_no_boundary.contains("closed:false")
         if !sa.is_point_op && sa.boundary_name.is_empty() { continue }
         let cia: i64 = if sa.is_point_op { -1i64 } else { find_contour_idx(decls.view_of(), sa.boundary_name) }
         if !sa.is_point_op {
@@ -2245,12 +2290,12 @@ priv fn fold_sibling_steps(lines: [str], mut stats: PatternFoldStats) -> Vec<str
                 let da = decls[cia.to_u64()]
                 let db = decls[cib.to_u64()]
                 if !db.has_xy_pts { continue }
-                if contours_match_mirrored(da, db, true, FOLD_POS_TOL_MM) {
+                if contours_match_mirrored(da, db, true, is_open_eb, FOLD_POS_TOL_MM) {
                     found_b = b.to_i64()
                     found_flip_x = true
                     found_cib = cib.to_u64()
                     break
-                } else if contours_match_mirrored(da, db, false, FOLD_POS_TOL_MM) {
+                } else if contours_match_mirrored(da, db, false, is_open_eb, FOLD_POS_TOL_MM) {
                     found_b = b.to_i64()
                     found_flip_x = false
                     found_cib = cib.to_u64()
@@ -2651,7 +2696,7 @@ priv fn fold_sibling_wp_ops(lines: [str], mut stats: PatternFoldStats) -> Vec<st
         if op_skip[a] { continue }
         let sa = ops[a]
         if sa.has_islands { continue }
-        if sa.op_sig_no_boundary.contains("closed: false") || sa.op_sig_no_boundary.contains("closed:false") { continue }
+        let is_open_eb = sa.op_sig_no_boundary.contains("closed: false") || sa.op_sig_no_boundary.contains("closed:false")
         if !sa.is_point_op && sa.boundary_name.is_empty() { continue }
         let cia: i64 = if sa.is_point_op { -1i64 } else { find_contour_idx(decls.view_of(), sa.boundary_name) }
         if !sa.is_point_op {
@@ -2687,9 +2732,9 @@ priv fn fold_sibling_wp_ops(lines: [str], mut stats: PatternFoldStats) -> Vec<st
                 let da = decls[cia.to_u64()]
                 let db = decls[cib.to_u64()]
                 if !db.has_xy_pts { continue }
-                if contours_match_mirrored(da, db, true, FOLD_POS_TOL_MM) {
+                if contours_match_mirrored(da, db, true, is_open_eb, FOLD_POS_TOL_MM) {
                     found_b = b.to_i64(); found_flip_x = true; found_cib = cib.to_u64(); break
-                } else if contours_match_mirrored(da, db, false, FOLD_POS_TOL_MM) {
+                } else if contours_match_mirrored(da, db, false, is_open_eb, FOLD_POS_TOL_MM) {
                     found_b = b.to_i64(); found_flip_x = false; found_cib = cib.to_u64(); break
                 }
             }
@@ -2911,6 +2956,13 @@ priv fn parse_grid_apply_header(t: str) -> Option<(f64, f64, i64, i64, f64, f64)
 
 priv fn parse_top_apply_step(lines: [str], decls: [ContourDecl], setup_id: u32, sline: u64, eline: u64) -> Option<ApplyStepBlock> {
     if eline <= sline + 4u64 { return .None }
+    // Keep already-grouped Pass 2F step titles verbatim across `--append-to` (`--resume-from` safe).
+    let step_hdr = lines[sline]
+    if step_hdr.contains("x mirror_x)\"") || step_hdr.contains("x mirror_y)\"")
+        || step_hdr.contains("x grid)\"") || step_hdr.contains("x bolt_circle)\"")
+    {
+        return .None
+    }
     let ind = leading_spaces(lines[sline]).clone()
     let apply_i: i64 = -1i64
     let k = sline + 1u64
@@ -4925,7 +4977,7 @@ priv fn fold_open_line_edge_breaks(lines: [str], mut stats: PatternFoldStats) ->
         }
         i += 1u64
     }
-    if steps.len() < 3u64 { return copy_lines(lines) }
+    if steps.len() < 2u64 { return copy_lines(lines) }
 
     let step_skip: Vec<bool> = []
     for _ in 0..steps.len() { step_skip.push(false) }
@@ -5086,6 +5138,68 @@ priv fn fold_open_line_edge_breaks(lines: [str], mut stats: PatternFoldStats) ->
             }
         }
         if folded_ring { continue }
+    }
+
+    // 2L-C: Exact mirrored pairs (`apply mirror_x` / `apply mirror_y`) of directed open line-segments.
+    // ClearNC reverses open LinePath endpoints on reflection to preserve `side: outside/inside`,
+    // so `sa = (x0,y0)->(x1,y1)` pairs with `mirror_x(sa) = (-x1,y1)->(-x0,y0)` and
+    // `mirror_y(sa) = (x1,-y1)->(x0,-y0)`.
+    for a in 0..steps.len() {
+        if step_skip[a] { continue }
+        let sa = steps[a]
+        let found_b: i64 = -1i64
+        let found_mx = true
+        for b in (a + 1u64)..steps.len() {
+            if step_skip[b] { continue }
+            let sb = steps[b]
+            if sb.setup_id != sa.setup_id || sb.op_sig != sa.op_sig { continue }
+            if (sb.len - sa.len).abs() > FOLD_POS_TOL_MM { continue }
+            if !open_line_eb_reorder_safe(lines, steps.view_of(), a, b) { continue }
+            let mx_ok = sa.mx.abs() > 0.05 && sb.mx.abs() > 0.05 && sa.mx * sb.mx < 0.0
+                && std.f64.hypot(-sa.x1 - sb.x0, sa.y1 - sb.y0) <= FOLD_POS_TOL_MM
+                && std.f64.hypot(-sa.x0 - sb.x1, sa.y0 - sb.y1) <= FOLD_POS_TOL_MM
+            if mx_ok {
+                found_b = b.to_i64()
+                found_mx = true
+                break
+            }
+            let my_ok = sa.my.abs() > 0.05 && sb.my.abs() > 0.05 && sa.my * sb.my < 0.0
+                && std.f64.hypot(sa.x1 - sb.x0, -sa.y1 - sb.y0) <= FOLD_POS_TOL_MM
+                && std.f64.hypot(sa.x0 - sb.x1, -sa.y0 - sb.y1) <= FOLD_POS_TOL_MM
+            if my_ok {
+                found_b = b.to_i64()
+                found_mx = false
+                break
+            }
+        }
+        if found_b >= 0i64 {
+            let bi = found_b.to_u64()
+            let sb = steps[bi]
+            let m_kw = if found_mx { "mirror_x" } else { "mirror_y" }
+            let keep = if found_mx {
+                if sa.mx > 0.0 { sa } else { sb }
+            } else {
+                if sa.my > 0.0 { sa } else { sb }
+            }
+            let ind = sa.indent
+            let repl: Vec<str> = [
+                "${ind}step \"Mirrored edge_break (2x)\" {",
+                "${ind}  apply ${m_kw} {",
+            ]
+            for ol in emit_open_line_eb_op(keep, keep.x0, keep.y0, keep.x1, keep.y1, "${ind}    ") {
+                repl.push(ol.clone())
+            }
+            repl.push("${ind}  }")
+            repl.push("${ind}}")
+            step_repl_lines[a] = repl
+            step_has_repl[a] = true
+            step_skip[a] = true
+            step_skip[bi] = true
+            for li in sb.start_line..sb.end_line { line_skip[li] = true }
+            stats.mirrors_folded += 1u32
+            stats.ops_collapsed += 1u32
+            did_any = true
+        }
     }
 
     if !did_any { return copy_lines(lines) }
