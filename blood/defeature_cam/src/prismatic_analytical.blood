@@ -3842,14 +3842,14 @@ priv fn pa_stage_cyl_holes(
         // short of `op1_z_top`/`op1_z_bot` by `R_fillet`, yet has 100% open air end-to-end!
         // Verify with strict `0.02mm` 3D cylinder clearance before promoting `ext_lo`/`ext_hi`!
         if ca.is_op1_z && !op1_tris.is_empty() {
-            if !ext_lo && !bot_capped && w_orig_lo > op1_z_bot + 0.15 {
+            if !ext_lo && !bot_capped && w_orig_lo > op1_z_bot + 0.15 && w_orig_lo - op1_z_bot <= 6.0 {
                 let bot_open = !d2cnc_defeature_cam.cam_common.tris_block_cylinder(
                     op1_tris, ca.u, ca.v, ca.w, uc_in, vc_in, rad, op1_z_bot, w_orig_lo,
                     d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.02 },
                 ) && !pa_tris_hit_cyl_shaft(op1_tris, ca.u, ca.v, ca.w, uc_in, vc_in, rad, op1_z_bot + 0.03, w_orig_lo - 0.03, 0.02, [])
                 if bot_open { ext_lo = true }
             }
-            if !ext_hi && !top_capped && w_orig_hi < op1_z_top - 0.15 {
+            if !ext_hi && !top_capped && w_orig_hi < op1_z_top - 0.15 && op1_z_top - w_orig_hi <= 6.0 {
                 let top_open = !d2cnc_defeature_cam.cam_common.tris_block_cylinder(
                     op1_tris, ca.u, ca.v, ca.w, uc_in, vc_in, rad, w_orig_hi, op1_z_top,
                     d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.02 },
@@ -6174,6 +6174,52 @@ priv fn pa_stage_planar_pockets(
         } else {
             ol_lp
         }
+        if !used_obl_bbox {
+            let w_in = pa_pocket_inscribed_width(pkt_outer, isls.view_of())
+            if w_in > 0.5 && td > w_in * 0.96 {
+                let td_fit = pa_pick_rigid_for_depth((w_in * 0.72).max(0.5), (w_in * 0.92).min(25.0), depth)
+                if td_fit > 0.0 && td_fit < td - 1e-6 {
+                    td = td_fit
+                    tn = pa_register_tool(mut tools, td_fit, depth)
+                    if isls.is_empty() && !pkt_outer.is_full_circle && pkt_outer.segs.len() >= 2u64 && (ax_i == 0u8 || ax_i == 1u8) && depth <= 16.0 {
+                        let has_sharp_pk = false
+                        let n_spk = pkt_outer.segs.len()
+                        for ki_p in 0..n_spk {
+                            let s0 = pkt_outer.segs[ki_p]
+                            let s1 = pkt_outer.segs[(ki_p + 1u64) % n_spk]
+                            let (t0x, t0y): (f64, f64) = if s0.is_arc && s0.rad > 1e-6 {
+                                let rx = (s0.x1 - s0.cx) / s0.rad; let ry = (s0.y1 - s0.cy) / s0.rad
+                                if s0.cw { (ry, -rx) } else { (-ry, rx) }
+                            } else {
+                                let dx = s0.x1 - s0.x0; let dy = s0.y1 - s0.y0
+                                let dl = (dx * dx + dy * dy).sqrt()
+                                if dl > 1e-6 { (dx / dl, dy / dl) } else { (1.0, 0.0) }
+                            }
+                            let (t1x, t1y): (f64, f64) = if s1.is_arc && s1.rad > 1e-6 {
+                                let rx = (s1.x0 - s1.cx) / s1.rad; let ry = (s1.y0 - s1.cy) / s1.rad
+                                if s1.cw { (ry, -rx) } else { (-ry, rx) }
+                            } else {
+                                let dx = s1.x1 - s1.x0; let dy = s1.y1 - s1.y0
+                                let dl = (dx * dx + dy * dy).sqrt()
+                                if dl > 1e-6 { (dx / dl, dy / dl) } else { (1.0, 0.0) }
+                            }
+                            if t0x * t1x + t0y * t1y < 0.85 { has_sharp_pk = true; break }
+                        }
+                        if has_sharp_pk {
+                            let min_fin_d = (depth / 7.8).max(1.0)
+                            let fin_std: [f64; 8] = [1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0]
+                            for fd in fin_std {
+                                if fd >= min_fin_d - 1e-6 && fd < td * 0.70 {
+                                    rest_td_p = fd
+                                    rest_tn_p = pa_register_tool(mut tools, fd, depth)
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         pockets.push(PlanarPocketOp {
             floor_face: fi.to_u32(),
             axis_idx: ax_i,
@@ -6233,6 +6279,126 @@ priv fn pa_stage_planar_pockets(
     }
 
     pockets
+}
+
+/// Computes the maximum inscribed disk diameter (`2 * max_r`) fitting inside `outer \ union(isls)`.
+/// Catches narrow diagonal crescents, curved slots, L-channels, and annular ring grooves whose
+/// axis-aligned bounding box `span_min` is far larger than the true machinable pocket width!
+priv fn pa_pocket_inscribed_width(
+    outer: d2cnc_defeature_cam.cam_common.Loop2Cam,
+    isls: [d2cnc_defeature_cam.cam_common.Loop2Cam],
+) -> f64 {
+    if outer.is_full_circle && isls.is_empty() {
+        return 2.0 * outer.circ_rad
+    }
+    let dx_b = outer.max_x - outer.min_x
+    let dy_b = outer.max_y - outer.min_y
+    let bbox_min = dx_b.min(dy_b)
+    if dx_b <= 1e-4 || dy_b <= 1e-4 { return 0.0 }
+    let max_r = 0.0
+    let best_x = 0.5 * (outer.min_x + outer.max_x)
+    let best_y = 0.5 * (outer.min_y + outer.max_y)
+    let ng: u64 = 15u64
+    for iy in 1..ng {
+        let gy = outer.min_y + dy_b * (iy.to_f64() / ng.to_f64())
+        for ix in 1..ng {
+            let gx = outer.min_x + dx_b * (ix.to_f64() / ng.to_f64())
+            if !d2cnc_defeature_cam.cam_common.loop2_contains_pt(outer, gx, gy) { continue }
+            let in_isl = false
+            for il in isls {
+                if d2cnc_defeature_cam.cam_common.loop2_contains_pt(il, gx, gy) {
+                    in_isl = true; break
+                }
+            }
+            if in_isl { continue }
+            let db = d2cnc_defeature_cam.cam_common.loop2_boundary_dist(outer, gx, gy)
+            for il in isls {
+                let di = d2cnc_defeature_cam.cam_common.loop2_boundary_dist(il, gx, gy)
+                if di < db { db = di }
+            }
+            if db > max_r { max_r = db; best_x = gx; best_y = gy }
+        }
+    }
+    // Also probe inward from every outer segment midpoint (catches thin diagonal slots/crescents
+    // that might straddle coarse grid lines!).
+    if !outer.is_full_circle && !outer.segs.is_empty() {
+        let s_ccw = if outer.signed_area >= 0.0 { 1.0 } else { -1.0 }
+        let n_seg_p = if outer.segs.len() > 32u64 { 32u64 } else { outer.segs.len() }
+        for si in 0..n_seg_p {
+            let sg = outer.segs[si]
+            let (rnx, rny, sl) = pa_seg_right_normal_len(sg)
+            if sl <= 1e-4 { continue }
+            let inx = -s_ccw * rnx; let iny = -s_ccw * rny
+            let (mx, my): (f64, f64) = if !sg.is_arc || sg.rad <= 1e-6 {
+                (0.5 * (sg.x0 + sg.x1), 0.5 * (sg.y0 + sg.y1))
+            } else {
+                let tau = 2.0 * std.f64.PI
+                let a0 = (sg.y0 - sg.cy).atan2(sg.x0 - sg.cx)
+                let a1 = (sg.y1 - sg.cy).atan2(sg.x1 - sg.cx)
+                let sw = if sg.cw { a0 - a1 } else { a1 - a0 }
+                while sw < 0.0 { sw += tau }
+                while sw >= tau { sw -= tau }
+                let am = if sg.cw { a0 - 0.5 * sw } else { a0 + 0.5 * sw }
+                (sg.cx + sg.rad * am.cos(), sg.cy + sg.rad * am.sin())
+            }
+            for frac in [0.03f64, 0.08, 0.16, 0.30] {
+                let gx = mx + inx * (bbox_min * frac)
+                let gy = my + iny * (bbox_min * frac)
+                if !d2cnc_defeature_cam.cam_common.loop2_contains_pt(outer, gx, gy) { continue }
+                let in_isl = false
+                for il in isls {
+                    if d2cnc_defeature_cam.cam_common.loop2_contains_pt(il, gx, gy) {
+                        in_isl = true; break
+                    }
+                }
+                if in_isl { continue }
+                let db = d2cnc_defeature_cam.cam_common.loop2_boundary_dist(outer, gx, gy)
+                for il in isls {
+                    let di = d2cnc_defeature_cam.cam_common.loop2_boundary_dist(il, gx, gy)
+                    if di < db { db = di }
+                }
+                if db > max_r { max_r = db; best_x = gx; best_y = gy }
+            }
+        }
+    }
+    // Rotation-invariant 8-direction local hill-climb (8 iterations) snapping `(best_x, best_y)`
+    // to `< 0.01mm` of the true maximum inscribed circle center so rotated pattern copies get identical tools!
+    if max_r > 0.0 {
+        let step_h = (bbox_min * 0.06).max(0.25)
+        let dirs_h: [(f64, f64); 8] = [
+            (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0),
+            (0.70710678, 0.70710678), (-0.70710678, 0.70710678),
+            (0.70710678, -0.70710678), (-0.70710678, -0.70710678),
+        ]
+        for _ in 0u64..8u64 {
+            let improved = true
+            while improved {
+                improved = false
+                for dh in dirs_h {
+                    let tx = best_x + dh.0 * step_h
+                    let ty = best_y + dh.1 * step_h
+                    if !d2cnc_defeature_cam.cam_common.loop2_contains_pt(outer, tx, ty) { continue }
+                    let in_isl = false
+                    for il in isls {
+                        if d2cnc_defeature_cam.cam_common.loop2_contains_pt(il, tx, ty) {
+                            in_isl = true; break
+                        }
+                    }
+                    if in_isl { continue }
+                    let db = d2cnc_defeature_cam.cam_common.loop2_boundary_dist(outer, tx, ty)
+                    for il in isls {
+                        let di = d2cnc_defeature_cam.cam_common.loop2_boundary_dist(il, tx, ty)
+                        if di < db { db = di }
+                    }
+                    if db > max_r + 1e-5 {
+                        max_r = db; best_x = tx; best_y = ty; improved = true
+                    }
+                }
+            }
+            step_h *= 0.5
+        }
+    }
+    2.0 * max_r
 }
 
 priv fn pa_push_unique_cand_loop(
