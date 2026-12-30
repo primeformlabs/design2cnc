@@ -6219,6 +6219,33 @@ priv fn pa_stage_planar_pockets(
                     }
                 }
             }
+            // Law 1 + Law 3 Universal Sharp-Corner Pocket Rest-Finish (`#402`):
+            // Large sharp-cornered Op 1/Op 2 pockets (`n_sharp > 0`, `td >= 3.0mm`) keep a rigid
+            // rougher (capped at `4.5 * td_fin` so zero corner island remains!) and emit a clean
+            // Law-3-legal `profile_inside` corner rest-finish pass.
+            if rest_td_p <= 0.0 && n_sharp > 0u64 && isls.is_empty() && !pkt_outer.is_full_circle
+                && (ax_i == 0u8 || ax_i == 1u8) && depth <= 22.0 && td >= 3.0
+            {
+                let min_fin_s = (depth / 7.8).max(0.8)
+                let fin_std_s: [f64; 9] = [0.8, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0]
+                for fd in fin_std_s {
+                    if fd >= min_fin_s - 1e-6 && fd < td * 0.65 {
+                        let max_rgh = (fd * 4.5).max(2.0)
+                        if td > max_rgh {
+                            let rgh_d = pa_pick_rigid_for_depth(max_rgh, td, depth)
+                            if rgh_d > 0.0 && rgh_d < td - 1e-6 {
+                                td = rgh_d
+                                tn = pa_register_tool(mut tools, rgh_d, depth)
+                            }
+                        }
+                        if fd < td * 0.75 {
+                            rest_td_p = fd
+                            rest_tn_p = pa_register_tool(mut tools, fd, depth)
+                        }
+                        break
+                    }
+                }
+            }
         }
         pockets.push(PlanarPocketOp {
             floor_face: fi.to_u32(),
@@ -10612,7 +10639,7 @@ priv fn pa_stage_emit_dsl(
         op1_steps_dsl.push(pa_emit_pocket_op("  ", "Bore/Hole ${h.cname} (D${d2cnc_defeature_cam.cam_common.fmt_3(h.radius * 2.0)}mm)", h.tool_name, rc_h, [], h.cut_z_top, zb_op1, h.tool_dia, mz_s))
     }
 
-    // Op 1 +Z planar & drafted pockets / bosses
+    // Op 1 +Z planar & drafted pockets / bosses (contiguous for `pattern_fold`, rest-finish emitted after!)
     for p in pockets {
         if p.axis_idx != 0u8 { continue }
         op_count += 1
@@ -10625,17 +10652,21 @@ priv fn pa_stage_emit_dsl(
             op1_steps_dsl.push("  }\n\n")
         } else {
             op1_steps_dsl.push(pa_emit_pocket_op_draft("  ", "Pocket ${p.cname}", p.tool_name, rc_p, rc_isls.view_of(), p.z_top, p.z_bot, p.tool_dia, mz_s, p.draft_angle_deg))
-            if p.rest_tool_dia > 0.0 && !p.rest_tool_name.is_empty() && p.islands.is_empty() && p.fillet_rad <= 0.0 && p.draft_angle_deg <= 0.1 {
-                op_count += 1
-                op1_steps_dsl.push("  step \"Corner rest finish (${p.cname})\" {\n")
-                op1_steps_dsl.push("    profile_inside {\n")
-                op1_steps_dsl.push("      tool:     ${p.rest_tool_name}\n")
-                op1_steps_dsl.push("      boundary: ${rc_p}\n")
-                op1_steps_dsl.push("      z_top:    ${d2cnc_defeature_cam.cam_common.fmt_4(p.z_top)}mm\n")
-                op1_steps_dsl.push("      z_bottom: ${d2cnc_defeature_cam.cam_common.fmt_4(p.z_bot)}mm\n")
-                op1_steps_dsl.push("    }\n")
-                op1_steps_dsl.push("  }\n\n")
-            }
+        }
+    }
+    for p in pockets {
+        if p.axis_idx != 0u8 || p.is_profile_outside { continue }
+        if p.rest_tool_dia > 0.0 && !p.rest_tool_name.is_empty() && p.islands.is_empty() && p.fillet_rad <= 0.0 && p.draft_angle_deg <= 0.1 {
+            op_count += 1
+            let rc_p = pa_resolve_cname(p.cname, alias_from.view_of(), alias_to.view_of())
+            op1_steps_dsl.push("  step \"Corner rest finish (${p.cname})\" {\n")
+            op1_steps_dsl.push("    profile_inside {\n")
+            op1_steps_dsl.push("      tool:     ${p.rest_tool_name}\n")
+            op1_steps_dsl.push("      boundary: ${rc_p}\n")
+            op1_steps_dsl.push("      z_top:    ${d2cnc_defeature_cam.cam_common.fmt_4(p.z_top)}mm\n")
+            op1_steps_dsl.push("      z_bottom: ${d2cnc_defeature_cam.cam_common.fmt_4(p.z_bot)}mm\n")
+            op1_steps_dsl.push("    }\n")
+            op1_steps_dsl.push("  }\n\n")
         }
     }
 
@@ -11004,17 +11035,23 @@ priv fn pa_stage_emit_dsl(
                 op2_steps_dsl.push("  }\n\n")
             } else {
                 op2_steps_dsl.push(pa_emit_pocket_op_draft("  ", "Op2 Pocket ${p.cname}", p.tool_name, rc_p, rc_isls.view_of(), zt_o2, zb_o2, p.tool_dia, mz_s, p.draft_angle_deg))
-                if p.rest_tool_dia > 0.0 && !p.rest_tool_name.is_empty() && p.islands.is_empty() && p.fillet_rad <= 0.0 && p.draft_angle_deg <= 0.1 {
-                    op_count += 1
-                    op2_steps_dsl.push("  step \"Op2 Corner rest finish (${p.cname})\" {\n")
-                    op2_steps_dsl.push("    profile_inside {\n")
-                    op2_steps_dsl.push("      tool:     ${p.rest_tool_name}\n")
-                    op2_steps_dsl.push("      boundary: ${rc_p}\n")
-                    op2_steps_dsl.push("      z_top:    ${d2cnc_defeature_cam.cam_common.fmt_4(zt_o2)}mm\n")
-                    op2_steps_dsl.push("      z_bottom: ${d2cnc_defeature_cam.cam_common.fmt_4(zb_o2)}mm\n")
-                    op2_steps_dsl.push("    }\n")
-                    op2_steps_dsl.push("  }\n\n")
-                }
+            }
+        }
+        for p in pockets {
+            if p.axis_idx != 1u8 || p.is_profile_outside { continue }
+            if p.rest_tool_dia > 0.0 && !p.rest_tool_name.is_empty() && p.islands.is_empty() && p.fillet_rad <= 0.0 && p.draft_angle_deg <= 0.1 {
+                op_count += 1
+                let zt_o2 = -stock_dz + p.z_top
+                let zb_o2 = -stock_dz + p.z_bot
+                let rc_p = pa_resolve_cname(p.cname, alias_from.view_of(), alias_to.view_of())
+                op2_steps_dsl.push("  step \"Op2 Corner rest finish (${p.cname})\" {\n")
+                op2_steps_dsl.push("    profile_inside {\n")
+                op2_steps_dsl.push("      tool:     ${p.rest_tool_name}\n")
+                op2_steps_dsl.push("      boundary: ${rc_p}\n")
+                op2_steps_dsl.push("      z_top:    ${d2cnc_defeature_cam.cam_common.fmt_4(zt_o2)}mm\n")
+                op2_steps_dsl.push("      z_bottom: ${d2cnc_defeature_cam.cam_common.fmt_4(zb_o2)}mm\n")
+                op2_steps_dsl.push("    }\n")
+                op2_steps_dsl.push("  }\n\n")
             }
         }
         // Op 2 -Z universal B-Rep edge breaks (`chamfer` & `kind: fillet`, `outside` & `inside`, closed & open, `#387`/`#424`)
