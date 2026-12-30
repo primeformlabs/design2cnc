@@ -1790,3 +1790,28 @@ test "ObliquePlanarOp is_open_box distinguishes bounded oblique pockets from ope
     assert(filtered[1].is_open_box)
     assert(d2cnc_defeature_cam.residual_slicer.rs_hole_max_concave_cusp(filtered[0].boundary.view_of(), filtered[0].dia) > 0.80)
 }
+
+test "rs_simplify_closed_outward_ccw collapses long >40mm straight wall micro-kinks outward-safely" {
+    // 60mm CCW rectangle whose bottom edge has an inward (concave) 0.008mm mid-wall vertex at x=39mm,
+    // and whose top edge has an outward (convex) 0.008mm vertex at x=30mm.
+    // Outward-safe simplification must drop the concave mid-wall vertex (even across >40mm) while
+    // strictly preserving the convex top vertex (0-gouge invariant).
+    let pts: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(39.0, 0.008),
+        d2cnc_brep_core.geom.Pt2.new(60.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(60.0, 20.0),
+        d2cnc_brep_core.geom.Pt2.new(30.0, 20.008),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 20.0),
+    ]
+    let simp = d2cnc_defeature_cam.residual_slicer.rs_simplify_closed_outward_ccw(pts.view_of(), 0.012, 0.004)
+    assert(simp.len() == 5u64)
+    let has_bottom_kink = false
+    let has_top_convex = false
+    for p in simp {
+        if (p.x - 39.0).abs() < 0.1 && (p.y - 0.008).abs() < 0.002 { has_bottom_kink = true }
+        if (p.x - 30.0).abs() < 0.1 && (p.y - 20.008).abs() < 0.002 { has_top_convex = true }
+    }
+    assert(!has_bottom_kink)
+    assert(has_top_convex)
+}
