@@ -15012,13 +15012,16 @@ priv fn extract_axial_bolt_counterbores(
             let pts2 = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fj.to_u32())
             let hit_in = false
             let hit_rim = false
+            let hit_out = false
             for pw2 in pts2 {
                 let q2 = pw2.sub_pt(frame.origin)
                 let d2 = std.f64.hypot(q2.dot(frame.x_dir) - cx, q2.dot(frame.y_dir) - cy)
-                if d2 <= cb_rad - 0.25 && d2 >= 0.3 { hit_in = true }
+                if d2 <= cb_rad - 0.25 { hit_in = true }
                 if (d2 - cb_rad).abs() <= 0.25 { hit_rim = true }
+                if d2 > cb_rad + 0.25 { hit_out = true }
             }
-            if hit_in && hit_rim {
+            let is_blind_disk = hit_rim && !hit_out && fr2.loop_count == 1u32 && pts2.len() >= 4u64
+            if (hit_in && hit_rim) || is_blind_disk {
                 found_seat = true
                 z_seat = zp
                 break
@@ -15041,12 +15044,14 @@ priv fn extract_axial_bolt_counterbores(
             }
         }
         if dup { continue }
-        // Verify a coaxial smaller hole cylinder sits directly beneath `z_seat`.
+        // Check whether a coaxial smaller hole cylinder sits directly beneath `z_seat`
+        // (bolt counterbore). If none exists, still accept a true blind flat-bottom circular
+        // axial pocket provided no coaxial outward boss rises inside `cb_rad`.
         let has_coax_hole = false
+        let has_coax_boss = false
         for fk in 0..nf {
             if fk == fi { continue }
             let .Some(fr3) = snap.get_face(fk) else { continue }
-            if fr3.forward { continue }
             let sid3 = fr3.surf_id.to_u64()
             if sid3 >= snap.surfaces.len() { continue }
             let .Cylinder { frame: cf3, radius: r3 } = snap.surfaces[sid3] else { continue }
@@ -15054,11 +15059,16 @@ priv fn extract_axial_bolt_counterbores(
             let cq3 = cf3.origin.sub_pt(frame.origin)
             let d3 = std.f64.hypot(cq3.dot(frame.x_dir) - cx, cq3.dot(frame.y_dir) - cy)
             if d3 <= 0.15 {
-                has_coax_hole = true
-                break
+                if fr3.forward {
+                    has_coax_boss = true
+                    break
+                } else {
+                    has_coax_hole = true
+                }
             }
         }
-        if !has_coax_hole { continue }
+        if has_coax_boss { continue }
+        let _ = has_coax_hole
         singles.push(AxBoltCbOne { opens_at_z_max, z_open, z_seat, r_bcd, cb_rad, ang_deg })
     }
     if singles.len() < 2u64 { return out }

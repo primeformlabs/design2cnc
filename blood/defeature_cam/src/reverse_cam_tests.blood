@@ -336,3 +336,36 @@ test "turned cylinder with axial OD D-flat emits pure rect live-tooling pocket (
     assert cam.clearnc_source.contains("B0 Axial OD D-Flat 1")
     assert !cam.clearnc_source.contains("polygon points:")
 }
+
+test "turned cylinder with 4x blind flat-bottom axial circular pockets emits pure circle pockets" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(f0) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    let .Ok(od_raw) = d2cnc_brep_core.build.make_cylinder(f0, 12.0, 10.0, std.f64.TAU) else { assert false; return }
+    let .Ok(cur) = validate_level0_rc(move od_raw) else { assert false; return }
+    let angs: [f64; 4] = [0.0, 90.0, 180.0, 270.0]
+    for a_deg in angs {
+        let ar = a_deg * (std.f64.PI / 180.0)
+        let .Ok(fh) = d2cnc_brep_core.geom.Frame3.from_origin_z(
+            d2cnc_brep_core.geom.Pt3.new(7.5 * ar.cos(), 7.5 * ar.sin(), 6.5),
+            d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0),
+        ) else { assert false; return }
+        let .Ok(h_raw) = d2cnc_brep_core.build.make_cylinder(fh, 1.6, 4.5, std.f64.TAU) else { assert false; return }
+        let .Ok(h_snap) = validate_level0_rc(move h_raw) else { assert false; return }
+        let .Ok(res_raw) = d2cnc_brep_core.boolean3d.boolean_3d(cur, h_snap, .Cut, mut fuel) else { assert false; return }
+        let .Ok(next_s) = validate_level0_rc(move res_raw) else { assert false; return }
+        cur = next_s
+    }
+    let .Ok(plan) = d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(cur, 2.0, 1.5, mut fuel) else { assert false; return }
+    assert plan.axial_bolt_counterbores.len() == 1u64
+    assert plan.axial_bolt_counterbores[0u64].repeat_count == 4u32
+    let r_opts = d2cnc_defeature_cam.reverse_cam.ReverseCamOpts {
+        part_name: "blind_pkt_flange",
+        machine_flavor: "mill_turn",
+        radial_allowance_mm: 2.0,
+        axial_allowance_mm: 1.5,
+    }
+    let .Ok(cam) = d2cnc_defeature_cam.reverse_cam.synthesize_reverse_cam(plan, r_opts) else { assert false; return }
+    assert cam.clearnc_source.contains("acb_circ_1") || cam.clearnc_source.contains("bolt_circle")
+    assert cam.clearnc_source.contains("repeat 4 as i") || cam.clearnc_source.contains("count: 4")
+    assert !cam.clearnc_source.contains("polygon points:")
+}
