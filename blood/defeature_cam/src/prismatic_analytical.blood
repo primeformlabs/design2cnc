@@ -3103,6 +3103,71 @@ priv fn pa_stage_outer_tiers(
         }
     }
 
+    // `#520` Universal Outer-Tier Concave-Arc Cutter Sizing:
+    // Smooth lobed/filleted exterior profiles (concave CW arc valleys)
+    // have zero sharp line-line corners, yet require `tool_dia <= 1.85 * min_concave_arc_r`
+    // (subject to Law 3 rigidity) so the outer profile cutter clears every valley cleanly!
+    let brep_cyls_ot = collect_brep_cyls_in_frame(snap, stock_to_op1, cfg.axis_cos_tol)
+    for ti_a in 0..outer_tiers.len() {
+        let tier_depth_a = if ti_a >= op1_hull_last {
+            (outer_tiers[ti_a].z_top - outer_tiers[ti_a].z_bot).abs()
+        } else {
+            (op1_z_top - outer_tiers[ti_a].z_bot).abs()
+        }
+        if tier_depth_a > 40.0 || outer_tiers[ti_a].tool_dia <= 1.0 { continue }
+        let min_conc_r = 1e30
+        if !outer_tiers[ti_a].poly_pts.is_empty() {
+            let check_polys: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [outer_tiers[ti_a].poly_pts.clone()]
+            for ei_a in 0..outer_tiers[ti_a].extra_islands.len() {
+                check_polys.push(outer_tiers[ti_a].extra_islands[ei_a].clone())
+            }
+            for ply_a in check_polys {
+                let ded_a = pa_dedup_micro_pts(ply_a.view_of(), 0.02)
+                let cln_a = d2cnc_defeature_cam.cam_common.clean_contour_micro_zigzags(ded_a.view_of())
+                let lp_a = pa_poly_to_loop2d(cln_a.view_of())
+                let is_ccw_a = lp_a.signed_area >= 0.0
+                if pa_poly_to_analytical_segs(cln_a.view_of(), brep_cyls_ot.view_of(), true) is .Some(asegs_a) {
+                    for sg in asegs_a {
+                        if !sg.is_arc || sg.rad < 0.40 || sg.rad > 50.0 { continue }
+                        let is_conc = (is_ccw_a && sg.cw) || (!is_ccw_a && !sg.cw)
+                        if !is_conc { continue }
+                        let a0 = (sg.y0 - sg.cy).atan2(sg.x0 - sg.cx)
+                        let a1 = (sg.y1 - sg.cy).atan2(sg.x1 - sg.cx)
+                        let sw = if sg.cw { a0 - a1 } else { a1 - a0 }
+                        while sw < 0.0 { sw += std.f64.TAU }
+                        while sw >= std.f64.TAU { sw -= std.f64.TAU }
+                        if sw >= 0.25 && sg.rad < min_conc_r {
+                            min_conc_r = sg.rad
+                        }
+                    }
+                }
+            }
+        } else if !outer_tiers[ti_a].loop2d.is_full_circle {
+            let is_ccw_a = outer_tiers[ti_a].loop2d.signed_area >= 0.0
+            for sg in outer_tiers[ti_a].loop2d.segs {
+                if !sg.is_arc || sg.rad < 0.40 || sg.rad > 50.0 { continue }
+                let is_conc = (is_ccw_a && sg.cw) || (!is_ccw_a && !sg.cw)
+                if !is_conc { continue }
+                let a0 = (sg.y0 - sg.cy).atan2(sg.x0 - sg.cx)
+                let a1 = (sg.y1 - sg.cy).atan2(sg.x1 - sg.cx)
+                let sw = if sg.cw { a0 - a1 } else { a1 - a0 }
+                while sw < 0.0 { sw += std.f64.TAU }
+                while sw >= std.f64.TAU { sw -= std.f64.TAU }
+                if sw >= 0.25 && sg.rad < min_conc_r {
+                    min_conc_r = sg.rad
+                }
+            }
+        }
+        if min_conc_r < 1e20 && outer_tiers[ti_a].tool_dia > 1.85 * min_conc_r {
+            let reach_a = tier_depth_a + mz_s
+            let td_arc = pa_pick_rigid_for_depth(1.85 * min_conc_r, 1.92 * min_conc_r, reach_a)
+            if td_arc > 0.0 && td_arc < outer_tiers[ti_a].tool_dia - 1e-6 {
+                outer_tiers[ti_a].tool_dia = td_arc
+                outer_tiers[ti_a].tool_name = pa_register_tool(mut tools, td_arc, reach_a)
+            }
+        }
+    }
+
     // Mark top/bottom datum faces & outer tier walls covered
     for fi in top_plane_faces { covered[fi.to_u64()] = true }
     for fi in bot_plane_faces { covered[fi.to_u64()] = true }
@@ -5386,6 +5451,35 @@ priv fn pa_stage_planar_pockets(
                         }
                     }
                     let .Some(exp_ol) = exp_ol_opt else { continue }
+                    // Guard against partial-fillet / multi-R pockets with sharp perimeter corners
+                    // (including arc-line 90° junctions on annular sectors): a bull-nose cutter
+                    // (`D >= 2*r_g + 0.5`) leaves >0.4mm corner cusps in sharp corners when no island exists.
+                    if (tot_sharp > 0.35 * (tot_fil + tot_sharp) || r_groups.len() >= 2u64) && isls.is_empty() && !exp_ol.is_full_circle {
+                        let has_sharp_c = false
+                        let n_se = exp_ol.segs.len()
+                        for ki_s in 0..n_se {
+                            let s0 = exp_ol.segs[ki_s]
+                            let s1 = exp_ol.segs[(ki_s + 1u64) % n_se]
+                            let (t0x, t0y): (f64, f64) = if s0.is_arc && s0.rad > 1e-6 {
+                                let rx = (s0.x1 - s0.cx) / s0.rad; let ry = (s0.y1 - s0.cy) / s0.rad
+                                if s0.cw { (ry, -rx) } else { (-ry, rx) }
+                            } else {
+                                let dx = s0.x1 - s0.x0; let dy = s0.y1 - s0.y0
+                                let dl = (dx * dx + dy * dy).sqrt()
+                                if dl > 1e-6 { (dx / dl, dy / dl) } else { (1.0, 0.0) }
+                            }
+                            let (t1x, t1y): (f64, f64) = if s1.is_arc && s1.rad > 1e-6 {
+                                let rx = (s1.x0 - s1.cx) / s1.rad; let ry = (s1.y0 - s1.cy) / s1.rad
+                                if s1.cw { (ry, -rx) } else { (-ry, rx) }
+                            } else {
+                                let dx = s1.x1 - s1.x0; let dy = s1.y1 - s1.y0
+                                let dl = (dx * dx + dy * dy).sqrt()
+                                if dl > 1e-6 { (dx / dl, dy / dl) } else { (1.0, 0.0) }
+                            }
+                            if t0x * t1x + t0y * t1y < 0.85 { has_sharp_c = true; break }
+                        }
+                        if has_sharp_c { continue }
+                    }
                     // Compute exact per-edge offset for every island `ii` (slot `ii + 1`):
                     // `-r_g` ONLY on `r_g`-filleted edges; `0.0` on sharp AND other-R edges!
                     let exp_isls: Vec<d2cnc_defeature_cam.cam_common.Loop2Cam> = []
@@ -6263,7 +6357,7 @@ priv fn pa_extract_single_edge_2d(
             }
             if segs.is_empty() { .None } else { .Some((false, cx, cy, radius, segs)) }
         }
-        .Nurbs3 { .. } => {
+        .Nurbs3 { poles: n_poles_c, .. } => {
             let s_u: Vec<f64> = Vec.with_capacity(9u64)
             let s_v: Vec<f64> = Vec.with_capacity(9u64)
             let w_ref = 0.0
@@ -6311,9 +6405,26 @@ priv fn pa_extract_single_edge_2d(
                     return .Some((false, cx_n, cy_n, r_n, segs))
                 }
             }
-            let t_mid = 0.5 * (t0 + t1)
-            pa_subdivide_planar_curve_segs(curve, stock_to_op1, u_dir, v_dir, t0, t_mid, x0, y0, s_u[4u64], s_v[4u64], 0.004, 1u32, mut segs)
-            pa_subdivide_planar_curve_segs(curve, stock_to_op1, u_dir, v_dir, t_mid, t1, s_u[4u64], s_v[4u64], x1, y1, 0.004, 1u32, mut segs)
+            let n_ch: u64 = if n_poles_c.len() > 24u64 {
+                let raw_ch = n_poles_c.len() / 8u64
+                if raw_ch < 4u64 { 4u64 } else if raw_ch > 64u64 { 64u64 } else { raw_ch }
+            } else {
+                2u64
+            }
+            let dt_ch = (t1 - t0) / n_ch.to_f64()
+            let px_c = x0; let py_c = y0
+            for ci_n in 0..n_ch {
+                let ta_c = t0 + dt_ch * ci_n.to_f64()
+                let tb_c = if ci_n + 1u64 == n_ch { t1 } else { t0 + dt_ch * (ci_n + 1u64).to_f64() }
+                let (nx_c, ny_c) = if ci_n + 1u64 == n_ch {
+                    (x1, y1)
+                } else {
+                    let pn_c = pa_world_to_frame_pt(stock_to_op1, pa_eval_curve3_pt(curve, tb_c))
+                    (pn_c.x * u_dir.x + pn_c.y * u_dir.y + pn_c.z * u_dir.z, pn_c.x * v_dir.x + pn_c.y * v_dir.y + pn_c.z * v_dir.z)
+                }
+                pa_subdivide_planar_curve_segs(curve, stock_to_op1, u_dir, v_dir, ta_c, tb_c, px_c, py_c, nx_c, ny_c, 0.004, 1u32, mut segs)
+                px_c = nx_c; py_c = ny_c
+            }
             if segs.is_empty() { .None } else { .Some((false, 0.0, 0.0, 0.0, segs)) }
         }
         .Ellipse { .. } => .None
@@ -6457,6 +6568,101 @@ priv fn pa_seg_right_normal_len(sg: d2cnc_defeature_cam.cam_common.Seg2Cam) -> (
     let am = if sg.cw { a0 - 0.5 * sw } else { a0 + 0.5 * sw }
     let nx = am.cos(); let ny = am.sin()
     if sg.cw { (-nx, -ny, sg.rad * sw) } else { (nx, ny, sg.rad * sw) }
+}
+
+/// Recognizes a swept constant-radius convex `B_SPLINE_SURFACE` (`NurbsSurf`) edge round
+/// (`nu x 3..5` or `3..5 x nv` pole grid) bridging horizontal cap `z_cap` and vertical wall
+/// at `w_bot` (`#520`). Samples up to 9 cross-sections along the sweep to verify exact quarter-circle
+/// radius `r = z_cap - w_bot` and strict upward-outward convexity (rejecting chamfers & concave fillets).
+/// Returns `.Some((r, mid_nwu, mid_nwv))` with the outward wall normal at the mid-sweep section.
+priv fn pa_nurbs_swept_top_edge_round_rad(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    stock_to_op1: d2cnc_brep_core.geom.Frame3,
+    ca: CardAxis,
+    z_cap: f64,
+    w_bot: f64,
+) -> Option<(f64, f64, f64)> {
+    let dz = z_cap - w_bot
+    if dz < 0.25 || dz > 15.0 { return .None }
+    let .NurbsSurf { weights, poles, nu, nv, .. } = surf else { return .None }
+    let n_u = nu.to_u64()
+    let n_v = nv.to_u64()
+    if n_u < 2u64 || n_v < 2u64 || poles.len() != n_u * n_v { return .None }
+    let has_w = weights.len() == n_u * n_v
+    let r_tol = (dz * 0.08).max(0.06)
+
+    for pass_o in 0u64..2u64 {
+        let n_s = if pass_o == 0u64 { n_u } else { n_v }
+        let n_p = if pass_o == 0u64 { n_v } else { n_u }
+        if n_p < 3u64 || n_p > 5u64 || n_s < 2u64 { continue }
+        let n_samp = if n_s <= 9u64 { n_s } else { 9u64 }
+        let all_ok = true
+        let mid_nwu = 0.0; let mid_nwv = 0.0
+        for sk in 0..n_samp {
+            let si = if n_samp <= 1u64 { 0u64 } else { (sk * (n_s - 1u64)) / (n_samp - 1u64) }
+            let qu: Vec<f64> = Vec.with_capacity(n_p)
+            let qv: Vec<f64> = Vec.with_capacity(n_p)
+            let qw: Vec<f64> = Vec.with_capacity(n_p)
+            let wt: Vec<f64> = Vec.with_capacity(n_p)
+            for pi in 0..n_p {
+                let idx = if pass_o == 0u64 { si * n_v + pi } else { pi * n_v + si }
+                let po = pa_world_to_frame_pt(stock_to_op1, poles[idx])
+                qu.push(po.x * ca.u.x + po.y * ca.u.y + po.z * ca.u.z)
+                qv.push(po.x * ca.v.x + po.y * ca.v.y + po.z * ca.v.z)
+                qw.push(po.x * ca.w.x + po.y * ca.w.y + po.z * ca.w.z)
+                wt.push(if has_w { weights[idx].max(1e-6) } else { 1.0 })
+            }
+            let w0 = qw[0u64]; let we = qw[n_p - 1u64]
+            let top_first = (w0 - z_cap).abs() <= 0.08 && (we - w_bot).abs() <= 0.08
+            let bot_first = (we - z_cap).abs() <= 0.08 && (w0 - w_bot).abs() <= 0.08
+            if !top_first && !bot_first { all_ok = false; break }
+            let (tu, tv, bu, bv, bw) = if top_first {
+                (qu[0u64], qv[0u64], qu[n_p - 1u64], qv[n_p - 1u64], we)
+            } else {
+                (qu[n_p - 1u64], qv[n_p - 1u64], qu[0u64], qv[0u64], w0)
+            }
+            let du_r = bu - tu; let dv_r = bv - tv
+            let d_uv = (du_r * du_r + dv_r * dv_r).sqrt()
+            if (d_uv - dz).abs() > r_tol || d_uv < 0.20 { all_ok = false; break }
+            if n_p == 3u64 && qw[1u64] < z_cap - 0.12 { all_ok = false; break }
+            for pi in 1..(n_p - 1u64) {
+                if qw[pi] < w_bot - 0.10 || qw[pi] > z_cap + 0.10 { all_ok = false; break }
+            }
+            if !all_ok { break }
+            // Evaluate exact rational Bezier midpoint at t = 0.5!
+            let mu = 0.0; let mv = 0.0; let mw = 0.0; let w_sum = 0.0
+            for pi in 0..n_p {
+                let binom: f64 = if n_p == 3u64 {
+                    if pi == 1u64 { 2.0 } else { 1.0 }
+                } else if n_p == 4u64 {
+                    if pi == 1u64 || pi == 2u64 { 3.0 } else { 1.0 }
+                } else {
+                    if pi == 2u64 { 6.0 } else if pi == 1u64 || pi == 3u64 { 4.0 } else { 1.0 }
+                }
+                let bw_i = binom * wt[pi]
+                mu += bw_i * qu[pi]; mv += bw_i * qv[pi]; mw += bw_i * qw[pi]
+                w_sum += bw_i
+            }
+            if w_sum <= 1e-9 { all_ok = false; break }
+            mu /= w_sum; mv /= w_sum; mw /= w_sum
+            // Curvature center `(tu, tv, bw)`: true quarter-circle has `dist(mid, c) == dz`,
+            // `mw == bw + 0.7071*dz`, and `hypot(mu-tu, mv-tv) == 0.7071*dz` (chamfer = 0.500, concave = 0.293!).
+            let dmu = mu - tu; let dmv = mv - tv; let dmw = mw - bw
+            let r_mid = (dmu * dmu + dmv * dmv + dmw * dmw).sqrt()
+            let r_uv_mid = (dmu * dmu + dmv * dmv).sqrt()
+            if (r_mid - dz).abs() > r_tol || dmw < 0.62 * dz || r_uv_mid < 0.62 * dz {
+                all_ok = false; break
+            }
+            if sk == n_samp / 2u64 {
+                mid_nwu = du_r / d_uv
+                mid_nwv = dv_r / d_uv
+            }
+        }
+        if all_ok {
+            return .Some((dz, mid_nwu, mid_nwv))
+        }
+    }
+    .None
 }
 
 /// Wave 65A (`#387`) — Unified B-Rep Topology-Driven Universal Edge-Break Stage (`.Chamfer` + `.Fillet`):
@@ -6671,7 +6877,16 @@ priv fn pa_stage_universal_edge_breaks(
                             }
                         }
                         .Extrusion { .. } | .NurbsSurf { .. } => {
-                            if pa_ruled_extrusion_axis(surf) is .Some(rax_b) {
+                            if pa_nurbs_swept_top_edge_round_rad(surf, stock_to_op1, ca, z_cap, w_bot_val) is .Some((r_ns, ns_nwu, ns_nwv)) {
+                                is_ch = false
+                                sz_b = r_ns
+                                zf_b = z_cap
+                                ok_blend = true
+                                if nw_u * nw_u + nw_v * nw_v < 0.01 {
+                                    nw_u = ns_nwu
+                                    nw_v = ns_nwv
+                                }
+                            } else if pa_ruled_extrusion_axis(surf) is .Some(rax_b) {
                                 let rax_o = pa_unit(pa_world_to_frame_vec(stock_to_op1, rax_b))
                                 let rdot = (rax_o.dot(ca.w)).abs()
                                 if rdot >= 0.259 && rdot <= 0.966 {
@@ -6814,18 +7029,52 @@ priv fn pa_stage_universal_edge_breaks(
                                 let am_k = if s_k.cw { a0_k - 0.5 * sw_k } else { a0_k + 0.5 * sw_k }
                                 (s_k.cx + s_k.rad * am_k.cos(), s_k.cy + s_k.rad * am_k.sin())
                             }
+                            let is_nurbs_or_ext = false
                             if snap.get_face(wf_idx) is .Some(fr_w) {
                                 let sw_k = snap.surfaces[fr_w.surf_id.to_u64()]
-                                let p_op1_k = d2cnc_brep_core.geom.Pt3.new(
-                                    ca.u.x * mu_k + ca.v.x * mv_k + ca.w.x * wb_idx,
-                                    ca.u.y * mu_k + ca.v.y * mv_k + ca.w.y * wb_idx,
-                                    ca.u.z * mu_k + ca.v.z * mv_k + ca.w.z * wb_idx,
-                                )
-                                let p_w_k = pa_frame_to_world_pt(stock_to_op1, p_op1_k)
-                                let nw_wk = pa_eval_face_normal_world(sw_k, fr_w.forward, p_w_k)
-                                let nw_ok = pa_unit(pa_world_to_frame_vec(stock_to_op1, nw_wk))
-                                loc_u = nw_ok.dot(ca.u)
-                                loc_v = nw_ok.dot(ca.v)
+                                match sw_k {
+                                    .NurbsSurf { .. } | .Extrusion { .. } => { is_nurbs_or_ext = true }
+                                    _ => {
+                                        let p_op1_k = d2cnc_brep_core.geom.Pt3.new(
+                                            ca.u.x * mu_k + ca.v.x * mv_k + ca.w.x * wb_idx,
+                                            ca.u.y * mu_k + ca.v.y * mv_k + ca.w.y * wb_idx,
+                                            ca.u.z * mu_k + ca.v.z * mv_k + ca.w.z * wb_idx,
+                                        )
+                                        let p_w_k = pa_frame_to_world_pt(stock_to_op1, p_op1_k)
+                                        let nw_wk = pa_eval_face_normal_world(sw_k, fr_w.forward, p_w_k)
+                                        let nw_ok = pa_unit(pa_world_to_frame_vec(stock_to_op1, nw_wk))
+                                        loc_u = nw_ok.dot(ca.u)
+                                        loc_v = nw_ok.dot(ca.v)
+                                    }
+                                }
+                            }
+                            if is_nurbs_or_ext || loc_u * loc_u + loc_v * loc_v < 0.01 {
+                                // Exact local outward wall normal for `.NurbsSurf`/`.Extrusion` vertical
+                                // walls (`#520`): only vote from blend-face sample points genuinely
+                                // within `1.5 * r_c` of `(mu_k, mv_k)` (never from another lobe!).
+                                loc_u = 0.0; loc_v = 0.0
+                                let (rnx_k, rny_k, sl_k) = pa_seg_right_normal_len(s_k)
+                                if sl_k > 1e-6 {
+                                    let max_d2_m = (r_c * 1.5 + 0.25) * (r_c * 1.5 + 0.25)
+                                    let best_d2_m = max_d2_m
+                                    let best_dot_m = 0.0
+                                    for fp_m in cloud.face_pts_op1[n_fid[idx_c]] {
+                                        let fpw = fp_m.x * ca.w.x + fp_m.y * ca.w.y + fp_m.z * ca.w.z
+                                        if fpw < wb_idx + 0.35 * r_c { continue }
+                                        let fpu = fp_m.x * ca.u.x + fp_m.y * ca.u.y + fp_m.z * ca.u.z
+                                        let fpv = fp_m.x * ca.v.x + fp_m.y * ca.v.y + fp_m.z * ca.v.z
+                                        let d2_m = (fpu - mu_k) * (fpu - mu_k) + (fpv - mv_k) * (fpv - mv_k)
+                                        if d2_m < best_d2_m {
+                                            best_d2_m = d2_m
+                                            best_dot_m = (fpu - mu_k) * rnx_k + (fpv - mv_k) * rny_k
+                                        }
+                                    }
+                                    if best_dot_m < -1e-5 {
+                                        loc_u = rnx_k; loc_v = rny_k
+                                    } else if best_dot_m > 1e-5 {
+                                        loc_u = -rnx_k; loc_v = -rny_k
+                                    }
+                                }
                             }
                         }
                         flat_nwu.push(loc_u)
@@ -6939,13 +7188,17 @@ priv fn pa_stage_universal_edge_breaks(
                     // (`side: outside`, exact ClearNC `#424` contract)!
                     let right_vote = 0.0
                     let tot_len = 0.0
+                    let voted_len = 0.0
                     for ki in 0..ord_segs.len() {
                         let (rnx, rny, sl) = pa_seg_right_normal_len(ord_segs[ki])
                         if sl <= 1e-6 { continue }
-                        right_vote += (rnx * ord_nwu[ki] + rny * ord_nwv[ki]) * sl
                         tot_len += sl
+                        if ord_nwu[ki] * ord_nwu[ki] + ord_nwv[ki] * ord_nwv[ki] > 0.01 {
+                            right_vote += (rnx * ord_nwu[ki] + rny * ord_nwv[ki]) * sl
+                            voted_len += sl
+                        }
                     }
-                    if tot_len < 1.0 || right_vote.abs() < 0.70 * tot_len { continue }
+                    if tot_len < 1.0 || voted_len <= 1e-6 || right_vote.abs() < 0.70 * voted_len { continue }
                     if right_vote < 0.0 {
                         let rev_segs: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = Vec.with_capacity(ns)
                         let ri = ns
@@ -6958,6 +7211,164 @@ priv fn pa_stage_universal_edge_breaks(
                             })
                         }
                         ord_segs = rev_segs
+                    }
+                    // Trim colliding head/tail segments on open chains where an intersecting wall
+                    // slices straight up to `z_face` inside the `r_c` blend width (e.g. a planar
+                    // flat trimming the end of a swept edge round, `#520`)!
+                    if ord_segs.len() >= 6u64 {
+                        let cap_u: Vec<f64> = []
+                        let cap_v: Vec<f64> = []
+                        let cap_w_lo = z_face - 0.012
+                        let cap_w_hi = z_face + 0.04
+                        for tr_c in op1_tris {
+                            let wa = tr_c.a.x * ca.w.x + tr_c.a.y * ca.w.y + tr_c.a.z * ca.w.z
+                            let wb = tr_c.b.x * ca.w.x + tr_c.b.y * ca.w.y + tr_c.b.z * ca.w.z
+                            let wc = tr_c.c.x * ca.w.x + tr_c.c.y * ca.w.y + tr_c.c.z * ca.w.z
+                            if wa.max(wb).max(wc) < cap_w_lo || wa.min(wb).min(wc) > cap_w_hi { continue }
+                            for pt_c in [tr_c.a, tr_c.b, tr_c.c] {
+                                let pw = pt_c.x * ca.w.x + pt_c.y * ca.w.y + pt_c.z * ca.w.z
+                                if pw >= cap_w_lo && pw <= cap_w_hi {
+                                    cap_u.push(pt_c.x * ca.u.x + pt_c.y * ca.u.y + pt_c.z * ca.u.z)
+                                    cap_v.push(pt_c.x * ca.v.x + pt_c.y * ca.v.y + pt_c.z * ca.v.z)
+                                }
+                            }
+                            // Also densify long cap-level triangle edges (e.g. a straight flat wall
+                            // slicing across the end of an open edge round with vertices only at its corners!).
+                            for ep_c in [(tr_c.a, tr_c.b), (tr_c.b, tr_c.c), (tr_c.c, tr_c.a)] {
+                                let w0_e = ep_c.0.x * ca.w.x + ep_c.0.y * ca.w.y + ep_c.0.z * ca.w.z
+                                let w1_e = ep_c.1.x * ca.w.x + ep_c.1.y * ca.w.y + ep_c.1.z * ca.w.z
+                                if w0_e >= cap_w_lo && w0_e <= cap_w_hi && w1_e >= cap_w_lo && w1_e <= cap_w_hi {
+                                    let u0_e = ep_c.0.x * ca.u.x + ep_c.0.y * ca.u.y + ep_c.0.z * ca.u.z
+                                    let v0_e = ep_c.0.x * ca.v.x + ep_c.0.y * ca.v.y + ep_c.0.z * ca.v.z
+                                    let u1_e = ep_c.1.x * ca.u.x + ep_c.1.y * ca.u.y + ep_c.1.z * ca.u.z
+                                    let v1_e = ep_c.1.x * ca.v.x + ep_c.1.y * ca.v.y + ep_c.1.z * ca.v.z
+                                    let el_e = ((u1_e - u0_e) * (u1_e - u0_e) + (v1_e - v0_e) * (v1_e - v0_e)).sqrt()
+                                    if el_e > 0.6 {
+                                        let ns_raw = (el_e / 0.4).ceil().to_u64()
+                                        let ns_e = if ns_raw > 24u64 { 24u64 } else { ns_raw }
+                                        for ks_e in 1..ns_e {
+                                            let f_e = ks_e.to_f64() / ns_e.to_f64()
+                                            cap_u.push(u0_e + (u1_e - u0_e) * f_e)
+                                            cap_v.push(v0_e + (v1_e - v0_e) * f_e)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !cap_u.is_empty() {
+                            let head_i = 0u64
+                            let tail_i = ord_segs.len()
+                            let raw_mt = ord_segs.len() / 5u64
+                            let max_trim = if raw_mt > 32u64 { 32u64 } else { raw_mt }
+                            let trimmed_h = 0u64
+                            while head_i + 3u64 < tail_i && trimmed_h < max_trim {
+                                let sg_h = ord_segs[head_i]
+                                let (rnx_h, rny_h, sl_h) = pa_seg_right_normal_len(sg_h)
+                                let mx_h = 0.5 * (sg_h.x0 + sg_h.x1); let my_h = 0.5 * (sg_h.y0 + sg_h.y1)
+                                let rad_chk = r_c + 0.5 * sl_h + 0.15
+                                let hit_h = false
+                                for ci_c in 0..cap_u.len() {
+                                    let du_c = cap_u[ci_c] - mx_h; let dv_c = cap_v[ci_c] - my_h
+                                    if du_c * du_c + dv_c * dv_c > rad_chk * rad_chk { continue }
+                                    let s_in_c = -(du_c * rnx_h + dv_c * rny_h)
+                                    if s_in_c > -(r_c + 0.15) && s_in_c < r_c - 0.12 {
+                                        let d0_2 = (cap_u[ci_c] - sg_h.x0) * (cap_u[ci_c] - sg_h.x0) + (cap_v[ci_c] - sg_h.y0) * (cap_v[ci_c] - sg_h.y0)
+                                        let d1_2 = (cap_u[ci_c] - sg_h.x1) * (cap_u[ci_c] - sg_h.x1) + (cap_v[ci_c] - sg_h.y1) * (cap_v[ci_c] - sg_h.y1)
+                                        if d0_2 < (r_c + 0.15) * (r_c + 0.15) || d1_2 < (r_c + 0.15) * (r_c + 0.15) || du_c * du_c + dv_c * dv_c < (r_c + 0.15) * (r_c + 0.15) {
+                                            hit_h = true; break
+                                        }
+                                    }
+                                }
+                                if hit_h { head_i += 1u64; trimmed_h += 1u64 } else { break }
+                            }
+                            let trimmed_t = 0u64
+                            while head_i + 3u64 < tail_i && trimmed_t < max_trim {
+                                let sg_t = ord_segs[tail_i - 1u64]
+                                let (rnx_t, rny_t, sl_t) = pa_seg_right_normal_len(sg_t)
+                                let mx_t = 0.5 * (sg_t.x0 + sg_t.x1); let my_t = 0.5 * (sg_t.y0 + sg_t.y1)
+                                let rad_chk = r_c + 0.5 * sl_t + 0.15
+                                let hit_t = false
+                                for ci_c in 0..cap_u.len() {
+                                    let du_c = cap_u[ci_c] - mx_t; let dv_c = cap_v[ci_c] - my_t
+                                    if du_c * du_c + dv_c * dv_c > rad_chk * rad_chk { continue }
+                                    let s_in_c = -(du_c * rnx_t + dv_c * rny_t)
+                                    if s_in_c > -(r_c + 0.15) && s_in_c < r_c - 0.12 {
+                                        let d0_2 = (cap_u[ci_c] - sg_t.x0) * (cap_u[ci_c] - sg_t.x0) + (cap_v[ci_c] - sg_t.y0) * (cap_v[ci_c] - sg_t.y0)
+                                        let d1_2 = (cap_u[ci_c] - sg_t.x1) * (cap_u[ci_c] - sg_t.x1) + (cap_v[ci_c] - sg_t.y1) * (cap_v[ci_c] - sg_t.y1)
+                                        if d0_2 < (r_c + 0.15) * (r_c + 0.15) || d1_2 < (r_c + 0.15) * (r_c + 0.15) || du_c * du_c + dv_c * dv_c < (r_c + 0.15) * (r_c + 0.15) {
+                                            hit_t = true; break
+                                        }
+                                    }
+                                }
+                                if hit_t { tail_i -= 1u64; trimmed_t += 1u64 } else { break }
+                            }
+                            if head_i > 0u64 || tail_i < ord_segs.len() {
+                                let trimmed_segs: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = Vec.with_capacity(tail_i - head_i)
+                                for ti_s in head_i..tail_i { trimmed_segs.push(ord_segs[ti_s]) }
+                                ord_segs = trimmed_segs
+                            }
+                        }
+                    }
+                    // Collapse dense straight-line open chains from subdivided `.Nurbs3` curves
+                    // into smooth analytical `start/line/arc` segments (`#520`)!
+                    let any_arc_op = false
+                    for os in ord_segs { if os.is_arc { any_arc_op = true; break } }
+                    if !any_arc_op && ord_segs.len() >= 12u64 {
+                        let m_op = ord_segs.len() + 1u64
+                        let op_pts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(m_op)
+                        for os in ord_segs { op_pts.push(d2cnc_brep_core.geom.Pt2.new(os.x0, os.y0)) }
+                        let last_o = ord_segs[ord_segs.len() - 1u64]
+                        op_pts.push(d2cnc_brep_core.geom.Pt2.new(last_o.x1, last_o.y1))
+                        let fit_op: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = []
+                        let fi_o = 0u64
+                        let any_fit_op = false
+                        while fi_o + 1u64 < m_op {
+                            let best_j = fi_o
+                            let b_cx = 0.0; let b_cy = 0.0; let b_r = 0.0; let b_cw = false; let b_sw = 0.0
+                            if fi_o + 3u64 < m_op {
+                                let max_j = if m_op - 1u64 > fi_o + 64u64 { fi_o + 64u64 } else { m_op - 1u64 }
+                                let cp_o: Vec<d2cnc_brep_core.geom.Pt2> = [op_pts[fi_o], op_pts[fi_o + 1u64], op_pts[fi_o + 2u64]]
+                                let j_o = fi_o + 3u64
+                                while j_o <= max_j {
+                                    cp_o.push(op_pts[j_o])
+                                    if pa_fit_arc_kasa(cp_o.view_of()) is .Some((cx_o, cy_o, r_o, err_o)) {
+                                        let lim_o = (r_o * 0.0015).max(0.005).min(0.008)
+                                        let min_r_o = if !is_ch_c { (r_c * 2.1).max(1.0) } else { 0.3 }
+                                        if err_o <= lim_o && r_o >= min_r_o && r_o <= 80.0 {
+                                            if pa_arc_sweep_info(cp_o.view_of(), cx_o, cy_o) is .Some((sw_o, cw_o)) {
+                                                if sw_o >= 0.20 && sw_o <= 3.10 {
+                                                    best_j = j_o
+                                                    b_cx = cx_o; b_cy = cy_o; b_r = r_o; b_cw = cw_o; b_sw = sw_o
+                                                } else if sw_o > 3.10 { break }
+                                            } else { break }
+                                        } else if best_j > fi_o { break }
+                                    } else if best_j > fi_o { break }
+                                    j_o += 1u64
+                                }
+                            }
+                            if best_j >= fi_o + 3u64 {
+                                any_fit_op = true
+                                let ps_o = op_pts[fi_o]; let pe_o = op_pts[best_j]
+                                if b_sw > 2.967 {
+                                    let a0_o = (ps_o.y - b_cy).atan2(ps_o.x - b_cx)
+                                    let ds_o = if b_cw { -1.0 } else { 1.0 }
+                                    let am_o = a0_o + ds_o * (b_sw * 0.5)
+                                    let pmx_o = b_cx + b_r * am_o.cos(); let pmy_o = b_cy + b_r * am_o.sin()
+                                    fit_op.push(d2cnc_defeature_cam.cam_common.Seg2Cam { x0: ps_o.x, y0: ps_o.y, x1: pmx_o, y1: pmy_o, is_arc: true, rad: b_r, cw: b_cw, cx: b_cx, cy: b_cy })
+                                    fit_op.push(d2cnc_defeature_cam.cam_common.Seg2Cam { x0: pmx_o, y0: pmy_o, x1: pe_o.x, y1: pe_o.y, is_arc: true, rad: b_r, cw: b_cw, cx: b_cx, cy: b_cy })
+                                } else {
+                                    fit_op.push(d2cnc_defeature_cam.cam_common.Seg2Cam { x0: ps_o.x, y0: ps_o.y, x1: pe_o.x, y1: pe_o.y, is_arc: true, rad: b_r, cw: b_cw, cx: b_cx, cy: b_cy })
+                                }
+                                fi_o = best_j
+                            } else {
+                                let p0_o = op_pts[fi_o]; let p1_o = op_pts[fi_o + 1u64]
+                                fit_op.push(d2cnc_defeature_cam.cam_common.Seg2Cam { x0: p0_o.x, y0: p0_o.y, x1: p1_o.x, y1: p1_o.y, is_arc: false })
+                                fi_o += 1u64
+                            }
+                        }
+                        if any_fit_op && !fit_op.is_empty() && fit_op.len() < ord_segs.len() {
+                            ord_segs = fit_op
+                        }
                     }
                     is_in_c = false
                     let lp_open = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam { segs: ord_segs.clone() })
@@ -6972,6 +7383,21 @@ priv fn pa_stage_universal_edge_breaks(
                             }
                         }
                     }
+                    // Collapse dense straight-line polyline loops from subdivided `.Nurbs3` curves
+                    // into smooth analytical `start/line/arc` segments (`#520`)!
+                    let any_arc_eb = false
+                    for os in ord_segs { if os.is_arc { any_arc_eb = true; break } }
+                    if !any_arc_eb && ord_segs.len() >= 12u64 {
+                        let eb_pts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(ord_segs.len())
+                        for os in ord_segs {
+                            eb_pts.push(d2cnc_brep_core.geom.Pt2.new(os.x0, os.y0))
+                        }
+                        if pa_poly_to_analytical_segs(eb_pts.view_of(), [], false) is .Some(fit_eb) {
+                            if fit_eb.len() >= 3u64 && fit_eb.len() < ord_segs.len() {
+                                ord_segs = fit_eb
+                            }
+                        }
+                    }
                     let lp_built = if all_same_c {
                         d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam {
                             is_full_circle: true, circ_cx: ord_segs[0u64].cx, circ_cy: ord_segs[0u64].cy, circ_rad: ord_segs[0u64].rad,
@@ -6982,14 +7408,37 @@ priv fn pa_stage_universal_edge_breaks(
                     if (lp_built.signed_area).abs() < 2.0 { continue }
                     let s_ccw_b = if lp_built.signed_area >= 0.0 { 1.0 } else { -1.0 }
                     let out_vote = 0.0
-                    for ki in 0..ord_segs.len() {
-                        let (rnx, rny, sl) = pa_seg_right_normal_len(ord_segs[ki])
-                        if sl <= 1e-6 { continue }
-                        let onx = s_ccw_b * rnx
-                        let ony = s_ccw_b * rny
-                        out_vote += (onx * ord_nwu[ki] + ony * ord_nwv[ki]) * sl
+                    let vote_len = 0.0
+                    if ord_segs.len() == ord_nwu.len() {
+                        for ki in 0..ord_segs.len() {
+                            let (rnx, rny, sl) = pa_seg_right_normal_len(ord_segs[ki])
+                            if sl <= 1e-6 { continue }
+                            let onx = s_ccw_b * rnx
+                            let ony = s_ccw_b * rny
+                            out_vote += (onx * ord_nwu[ki] + ony * ord_nwv[ki]) * sl
+                            vote_len += sl
+                        }
                     }
-                    is_in_c = out_vote < 0.0
+                    if vote_len > 0.0 && out_vote.abs() >= 0.1 * vote_len {
+                        is_in_c = out_vote < 0.0
+                    } else {
+                        // Fallback for arc-fitted or `.NurbsSurf` walls: an OUTSIDE edge round's
+                        // blend face curves INWARD inside `e_bot` (`lp_built`), while an INSIDE
+                        // hole/pocket round curves OUTWARD outside `lp_built`!
+                        let in_b_cnt = 0u64; let out_b_cnt = 0u64
+                        for idx_c in chain {
+                            for fp_b in cloud.face_pts_op1[n_fid[idx_c]] {
+                                let pu_b = fp_b.x * ca.u.x + fp_b.y * ca.u.y + fp_b.z * ca.u.z
+                                let pv_b = fp_b.x * ca.v.x + fp_b.y * ca.v.y + fp_b.z * ca.v.z
+                                if d2cnc_defeature_cam.cam_common.loop2_contains_pt(lp_built, pu_b, pv_b) {
+                                    in_b_cnt += 1u64
+                                } else {
+                                    out_b_cnt += 1u64
+                                }
+                            }
+                        }
+                        is_in_c = out_b_cnt > in_b_cnt
+                    }
                     clp_opt = .Some(lp_built)
                 }
             }
@@ -7062,6 +7511,17 @@ priv fn pa_stage_universal_edge_breaks(
                     if db > r_c + 0.50 { continue }
                     if tw > z_face + 0.06 {
                         if signed_in > -(r_c + 0.50) && signed_in < r_c - 0.15 {
+                            gouge_eb = true; break
+                        }
+                    } else if is_open_c {
+                        let dz = (z_face - tw).max(0.0)
+                        let req_in = if is_ch_c {
+                            (r_c - dz * ha_c.tan()).max(0.0)
+                        } else {
+                            let rad_arg = (2.0 * r_c * dz - dz * dz).max(0.0)
+                            r_c - rad_arg.sqrt()
+                        }
+                        if db <= r_c + 0.12 && signed_in > -(r_c + 0.12) && signed_in < req_in - 0.18 {
                             gouge_eb = true; break
                         }
                     } else if tw < z_face - 0.08 {
@@ -8758,7 +9218,8 @@ priv fn pa_stage_oblique_bevels(
                             }
                             let b_area = (bu1 - bu0) * (bv1 - bv0)
                             let f_area = d2cnc_defeature_cam.surface_graph.fast_face_area_proxy(snap, fi_s.to_u32())
-                            if bu1 - bu0 >= 0.4 && bv1 - bv0 >= 0.4 && (f_area <= 0.1 || b_area <= f_area * 2.2) {
+                            let max_b_ratio = if (bu1 - bu0).min(bv1 - bv0) >= 0.80 { 2.2 } else { 1.15 }
+                            if bu1 - bu0 >= 0.4 && bv1 - bv0 >= 0.4 && (f_area <= 0.1 || b_area <= f_area * max_b_ratio) {
                                 let bs: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = [
                                     d2cnc_defeature_cam.cam_common.Seg2Cam { x0: bu0, y0: bv0, x1: bu1, y1: bv0, is_arc: false },
                                     d2cnc_defeature_cam.cam_common.Seg2Cam { x0: bu1, y0: bv0, x1: bu1, y1: bv1, is_arc: false },
@@ -9413,7 +9874,12 @@ priv fn pa_stage_emit_dsl(
         if rz > req_tz { req_tz = rz }
     }
     if req_tx > 749.0 || req_ty > 649.0 || req_tz > 559.0 {
-        let mach_id = if req_tx <= 1999.0 && req_ty <= 1499.0 && req_tz <= 999.0 {
+        let diag_tilt = if cfg.enable_side_axes {
+            (stock_dx * stock_dx + stock_dy * stock_dy + bz_riser * bz_riser).sqrt()
+        } else {
+            0.0
+        }
+        let mach_id = if req_tx <= 1999.0 && req_ty <= 1499.0 && req_tz <= 999.0 && diag_tilt <= 999.0 {
             "dmg_mori_dmu200_gantry"
         } else {
             "dmg_mori_dmu340_gantry"
