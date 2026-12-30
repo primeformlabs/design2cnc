@@ -16,6 +16,33 @@ priv const MAX_DIAG_PASSES_PER_FACE: u64 = 64
 priv const MAX_DIAG_SPLITS_PER_FACE: u64 = 512
 priv const MAX_CENTROID_SPLITS_PER_FACE: u64 = 32
 priv const MAX_CURVED_ANG_RAD: f64 = 0.35
+priv const DEAD_TRI: u64 = 18446744073709551615u64
+
+priv struct CachedEdgeEval {
+    mu: f64
+    mv: f64
+    needs: bool
+    pm: d2cnc_brep_core.geom.Pt3
+    score: f64
+}
+
+priv fn edge_map_lookup(m: Map<u64, u64>, key: u64) -> Option<u64> {
+    match m.lookup(key) {
+        .Some(v) => if v != DEAD_TRI { .Some(v) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn build_dir_edge_map(tris: [MeshTri]) -> Map<u64, u64> {
+    let m: Map<u64, u64> = Map.new()
+    for ti in 0..tris.len() {
+        let tt = tris[ti]
+        m.insert(directed_edge_key(tt.v0, tt.v1), ti)
+        m.insert(directed_edge_key(tt.v1, tt.v2), ti)
+        m.insert(directed_edge_key(tt.v2, tt.v0), ti)
+    }
+    m
+}
 
 /// Tessellation chordal and angular deflection tolerances.
 @derive(Copy, Default, Eq, Show, std.Json)
@@ -1462,19 +1489,19 @@ priv fn delaunay_flip_curved_face_uv(
     let (su, sv) = surface_uv_metric_scale_for_bbox(surf, curves3, u_lo, u_hi, v_lo, v_hi)
 
     let any_flipped_all = false
+    let dir_edge_to_tri = build_dir_edge_map(tris.view_of())
+    let used: Vec<bool> = Vec.with_capacity(nt)
+    let dirty: Vec<bool> = Vec.with_capacity(nt)
+    let next_dirty: Vec<bool> = Vec.with_capacity(nt)
+    for _i in 0..nt {
+        used.push(false)
+        dirty.push(true)
+        next_dirty.push(false)
+    }
     for _sweep in 0..max_sweeps {
-        let dir_edge_to_tri: Map<u64, u64> = Map.new()
-        let used: Vec<bool> = Vec.with_capacity(nt)
-        for ti0 in 0..nt {
-            used.push(false)
-            let tt = tris[ti0]
-            dir_edge_to_tri.insert(directed_edge_key(tt.v0, tt.v1), ti0)
-            dir_edge_to_tri.insert(directed_edge_key(tt.v1, tt.v2), ti0)
-            dir_edge_to_tri.insert(directed_edge_key(tt.v2, tt.v0), ti0)
-        }
         let flipped_this_sweep = false
         for ti in 0..nt {
-            if used[ti] { continue }
+            if used[ti] || !dirty[ti] { continue }
             let t = tris[ti]
             let tu = tri_uvs[ti]
             for j in 0..3u64 {
@@ -1482,7 +1509,7 @@ priv fn delaunay_flip_curved_face_uv(
                 let b = tri_corner_vid(t, (j + 1) % 3)
                 let c = tri_corner_vid(t, (j + 2) % 3)
                 if a == b || is_boundary_edge(boundary_keys, a, b) { continue }
-                let .Some(oi) = dir_edge_to_tri.lookup(directed_edge_key(b, a)) else { continue }
+                let .Some(oi) = edge_map_lookup(dir_edge_to_tri, directed_edge_key(b, a)) else { continue }
                 if oi <= ti || used[oi] { continue }
                 let ot = tris[oi]
                 let otu = tri_uvs[oi]
@@ -1514,8 +1541,8 @@ priv fn delaunay_flip_curved_face_uv(
                 if c == d || c == a || c == b || d == a || d == b { continue }
                 // Never introduce a duplicate edge that already exists in the face mesh or boundary.
                 if is_boundary_edge(boundary_keys, c, d)
-                    || (dir_edge_to_tri.lookup(directed_edge_key(c, d)) is .Some(_))
-                    || (dir_edge_to_tri.lookup(directed_edge_key(d, c)) is .Some(_))
+                    || (edge_map_lookup(dir_edge_to_tri, directed_edge_key(c, d)) is .Some(_))
+                    || (edge_map_lookup(dir_edge_to_tri, directed_edge_key(d, c)) is .Some(_))
                 {
                     continue
                 }
@@ -1563,11 +1590,11 @@ priv fn delaunay_flip_curved_face_uv(
                 let pb3 = positions[b.to_u64()]
                 let pc3 = positions[c.to_u64()]
                 let pd3 = positions[d.to_u64()]
-                let old_len3 = pa3.distance(pb3)
-                let new_len3 = pc3.distance(pd3)
+                let old_len3_sq = pa3.distance_sq(pb3)
+                let new_len3_sq = pc3.distance_sq(pd3)
                 let old_sag3: f64 = 0.0
                 let new_sag3: f64 = 0.0
-                if old_len3 > 1.2 || new_len3 > 1.2 {
+                if old_len3_sq > 1.44 || new_len3_sq > 1.44 {
                     if d2cnc_brep_core.curves_surfs.eval_surface_point(surf, 0.5 * (ua + ub), 0.5 * (va + vb), curves3) is .Ok(pm_o) {
                         old_sag3 = pm_o.distance(d2cnc_brep_core.geom.Pt3.lerp(pa3, pb3, 0.5))
                     }
@@ -1611,8 +1638,22 @@ priv fn delaunay_flip_curved_face_uv(
                 tri_uvs[ti] = TriUv { u0: ua, v0: va, u1: ud, v1: vd, u2: uc, v2: vc }
                 tris[oi] = MeshTri { v0: b, v1: c, v2: d }
                 tri_uvs[oi] = TriUv { u0: ub, v0: vb, u1: uc, v1: vc, u2: ud, v2: vd }
+                dir_edge_to_tri.insert(directed_edge_key(a, b), DEAD_TRI)
+                dir_edge_to_tri.insert(directed_edge_key(b, a), DEAD_TRI)
+                dir_edge_to_tri.insert(directed_edge_key(a, d), ti)
+                dir_edge_to_tri.insert(directed_edge_key(d, c), ti)
+                dir_edge_to_tri.insert(directed_edge_key(c, a), ti)
+                dir_edge_to_tri.insert(directed_edge_key(b, c), oi)
+                dir_edge_to_tri.insert(directed_edge_key(c, d), oi)
+                dir_edge_to_tri.insert(directed_edge_key(d, b), oi)
                 used[ti] = true
                 used[oi] = true
+                next_dirty[ti] = true
+                next_dirty[oi] = true
+                if edge_map_lookup(dir_edge_to_tri, directed_edge_key(d, a)) is .Some(nb) { next_dirty[nb] = true }
+                if edge_map_lookup(dir_edge_to_tri, directed_edge_key(b, d)) is .Some(nb) { next_dirty[nb] = true }
+                if edge_map_lookup(dir_edge_to_tri, directed_edge_key(c, b)) is .Some(nb) { next_dirty[nb] = true }
+                if edge_map_lookup(dir_edge_to_tri, directed_edge_key(a, c)) is .Some(nb) { next_dirty[nb] = true }
                 flipped_this_sweep = true
                 any_flipped_all = true
                 break
@@ -1620,6 +1661,11 @@ priv fn delaunay_flip_curved_face_uv(
         }
         if !flipped_this_sweep {
             break
+        }
+        for i in 0..nt {
+            dirty[i] = next_dirty[i]
+            next_dirty[i] = false
+            used[i] = false
         }
     }
     any_flipped_all
@@ -1756,6 +1802,10 @@ priv fn refine_curved_face_2to4(
     let wide_tier: u64 = 0
     let tier_passes: u64 = 0
     let sag_passes: u64 = 0
+    let min_e2 = 4.0 * eff_deflection * eff_deflection
+    let edge_eval_cache: Map<u64, CachedEdgeEval> = Map.new()
+    let dir_edge_to_tri = build_dir_edge_map(tris.view_of())
+    let used: Vec<bool> = []
     for pass in 0..pass_cap {
         if !wide_phase {
             let max_sag = if preview_mode { 10u64 } else { 12u64 }
@@ -1786,15 +1836,8 @@ priv fn refine_curved_face_2to4(
         } else {
             MAX_CURVED_ANG_RAD
         }
-        let used: Vec<bool> = Vec.with_capacity(nt)
-        let dir_edge_to_tri: Map<u64, u64> = Map.new()
-        for ti0 in 0..nt {
-            used.push(false)
-            let tt = tris[ti0]
-            dir_edge_to_tri.insert(directed_edge_key(tt.v0, tt.v1), ti0)
-            dir_edge_to_tri.insert(directed_edge_key(tt.v1, tt.v2), ti0)
-            dir_edge_to_tri.insert(directed_edge_key(tt.v2, tt.v0), ti0)
-        }
+        while used.len() < nt { used.push(false) }
+        for ti0 in 0..nt { used[ti0] = false }
         let any_split = false
 
         for ti in 0..nt {
@@ -1834,12 +1877,34 @@ priv fn refine_curved_face_2to4(
                 }
                 let pa = positions[a.to_u64()]
                 let pb = positions[b.to_u64()]
-                if !ang_hot && pa.distance(pb) <= eff_deflection * 2.0 {
+                if !ang_hot && pa.distance_sq(pb) <= min_e2 {
                     continue
                 }
-                let (needs, mu, mv, pm, score) = edge_needs_curved_split(
-                    surf, curves3, u_per, v_ang, pa, pb, ua, va, ub, vb, eff_deflection,
-                )
+                let mu_k = 0.5 * (ua + ub)
+                let mv_k = 0.5 * (va + vb)
+                let ekey = undirected_edge_key(a, b)
+                let (needs, mu, mv, pm, score) = match edge_eval_cache.lookup(ekey) {
+                    .Some(ce) => if (ce.mu - mu_k).abs() <= 1e-12 && (ce.mv - mv_k).abs() <= 1e-12 {
+                        (ce.needs, ce.mu, ce.mv, ce.pm, ce.score)
+                    } else {
+                        let res = edge_needs_curved_split(
+                            surf, curves3, u_per, v_ang, pa, pb, ua, va, ub, vb, eff_deflection,
+                        )
+                        edge_eval_cache.insert(ekey, CachedEdgeEval {
+                            mu: res.1, mv: res.2, needs: res.0, pm: res.3, score: res.4,
+                        })
+                        res
+                    }
+                    .None => {
+                        let res = edge_needs_curved_split(
+                            surf, curves3, u_per, v_ang, pa, pb, ua, va, ub, vb, eff_deflection,
+                        )
+                        edge_eval_cache.insert(ekey, CachedEdgeEval {
+                            mu: res.1, mv: res.2, needs: res.0, pm: res.3, score: res.4,
+                        })
+                        res
+                    }
+                }
                 if needs && (!found_e || score > best_score) {
                     found_e = true
                     best_score = score
@@ -1861,8 +1926,8 @@ priv fn refine_curved_face_2to4(
             let (uc, vc) = tri_corner_uv(tu, (best_j + 2) % 3)
 
             // O(1) lookup for the unique unused opposite-wound triangle sharing (b -> a).
-            let .Some(oi) = dir_edge_to_tri.lookup(directed_edge_key(b, a)) else { continue }
-            if oi == ti || used[oi] { continue }
+            let .Some(oi) = edge_map_lookup(dir_edge_to_tri, directed_edge_key(b, a)) else { continue }
+            if oi == ti || oi >= nt || used[oi] { continue }
             let ot = tris[oi]
             let otu = tri_uvs[oi]
             let match_ek: u64 = 99
@@ -1942,6 +2007,9 @@ priv fn refine_curved_face_2to4(
                 }
             }
 
+            let ni0 = tris.len()
+            let ni1 = ni0 + 1
+
             tris[ti] = MeshTri { v0: a, v1: mid_vid, v2: c }
             tri_uvs[ti] = TriUv { u0: ua, v0: va, u1: best_mu, v1: best_mv, u2: uc, v2: vc }
 
@@ -1954,6 +2022,21 @@ priv fn refine_curved_face_2to4(
             tris.push(MeshTri { v0: mid_vid, v1: a, v2: d })
             tri_uvs.push(TriUv { u0: oi_mu, v0: oi_mv, u1: oi_ua, v1: oi_va, u2: ud, v2: vd })
 
+            dir_edge_to_tri.insert(directed_edge_key(a, b), DEAD_TRI)
+            dir_edge_to_tri.insert(directed_edge_key(b, a), DEAD_TRI)
+            dir_edge_to_tri.insert(directed_edge_key(a, mid_vid), ti)
+            dir_edge_to_tri.insert(directed_edge_key(mid_vid, c), ti)
+            dir_edge_to_tri.insert(directed_edge_key(c, a), ti)
+            dir_edge_to_tri.insert(directed_edge_key(b, mid_vid), oi)
+            dir_edge_to_tri.insert(directed_edge_key(mid_vid, d), oi)
+            dir_edge_to_tri.insert(directed_edge_key(d, b), oi)
+            dir_edge_to_tri.insert(directed_edge_key(mid_vid, b), ni0)
+            dir_edge_to_tri.insert(directed_edge_key(b, c), ni0)
+            dir_edge_to_tri.insert(directed_edge_key(c, mid_vid), ni0)
+            dir_edge_to_tri.insert(directed_edge_key(mid_vid, a), ni1)
+            dir_edge_to_tri.insert(directed_edge_key(a, d), ni1)
+            dir_edge_to_tri.insert(directed_edge_key(d, mid_vid), ni1)
+
             used[ti] = true
             used[oi] = true
             total_splits += 1
@@ -1961,9 +2044,11 @@ priv fn refine_curved_face_2to4(
             modified = true
         }
         if any_split {
-            let _ = delaunay_flip_curved_face_uv(
+            if delaunay_flip_curved_face_uv(
                 snap, face_idx, surf, curves3, boundary_keys, positions.view_of(), mut tris, mut tri_uvs, 3u64,
-            )
+            ) {
+                dir_edge_to_tri = build_dir_edge_map(tris.view_of())
+            }
         } else {
             if wide_phase {
                 tier_passes = 0
