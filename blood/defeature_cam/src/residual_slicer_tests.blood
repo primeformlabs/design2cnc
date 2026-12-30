@@ -2175,3 +2175,29 @@ test "extract_oblique_planar_ops preserves upward-tilted faces above vise_z and 
     assert(ops2.len() == 1u64)
     assert(ops2[0].dia >= 3.0)
 }
+
+test "rs_simplify_raster_staircase_outward_ccw collapses (2:1, 1:1) raster sawteeth outward with 0-gouge" {
+    // Rasterized 31-degree slope (alternating 2-cell and 1-cell treads, cell=0.25mm) on the
+    // right edge of a CCW island: after 90deg tooth removal, (2:1, 1:1) sawteeth have amplitude
+    // ~0.34*cell = 0.086mm; 2nd-order 0.65*cell outward pass must collapse them into <= 8 verts!
+    let c = 0.25
+    let pts: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(40.0, 0.0),
+    ]
+    let x = 40.0; let y = 0.0
+    for k in 0..16 {
+        let step_y = if k % 2 == 0 { 2.0 * c } else { 1.0 * c }
+        pts.push(d2cnc_brep_core.geom.Pt2.new(x, y + step_y))
+        y += step_y
+        pts.push(d2cnc_brep_core.geom.Pt2.new(x - c, y))
+        x -= c
+    }
+    pts.push(d2cnc_brep_core.geom.Pt2.new(0.0, y))
+    let raw_n = pts.len()
+    let simp = d2cnc_defeature_cam.residual_slicer.rs_simplify_raster_staircase_outward_ccw(pts.view_of(), c)
+    assert(simp.len() <= 8u64 && simp.len() * 4u64 < raw_n)
+    let a0 = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(pts.view_of())
+    let a1 = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of())
+    assert(a1 >= a0 - 1e-6)
+}
