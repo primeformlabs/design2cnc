@@ -676,10 +676,11 @@ priv fn pa_register_chamfer_extra_tool(
 ) -> str {
     let ang_tag = if (angle_deg - 90.0).abs() <= 2.5 { 90i64 } else { (angle_deg + 0.5).floor().to_i64() }
     let ang_emit = if ang_tag == 90i64 { 90.0 } else { (angle_deg * 10.0).round() / 10.0 }
-    let tname = if ang_tag == 90i64 { "chamfer_ueb" } else { "chamfer_ueb_a${ang_tag}" }
     let req_rc = (depth_from_stock_top_mm + 2.0).max(size_mm * 3.0 + 6.0)
     let dia_raw = (size_mm * 2.5 + 2.0).max(6.0).max(req_rc / 7.5).min(31.0)
     let d_r = (dia_raw * 1000.0).round() / 1000.0
+    let base_tn = if ang_tag == 90i64 { "chamfer_ueb" } else { "chamfer_ueb_a${ang_tag}" }
+    let tname = if d_r <= 6.5 { base_tn } else if d_r <= 12.5 { "${base_tn}_m" } else { "${base_tn}_l" }
     let rc_req = req_rc.max(d_r * 2.0).min(d_r * 7.8)
     let hd_req = (d_r + 2.0).max(10.0).min(31.5)
     for i in 0..extra_tools.len() {
@@ -2168,7 +2169,7 @@ priv fn synthesize_analytical_prismatic_impl(
         mut covered, mut tools, mut extra_tools,
     )
     let csinks = pa_stage_cone_csinks(
-        snap, stock_to_op1, cfg, axes.view_of(), op1_tris.view_of(), holes.view_of(), part_dx, part_dy, mut covered,
+        snap, stock_to_op1, cfg, axes.view_of(), op1_tris.view_of(), holes.view_of(), part_dx, part_dy, op1_z_top, op1_z_bot, mut covered,
     )
     let pockets = pa_stage_planar_pockets(
         snap, stock_to_op1, cfg, cloud, axes.view_of(), op1_tris.view_of(),
@@ -4310,6 +4311,8 @@ priv fn pa_stage_cone_csinks(
     holes: [CylHoleFeat],
     part_dx: f64,
     part_dy: f64,
+    op1_z_top: f64,
+    op1_z_bot: f64,
     mut covered: Vec<bool>,
 ) -> Vec<ConeChamferFeat> {
     let nf = snap.faces.len()
@@ -4422,6 +4425,39 @@ priv fn pa_stage_cone_csinks(
             if cs_blocked { break }
         }
         if cs_blocked { continue }
+        // Exact triangle-prism guard catching flat walls/ribs whose vertices lie outside the
+        // countersink radius while their edges/faces slice directly through the approach cylinder
+        // or cone frustum!
+        let (_, z_ext_cs) = pa_axis_stock_bounds(ca.w, part_dx * 0.5, part_dy * 0.5, op1_z_top, op1_z_bot)
+        let tp_cs = d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.03 }
+        if z_ext_cs > z_f + 0.10 && r_max > 0.08 {
+            let ov_lp = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam {
+                is_full_circle: true, circ_cx: u_c, circ_cy: v_c, circ_rad: (r_max - 0.04).max(0.05),
+            })
+            if d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, ov_lp, [], ca.u, ca.v, ca.w, z_f + 0.04, z_ext_cs - 0.03, tp_cs) {
+                continue
+            }
+        }
+        if cs_depth >= 0.08 {
+            let r_hi_chk = r_min + 0.65 * (r_max - r_min) - 0.04
+            if r_hi_chk > 0.05 {
+                let hi_lp = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam {
+                    is_full_circle: true, circ_cx: u_c, circ_cy: v_c, circ_rad: r_hi_chk,
+                })
+                if d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, hi_lp, [], ca.u, ca.v, ca.w, z_f - 0.35 * cs_depth, z_f - 0.02, tp_cs) {
+                    continue
+                }
+            }
+            let r_lo_chk = r_min + 0.30 * (r_max - r_min) - 0.04
+            if r_lo_chk > 0.05 {
+                let lo_lp = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam {
+                    is_full_circle: true, circ_cx: u_c, circ_cy: v_c, circ_rad: r_lo_chk,
+                })
+                if d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, lo_lp, [], ca.u, ca.v, ca.w, z_f - 0.70 * cs_depth, z_f - 0.35 * cs_depth, tp_cs) {
+                    continue
+                }
+            }
+        }
         let backoff_cs = if near_lip && sz >= 0.14 { 0.055 } else { 0.0 }
         let sz_emit = sz - backoff_cs
         // Deduplicate coaxial same-face split cone patches (keep largest size).
@@ -7883,38 +7919,55 @@ priv fn pa_stage_universal_edge_breaks(
                         d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam { segs: ord_segs.clone() })
                     }
                     if (lp_built.signed_area).abs() < 2.0 { continue }
-                    let s_ccw_b = if lp_built.signed_area >= 0.0 { 1.0 } else { -1.0 }
-                    let out_vote = 0.0
-                    let vote_len = 0.0
-                    if ord_segs.len() == ord_nwu.len() {
-                        for ki in 0..ord_segs.len() {
-                            let (rnx, rny, sl) = pa_seg_right_normal_len(ord_segs[ki])
-                            if sl <= 1e-6 { continue }
-                            let onx = s_ccw_b * rnx
-                            let ony = s_ccw_b * rny
-                            out_vote += (onx * ord_nwu[ki] + ony * ord_nwv[ki]) * sl
-                            vote_len += sl
-                        }
-                    }
-                    if vote_len > 0.0 && out_vote.abs() >= 0.1 * vote_len {
-                        is_in_c = out_vote < 0.0
-                    } else {
-                        // Fallback for arc-fitted or `.NurbsSurf` walls: an OUTSIDE edge round's
-                        // blend face curves INWARD inside `e_bot` (`lp_built`), while an INSIDE
-                        // hole/pocket round curves OUTWARD outside `lp_built`!
-                        let in_b_cnt = 0u64; let out_b_cnt = 0u64
+                    if all_same_c {
+                        // Exact radial side vote for multi-arc full circles: `lp_built` is
+                        // canonicalized to CCW (`is_full_circle = true`), so never mix its
+                        // `+signed_area` with a potentially CW `ord_segs` winding!
+                        let r_sum_sc = 0.0
+                        let r_cnt_sc = 0u64
                         for idx_c in chain {
-                            for fp_b in cloud.face_pts_op1[n_fid[idx_c]] {
-                                let pu_b = fp_b.x * ca.u.x + fp_b.y * ca.u.y + fp_b.z * ca.u.z
-                                let pv_b = fp_b.x * ca.v.x + fp_b.y * ca.v.y + fp_b.z * ca.v.z
-                                if d2cnc_defeature_cam.cam_common.loop2_contains_pt(lp_built, pu_b, pv_b) {
-                                    in_b_cnt += 1u64
-                                } else {
-                                    out_b_cnt += 1u64
-                                }
+                            for fp_sc in cloud.face_pts_op1[n_fid[idx_c]] {
+                                let pu_sc = fp_sc.x * ca.u.x + fp_sc.y * ca.u.y + fp_sc.z * ca.u.z
+                                let pv_sc = fp_sc.x * ca.v.x + fp_sc.y * ca.v.y + fp_sc.z * ca.v.z
+                                r_sum_sc += ((pu_sc - lp_built.circ_cx) * (pu_sc - lp_built.circ_cx) + (pv_sc - lp_built.circ_cy) * (pv_sc - lp_built.circ_cy)).sqrt()
+                                r_cnt_sc += 1u64
                             }
                         }
-                        is_in_c = out_b_cnt > in_b_cnt
+                        is_in_c = if r_cnt_sc > 0u64 { (r_sum_sc / r_cnt_sc.to_f64()) > lp_built.circ_rad } else { false }
+                    } else {
+                        let s_ccw_b = if lp_built.signed_area >= 0.0 { 1.0 } else { -1.0 }
+                        let out_vote = 0.0
+                        let vote_len = 0.0
+                        if ord_segs.len() == ord_nwu.len() {
+                            for ki in 0..ord_segs.len() {
+                                let (rnx, rny, sl) = pa_seg_right_normal_len(ord_segs[ki])
+                                if sl <= 1e-6 { continue }
+                                let onx = s_ccw_b * rnx
+                                let ony = s_ccw_b * rny
+                                out_vote += (onx * ord_nwu[ki] + ony * ord_nwv[ki]) * sl
+                                vote_len += sl
+                            }
+                        }
+                        if vote_len > 0.0 && out_vote.abs() >= 0.1 * vote_len {
+                            is_in_c = out_vote < 0.0
+                        } else {
+                            // Fallback for arc-fitted or `.NurbsSurf` walls: an OUTSIDE edge round's
+                            // blend face curves INWARD inside `e_bot` (`lp_built`), while an INSIDE
+                            // hole/pocket round curves OUTWARD outside `lp_built`!
+                            let in_b_cnt = 0u64; let out_b_cnt = 0u64
+                            for idx_c in chain {
+                                for fp_b in cloud.face_pts_op1[n_fid[idx_c]] {
+                                    let pu_b = fp_b.x * ca.u.x + fp_b.y * ca.u.y + fp_b.z * ca.u.z
+                                    let pv_b = fp_b.x * ca.v.x + fp_b.y * ca.v.y + fp_b.z * ca.v.z
+                                    if d2cnc_defeature_cam.cam_common.loop2_contains_pt(lp_built, pu_b, pv_b) {
+                                        in_b_cnt += 1u64
+                                    } else {
+                                        out_b_cnt += 1u64
+                                    }
+                                }
+                            }
+                            is_in_c = out_b_cnt > in_b_cnt
+                        }
                     }
                     clp_opt = .Some(lp_built)
                 }
@@ -8024,24 +8077,56 @@ priv fn pa_stage_universal_edge_breaks(
             }
             let z_mid = z_face - 0.5 * dz_tot
             let req_mid = if is_ch_c { 0.5 * r_c } else { r_c - (0.75 * r_c * r_c).sqrt() }
+            let z_sky_e = z_face + 0.10
+            let dz_q1 = 0.20 * dz_tot
+            let dz_q3 = 0.80 * dz_tot
+            let z_lvls: [f64; 3] = [z_face - dz_q1, z_mid, z_face - dz_q3]
+            let req_lvls: [f64; 3] = [
+                if is_ch_c { (r_c - dz_q1 * ha_c.tan()).max(0.0) } else { r_c - (2.0 * r_c * dz_q1 - dz_q1 * dz_q1).max(0.0).sqrt() },
+                req_mid,
+                if is_ch_c { (r_c - dz_q3 * ha_c.tan()).max(0.0) } else { r_c - (2.0 * r_c * dz_q3 - dz_q3 * dz_q3).max(0.0).sqrt() },
+            ]
             let sky_pad = if ax_i >= 2u8 { r_c + 1.50 } else { r_c + 0.50 }
             let open_end_pad = if is_open_c { (r_c + pilot_r_eb + 0.50).max(sky_pad) } else { sky_pad }
-            let pad_bb = open_end_pad + 0.05
+            let eff_pad = if is_open_c { open_end_pad } else { sky_pad }
+            let pad_bb = eff_pad + 0.05
             let w_cut_lo = z_face - dz_tot + 0.15
             let chosen_clp_opt: Option<d2cnc_defeature_cam.cam_common.Loop2Cam> = .None
             for ci_cand in 0..cand_clps.len() {
                 let cand_c = cand_clps[ci_cand]
                 let is_ext_cand = cand_clps.len() >= 2u64 && ci_cand == 0u64
-                let open_tol = if is_ext_cand { 0.02 } else { 0.18 }
-                let mid_tol = if is_ext_cand { 0.02 } else { 0.22 }
-                let bb_u0 = cand_c.min_x - pad_bb; let bb_u1 = cand_c.max_x + pad_bb
-                let bb_v0 = cand_c.min_y - pad_bb; let bb_v1 = cand_c.max_y + pad_bb
+                let open_tol = if is_ext_cand { 0.02 } else { 0.14 }
+                let mid_tol = if is_ext_cand { 0.02 } else { 0.16 }
+                // Compute true tight bbox even for axis-aligned single straight segments where
+                // `x0 == x1` or `y0 == y1` (`loop2_finalize` zeroes degenerate axes!).
+                let (c_mnx, c_mxx, c_mny, c_mxy) = if cand_c.is_full_circle {
+                    (cand_c.min_x, cand_c.max_x, cand_c.min_y, cand_c.max_y)
+                } else {
+                    let bx0 = 1e30; let bx1 = -1e30; let by0 = 1e30; let by1 = -1e30
+                    for sg_b in cand_c.segs {
+                        if sg_b.x0 < bx0 { bx0 = sg_b.x0 }; if sg_b.x0 > bx1 { bx1 = sg_b.x0 }
+                        if sg_b.y0 < by0 { by0 = sg_b.y0 }; if sg_b.y0 > by1 { by1 = sg_b.y0 }
+                        if sg_b.x1 < bx0 { bx0 = sg_b.x1 }; if sg_b.x1 > bx1 { bx1 = sg_b.x1 }
+                        if sg_b.y1 < by0 { by0 = sg_b.y1 }; if sg_b.y1 > by1 { by1 = sg_b.y1 }
+                        if sg_b.is_arc && sg_b.rad > 1e-6 {
+                            if sg_b.cx - sg_b.rad < bx0 { bx0 = sg_b.cx - sg_b.rad }
+                            if sg_b.cx + sg_b.rad > bx1 { bx1 = sg_b.cx + sg_b.rad }
+                            if sg_b.cy - sg_b.rad < by0 { by0 = sg_b.cy - sg_b.rad }
+                            if sg_b.cy + sg_b.rad > by1 { by1 = sg_b.cy + sg_b.rad }
+                        }
+                    }
+                    if bx0 <= bx1 && by0 <= by1 { (bx0, bx1, by0, by1) } else { (cand_c.min_x, cand_c.max_x, cand_c.min_y, cand_c.max_y) }
+                }
+                let bb_u0 = c_mnx - pad_bb; let bb_u1 = c_mxx + pad_bb
+                let bb_v0 = c_mny - pad_bb; let bb_v1 = c_mxy + pad_bb
                 let gouge_eb = false
                 for tr in op1_tris {
                     let wa = tr.a.x * ca.w.x + tr.a.y * ca.w.y + tr.a.z * ca.w.z
                     let wb = tr.b.x * ca.w.x + tr.b.y * ca.w.y + tr.b.z * ca.w.z
                     let wc = tr.c.x * ca.w.x + tr.c.y * ca.w.y + tr.c.z * ca.w.z
-                    if wa.max(wb).max(wc) < w_cut_lo { continue }
+                    let w_tri_min = wa.min(wb).min(wc)
+                    let w_tri_max = wa.max(wb).max(wc)
+                    if w_tri_max < w_cut_lo { continue }
                     let ua = tr.a.x * ca.u.x + tr.a.y * ca.u.y + tr.a.z * ca.u.z
                     let ub = tr.b.x * ca.u.x + tr.b.y * ca.u.y + tr.b.z * ca.u.z
                     let uc = tr.c.x * ca.u.x + tr.c.y * ca.u.y + tr.c.z * ca.u.z
@@ -8064,9 +8149,9 @@ priv fn pa_stage_universal_edge_breaks(
                             let s_in = if is_in_c { if ins { -d_b } else { d_b } } else { if ins { d_b } else { -d_b } }
                             (d_b, s_in)
                         }
-                        if db > sky_pad { continue }
+                        if db > eff_pad { continue }
                         if tw > z_face + 0.06 {
-                            if signed_in > -sky_pad && signed_in < r_c - 0.15 {
+                            if signed_in > -eff_pad && signed_in < r_c - 0.10 {
                                 gouge_eb = true; break
                             }
                         } else if is_open_c {
@@ -8091,16 +8176,51 @@ priv fn pa_stage_universal_edge_breaks(
                             if signed_in > -(r_c + 0.25) && signed_in < req_in - 0.22 {
                                 gouge_eb = true; break
                             }
+                        } else {
+                            // Closed loop cap-level air-side guard: catch inverted `side` where a solid
+                            // cap sits at `tw ≈ z_face` on the supposed air side (`signed_in < -0.15`)!
+                            if signed_in > -sky_pad && signed_in < -0.15 {
+                                gouge_eb = true; break
+                            }
                         }
                     }
                     if gouge_eb { break }
-                    if wa.min(wb).min(wc) <= z_mid && wa.max(wb).max(wc) >= z_mid {
-                        let edges_er = [(ua, va, wa, ub, vb, wb), (ub, vb, wb, uc, vc, wc), (uc, vc, wc, ua, va, wa)]
+                    let edges_er = [(ua, va, wa, ub, vb, wb), (ub, vb, wb, uc, vc, wc), (uc, vc, wc, ua, va, wa)]
+                    if w_tri_min <= z_sky_e && w_tri_max >= z_sky_e {
                         for ec in edges_er {
-                            if (ec.2 <= z_mid && ec.5 >= z_mid) || (ec.5 <= z_mid && ec.2 >= z_mid) {
+                            if (ec.2 <= z_sky_e && ec.5 >= z_sky_e) || (ec.5 <= z_sky_e && ec.2 >= z_sky_e) {
                                 let dw = ec.5 - ec.2
                                 if dw.abs() > 1e-9 {
-                                    let f = (z_mid - ec.2) / dw
+                                    let f = (z_sky_e - ec.2) / dw
+                                    let hu = ec.0 + (ec.3 - ec.0) * f
+                                    let hv = ec.1 + (ec.4 - ec.1) * f
+                                    let (db, signed_in) = if is_open_c {
+                                        let .Some(ds) = pa_open_chain_signed_dist(cand_c.segs.view_of(), hu, hv, open_end_pad, pilot_r_eb) else { continue }
+                                        ds
+                                    } else {
+                                        let d_b = d2cnc_defeature_cam.cam_common.loop2_boundary_dist(cand_c, hu, hv)
+                                        if d_b > sky_pad { continue }
+                                        let ins = d2cnc_defeature_cam.cam_common.loop2_contains_pt(cand_c, hu, hv)
+                                        let s_in = if is_in_c { if ins { -d_b } else { d_b } } else { if ins { d_b } else { -d_b } }
+                                        (d_b, s_in)
+                                    }
+                                    if db <= eff_pad && signed_in > -eff_pad && signed_in < r_c - 0.10 {
+                                        gouge_eb = true; break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if gouge_eb { break }
+                    for zi_e in 0u64..3u64 {
+                        let zq = z_lvls[zi_e]
+                        if zq < w_cut_lo || w_tri_min > zq || w_tri_max < zq { continue }
+                        let req_q = req_lvls[zi_e]
+                        for ec in edges_er {
+                            if (ec.2 <= zq && ec.5 >= zq) || (ec.5 <= zq && ec.2 >= zq) {
+                                let dw = ec.5 - ec.2
+                                if dw.abs() > 1e-9 {
+                                    let f = (zq - ec.2) / dw
                                     let hu = ec.0 + (ec.3 - ec.0) * f
                                     let hv = ec.1 + (ec.4 - ec.1) * f
                                     let (db, signed_in) = if is_open_c {
@@ -8113,12 +8233,13 @@ priv fn pa_stage_universal_edge_breaks(
                                         let s_in = if is_in_c { if ins { -d_b } else { d_b } } else { if ins { d_b } else { -d_b } }
                                         (d_b, s_in)
                                     }
-                                    if db <= r_c + 0.25 && signed_in < req_mid - mid_tol {
+                                    if db <= r_c + 0.25 && signed_in > -(r_c + 0.25) && signed_in < req_q - mid_tol {
                                         gouge_eb = true; break
                                     }
                                 }
                             }
                         }
+                        if gouge_eb { break }
                     }
                     if gouge_eb { break }
                 }
