@@ -18,6 +18,15 @@ priv struct CliVersionJson {
 }
 
 @derive(Default, Eq, Show, std.Json)
+priv struct CliSharpCornerSummary {
+    count: u64 = 0
+    max_depth_mm: f64 = 0.0
+    min_angle_deg: f64 = 180.0
+    total_length_mm: f64 = 0.0
+    face_ids: Vec<u32> = []
+}
+
+@derive(Default, Eq, Show, std.Json)
 priv struct CliBodySummary {
     product_name: str = ""
     faces: u64 = 0
@@ -35,6 +44,8 @@ priv struct CliBodySummary {
     facing_plane_pairs: u64 = 0
     facing_cylinder_pairs: u64 = 0
     linked_pmi_count: u64 = 0
+    sharp_internal_corners: CliSharpCornerSummary = CliSharpCornerSummary {}
+    external_flat_normals: Vec<Vec<f64>> = []
 }
 
 @derive(Default, Eq, Show, std.Json)
@@ -271,6 +282,7 @@ priv fn run_inspect(step_src: str, body_index_opt: Option<u64>) -> (u8, str) {
         let concave: u64 = 0
         let tan: u64 = 0
         let free: u64 = 0
+        let concave_edge_ids: Vec<u32> = []
         for ei in 0..body.brep.snap.edge_count() {
             let e_u32 = ei.to_u32()
             if d2cnc_brep_core.adjacency.is_free_edge(adj, e_u32) {
@@ -284,7 +296,10 @@ priv fn run_inspect(step_src: str, body_index_opt: Option<u64>) -> (u8, str) {
                     } else {
                         match ivs[0].kind {
                             .Convex => { convex += 1 },
-                            .Concave => { concave += 1 },
+                            .Concave => {
+                                concave += 1
+                                concave_edge_ids.push(e_u32)
+                            },
                             .Tangential => { tan += 1 },
                             .FreeBound => { free += 1 },
                             .Mixed => { free += 1 },
@@ -293,6 +308,148 @@ priv fn run_inspect(step_src: str, body_index_opt: Option<u64>) -> (u8, str) {
                 }
                 .Err(_) => { free += 1 },
             }
+        }
+
+        // Exact 3D BVH analysis of unmillable sharp concave internal corners (2-ray flat-endmill
+        // approach theorem) + true external planar face normals (excludes enclosed internal ribs).
+        let sc_count: u64 = 0
+        let sc_max_depth: f64 = 0.0
+        let sc_min_angle: f64 = 180.0
+        let sc_total_len: f64 = 0.0
+        let sc_face_ids: Vec<u32> = []
+        let ext_flat_normals: Vec<Vec<f64>> = []
+        let n_faces_b = body.brep.snap.face_count()
+        if n_faces_b > 0u64 && n_faces_b <= 2500u64 {
+            let itol = d2cnc_tess_core.mesh.MeshTolerance {
+                linear_deflection_mm: 0.20,
+                angular_deflection_rad: 0.25,
+                relative: false,
+            }
+            if d2cnc_tess_core.mesh.plan_tessellation(body.brep, itol, bb.diagonal()) is .Ok(itp) {
+                if d2cnc_tess_core.mesh.evaluate_tessellation_preview(move itp, mut fuel) is .Ok(icert) {
+                    let imesh = icert.mesh
+                    let ibvh = d2cnc_tess_core.bvh.build_bvh3d_from_mesh(imesh)
+                    let snap = body.brep.snap
+                    for e_u32 in concave_edge_ids {
+                        let .Some(edge) = snap.get_edge(e_u32.to_u64()) else { continue }
+                        let c_idx = edge.curve3_id.to_u64()
+                        if c_idx >= snap.curves3.len() { continue }
+                        let curve3 = snap.curves3[c_idx]
+                        if !(curve3 is .Line { .. }) { continue }
+                        let .Ok(d0) = d2cnc_brep_core.eval.eval_curve3_d2(curve3, edge.t_min) else { continue }
+                        let .Ok(d1) = d2cnc_brep_core.eval.eval_curve3_d2(curve3, edge.t_max) else { continue }
+                        let elen = d0.point.distance(d1.point)
+                        if elen < 1.0 { continue }
+                        let eu_ids = d2cnc_brep_core.adjacency.edge_use_indices(adj, e_u32)
+                        if eu_ids.len() < 2u64 { continue }
+                        let f1_id = snap.edge_uses[eu_ids[0].to_u64()].face_id
+                        let f2_id = snap.edge_uses[eu_ids[1].to_u64()].face_id
+                        if f1_id == f2_id { continue }
+                        let .Some(f1) = snap.get_face(f1_id.to_u64()) else { continue }
+                        let .Some(f2) = snap.get_face(f2_id.to_u64()) else { continue }
+                        let t_mid = 0.5 * (edge.t_min + edge.t_max)
+                        let .Ok(dm) = d2cnc_brep_core.eval.eval_curve3_d2(curve3, t_mid) else { continue }
+                        let .Ok(n1) = d2cnc_brep_core.eval.face_normal_at_edge(snap, f1_id, e_u32, t_mid) else { continue }
+                        let .Ok(n2) = d2cnc_brep_core.eval.face_normal_at_edge(snap, f2_id, e_u32, t_mid) else { continue }
+                        let dot_n = std.f64.clamp(n1.dot(n2), -1.0, 1.0)
+                        let theta_deg = (std.f64.PI - std.f64.acos(dot_n)) * (180.0 / std.f64.PI)
+                        if theta_deg > 155.0 { continue }
+                        let bis_raw = n1.add(n2)
+                        let .Ok(bis) = bis_raw.normalize() else { continue }
+                        let probe = dm.point.add_vec(bis.scale(0.15))
+                        let s1_planar = f1.surf_id.to_u64() < snap.surfaces.len() && (snap.surfaces[f1.surf_id.to_u64()] is .Plane { .. })
+                        let s2_planar = f2.surf_id.to_u64() < snap.surfaces.len() && (snap.surfaces[f2.surf_id.to_u64()] is .Plane { .. })
+                        let open_1 = if s1_planar {
+                            match d2cnc_tess_core.bvh.bvh_raycast(ibvh, imesh, probe, n1) {
+                                .Some(h) => h.t <= 0.02,
+                                .None => true,
+                            }
+                        } else {
+                            false
+                        }
+                        let open_2 = if s2_planar {
+                            match d2cnc_tess_core.bvh.bvh_raycast(ibvh, imesh, probe, n2) {
+                                .Some(h) => h.t <= 0.02,
+                                .None => true,
+                            }
+                        } else {
+                            false
+                        }
+                        if !open_1 && !open_2 {
+                            sc_count += 1u64
+                            sc_total_len += elen
+                            if elen > sc_max_depth { sc_max_depth = elen }
+                            if theta_deg < sc_min_angle { sc_min_angle = theta_deg }
+                            let has_f1 = false
+                            let has_f2 = false
+                            for fid in sc_face_ids {
+                                if fid == f1_id { has_f1 = true }
+                                if fid == f2_id { has_f2 = true }
+                            }
+                            if !has_f1 { sc_face_ids.push(f1_id) }
+                            if !has_f2 { sc_face_ids.push(f2_id) }
+                        }
+                    }
+
+                    // Track largest triangle centroid per face to identify true external planar flats.
+                    let face_best_area: Vec<f64> = Vec.with_capacity(n_faces_b)
+                    let face_best_pt: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(n_faces_b)
+                    for _ in 0u64..n_faces_b {
+                        face_best_area.push(-1.0)
+                        face_best_pt.push(d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0))
+                    }
+                    for ti in 0u64..imesh.triangles.len() {
+                        let fid = imesh.tri_face[ti].idx.to_u64()
+                        if fid >= n_faces_b { continue }
+                        let tri = imesh.triangles[ti]
+                        let a = imesh.positions[tri.v0.to_u64()]
+                        let b = imesh.positions[tri.v1.to_u64()]
+                        let c = imesh.positions[tri.v2.to_u64()]
+                        let area2 = b.sub_pt(a).cross(c.sub_pt(a)).norm()
+                        if area2 > face_best_area[fid] {
+                            face_best_area[fid] = area2
+                            face_best_pt[fid] = d2cnc_brep_core.geom.Pt3.new(
+                                (a.x + b.x + c.x) / 3.0,
+                                (a.y + b.y + c.y) / 3.0,
+                                (a.z + b.z + c.z) / 3.0,
+                            )
+                        }
+                    }
+                    for fi in 0u64..n_faces_b {
+                        if face_best_area[fi] <= 0.0 { continue }
+                        let .Some(face) = snap.get_face(fi) else { continue }
+                        let sid = face.surf_id.to_u64()
+                        if sid >= snap.surfaces.len() { continue }
+                        if snap.surfaces[sid] is .Plane { frame } {
+                            let fn_v = if face.forward { frame.z_dir } else { frame.z_dir.scale(-1.0) }
+                            let p_ext = face_best_pt[fi].add_vec(fn_v.scale(0.15))
+                            let is_open_ext = match d2cnc_tess_core.bvh.bvh_raycast(ibvh, imesh, p_ext, fn_v) {
+                                .Some(h) => h.t <= 0.02,
+                                .None => true,
+                            }
+                            if is_open_ext {
+                                let dup_n = false
+                                for ex in ext_flat_normals {
+                                    if ex.len() >= 3u64 && (ex[0] * fn_v.x + ex[1] * fn_v.y + ex[2] * fn_v.z) >= 0.978 {
+                                        dup_n = true
+                                        break
+                                    }
+                                }
+                                if !dup_n {
+                                    ext_flat_normals.push([fn_v.x, fn_v.y, fn_v.z])
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let sc_summary = CliSharpCornerSummary {
+            count: sc_count,
+            max_depth_mm: sc_max_depth,
+            min_angle_deg: if sc_count > 0u64 { sc_min_angle } else { 180.0 },
+            total_length_mm: sc_total_len,
+            face_ids: sc_face_ids,
         }
         let pp = d2cnc_brep_core.face_pair.extract_facing_plane_pairs(body.brep)
         let cp = d2cnc_brep_core.face_pair.extract_facing_cylinder_pairs(body.brep)
@@ -320,6 +477,8 @@ priv fn run_inspect(step_src: str, body_index_opt: Option<u64>) -> (u8, str) {
             facing_plane_pairs: pp.len(),
             facing_cylinder_pairs: cp.len(),
             linked_pmi_count: linked_cnt,
+            sharp_internal_corners: sc_summary,
+            external_flat_normals: ext_flat_normals,
         })
     }
     let body_count = placed.len()
