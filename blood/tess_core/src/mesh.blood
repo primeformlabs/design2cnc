@@ -1616,6 +1616,27 @@ priv fn delaunay_flip_curved_face_uv(
                     }
                 }
 
+                let delta_out_ok = false
+                if old_sag3 > 2.0 * eff_deflection && new_sag3 < old_sag3 * 0.70 {
+                    // Perpendicular outward displacement of the candidate diagonal midpoint
+                    // relative to the old chord: never pull a gently curved interior surface
+                    // inward along the outward normal before 2-to-4 splitting can refine it.
+                    let um_n = 0.5 * (uc + ud)
+                    let vm_n = 0.5 * (vc + vd)
+                    let mcd = d2cnc_brep_core.geom.Pt3.lerp(pc3, pd3, 0.5)
+                    let ab_d = pb3.sub_pt(pa3)
+                    let tm_d = if old_len3_sq > 1e-12 {
+                        std.f64.clamp(mcd.sub_pt(pa3).dot(ab_d) / old_len3_sq, 0.0, 1.0)
+                    } else { 0.5 }
+                    let ab_proj = d2cnc_brep_core.geom.Pt3.lerp(pa3, pb3, tm_d)
+                    let dm = mcd.sub_pt(ab_proj)
+                    if analytic_outward_normal_uv(surf, face_fwd, um_n, vm_n) is .Some(n_out) {
+                        delta_out_ok = dm.dot(n_out) >= -0.005 * n_out.norm()
+                    } else if d2cnc_brep_core.eval.face_normal_at(snap, face_idx, um_n, vm_n) is .Ok(n_out) {
+                        delta_out_ok = dm.dot(n_out) >= -0.005
+                    }
+                }
+
                 let do_flip = if new_inv < old_inv {
                     true
                 } else if new_inv > old_inv {
@@ -1629,10 +1650,12 @@ priv fn delaunay_flip_curved_face_uv(
                 } else if (u_per && old_du > MAX_CURVED_ANG_RAD && new_du < old_du * 0.85)
                     || (v_ang && old_dv > MAX_CURVED_ANG_RAD && new_dv < old_dv * 0.85)
                     || (old_sag3 > 0.30 && new_sag3 < old_sag3 * 0.70)
+                    || (old_sag3 > 0.08 && new_sag3 < old_sag3 * 0.70 && old_len3_sq < 25.0)
+                    || (old_sag3 > 2.0 * eff_deflection && new_sag3 < old_sag3 * 0.70 && delta_out_ok)
                 {
-                    // Always prefer shortening a wide angular or high-sagitta stray fan diagonal over
-                    // keeping it across a curved/B-spline/torus/sphere/cylinder face, while leaving
-                    // moderate (`<= 0.30mm`) edges to 2-to-4 splitting so we never force sliver flips.
+                    // Always prefer shortening a wide angular, high-sagitta (`> 0.30mm`), tight
+                    // short-chord (`< 5mm`, `sag > 0.08mm`), or outward-non-shrinking (`> 2*defl`)
+                    // stray diagonal while leaving long shallow arches to 2-to-4 edge splitting.
                     true
                 } else {
                     let sgn = if want_pos { 1.0 } else { -1.0 }
