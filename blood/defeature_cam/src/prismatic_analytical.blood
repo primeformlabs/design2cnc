@@ -2190,7 +2190,7 @@ priv fn synthesize_analytical_prismatic_impl(
     )
     let univ_edge_breaks = pa_stage_universal_edge_breaks(
         snap, stock_to_op1, cfg, cloud, axes.view_of(), op1_tris.view_of(),
-        op1_z_top, op1_z_bot, mut covered, mut extra_tools,
+        part_dx, part_dy, op1_z_top, op1_z_bot, mut covered, mut extra_tools,
     )
     for ueb in univ_edge_breaks {
         let renamed = ueb.clone()
@@ -6437,12 +6437,18 @@ priv fn pa_extract_single_edge_2d(
 /// Exact signed distance `(dist, signed_in)` from 2D point `(u, v)` to an open `Line + Arc` chain
 /// canonicalized to `side: outside` (AIR on RIGHT of travel, METAL on LEFT of travel).
 /// Returns `.None` when `(u, v)` lies strictly beyond an open chain endpoint on the METAL side
-/// (where a cutter stopping at the open endpoint cannot reach).
+/// Signed distance from `(u, v)` to an open edge-break chain `segs` (canonicalized so AIR is on the RIGHT,
+/// METAL is on the LEFT). Returns `.Some((dist, signed_in))` where `signed_in > 0` on the metal side
+/// and `signed_in < 0` on the air side. Beyond an open endpoint (`s_along > 0`), models the exact
+/// circular swept envelope of a cutter whose center sits at `s_left = -pilot_r` (`eff_sin = sqrt(s_along^2
+/// + (s_left + pilot_r)^2) - pilot_r`) so bosses/walls colliding with the circular nose past the endpoint
+/// are caught while horizontal cap faces behind `s_left >= r_c` stay strictly safe (`eff_sin > s_left >= r_c`).
 priv fn pa_open_chain_signed_dist(
     segs: [d2cnc_defeature_cam.cam_common.Seg2Cam],
     u: f64,
     v: f64,
     end_air_pad: f64,
+    pilot_r: f64,
 ) -> Option<(f64, f64)> {
     let ns = segs.len()
     if ns == 0u64 { return .None }
@@ -6464,19 +6470,39 @@ priv fn pa_open_chain_signed_dist(
             let is_int = t_raw >= -1e-4 && t_raw <= 1.0 + 1e-4
             if k == 0u64 && t_raw < -1e-4 {
                 let s_along = -t_raw * l
-                if s_left >= -0.05 || s_along > end_air_pad { continue }
-                let d = ((u - sg.x0) * (u - sg.x0) + (v - sg.y0) * (v - sg.y0)).sqrt()
-                if !found || d < best_d - 1e-6 {
-                    found = true; best_d = d; best_sin = -d; best_interior = false
+                if s_along > end_air_pad { continue }
+                if s_left < -0.05 {
+                    let d = ((u - sg.x0) * (u - sg.x0) + (v - sg.y0) * (v - sg.y0)).sqrt()
+                    if !found || d < best_d - 1e-6 {
+                        found = true; best_d = d; best_sin = -d; best_interior = false
+                    }
+                } else {
+                    let eff_sin = (s_along * s_along + (s_left + pilot_r) * (s_left + pilot_r)).sqrt() - pilot_r
+                    if eff_sin <= end_air_pad {
+                        let d_eff = eff_sin.abs()
+                        if !found || d_eff < best_d - 1e-6 {
+                            found = true; best_d = d_eff; best_sin = eff_sin; best_interior = false
+                        }
+                    }
                 }
                 continue
             }
             if k == ns - 1u64 && t_raw > 1.0 + 1e-4 {
                 let s_along = (t_raw - 1.0) * l
-                if s_left >= -0.05 || s_along > end_air_pad { continue }
-                let d = ((u - sg.x1) * (u - sg.x1) + (v - sg.y1) * (v - sg.y1)).sqrt()
-                if !found || d < best_d - 1e-6 {
-                    found = true; best_d = d; best_sin = -d; best_interior = false
+                if s_along > end_air_pad { continue }
+                if s_left < -0.05 {
+                    let d = ((u - sg.x1) * (u - sg.x1) + (v - sg.y1) * (v - sg.y1)).sqrt()
+                    if !found || d < best_d - 1e-6 {
+                        found = true; best_d = d; best_sin = -d; best_interior = false
+                    }
+                } else {
+                    let eff_sin = (s_along * s_along + (s_left + pilot_r) * (s_left + pilot_r)).sqrt() - pilot_r
+                    if eff_sin <= end_air_pad {
+                        let d_eff = eff_sin.abs()
+                        if !found || d_eff < best_d - 1e-6 {
+                            found = true; best_d = d_eff; best_sin = eff_sin; best_interior = false
+                        }
+                    }
                 }
                 continue
             }
@@ -6516,7 +6542,23 @@ priv fn pa_open_chain_signed_dist(
                         let ty0 = if sg.cw { -(sg.x0 - sg.cx) / rad } else { (sg.x0 - sg.cx) / rad }
                         let s_along = -((u - sg.x0) * tx0 + (v - sg.y0) * ty0)
                         let s_left = -(u - sg.x0) * ty0 + (v - sg.y0) * tx0
-                        if s_along > 1e-4 && (s_left >= -0.05 || s_along > end_air_pad) { continue }
+                        if s_along > 1e-4 {
+                            if s_along > end_air_pad { continue }
+                            if s_left < -0.05 {
+                                if !found || d0 < best_d - 1e-6 {
+                                    found = true; best_d = d0; best_sin = -d0; best_interior = false
+                                }
+                            } else {
+                                let eff_sin = (s_along * s_along + (s_left + pilot_r) * (s_left + pilot_r)).sqrt() - pilot_r
+                                if eff_sin <= end_air_pad {
+                                    let d_eff = eff_sin.abs()
+                                    if !found || d_eff < best_d - 1e-6 {
+                                        found = true; best_d = d_eff; best_sin = eff_sin; best_interior = false
+                                    }
+                                }
+                            }
+                            continue
+                        }
                         let sin_k = if s_left >= 0.0 { d0 } else { -d0 }
                         if !found || d0 < best_d - 1e-6 {
                             found = true; best_d = d0; best_sin = sin_k; best_interior = false
@@ -6533,7 +6575,23 @@ priv fn pa_open_chain_signed_dist(
                         let ty1 = if sg.cw { -(sg.x1 - sg.cx) / rad } else { (sg.x1 - sg.cx) / rad }
                         let s_along = (u - sg.x1) * tx1 + (v - sg.y1) * ty1
                         let s_left = -(u - sg.x1) * ty1 + (v - sg.y1) * tx1
-                        if s_along > 1e-4 && (s_left >= -0.05 || s_along > end_air_pad) { continue }
+                        if s_along > 1e-4 {
+                            if s_along > end_air_pad { continue }
+                            if s_left < -0.05 {
+                                if !found || d1 < best_d - 1e-6 {
+                                    found = true; best_d = d1; best_sin = -d1; best_interior = false
+                                }
+                            } else {
+                                let eff_sin = (s_along * s_along + (s_left + pilot_r) * (s_left + pilot_r)).sqrt() - pilot_r
+                                if eff_sin <= end_air_pad {
+                                    let d_eff = eff_sin.abs()
+                                    if !found || d_eff < best_d - 1e-6 {
+                                        found = true; best_d = d_eff; best_sin = eff_sin; best_interior = false
+                                    }
+                                }
+                            }
+                            continue
+                        }
                         let sin_k = if s_left >= 0.0 { d1 } else { -d1 }
                         if !found || d1 < best_d - 1e-6 {
                             found = true; best_d = d1; best_sin = sin_k; best_interior = false
@@ -6679,6 +6737,8 @@ priv fn pa_stage_universal_edge_breaks(
     cloud: PaPartCloud,
     axes: [CardAxis],
     op1_tris: [d2cnc_defeature_cam.cam_common.Tri3Cam],
+    part_dx: f64,
+    part_dy: f64,
     op1_z_top: f64,
     op1_z_bot: f64,
     mut covered: Vec<bool>,
@@ -6689,12 +6749,19 @@ priv fn pa_stage_universal_edge_breaks(
     if op1_tris.is_empty() || nf == 0u64 { return out }
 
     let adj = d2cnc_brep_core.adjacency.TopoAdjacency.build(snap)
+    let stock_half_x = part_dx * 0.5
+    let stock_half_y = part_dy * 0.5
+    let max_ax_u: u64 = if cfg.enable_side_axes {
+        if axes.len() < 6u64 { axes.len() } else { 6u64 }
+    } else {
+        2u64
+    }
 
-    for ax_u in 0u64..2u64 {
+    for ax_u in 0u64..max_ax_u {
         let ax_i = ax_u.to_u8()
         if ax_i == 1u8 && !cfg.emit_op2_flip { continue }
         let ca = axes[ax_u]
-        let z_ext = if ax_i == 0u8 { op1_z_top } else { -op1_z_bot }
+        let (_w_opp_eb, z_ext) = pa_axis_stock_bounds(ca.w, stock_half_x, stock_half_y, op1_z_top, op1_z_bot)
 
         // 1. Detect B-Rep triple `(f_cap, blend fi, f_wall via e_bot)` for every uncovered blend face.
         let n_fid: Vec<u64> = []
@@ -7199,6 +7266,7 @@ priv fn pa_stage_universal_edge_breaks(
                         }
                     }
                     if tot_len < 1.0 || voted_len <= 1e-6 || right_vote.abs() < 0.70 * voted_len { continue }
+                    if is_ch_c && (r_c > tot_len * 0.85 || (ax_i >= 2u8 && (ang_c < 55.0 || ang_c > 125.0))) { continue }
                     if right_vote < 0.0 {
                         let rev_segs: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = Vec.with_capacity(ns)
                         let ri = ns
@@ -7474,9 +7542,20 @@ priv fn pa_stage_universal_edge_breaks(
             // 3. Hard 3D `op1_tris` zero-gouge collision guard along `clp` (closed loop OR open chain)!
             let ha_c = (ang_c * 0.5 * std.f64.PI / 180.0).max(0.25).min(1.31)
             let dz_tot = if is_ch_c { r_c / ha_c.tan() } else { r_c }
+            let depth_top_est = (z_ext - (z_face - dz_tot)).abs().max(dz_tot + 1.0)
+            let req_rc_est = (depth_top_est + 2.0).max(r_c * 3.0 + 6.0)
+            let pilot_r_eb = if is_ch_c {
+                let d_est = (r_c * 2.5 + 2.0).max(6.0).max(req_rc_est / 7.5).min(31.0)
+                (0.5 * d_est - r_c).max(1.5)
+            } else {
+                let d_est = ((2.0 * r_c + 4.0).max(10.0)).max(req_rc_est / 7.5).min(31.0)
+                (0.5 * d_est - r_c).max(2.0)
+            }
             let z_mid = z_face - 0.5 * dz_tot
             let req_mid = if is_ch_c { 0.5 * r_c } else { r_c - (0.75 * r_c * r_c).sqrt() }
-            let pad_bb = r_c + 0.55
+            let sky_pad = if ax_i >= 2u8 { r_c + 1.50 } else { r_c + 0.50 }
+            let open_end_pad = if is_open_c { (r_c + pilot_r_eb + 0.50).max(sky_pad) } else { sky_pad }
+            let pad_bb = open_end_pad + 0.05
             let bb_u0 = clp.min_x - pad_bb; let bb_u1 = clp.max_x + pad_bb
             let bb_v0 = clp.min_y - pad_bb; let bb_v1 = clp.max_y + pad_bb
             let w_cut_lo = z_face - dz_tot + 0.15
@@ -7499,18 +7578,18 @@ priv fn pa_stage_universal_edge_breaks(
                     let tw = tp.2
                     if tw < w_cut_lo { continue }
                     let (db, signed_in) = if is_open_c {
-                        let .Some(ds) = pa_open_chain_signed_dist(clp.segs.view_of(), tp.0, tp.1, r_c + 0.50) else { continue }
+                        let .Some(ds) = pa_open_chain_signed_dist(clp.segs.view_of(), tp.0, tp.1, open_end_pad, pilot_r_eb) else { continue }
                         ds
                     } else {
                         let d_b = d2cnc_defeature_cam.cam_common.loop2_boundary_dist(clp, tp.0, tp.1)
-                        if d_b > r_c + 0.50 { continue }
+                        if d_b > sky_pad { continue }
                         let ins = d2cnc_defeature_cam.cam_common.loop2_contains_pt(clp, tp.0, tp.1)
                         let s_in = if is_in_c { if ins { -d_b } else { d_b } } else { if ins { d_b } else { -d_b } }
                         (d_b, s_in)
                     }
-                    if db > r_c + 0.50 { continue }
+                    if db > sky_pad { continue }
                     if tw > z_face + 0.06 {
-                        if signed_in > -(r_c + 0.50) && signed_in < r_c - 0.15 {
+                        if signed_in > -sky_pad && signed_in < r_c - 0.15 {
                             gouge_eb = true; break
                         }
                     } else if is_open_c {
@@ -7548,7 +7627,7 @@ priv fn pa_stage_universal_edge_breaks(
                                 let hu = ec.0 + (ec.3 - ec.0) * f
                                 let hv = ec.1 + (ec.4 - ec.1) * f
                                 let (db, signed_in) = if is_open_c {
-                                    let .Some(ds) = pa_open_chain_signed_dist(clp.segs.view_of(), hu, hv, r_c + 0.25) else { continue }
+                                    let .Some(ds) = pa_open_chain_signed_dist(clp.segs.view_of(), hu, hv, open_end_pad, pilot_r_eb) else { continue }
                                     ds
                                 } else {
                                     let d_b = d2cnc_defeature_cam.cam_common.loop2_boundary_dist(clp, hu, hv)
@@ -7569,6 +7648,7 @@ priv fn pa_stage_universal_edge_breaks(
             if gouge_eb { continue }
 
             let depth_top = (z_ext - (z_face - dz_tot)).abs().max(dz_tot + 1.0)
+            if depth_top > 230.0 { continue }
             let tn_eb = if is_ch_c {
                 pa_register_chamfer_extra_tool(mut extra_tools, r_c, ang_c, depth_top)
             } else {
@@ -9856,6 +9936,7 @@ priv fn pa_stage_emit_dsl(
         for h in holes { if h.emitted && h.chosen_axis == ax_i { active_ax = true; break } }
         if !active_ax { for p in pockets { if p.axis_idx == ax_i { active_ax = true; break } } }
         if !active_ax { for cs in csinks { if cs.axis_idx == ax_i { active_ax = true; break } } }
+        if !active_ax { for er in top_edge_rounds { if er.axis_idx == ax_i { active_ax = true; break } } }
         if !active_ax { continue }
         let ca_m = axes[ax_u]
         let rx = stock_dx * (ca_m.u.x).abs() + stock_dy * (ca_m.u.y).abs() + bz_riser * (ca_m.u.z).abs()
@@ -10321,6 +10402,9 @@ priv fn pa_stage_emit_dsl(
         for cs in csinks {
             if cs.axis_idx == ax_i { any_on_ax = true }
         }
+        for er in top_edge_rounds {
+            if er.axis_idx == ax_i { any_on_ax = true }
+        }
         if !any_on_ax { continue }
         let wp_title = if ax_i >= 6u8 { "3+2 Oblique ${ca.label} Features" } else { "3+2 Side ${ca.label} Features" }
         op1_steps_dsl.push("  step \"${wp_title}\" {\n")
@@ -10398,6 +10482,35 @@ priv fn pa_stage_emit_dsl(
             op1_steps_dsl.push("        z_face:  ${d2cnc_defeature_cam.cam_common.fmt_4(cs.z_face)}mm\n")
             op1_steps_dsl.push("        size:    ${d2cnc_defeature_cam.cam_common.fmt_4(cs_sz_eff)}mm\n")
             op1_steps_dsl.push("        angle:   ${d2cnc_defeature_cam.cam_common.fmt_3(cs.angle_deg)}deg\n")
+            op1_steps_dsl.push("      }\n")
+        }
+        for er in top_edge_rounds {
+            if er.axis_idx != ax_i { continue }
+            op_count += 1
+            let rc_er = pa_resolve_cname(er.cname, alias_from.view_of(), alias_to.view_of())
+            let er_side = if er.is_inside { "inside" } else { "outside" }
+            let is_single_line = er.is_open && er.contour.segs.len() == 1u64 && !er.contour.segs[0u64].is_arc
+            op1_steps_dsl.push("      edge_break {\n")
+            op1_steps_dsl.push("        tool:     ${er.tool_name}\n")
+            if is_single_line {
+                let sl = er.contour.segs[0u64]
+                op1_steps_dsl.push("        path:     line from (${d2cnc_defeature_cam.cam_common.fmt_4(sl.x0)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(sl.y0)}mm) to (${d2cnc_defeature_cam.cam_common.fmt_4(sl.x1)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(sl.y1)}mm)\n")
+            } else if er.is_open {
+                op1_steps_dsl.push("        contour:  ${rc_er}\n")
+                op1_steps_dsl.push("        closed:   false\n")
+            } else {
+                op1_steps_dsl.push("        contour:  ${rc_er}\n")
+            }
+            op1_steps_dsl.push("        side:     ${er_side}\n")
+            op1_steps_dsl.push("        z_face:   ${d2cnc_defeature_cam.cam_common.fmt_4(er.z_face)}mm\n")
+            op1_steps_dsl.push("        size:     ${d2cnc_defeature_cam.cam_common.fmt_4(er.radius)}mm\n")
+            if er.is_chamfer {
+                if (er.angle_deg - 90.0).abs() > 2.5 {
+                    op1_steps_dsl.push("        angle:    ${d2cnc_defeature_cam.cam_common.fmt_3(er.angle_deg)}deg\n")
+                }
+            } else {
+                op1_steps_dsl.push("        kind:     fillet\n")
+            }
             op1_steps_dsl.push("      }\n")
         }
         op1_steps_dsl.push("    }\n")
