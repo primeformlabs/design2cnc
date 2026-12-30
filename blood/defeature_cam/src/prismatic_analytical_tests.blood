@@ -641,3 +641,34 @@ test "prismatic_analytical auto-selects large 5-axis gantry machine only when st
     let res_lg = d2cnc_defeature_cam.prismatic_analytical.synthesize_analytical_prismatic(lg.snap, f0, d2cnc_defeature_cam.prismatic_analytical.AnalyticalPrismaticConfig { program_name: "LargeCasting" })
     assert res_lg.dsl.contains("machine {\n  model: \"dmg_mori_dmu200_gantry\"\n}")
 }
+
+test "prismatic_analytical clears open-topped concave-cylinder-bottomed U-channel" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let f0 = d2cnc_brep_core.geom.Frame3.world()
+    // Block 60x60x30mm centered at XY=(0,0), Z=[0,30]
+    let .Ok(fb) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(-30.0, -30.0, 0.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    let .Ok(blk_raw) = d2cnc_brep_core.build.make_box(fb, 60.0, 60.0, 30.0) else { assert false; return }
+    let .Some(cur) = pa_test_validate_l0(move blk_raw) else { assert false; return }
+
+    // Cut an open-topped 16mm-wide U-channel pocket along Y (x=[-8,8], y=[-20,20], z=[14,32])
+    // between solid end walls at y=±20..±30, bottomed by a tangent R=8mm horizontal through-bore!
+    let .Ok(f_slot) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(-8.0, -20.0, 14.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    let .Ok(slot_r) = d2cnc_brep_core.build.make_box(f_slot, 16.0, 40.0, 18.0) else { assert false; return }
+    let .Some(slot) = pa_test_validate_l0(move slot_r) else { assert false; return }
+    let .Ok(c1_r) = d2cnc_brep_core.boolean3d.boolean_3d(cur, slot, .Cut, mut fuel) else { assert false; return }
+    let .Some(c1) = pa_test_validate_l0(move c1_r) else { assert false; return }
+    cur = move c1
+
+    let .Ok(f_cyl) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(0.0, -32.0, 14.0), d2cnc_brep_core.geom.Vec3.new(0.0, 1.0, 0.0)) else { assert false; return }
+    let .Ok(cyl_r) = d2cnc_brep_core.build.make_cylinder(f_cyl, 8.0, 64.0, std.f64.TAU) else { assert false; return }
+    let .Some(cyl) = pa_test_validate_l0(move cyl_r) else { assert false; return }
+    let .Ok(c2_r) = d2cnc_brep_core.boolean3d.boolean_3d(cur, cyl, .Cut, mut fuel) else { assert false; return }
+    let .Some(c2) = pa_test_validate_l0(move c2_r) else { assert false; return }
+    cur = move c2
+
+    let res = d2cnc_defeature_cam.prismatic_analytical.synthesize_analytical_prismatic(cur.snap, f0, d2cnc_defeature_cam.prismatic_analytical.AnalyticalPrismaticConfig { program_name: "ArchUChannel" })
+    assert res.total_faces == 11u64
+    assert res.dsl.contains("pa_uch_")
+    // 6 outer box faces + 2 U-channel side walls cleared by `pa_uch_` (without `pa_stage_arch_channels` only 6/11 are covered).
+    assert res.covered_faces >= 8u64
+}
