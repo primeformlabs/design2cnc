@@ -7977,7 +7977,9 @@ priv fn pa_stage_oblique_bevels(
                                 if pu < bu0 { bu0 = pu }; if pu > bu1 { bu1 = pu }
                                 if pv < bv0 { bv0 = pv }; if pv > bv1 { bv1 = pv }
                             }
-                            if bu1 - bu0 >= 0.4 && bv1 - bv0 >= 0.4 {
+                            let b_area = (bu1 - bu0) * (bv1 - bv0)
+                            let f_area = d2cnc_defeature_cam.surface_graph.fast_face_area_proxy(snap, fi_s.to_u32())
+                            if bu1 - bu0 >= 0.4 && bv1 - bv0 >= 0.4 && (f_area <= 0.1 || b_area <= f_area * 1.15) {
                                 let bs: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = [
                                     d2cnc_defeature_cam.cam_common.Seg2Cam { x0: bu0, y0: bv0, x1: bu1, y1: bv0, is_arc: false },
                                     d2cnc_defeature_cam.cam_common.Seg2Cam { x0: bu1, y0: bv0, x1: bu1, y1: bv1, is_arc: false },
@@ -9681,7 +9683,19 @@ priv fn pa_poly_to_analytical_segs(pts: [d2cnc_brep_core.geom.Pt2], brep_cyls: [
                     }
                     if pa_fit_arc_kasa(cur_pts.view_of()) is .Some((cx, cy, r, err)) {
                         let err_lim = (r * 0.0015).max(0.005).min(0.008)
-                        if err <= err_lim && r >= 0.3 && r <= 80.0 {
+                        let mid_ok = err <= err_lim && r >= 0.3 && r <= 80.0
+                        if mid_ok {
+                            // Verify every chord midpoint stays strictly below the `0.020mm` gouge
+                            // threshold (`<= 0.0195mm`) from `(cx, cy, r)` so a straight wall chord
+                            // + 2 adjacent corner-arc points can NEVER be merged into a bogus bulging arc!
+                            for mk in 0..(cur_pts.len() - 1u64) {
+                                let pmx = 0.5 * (cur_pts[mk].x + cur_pts[mk + 1u64].x)
+                                let pmy = 0.5 * (cur_pts[mk].y + cur_pts[mk + 1u64].y)
+                                let dm = (((pmx - cx) * (pmx - cx) + (pmy - cy) * (pmy - cy)).sqrt() - r).abs()
+                                if dm > 0.0195 { mid_ok = false; break }
+                            }
+                        }
+                        if mid_ok {
                             if pa_arc_sweep_info(cur_pts.view_of(), cx, cy) is .Some((sw, is_cw)) {
                                 if sw >= 0.25 && sw <= 3.16 {
                                     best_end = j
