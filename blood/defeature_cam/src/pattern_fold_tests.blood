@@ -675,3 +675,45 @@ test "pattern_fold folds cyclic-rotated multi-op same-boundary polygon steps and
     let (out2, _st2) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
     assert out2 == out
 }
+
+test "pattern_fold Pass 2R folds rotational multi-op work_plane steps with islands and Pass 2F folds 2x axis-aligned contour pairs" {
+    // 1. 4x rotational 3+2 work_plane steps (C=0,90,180,270) referencing cyclically-rotated
+    //    identical closed start/line/arc island contours: early Pass 3D deduplicates the islands,
+    //    then Pass 2R folds all 4 multi-op work_planes into `repeat 4 as i`!
+    let src = "clearnc v1\n"
+    src.push("contour bnd_side {\n  rect center: (0.000mm, 0.000mm), size: (60.000mm, 20.000mm)\n}\n")
+    src.push("contour isl_0 {\n  start (0.0000mm, 0.0000mm);\n  line to (10.0000mm, 0.0000mm);\n  line to (10.0000mm, 5.0000mm);\n  line to (0.0000mm, 0.0000mm);\n}\n")
+    src.push("contour isl_90 {\n  start (10.0000mm, 0.0000mm);\n  line to (10.0000mm, 5.0000mm);\n  line to (0.0000mm, 0.0000mm);\n  line to (10.0000mm, 0.0000mm);\n}\n")
+    // 2. 2x axis-aligned translated non-mirrored polygon contour pair (>= 6 lines each) -> Pass 2F `apply grid(nx: 2, ny: 1)`!
+    src.push("contour p_left {\n  polygon points: [\n    (10.000mm, 5.000mm),\n    (14.000mm, 5.000mm),\n    (14.000mm, 9.000mm),\n    (10.000mm, 8.000mm)\n  ]\n}\n")
+    src.push("contour p_right {\n  polygon points: [\n    (25.000mm, 5.000mm),\n    (29.000mm, 5.000mm),\n    (29.000mm, 9.000mm),\n    (25.000mm, 8.000mm)\n  ]\n}\n")
+    src.push("setup \"Op1\" {\n")
+    let cs: [str; 4] = ["0.000", "90.000", "180.000", "270.000"]
+    let isls: [str; 4] = ["isl_0", "isl_90", "isl_0", "isl_90"]
+    for k in 0..4u64 {
+        src.push("  step \"3+2 Side ${k + 1u64}\" {\n")
+        src.push("    work_plane \"S_${k + 1u64}\" (tilt_a: 90.000deg, rotate_c: ${cs[k]}deg, origin: (0.000mm, 0.000mm, -5.000mm)) {\n")
+        src.push("      pocket {\n        tool:      em_rs_12\n        boundary:  bnd_side\n        islands:   [${isls[k]}]\n        z_top:     20.000mm\n        z_bottom:  15.000mm\n      }\n")
+        src.push("      pocket {\n        tool:      em_rs_4\n        boundary:  bnd_side\n        islands:   [${isls[k]}]\n        z_top:     15.000mm\n        z_bottom:  10.000mm\n      }\n")
+        src.push("    }\n")
+        src.push("  }\n")
+    }
+    src.push("  step \"Residual Op1 Pocket A\" {\n    pocket {\n      tool:      em_rs_3\n      boundary:  p_left\n      z_top:     0.000mm\n      z_bottom:  -4.000mm\n    }\n  }\n")
+    src.push("  step \"Residual Op1 Pocket B\" {\n    pocket {\n      tool:      em_rs_3\n      boundary:  p_right\n      z_top:     0.000mm\n      z_bottom:  -4.000mm\n    }\n  }\n")
+    src.push("}\n")
+
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert st.polar_repeats_folded >= 1u32
+    assert st.grids_folded >= 1u32
+    assert out.contains("repeat 4 as i {")
+    assert out.contains("tilt_a: 90.000deg, rotate_c: i * 90deg")
+    assert out.contains("islands:   [isl_0]")
+    assert !out.contains("contour isl_90 {")
+    assert out.contains("apply grid(origin: (12mm, 6.75mm), nx: 2, ny: 1, dx: 15mm, dy: 0mm)")
+    assert !out.contains("contour p_left {")
+    assert !out.contains("contour p_right {")
+    assert out.len() < src.len()
+    // Strict idempotency
+    let (out2, _st2) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+}
