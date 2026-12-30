@@ -2165,6 +2165,7 @@ pub struct ObliquePlanarOp {
     pub islands: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
     pub dia: f64 = 0.0
     pub area: f64 = 0.0
+    pub is_open_box: bool = false
 }
 
 /// Equivalent rectangle short-side estimate `(s - sqrt(max(s^2 - 4a, 0))) / 2` where
@@ -2989,9 +2990,9 @@ pub fn extract_oblique_planar_ops(
             // cutter strictly onto the open-sky side (`+0.02mm` wall inset) while verifying zero
             // part geometry exists above `w_face + 0.012mm` anywhere inside the swept prism.
             let need_open_upsize = dia <= 0.0 || h_span < 1.8 || (reg_depth > 7.5 * dia)
+            let used_open_box = false
             if isls.is_empty() && need_open_upsize {
                 let cand_ds: [f64; 10] = [12.0, 10.0, 8.0, 6.0, 4.0, 3.0, 2.0, 1.5, 1.0, 0.8]
-                let found_box = false
                 for cd in cand_ds {
                     if cd < cfg.min_tool_dia_mm { continue }
                     let rc_p = rs_law3_rc_pad(cd)
@@ -3024,11 +3025,11 @@ pub fn extract_oblique_planar_ops(
                             ]
                             dia = cd
                             bnd_out = rect_pts
-                            found_box = true
+                            used_open_box = true
                             break
                         }
                     }
-                    if found_box { break }
+                    if used_open_box { break }
                 }
             }
             // Enforce strict Law 3 physical tool-rigidity envelope (`reach <= 8×D`): never emit
@@ -3044,6 +3045,7 @@ pub fn extract_oblique_planar_ops(
                 islands: isls,
                 dia,
                 area: fa,
+                is_open_box: used_open_box,
             })
         }
     }
@@ -3073,6 +3075,7 @@ pub fn rs_filter_oblique_for_machine(
             islands: rs_clone_holes(op.islands.view_of()),
             dia: op.dia,
             area: op.area,
+            is_open_box: op.is_open_box,
         })
     }
     (out, cur_tier)
@@ -3115,6 +3118,33 @@ priv fn rs_emit_oblique_planar_ops(
             emit_island_contour_decl(mut contours, inm.clone(), op.islands[ii].view_of())
             inms.push(inm)
         }
+        // Bounded oblique pockets/floors roughed with >=D1.2mm leave Law-1 corner fillets;
+        // emit an inline Law-3 rigid corner-finish pocket inside the exact same work_plane
+        // (`0` extra contours, `0` extra work_plane headers, strictly skipped for open-sky boxes).
+        let fin_tnm = ""
+        let fin_passes: Vec<(f64, f64)> = []
+        if !op.is_open_box && op.dia >= 1.2 &&
+           (!inms.is_empty() || rs_hole_max_concave_cusp(op.boundary.view_of(), op.dia) > 0.04) {
+            let eff_min_ob = if depth <= 3.0 { 0.3 } else { 0.5 }
+            let ob_cands: [f64; 11] = [0.3, 0.4, 0.5, 0.8, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0]
+            for cd in ob_cands {
+                if cd < eff_min_ob || cd >= op.dia - 0.35 { continue }
+                let rc_pf = rs_law3_rc_pad(cd)
+                if depth + rc_pf > d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * cd { continue }
+                let fp = rs_law3_depth_passes(op.w_top, op.w_top, op.w_face, cd)
+                if fp.is_empty() { continue }
+                let max_fpd: f64 = 0.0
+                for ps in fp {
+                    let pd = ps.0 - ps.1
+                    if pd > max_fpd { max_fpd = pd }
+                }
+                let fl_pf = rs_clamp(0.25 * cd, 0.10, 1.0)
+                let req_fl_f = std.f64.min(max_fpd + fl_pf, d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_FLUTE_LD * cd)
+                fin_tnm = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, cd, req_fl_f, depth + rc_pf)
+                fin_passes = fp
+                break
+            }
+        }
         for pi in 0..passes.len() {
             let zt = passes[pi].0
             let zb = passes[pi].1
@@ -3136,6 +3166,24 @@ priv fn rs_emit_oblique_planar_ops(
             steps.push("        z_top:     ${rs_fmt_3(zt)}mm\n")
             steps.push("        z_bottom:  ${rs_fmt_3(zb)}mm\n")
             steps.push("      }\n")
+            if pi + 1u64 == passes.len() && !fin_passes.is_empty() {
+                for fpi in 0..fin_passes.len() {
+                    steps.push("      pocket {\n")
+                    steps.push("        tool:      ${fin_tnm}\n")
+                    steps.push("        boundary:  ${bnm}\n")
+                    if !inms.is_empty() {
+                        steps.push("        islands:   [")
+                        for k in 0..inms.len() {
+                            if k > 0u64 { steps.push(", ") }
+                            steps.push(inms[k].clone())
+                        }
+                        steps.push("]\n")
+                    }
+                    steps.push("        z_top:     ${rs_fmt_3(fin_passes[fpi].0)}mm\n")
+                    steps.push("        z_bottom:  ${rs_fmt_3(fin_passes[fpi].1)}mm\n")
+                    steps.push("      }\n")
+                }
+            }
             steps.push("    }\n")
             steps.push("  }\n")
         }
