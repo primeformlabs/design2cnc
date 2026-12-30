@@ -2750,7 +2750,7 @@ priv fn synthesize_missed_cone_chamfers_dsl(
                 contours_dsl.push("contour ${cnm} {\n  circle center: (0mm, 0mm), dia: ${fmt_cb_fixed(dia, 3u32)}mm\n}\n\n")
                 op1_dsl.push("\n  step \"Compound 3+2 ${inc_tag}deg Chamfer ${emitted} (${side_s} D${fmt_cb_fixed(dia, 2u32)}mm)\" {\n    work_plane \"CH_WP_${emitted}\" (tilt_b: 180deg, rotate_c: 0deg, origin: (${fmt_cb_fixed(mouth_pt.x, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.y, 3u32)}mm, ${fmt_cb_fixed(mouth_pt.z, 3u32)}mm)) {\n      edge_break {\n        tool:    ${t_name}\n        contour: ${cnm}\n        side:    ${side_s}\n        z_face:  0mm\n        size:    ${fmt_cb_fixed(size, 3u32)}mm\n        speed:   8000 rpm\n        feed:    1200 mm/min\n        coolant: flood\n      }\n    }\n  }\n")
             }
-        } else {
+        } else if is_five_axis_vise || is_round_bar {
             emitted += 1u64
             tools_dsl.push(tool_line)
             let cnm = "ch_c_${emitted}"
@@ -3733,6 +3733,7 @@ priv struct ResidualCamCliOpts {
     audit_json: str
     radial_allow_mm: f64
     axial_allow_mm: f64
+    min_tool_dia_mm: f64
     no_3p2: bool
     no_tilted: bool
     no_op2: bool
@@ -4442,6 +4443,8 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
     let slicer_cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {
         stock_margin_xy_mm: opts.radial_allow_mm,
         stock_margin_z_mm: opts.axial_allow_mm,
+        min_tool_dia_mm: if opts.min_tool_dia_mm > 0.0 { opts.min_tool_dia_mm } else { 0.5 },
+        strict_min_tool: opts.min_tool_dia_mm > 0.0,
         enable_3p2_cardinal: !opts.no_3p2,
         enable_3p2_tilted: !opts.no_3p2 && !opts.no_tilted,
         enable_op2_flip: !opts.no_op2,
@@ -4649,6 +4652,57 @@ priv fn run_residual_cam(opts: ResidualCamCliOpts) -> (u8, str) {
                     if !op1_sf.is_empty() {
                         cnc_src = splice_before_last_brace(cnc_src, op1_sf)
                     }
+                }
+            }
+        }
+    }
+
+    // Synthesize exact 90°/standard conical countersinks and chamfers (`edge_break`) so flat-endmill
+    // Z-slicing never leaves artificial staircase material inside conical countersunk holes.
+    let nf_ch = body.brep.snap.faces.len()
+    let has_any_cone = false
+    let cone_need: Vec<bool> = Vec.with_capacity(nf_ch)
+    for fi_c in 0..nf_ch {
+        let is_c = match body.brep.snap.get_face(fi_c) {
+            .Some(frec) => {
+                let sid = frec.surf_id.to_u64()
+                if sid < body.brep.snap.surfaces.len() {
+                    match body.brep.snap.surfaces[sid] {
+                        .Cone { .. } => true,
+                        _ => false,
+                    }
+                } else { false }
+            }
+            .None => false,
+        }
+        if is_c { has_any_cone = true }
+        cone_need.push(is_c)
+    }
+    if has_any_cone {
+        let cpos_ch: Vec<d2cnc_brep_core.geom.Pt3> = Vec.with_capacity(fpos.len())
+        for pf in fpos {
+            cpos_ch.push(d2cnc_brep_core.geom.Pt3.new(pf.x - cx, pf.y - cy, (pf.z - z1) - top_off))
+        }
+        let sdx_ch = slicer_sum.stock_dx_mm
+        let sdy_ch = slicer_sum.stock_dy_mm
+        let sdz_ch = slicer_sum.stock_dz_mm
+        let has_op2_ch = cnc_src.contains("Op 2")
+        let (ch_tools, ch_contours, ch_op1, ch_op2, ch_cnt, _, _) = synthesize_missed_cone_chamfers_dsl(
+            body.brep.snap, frame, cone_need.view_of(), mesh, cpos_ch.view_of(),
+            -cx, -cy, -(z1 + top_off), 1.0, 1.0, sdx_ch, sdy_ch, sdz_ch,
+            -sdz_ch, -sdz_ch, has_op2_ch, false, !opts.no_op2, !opts.no_3p2, false,
+        )
+        if ch_cnt > 0u64 {
+            cnc_src = splice_unique_tools_dsl(cnc_src, ch_tools)
+            if !ch_contours.is_empty() {
+                cnc_src = splice_before_first_setup(cnc_src, ch_contours)
+            }
+            if !ch_op1.is_empty() {
+                cnc_src = splice_before_first_setup_close(cnc_src, ch_op1)
+            }
+            if !ch_op2.is_empty() {
+                if has_op2_ch {
+                    cnc_src = splice_before_last_brace(cnc_src, ch_op2)
                 }
             }
         }
@@ -5114,6 +5168,7 @@ pub fn dispatch_pure(args: Vec<str>, step_source: Option<str>) -> (u8, str) {
             }
             let rad_allow = 2.0
             let ax_allow = 1.0
+            let min_tool_dia = 0.0
             let no_3p2 = false
             let no_tilted = false
             let no_op2 = false
@@ -5134,6 +5189,12 @@ pub fn dispatch_pure(args: Vec<str>, step_source: Option<str>) -> (u8, str) {
                         if i + 1 >= args.len() { return err_out(2u8, "--axial-allowance requires a numeric value") }
                         let .Some(v) = parse_f64_flag(args[i + 1]) else { return err_out(2u8, "invalid --axial-allowance value") }
                         ax_allow = v; i += 2
+                    }
+                    "--min-tool-dia" => {
+                        if i + 1 >= args.len() { return err_out(2u8, "--min-tool-dia requires a numeric value") }
+                        let .Some(v) = parse_f64_flag(args[i + 1]) else { return err_out(2u8, "invalid --min-tool-dia value") }
+                        if v <= 0.0 { return err_out(2u8, "--min-tool-dia must be positive") }
+                        min_tool_dia = v; i += 2
                     }
                     "--no-3p2" => { no_3p2 = true; i += 1 }
                     "--no-tilted" => { no_tilted = true; i += 1 }
@@ -5158,6 +5219,7 @@ pub fn dispatch_pure(args: Vec<str>, step_source: Option<str>) -> (u8, str) {
                 audit_json,
                 radial_allow_mm: rad_allow,
                 axial_allow_mm: ax_allow,
+                min_tool_dia_mm: min_tool_dia,
                 no_3p2,
                 no_tilted,
                 no_op2,
