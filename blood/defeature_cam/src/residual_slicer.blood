@@ -1369,8 +1369,10 @@ pub fn rs_simplify_raster_staircase_outward_ccw_ex(
     let ccw = rs_ensure_winding(pts, true)
     if ccw.len() <= 4u64 || cell <= 1e-6 { return ccw }
     let tooth_tol = std.f64.min(1.05 * cell, max_tooth_tol)
+    let orth_tooth_tol = std.f64.min(1.05 * cell, 1.25)
     let leg_lim = 1.05 * cell
     let diag_lim = std.f64.max(12.0, 12.0 * cell)
+    let orth_diag_lim = std.f64.max(12.0, 32.0 * cell)
     let n = ccw.len()
     let dropped: Vec<bool> = Vec.with_capacity(n)
     for _ in 0..n { dropped.push(false) }
@@ -1385,16 +1387,21 @@ pub fn rs_simplify_raster_staircase_outward_ccw_ex(
         let nxt = ccw[(i + 1u64) % n]
         let ux = cur.x - prev.x
         let uy = cur.y - prev.y
+        let wx = nxt.x - cur.x
+        let wy = nxt.y - cur.y
         let vx = nxt.x - prev.x
         let vy = nxt.y - prev.y
         let cr = ux * vy - uy * vx
+        let is_orth = (ux.abs() < 1e-3 && wy.abs() < 1e-3) || (uy.abs() < 1e-3 && wx.abs() < 1e-3)
+        let eff_tol = if is_orth { orth_tooth_tol } else { tooth_tol }
+        let eff_diag = if is_orth { orth_diag_lim } else { diag_lim }
         let wrap_ok = !(i + 1u64 == n && first_dropped)
         if cr < -1e-9 && !last_dropped && wrap_ok {
             let l0 = prev.distance(cur)
             let l1 = cur.distance(nxt)
             if std.f64.min(l0, l1) <= leg_lim &&
-               prev.distance(nxt) <= diag_lim &&
-               rs_point_to_seg_dist(cur, prev, nxt) <= tooth_tol {
+               prev.distance(nxt) <= eff_diag &&
+               rs_point_to_seg_dist(cur, prev, nxt) <= eff_tol {
                 last_dropped = true
                 if i == 0u64 { first_dropped = true }
                 dropped[i] = true
@@ -1482,6 +1489,17 @@ pub fn rs_simplify_raster_staircase_outward_ccw_ex(
             break
         }
     }
+    if accepted && n_dropped >= 4u64 && cell > 0.12 {
+        let coarse_tol = std.f64.min(0.25 * cell, 0.22)
+        for _ in 0..2u64 {
+            let nxt = rs_simplify_closed_outward_ccw(work.view_of(), coarse_tol, 0.004)
+            if nxt.len() >= 3u64 && nxt.len() < work.len() && rs_is_clean_simple_island(nxt.view_of()) {
+                work = nxt
+            } else {
+                break
+            }
+        }
+    }
     work
 }
 
@@ -1559,13 +1577,17 @@ pub fn rs_simplify_raster_staircase_inward_ccw(
 ) -> Vec<d2cnc_brep_core.geom.Pt2> {
     let ccw = rs_ensure_winding(pts, true)
     if ccw.len() <= 4u64 || cell <= 1e-6 { return ccw }
-    let tooth_tol = std.f64.min(1.05 * cell, 0.35)
+    let tooth_tol = std.f64.min(1.05 * cell, 1.25)
     let leg_lim = 1.05 * cell
-    let diag_lim = std.f64.max(12.0, 12.0 * cell)
+    let diag_lim = std.f64.max(12.0, 32.0 * cell)
     let n = ccw.len()
+    let dropped: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { dropped.push(false) }
     let s1: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+    let s1_orig: Vec<u64> = Vec.with_capacity(n)
     let last_dropped = false
     let first_dropped = false
+    let n_dropped: u64 = 0u64
     for i in 0..n {
         let prev = ccw[(i + n - 1u64) % n]
         let cur = ccw[i]
@@ -1585,16 +1607,60 @@ pub fn rs_simplify_raster_staircase_inward_ccw(
                rs_point_to_seg_dist(cur, prev, nxt) <= tooth_tol {
                 last_dropped = true
                 if i == 0u64 { first_dropped = true }
+                dropped[i] = true
+                n_dropped += 1u64
                 continue
             }
         }
         last_dropped = false
         s1.push(cur)
+        s1_orig.push(i)
     }
-    let work = if s1.len() >= 3u64 && rs_is_clean_simple_island(s1.view_of()) {
-        s1
-    } else {
-        ccw.clone()
+    let work: Vec<d2cnc_brep_core.geom.Pt2> = []
+    let accepted = false
+    if s1.len() >= 3u64 && rs_is_clean_simple_island(s1.view_of()) {
+        work = s1
+        accepted = true
+    } else if n_dropped > 0u64 && s1.len() >= 3u64 && s1.len() <= 8192u64 {
+        let cur_s1 = s1
+        let cur_orig = s1_orig
+        for _ in 0..4u64 {
+            let bad = rs_flag_bad_island_verts(cur_s1.view_of())
+            let restored: u64 = 0u64
+            for k in 0..cur_s1.len() {
+                if !bad[k] { continue }
+                let oi = cur_orig[k]
+                let pm = (oi + n - 1u64) % n
+                let pp = (oi + 1u64) % n
+                if dropped[pm] {
+                    dropped[pm] = false
+                    restored += 1u64
+                }
+                if dropped[pp] {
+                    dropped[pp] = false
+                    restored += 1u64
+                }
+            }
+            if restored == 0u64 { break }
+            let nxt_s1: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+            let nxt_orig: Vec<u64> = Vec.with_capacity(n)
+            for i in 0..n {
+                if !dropped[i] {
+                    nxt_s1.push(ccw[i])
+                    nxt_orig.push(i)
+                }
+            }
+            if nxt_s1.len() >= 3u64 && rs_is_clean_simple_island(nxt_s1.view_of()) {
+                work = nxt_s1
+                accepted = true
+                break
+            }
+            cur_s1 = nxt_s1
+            cur_orig = nxt_orig
+        }
+    }
+    if !accepted {
+        work = ccw.clone()
     }
     let tol_env = 0.015
     for _ in 0..2u64 {
@@ -1603,6 +1669,17 @@ pub fn rs_simplify_raster_staircase_inward_ccw(
             work = nxt
         } else {
             break
+        }
+    }
+    if accepted && n_dropped >= 4u64 && cell > 0.12 {
+        let coarse_tol = std.f64.min(0.25 * cell, 0.22)
+        for _ in 0..2u64 {
+            let nxt = rs_simplify_closed_inward_ccw(work.view_of(), coarse_tol, 0.004)
+            if nxt.len() >= 3u64 && nxt.len() < work.len() && rs_is_clean_simple_island(nxt.view_of()) {
+                work = nxt
+            } else {
+                break
+            }
         }
     }
     work

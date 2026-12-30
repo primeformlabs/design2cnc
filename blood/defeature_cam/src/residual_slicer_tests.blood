@@ -1949,3 +1949,45 @@ test "extract_hole_concave_corner_rest_windows detects sharp CCW pocket corners 
     let cwins = d2cnc_defeature_cam.residual_slicer.extract_hole_concave_corner_rest_windows(circ.view_of(), 4.0, 4u64)
     assert(cwins.is_empty())
 }
+
+test "coarse-cell orthogonal raster staircases (cell=0.90mm) simplify outward and inward cleanly" {
+    // Large-part raster staircase with cell = 0.90mm and long 15mm treads (formerly blocked by
+    // the 0.32/0.35mm cap and 12mm diag_lim): both outward island and inward hole simplifiers
+    // must collapse orthogonal 90deg pixel teeth while preserving strict 0-gouge area invariants.
+    let c = 0.90
+    // Outward CCW island with 10-step 15:0.90 sloped staircase on the right edge.
+    let isl: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(100.0, 0.0),
+    ]
+    for k in 0..10 {
+        let kf = k.to_f64()
+        isl.push(d2cnc_brep_core.geom.Pt2.new(100.0 + (kf + 1.0) * c, kf * 15.0))
+        isl.push(d2cnc_brep_core.geom.Pt2.new(100.0 + (kf + 1.0) * c, (kf + 1.0) * 15.0))
+    }
+    isl.push(d2cnc_brep_core.geom.Pt2.new(0.0, 150.0))
+    let isl_simp = d2cnc_defeature_cam.residual_slicer.rs_simplify_raster_staircase_outward_ccw(isl.view_of(), c)
+    assert(isl_simp.len() <= 6u64 && isl_simp.len() * 3u64 < isl.len())
+    let ia0 = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(isl.view_of())
+    let ia1 = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(isl_simp.view_of())
+    assert(ia1 >= ia0 - 1e-6)
+
+    // Inward CCW hole with 10-step 0.55mm orthogonal shadow staircase along top-right.
+    let ch = 0.55
+    let hol: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(50.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(50.0, 20.0),
+    ]
+    for k in 0..10 {
+        let kf = k.to_f64()
+        hol.push(d2cnc_brep_core.geom.Pt2.new(50.0 - kf * ch, 20.0 + (kf + 1.0) * ch))
+        hol.push(d2cnc_brep_core.geom.Pt2.new(50.0 - (kf + 1.0) * ch, 20.0 + (kf + 1.0) * ch))
+    }
+    hol.push(d2cnc_brep_core.geom.Pt2.new(0.0, 20.0 + 10.0 * ch))
+    let hol_simp = d2cnc_defeature_cam.residual_slicer.rs_simplify_raster_staircase_inward_ccw(hol.view_of(), ch)
+    assert(hol_simp.len() <= 8u64 && hol_simp.len() * 3u64 < hol.len())
+    let ha0 = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(hol.view_of())
+    let ha1 = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(hol_simp.view_of())
+    assert(ha1 > 0.0 && ha1 <= ha0 + 1e-6)
+}
