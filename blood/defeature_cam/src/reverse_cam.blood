@@ -946,6 +946,192 @@ pub fn rc_match_rcb_step_edge_break(
     0.0
 }
 
+/// Matches convex rim edge breaks around a polar pattern of blind radial obround slots
+/// (`RadialObroundSlotSpec`) and detects when the slot rim sits on a machined tangential
+/// outer flat chord (`r_rim < r_outer - 0.08`) inside the turned OD cylinder.
+/// Returns `(eb_size_mm, r_rim_mm, has_flat, is_fillet)`.
+pub fn rc_match_rslot_rim_flat_eb(
+    rs_o: d2cnc_defeature_cam.fill_engine.RadialObroundSlotSpec,
+    ebs: [d2cnc_defeature_cam.fill_engine.EdgeBreakSpec],
+) -> (f64, f64, bool, bool) {
+    if rs_o.repeat_count < 2u32 || ebs.is_empty() || rs_o.r_outer_mm <= rs_o.r_floor_mm + 0.5 || rs_o.half_w_mm <= 0.3 {
+        return (0.0, 0.0, false, true)
+    }
+    let n_u = rs_o.repeat_count.to_u64()
+    let pitch_deg = 360.0 / n_u.to_f64()
+    let uxs: Vec<f64> = []
+    let uys: Vec<f64> = []
+    for k in 0..n_u {
+        let ang_rad = (rs_o.start_angle_deg + k.to_f64() * pitch_deg) * DEG_TO_RAD
+        uxs.push(ang_rad.cos())
+        uys.push(ang_rad.sin())
+    }
+    let cand_sz: Vec<f64> = []
+    let cand_fil: Vec<bool> = []
+    let cand_bin: Vec<u64> = []
+    let cand_rmax: Vec<f64> = []
+    for eb in ebs {
+        if eb.is_coaxial { continue }
+        let is_fil = eb.kind == "fillet_convex"
+        if !is_fil && eb.kind != "chamfer" { continue }
+        if eb.size_mm < 0.15 || eb.size_mm > 3.0 || eb.size_mm >= rs_o.r_outer_mm - rs_o.r_floor_mm { continue }
+        if eb.spine_segments.len() < 3u64 { continue }
+        let eb_z_lo = std.f64.min(eb.floor_z_mm, eb.z_face_mm)
+        let eb_z_hi = std.f64.max(eb.floor_z_mm, eb.z_face_mm)
+        if eb_z_lo < rs_o.z_lo_mm - eb.size_mm - 0.35 || eb_z_hi > rs_o.z_hi_mm + eb.size_mm + 0.35 {
+            continue
+        }
+        let px_v: Vec<f64> = []
+        let py_v: Vec<f64> = []
+        for seg in eb.spine_segments {
+            match seg {
+                .Start { x, y } => { px_v.push(x); py_v.push(y) }
+                .Line { x, y } => { px_v.push(x); py_v.push(y) }
+                .Arc { x, y, radius_mm: _, cw: _ } => { px_v.push(x); py_v.push(y) }
+                _ => {}
+            }
+        }
+        if px_v.len() < 3u64 { continue }
+        let best_k: u64 = n_u
+        let best_rmax = 0.0
+        for k in 0..n_u {
+            let ux = uxs[k]
+            let uy = uys[k]
+            let tx = -uy
+            let ty = ux
+            let all_ok = true
+            let loc_rmax = 0.0
+            for pi in 0..px_v.len() {
+                let rp = px_v[pi] * ux + py_v[pi] * uy
+                let tp = (px_v[pi] * tx + py_v[pi] * ty).abs()
+                if rp < rs_o.r_floor_mm + 0.25 || rp > rs_o.r_outer_mm + 0.35 || tp > rs_o.half_w_mm + eb.size_mm + 0.35 {
+                    all_ok = false
+                    break
+                }
+                if rp > loc_rmax { loc_rmax = rp }
+            }
+            if all_ok && loc_rmax >= rs_o.r_floor_mm + eb.size_mm + 0.35 {
+                if loc_rmax > best_rmax {
+                    best_rmax = loc_rmax
+                    best_k = k
+                }
+            }
+        }
+        if best_k < n_u {
+            let q_sz = ((eb.size_mm * 20.0).round()) * 0.05
+            cand_sz.push(q_sz)
+            cand_fil.push(is_fil)
+            cand_bin.push(best_k)
+            cand_rmax.push(best_rmax)
+        }
+    }
+    if cand_sz.len() < n_u {
+        return (0.0, 0.0, false, true)
+    }
+    let best_sz = 0.0
+    let best_fil = true
+    let best_r_rim = 0.0
+    let best_hits: u64 = 0u64
+    for ci in 0..cand_sz.len() {
+        let t_sz = cand_sz[ci]
+        let t_fil = cand_fil[ci]
+        let bin_r: Vec<f64> = []
+        for _ in 0..n_u { bin_r.push(0.0) }
+        let hits: u64 = 0u64
+        for cj in 0..cand_sz.len() {
+            if cand_fil[cj] == t_fil && (cand_sz[cj] - t_sz).abs() <= 0.06 {
+                let bk = cand_bin[cj]
+                if cand_rmax[cj] > bin_r[bk] { bin_r[bk] = cand_rmax[cj] }
+                hits += 1u64
+            }
+        }
+        let cov: u64 = 0u64
+        let r_lo = std.f64.INFINITY
+        let r_hi = 0.0
+        for bk in 0..n_u {
+            if bin_r[bk] > 0.0 {
+                cov += 1u64
+                if bin_r[bk] < r_lo { r_lo = bin_r[bk] }
+                if bin_r[bk] > r_hi { r_hi = bin_r[bk] }
+            }
+        }
+        if cov == n_u && (r_hi - r_lo) <= 0.15 && hits > best_hits {
+            best_hits = hits
+            best_sz = t_sz
+            best_fil = t_fil
+            best_r_rim = r_hi
+        }
+    }
+    if best_hits == 0u64 || best_r_rim <= rs_o.r_floor_mm + 0.5 {
+        return (0.0, 0.0, false, true)
+    }
+    let has_flat = best_r_rim < rs_o.r_outer_mm - 0.08 && best_r_rim > rs_o.r_floor_mm + best_sz + 0.2
+    if !has_flat {
+        let r2_diff = std.f64.max(0.0, rs_o.r_outer_mm * rs_o.r_outer_mm - rs_o.half_w_mm * rs_o.half_w_mm)
+        let sagitta = rs_o.r_outer_mm - r2_diff.sqrt()
+        if sagitta > 0.03 {
+            return (0.0, 0.0, false, true)
+        }
+    }
+    (best_sz, best_r_rim, has_flat, best_fil)
+}
+
+/// Computes the unobstructed machine-Z facing span `[z_lo_m, z_hi_m]` for a tangential lug flat
+/// containing `[slot_z_lo_m, slot_z_hi_m]`, stopping cleanly before any taller OD flange (`> r_outer + 0.15`).
+pub fn rc_rslot_flat_z_span(
+    slot_z_lo_m: f64,
+    slot_z_hi_m: f64,
+    r_outer_mm: f64,
+    part_len: f64,
+    target_od_bins: [f64],
+    jaw_safe_z_m: f64,
+    tool_r: f64,
+) -> (f64, f64) {
+    let z_lo = std.f64.min(slot_z_lo_m, slot_z_hi_m)
+    let z_hi = std.f64.max(slot_z_lo_m, slot_z_hi_m)
+    let nb = target_od_bins.len()
+    if nb == 0u64 || part_len <= 0.5 {
+        return (z_lo, z_hi)
+    }
+    let max_d = 2.0 * r_outer_mm + 0.25
+    let bin_w = part_len / nb.to_f64()
+    let bi_hi = (clamp_f((-z_hi) / part_len, 0.0, 0.999999) * nb.to_f64()).floor().to_u64()
+    let bi_lo = (clamp_f((-z_lo) / part_len, 0.0, 0.999999) * nb.to_f64()).floor().to_u64()
+    let front_bi = bi_hi
+    let front_open = true
+    while front_bi > 0u64 {
+        let prev = front_bi - 1u64
+        if target_od_bins[prev] > max_d {
+            front_open = false
+            break
+        }
+        front_bi = prev
+    }
+    if front_bi == 0u64 && target_od_bins[0u64] > max_d {
+        front_open = false
+    }
+    let rear_bi = bi_lo
+    let rear_open = true
+    while rear_bi + 1u64 < nb {
+        let nxt = rear_bi + 1u64
+        if target_od_bins[nxt] > max_d {
+            rear_open = false
+            break
+        }
+        rear_bi = nxt
+    }
+    if rear_bi + 1u64 == nb && target_od_bins[nb - 1u64] > max_d {
+        rear_open = false
+    }
+    let over_ext = std.f64.min(0.5 * tool_r, 1.5)
+    let out_hi = if front_open { over_ext } else { -(front_bi.to_f64() * bin_w) }
+    let rear_lim = if rear_open { -(part_len + over_ext) } else { -((rear_bi + 1u64).to_f64() * bin_w) }
+    let out_lo = std.f64.max(rear_lim, jaw_safe_z_m)
+    if out_lo > z_lo { out_lo = z_lo }
+    if out_hi < z_hi { out_hi = z_hi }
+    (out_lo, out_hi)
+}
+
 pub fn rc_prune_unused_contours(src: str) -> str {
     let lines: Vec<str> = []
     let start: u64 = 0u64
@@ -4616,6 +4802,28 @@ priv fn rc_emit_mill_turn(
             } else {
                 src.push("  tool em_rslot_${ob_i + 1} { type: flat_end_mill, dia: ${fmt_num(td_o)}mm, flute_len: ${fmt_2(fl_o)}mm, reach: ${fmt_2(rc_o)}mm, shank_dia: ${fmt_2(std.f64.max(td_o, 3.0))}mm, holder_dia: ${fmt_2(hd_o)}mm, gauge_len: ${fmt_2(gl_o)}mm }\n")
             }
+            let (rslot_eb_sz_t, rslot_r_rim_t, rslot_has_flat_t, rslot_eb_fil_t) = rc_match_rslot_rim_flat_eb(rs_o, plan.edge_breaks.view_of())
+            if rslot_has_flat_t {
+                let chord_hw_t = std.f64.max(0.0, rs_o.r_outer_mm * rs_o.r_outer_mm - rslot_r_rim_t * rslot_r_rim_t).sqrt()
+                let flat_sy_t = 2.0 * (chord_hw_t + 0.5)
+                let flat_d_t = std.f64.max(r_surf_o - rslot_r_rim_t, 0.5)
+                let td_rf = clamp_f(pick_standard_end_mill_dia(std.f64.min(flat_sy_t - 0.5, 6.0), true), 2.0, 6.0)
+                let (fl_rf, rc_rf) = law3_clamp_flute_reach(td_rf, std.f64.max(flat_d_t + 6.0, 9.0), std.f64.max(flat_d_t + 10.0, 13.0))
+                let hd_rf = std.f64.max(td_rf + 4.0, 10.0)
+                let gl_rf = std.f64.max(rc_rf + 48.0, 90.0)
+                src.push("  tool em_rflat_${ob_i + 1} { type: flat_end_mill, dia: ${fmt_num(td_rf)}mm, flute_len: ${fmt_2(fl_rf)}mm, reach: ${fmt_2(rc_rf)}mm, holder_dia: ${fmt_2(hd_rf)}mm, gauge_len: ${fmt_2(gl_rf)}mm }\n")
+            }
+            if rslot_eb_sz_t > 0.0 {
+                let flat_d_eb = std.f64.max(r_surf_o - rslot_r_rim_t, 0.5)
+                let eb_d_o = std.f64.max(4.0, 2.0 * rslot_eb_sz_t + 2.0)
+                let eb_rc_o = std.f64.min(std.f64.max(12.0, flat_d_eb + 4.0 + 2.0 * rslot_eb_sz_t), 8.0 * eb_d_o)
+                let eb_hd_o = std.f64.max(eb_d_o + 6.0, 10.0)
+                if rslot_eb_fil_t {
+                    src.push("  tool cr_rslot_${ob_i + 1} { type: corner_round, dia: ${fmt_2(eb_d_o)}mm, reach: ${fmt_2(eb_rc_o)}mm, holder_dia: ${fmt_2(eb_hd_o)}mm, gauge_len: 90mm }\n")
+                } else {
+                    src.push("  tool cm_rslot_${ob_i + 1} { type: chamfer_mill, dia: ${fmt_2(eb_d_o)}mm, angle: 90deg, reach: ${fmt_2(eb_rc_o)}mm, holder_dia: ${fmt_2(eb_hd_o)}mm, gauge_len: 90mm }\n")
+                }
+            }
         }
         for rcb_i in 0..plan.axial_rim_counterbores.len() {
             let rcb = plan.axial_rim_counterbores[rcb_i]
@@ -5391,6 +5599,18 @@ priv fn rc_emit_mill_turn(
                 }
             }
             src.push("\n  ]\n}\n\n")
+            let (_, rslot_r_rim_c, rslot_has_flat_c, _) = rc_match_rslot_rim_flat_eb(rs_o, plan.edge_breaks.view_of())
+            if rslot_has_flat_c {
+                let chord_hw_c = std.f64.max(0.0, rs_o.r_outer_mm * rs_o.r_outer_mm - rslot_r_rim_c * rslot_r_rim_c).sqrt()
+                let flat_sy_c = 2.0 * (chord_hw_c + 0.5)
+                let td_rf_c = clamp_f(pick_standard_end_mill_dia(std.f64.min(flat_sy_c - 0.5, 6.0), true), 2.0, 6.0)
+                let z_mid_c = 0.5 * (z0_m + z1_m)
+                let jaw_safe_c = jaw_face_z + jaw_margin + 1.0
+                let (fz_lo_c, fz_hi_c) = rc_rslot_flat_z_span(z0_m, z1_m, rs_o.r_outer_mm, part_len, target_od_bins.view_of(), jaw_safe_c, 0.5 * td_rf_c)
+                let flat_cx_c = clean_zero(z_mid_c - 0.5 * (fz_lo_c + fz_hi_c))
+                let flat_sx_c = fz_hi_c - fz_lo_c
+                src.push("contour rflat_${ob_i + 1} {\n  rect center: (${fmt_5(flat_cx_c)}mm, 0mm), size: (${fmt_5(flat_sx_c)}mm, ${fmt_5(flat_sy_c)}mm)\n}\n\n")
+            }
         }
         for oi_c in 0..ob_tp_indices.len() {
             let tp_c = plan.tilted_planes[ob_tp_indices[oi_c]]
@@ -7096,6 +7316,8 @@ priv fn rc_emit_mill_turn(
             }
             let sd_o = clamp_f(std.f64.min(td_o * 0.5, cut_d_o), 0.5, cut_d_o)
             let (rpm_o, feed_o) = calc_mill_rpm_feed(mat, td_o, 4u32, false)
+            let (rslot_eb_sz_s, rslot_r_rim_s, rslot_has_flat_s, rslot_eb_fil_s) = rc_match_rslot_rim_flat_eb(rs_o, plan.edge_breaks.view_of())
+            let flat_d_s = if rslot_has_flat_s { r_surf_o - rslot_r_rim_s } else { 0.0 }
             src.push("\n  step \"Radial Obround Slot Pattern ${ob_i + 1} (${n_ob}x, B90, D${fmt_num(td_o)}mm)\" {\n")
             src.push("    repeat ${n_ob} as i {\n")
             src.push("      work_plane (\n")
@@ -7103,13 +7325,36 @@ priv fn rc_emit_mill_turn(
             src.push("        rotate_c: ${ang_o},\n")
             src.push("        origin:   (${fmt_5(r_surf_o)}mm * cos(${ang_o}), ${fmt_5(r_surf_o)}mm * sin(${ang_o}), ${fmt_5(z_mid_o)}mm)\n")
             src.push("      ) {\n")
+            if rslot_has_flat_s {
+                src.push("        pocket {\n")
+                src.push("          tool:      em_rflat_${ob_i + 1}\n")
+                src.push("          boundary:  rflat_${ob_i + 1}\n")
+                src.push("          z_top:     0mm\n")
+                src.push("          z_bottom:  ${fmt_5(-flat_d_s)}mm\n")
+                src.push("          entry:     ramp\n")
+                src.push("        }\n")
+            }
             src.push("        pocket {\n")
             src.push("          tool:      em_rslot_${ob_i + 1}\n")
             src.push("          boundary:  rslot_${ob_i + 1}\n")
-            src.push("          z_top:     0mm\n")
+            src.push("          z_top:     ${if rslot_has_flat_s { fmt_5(-flat_d_s) } else { "0" }}mm\n")
             src.push("          z_bottom:  ${fmt_5(-cut_d_o)}mm\n")
             src.push("          entry:     ramp\n")
             src.push("        }\n")
+            if rslot_eb_sz_s > 0.0 {
+                let eb_zf_s = r_surf_o - rslot_r_rim_s
+                let eb_tool_s = if rslot_eb_fil_s { "cr_rslot_${ob_i + 1}" } else { "cm_rslot_${ob_i + 1}" }
+                let eb_kind_s = if rslot_eb_fil_s { "fillet" } else { "chamfer" }
+                src.push("        edge_break {\n")
+                src.push("          tool:     ${eb_tool_s}\n")
+                src.push("          contour:  rslot_${ob_i + 1}\n")
+                src.push("          side:     inside\n")
+                src.push("          kind:     ${eb_kind_s}\n")
+                src.push("          segments: 6\n")
+                src.push("          z_face:   ${fmt_5(-eb_zf_s)}mm\n")
+                src.push("          size:     ${fmt_2(rslot_eb_sz_s)}mm\n")
+                src.push("        }\n")
+            }
             src.push("      }\n")
             src.push("    }\n")
             src.push("  }\n")

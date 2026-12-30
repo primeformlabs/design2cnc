@@ -483,3 +483,56 @@ test "rc_match_rcb_step_edge_break detects coaxial floor-step convex fillets" {
     assert (d2cnc_defeature_cam.reverse_cam.rc_match_rcb_step_edge_break(rcb_top, ebs_top.view_of()) - 2.0).abs() < 1e-6
 }
 
+test "rc_match_rslot_rim_flat_eb detects tangential lug flats and rim edge breaks" {
+    let rs = d2cnc_defeature_cam.fill_engine.RadialObroundSlotSpec {
+        r_floor_mm: 36.6,
+        r_outer_mm: 39.0,
+        half_w_mm: 2.1,
+        z_lo_mm: 3.4,
+        z_hi_mm: 26.6,
+        corner_r_xy_mm: 1.0,
+        bottom_fillet_r_mm: 0.5,
+        start_angle_deg: 90.0,
+        repeat_count: 3u32,
+    }
+    let ebs: Vec<d2cnc_defeature_cam.fill_engine.EdgeBreakSpec> = []
+    for k in 0..3u64 {
+        let ang = (90.0 + k.to_f64() * 120.0) * (std.f64.PI / 180.0)
+        let ux = ang.cos()
+        let uy = ang.sin()
+        let tx = -uy
+        let ty = ux
+        let segs: Vec<d2cnc_defeature_cam.fill_engine.ContourSeg2> = [
+            .Start { x: 38.6 * ux - 2.1 * tx, y: 38.6 * uy - 2.1 * ty },
+            .Line { x: 38.6 * ux, y: 38.6 * uy },
+            .Line { x: 38.6 * ux + 2.1 * tx, y: 38.6 * uy + 2.1 * ty },
+        ]
+        ebs.push(d2cnc_defeature_cam.fill_engine.EdgeBreakSpec {
+            kind: "fillet_convex",
+            size_mm: 0.5,
+            z_face_mm: 27.1,
+            floor_z_mm: 2.9,
+            is_coaxial: false,
+            spine_segments: segs,
+        })
+    }
+    let (sz, r_rim, has_flat, is_fil) = d2cnc_defeature_cam.reverse_cam.rc_match_rslot_rim_flat_eb(rs, ebs.view_of())
+    assert (sz - 0.5).abs() < 1e-6
+    assert (r_rim - 38.6).abs() < 1e-3
+    assert has_flat
+    assert is_fil
+    // Partial coverage (only 2 of 3 bins) must reject cleanly.
+    let ebs_partial: Vec<d2cnc_defeature_cam.fill_engine.EdgeBreakSpec> = [ebs[0].clone(), ebs[1].clone()]
+    let (sz_p, _, has_flat_p, _) = d2cnc_defeature_cam.reverse_cam.rc_match_rslot_rim_flat_eb(rs, ebs_partial.view_of())
+    assert sz_p == 0.0
+    assert !has_flat_p
+    // OD Z-span clamps cleanly against a taller rear flange while extending open front end.
+    let od_bins: Vec<f64> = []
+    for bi in 0..30u64 {
+        od_bins.push(if bi >= 27u64 { 84.0 } else { 78.0 })
+    }
+    let (z_lo_f, z_hi_f) = d2cnc_defeature_cam.reverse_cam.rc_rslot_flat_z_span(-26.6, -3.4, 39.0, 30.0, od_bins.view_of(), -40.0, 3.0)
+    assert z_hi_f > 0.5 && z_hi_f <= 1.51
+    assert z_lo_f >= -27.01 && z_lo_f <= -26.6
+}
+
