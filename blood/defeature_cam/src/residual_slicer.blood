@@ -3148,6 +3148,317 @@ pub fn rs_law3_depth_passes(
     [(w_top, eff_bot)]
 }
 
+/// Grid-accelerated analog of `rs_has_tri_above_w_in_rect` operating on pre-projected
+/// axis-frame triangles `(u, v, w)` and their `RsTriGrid2D`.
+priv fn rs_has_tri_above_w_in_rect_grid(
+    ax_tris: [Tri3],
+    grid: RsTriGrid2D,
+    w_clip: f64,
+    rect: (f64, f64, f64, f64),
+    pad_mm: f64,
+) -> bool {
+    if ax_tris.is_empty() { return false }
+    if grid.nx <= 0i64 || grid.ny <= 0i64 {
+        for t in ax_tris {
+            if std.f64.max(t.a.z, std.f64.max(t.b.z, t.c.z)) <= w_clip { continue }
+            let sx0 = std.f64.min(t.a.x, std.f64.min(t.b.x, t.c.x))
+            let sx1 = std.f64.max(t.a.x, std.f64.max(t.b.x, t.c.x))
+            let sy0 = std.f64.min(t.a.y, std.f64.min(t.b.y, t.c.y))
+            let sy1 = std.f64.max(t.a.y, std.f64.max(t.b.y, t.c.y))
+            if !rs_bbox_overlaps((sx0, sx1, sy0, sy1), rect, pad_mm) { continue }
+            let proj = clip_tri_above_w_proj2d(t, w_clip)
+            if proj.len() >= 3u64 {
+                if rs_bbox_overlaps(rs_pt2_bbox(proj.view_of()), rect, pad_mm) { return true }
+            } else {
+                let (ok_vw, va, vb) = rs_vertical_tri_seg_above_w(t, w_clip)
+                if ok_vw {
+                    let vbb = (std.f64.min(va.x, vb.x), std.f64.max(va.x, vb.x), std.f64.min(va.y, vb.y), std.f64.max(va.y, vb.y))
+                    if rs_bbox_overlaps(vbb, rect, pad_mm) { return true }
+                }
+            }
+        }
+        return false
+    }
+    for ti in grid.big_tris {
+        let t = ax_tris[ti]
+        if std.f64.max(t.a.z, std.f64.max(t.b.z, t.c.z)) <= w_clip { continue }
+        let sx0 = std.f64.min(t.a.x, std.f64.min(t.b.x, t.c.x))
+        let sx1 = std.f64.max(t.a.x, std.f64.max(t.b.x, t.c.x))
+        let sy0 = std.f64.min(t.a.y, std.f64.min(t.b.y, t.c.y))
+        let sy1 = std.f64.max(t.a.y, std.f64.max(t.b.y, t.c.y))
+        if !rs_bbox_overlaps((sx0, sx1, sy0, sy1), rect, pad_mm) { continue }
+        let proj = clip_tri_above_w_proj2d(t, w_clip)
+        if proj.len() >= 3u64 {
+            if rs_bbox_overlaps(rs_pt2_bbox(proj.view_of()), rect, pad_mm) { return true }
+        } else {
+            let (ok_vw, va, vb) = rs_vertical_tri_seg_above_w(t, w_clip)
+            if ok_vw {
+                let vbb = (std.f64.min(va.x, vb.x), std.f64.max(va.x, vb.x), std.f64.min(va.y, vb.y), std.f64.max(va.y, vb.y))
+                if rs_bbox_overlaps(vbb, rect, pad_mm) { return true }
+            }
+        }
+    }
+    let qx0 = rect.0 - pad_mm; let qx1 = rect.1 + pad_mm
+    let qy0 = rect.2 - pad_mm; let qy1 = rect.3 + pad_mm
+    let ix0 = rs_clamp(((qx0 - grid.x0) * grid.inv_dx).floor(), 0.0, (grid.nx - 1i64).to_f64()).to_i64()
+    let ix1 = rs_clamp(((qx1 - grid.x0) * grid.inv_dx).floor(), 0.0, (grid.nx - 1i64).to_f64()).to_i64()
+    let iy0 = rs_clamp(((qy0 - grid.y0) * grid.inv_dy).floor(), 0.0, (grid.ny - 1i64).to_f64()).to_i64()
+    let iy1 = rs_clamp(((qy1 - grid.y0) * grid.inv_dy).floor(), 0.0, (grid.ny - 1i64).to_f64()).to_i64()
+    let iy = iy0
+    while iy <= iy1 {
+        let row = iy * grid.nx
+        let ix = ix0
+        while ix <= ix1 {
+            let ci = (row + ix).to_u64()
+            if grid.cell_max_w[ci] <= w_clip {
+                ix += 1i64
+                continue
+            }
+            for ti in grid.cells[ci] {
+                let t = ax_tris[ti]
+                if std.f64.max(t.a.z, std.f64.max(t.b.z, t.c.z)) <= w_clip { continue }
+                let sx0 = std.f64.min(t.a.x, std.f64.min(t.b.x, t.c.x))
+                let sx1 = std.f64.max(t.a.x, std.f64.max(t.b.x, t.c.x))
+                let sy0 = std.f64.min(t.a.y, std.f64.min(t.b.y, t.c.y))
+                let sy1 = std.f64.max(t.a.y, std.f64.max(t.b.y, t.c.y))
+                if !rs_bbox_overlaps((sx0, sx1, sy0, sy1), rect, pad_mm) { continue }
+                let proj = clip_tri_above_w_proj2d(t, w_clip)
+                if proj.len() >= 3u64 {
+                    if rs_bbox_overlaps(rs_pt2_bbox(proj.view_of()), rect, pad_mm) { return true }
+                } else {
+                    let (ok_vw, va, vb) = rs_vertical_tri_seg_above_w(t, w_clip)
+                    if ok_vw {
+                        let vbb = (std.f64.min(va.x, vb.x), std.f64.max(va.x, vb.x), std.f64.min(va.y, vb.y), std.f64.max(va.y, vb.y))
+                        if rs_bbox_overlaps(vbb, rect, pad_mm) { return true }
+                    }
+                }
+            }
+            ix += 1i64
+        }
+        iy += 1i64
+    }
+    false
+}
+
+/// Grid-accelerated 2D-rotated OBB analog operating on pre-projected axis-frame triangles `(u, v, w)`.
+priv fn rs_has_tri_above_w_in_obb_grid(
+    ax_tris: [Tri3],
+    grid: RsTriGrid2D,
+    otx: f64,
+    oty: f64,
+    onx: f64,
+    ony: f64,
+    w_clip: f64,
+    orect: (f64, f64, f64, f64),
+    qbb: (f64, f64, f64, f64),
+    pad_mm: f64,
+) -> bool {
+    if ax_tris.is_empty() { return false }
+    if grid.nx <= 0i64 || grid.ny <= 0i64 {
+        for t in ax_tris {
+            if std.f64.max(t.a.z, std.f64.max(t.b.z, t.c.z)) <= w_clip { continue }
+            let pa = d2cnc_brep_core.geom.Pt3.new(t.a.x * otx + t.a.y * oty, t.a.x * onx + t.a.y * ony, t.a.z)
+            let pb = d2cnc_brep_core.geom.Pt3.new(t.b.x * otx + t.b.y * oty, t.b.x * onx + t.b.y * ony, t.b.z)
+            let pc = d2cnc_brep_core.geom.Pt3.new(t.c.x * otx + t.c.y * oty, t.c.x * onx + t.c.y * ony, t.c.z)
+            let sx0 = std.f64.min(pa.x, std.f64.min(pb.x, pc.x))
+            let sx1 = std.f64.max(pa.x, std.f64.max(pb.x, pc.x))
+            let sy0 = std.f64.min(pa.y, std.f64.min(pb.y, pc.y))
+            let sy1 = std.f64.max(pa.y, std.f64.max(pb.y, pc.y))
+            if !rs_bbox_overlaps((sx0, sx1, sy0, sy1), orect, pad_mm) { continue }
+            let tr = Tri3 { a: pa, b: pb, c: pc, normal: d2cnc_brep_core.geom.Vec3.unit_z(), area: t.area, is_planar: false }
+            let proj = clip_tri_above_w_proj2d(tr, w_clip)
+            if proj.len() >= 3u64 {
+                if rs_bbox_overlaps(rs_pt2_bbox(proj.view_of()), orect, pad_mm) { return true }
+            } else {
+                let (ok_vw, va, vb) = rs_vertical_tri_seg_above_w(tr, w_clip)
+                if ok_vw {
+                    let vbb = (std.f64.min(va.x, vb.x), std.f64.max(va.x, vb.x), std.f64.min(va.y, vb.y), std.f64.max(va.y, vb.y))
+                    if rs_bbox_overlaps(vbb, orect, pad_mm) { return true }
+                }
+            }
+        }
+        return false
+    }
+    for ti in grid.big_tris {
+        let t = ax_tris[ti]
+        if std.f64.max(t.a.z, std.f64.max(t.b.z, t.c.z)) <= w_clip { continue }
+        let pa = d2cnc_brep_core.geom.Pt3.new(t.a.x * otx + t.a.y * oty, t.a.x * onx + t.a.y * ony, t.a.z)
+        let pb = d2cnc_brep_core.geom.Pt3.new(t.b.x * otx + t.b.y * oty, t.b.x * onx + t.b.y * ony, t.b.z)
+        let pc = d2cnc_brep_core.geom.Pt3.new(t.c.x * otx + t.c.y * oty, t.c.x * onx + t.c.y * ony, t.c.z)
+        let sx0 = std.f64.min(pa.x, std.f64.min(pb.x, pc.x))
+        let sx1 = std.f64.max(pa.x, std.f64.max(pb.x, pc.x))
+        let sy0 = std.f64.min(pa.y, std.f64.min(pb.y, pc.y))
+        let sy1 = std.f64.max(pa.y, std.f64.max(pb.y, pc.y))
+        if !rs_bbox_overlaps((sx0, sx1, sy0, sy1), orect, pad_mm) { continue }
+        let tr = Tri3 { a: pa, b: pb, c: pc, normal: d2cnc_brep_core.geom.Vec3.unit_z(), area: t.area, is_planar: false }
+        let proj = clip_tri_above_w_proj2d(tr, w_clip)
+        if proj.len() >= 3u64 {
+            if rs_bbox_overlaps(rs_pt2_bbox(proj.view_of()), orect, pad_mm) { return true }
+        } else {
+            let (ok_vw, va, vb) = rs_vertical_tri_seg_above_w(tr, w_clip)
+            if ok_vw {
+                let vbb = (std.f64.min(va.x, vb.x), std.f64.max(va.x, vb.x), std.f64.min(va.y, vb.y), std.f64.max(va.y, vb.y))
+                if rs_bbox_overlaps(vbb, orect, pad_mm) { return true }
+            }
+        }
+    }
+    let qx0 = qbb.0 - pad_mm; let qx1 = qbb.1 + pad_mm
+    let qy0 = qbb.2 - pad_mm; let qy1 = qbb.3 + pad_mm
+    let ix0 = rs_clamp(((qx0 - grid.x0) * grid.inv_dx).floor(), 0.0, (grid.nx - 1i64).to_f64()).to_i64()
+    let ix1 = rs_clamp(((qx1 - grid.x0) * grid.inv_dx).floor(), 0.0, (grid.nx - 1i64).to_f64()).to_i64()
+    let iy0 = rs_clamp(((qy0 - grid.y0) * grid.inv_dy).floor(), 0.0, (grid.ny - 1i64).to_f64()).to_i64()
+    let iy1 = rs_clamp(((qy1 - grid.y0) * grid.inv_dy).floor(), 0.0, (grid.ny - 1i64).to_f64()).to_i64()
+    let iy = iy0
+    while iy <= iy1 {
+        let row = iy * grid.nx
+        let ix = ix0
+        while ix <= ix1 {
+            let ci = (row + ix).to_u64()
+            if grid.cell_max_w[ci] <= w_clip {
+                ix += 1i64
+                continue
+            }
+            for ti in grid.cells[ci] {
+                let t = ax_tris[ti]
+                if std.f64.max(t.a.z, std.f64.max(t.b.z, t.c.z)) <= w_clip { continue }
+                let pa = d2cnc_brep_core.geom.Pt3.new(t.a.x * otx + t.a.y * oty, t.a.x * onx + t.a.y * ony, t.a.z)
+                let pb = d2cnc_brep_core.geom.Pt3.new(t.b.x * otx + t.b.y * oty, t.b.x * onx + t.b.y * ony, t.b.z)
+                let pc = d2cnc_brep_core.geom.Pt3.new(t.c.x * otx + t.c.y * oty, t.c.x * onx + t.c.y * ony, t.c.z)
+                let sx0 = std.f64.min(pa.x, std.f64.min(pb.x, pc.x))
+                let sx1 = std.f64.max(pa.x, std.f64.max(pb.x, pc.x))
+                let sy0 = std.f64.min(pa.y, std.f64.min(pb.y, pc.y))
+                let sy1 = std.f64.max(pa.y, std.f64.max(pb.y, pc.y))
+                if !rs_bbox_overlaps((sx0, sx1, sy0, sy1), orect, pad_mm) { continue }
+                let tr = Tri3 { a: pa, b: pb, c: pc, normal: d2cnc_brep_core.geom.Vec3.unit_z(), area: t.area, is_planar: false }
+                let proj = clip_tri_above_w_proj2d(tr, w_clip)
+                if proj.len() >= 3u64 {
+                    if rs_bbox_overlaps(rs_pt2_bbox(proj.view_of()), orect, pad_mm) { return true }
+                } else {
+                    let (ok_vw, va, vb) = rs_vertical_tri_seg_above_w(tr, w_clip)
+                    if ok_vw {
+                        let vbb = (std.f64.min(va.x, vb.x), std.f64.max(va.x, vb.x), std.f64.min(va.y, vb.y), std.f64.max(va.y, vb.y))
+                        if rs_bbox_overlaps(vbb, orect, pad_mm) { return true }
+                    }
+                }
+            }
+            ix += 1i64
+        }
+        iy += 1i64
+    }
+    false
+}
+
+/// Collects upper shadow projections (`w > w_clip`) overlapping `face_regs` using `RsTriGrid2D`
+/// with zero-allocation first-cell deduplication so each triangle is projected at most once.
+priv fn rs_collect_oblique_shadows_grid(
+    ax_tris: [Tri3],
+    grid: RsTriGrid2D,
+    w_clip: f64,
+    f_bb: (f64, f64, f64, f64),
+    face_regs: [d2cnc_brep_core.section_bool2d.PolyRegion2D],
+    f_grids: [RsLoopGrid],
+) -> Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> {
+    let shadows: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+    if ax_tris.is_empty() { return shadows }
+    if grid.nx <= 0i64 || grid.ny <= 0i64 {
+        for t in ax_tris {
+            if std.f64.max(t.a.z, std.f64.max(t.b.z, t.c.z)) <= w_clip { continue }
+            let sx0 = std.f64.min(t.a.x, std.f64.min(t.b.x, t.c.x))
+            let sx1 = std.f64.max(t.a.x, std.f64.max(t.b.x, t.c.x))
+            let sy0 = std.f64.min(t.a.y, std.f64.min(t.b.y, t.c.y))
+            let sy1 = std.f64.max(t.a.y, std.f64.max(t.b.y, t.c.y))
+            if !rs_bbox_overlaps((sx0, sx1, sy0, sy1), f_bb, 0.02) { continue }
+            let proj = clip_tri_above_w_proj2d(t, w_clip)
+            if proj.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(proj.view_of()).abs() > 1e-4 {
+                let pbb = rs_pt2_bbox(proj.view_of())
+                let hits_face = false
+                for fi in 0..face_regs.len() {
+                    if rs_poly_overlaps_hole_grid(proj.view_of(), pbb, f_grids[fi]) {
+                        hits_face = true
+                        break
+                    }
+                }
+                if hits_face {
+                    shadows.push(d2cnc_brep_core.section_bool2d.PolyRegion2D { outer: proj, holes: [] })
+                }
+            }
+        }
+        return shadows
+    }
+    for ti in grid.big_tris {
+        let t = ax_tris[ti]
+        if std.f64.max(t.a.z, std.f64.max(t.b.z, t.c.z)) <= w_clip { continue }
+        let sx0 = std.f64.min(t.a.x, std.f64.min(t.b.x, t.c.x))
+        let sx1 = std.f64.max(t.a.x, std.f64.max(t.b.x, t.c.x))
+        let sy0 = std.f64.min(t.a.y, std.f64.min(t.b.y, t.c.y))
+        let sy1 = std.f64.max(t.a.y, std.f64.max(t.b.y, t.c.y))
+        if !rs_bbox_overlaps((sx0, sx1, sy0, sy1), f_bb, 0.02) { continue }
+        let proj = clip_tri_above_w_proj2d(t, w_clip)
+        if proj.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(proj.view_of()).abs() > 1e-4 {
+            let pbb = rs_pt2_bbox(proj.view_of())
+            let hits_face = false
+            for fi in 0..face_regs.len() {
+                if rs_poly_overlaps_hole_grid(proj.view_of(), pbb, f_grids[fi]) {
+                    hits_face = true
+                    break
+                }
+            }
+            if hits_face {
+                shadows.push(d2cnc_brep_core.section_bool2d.PolyRegion2D { outer: proj, holes: [] })
+            }
+        }
+    }
+    let qx0 = f_bb.0 - 0.02; let qx1 = f_bb.1 + 0.02
+    let qy0 = f_bb.2 - 0.02; let qy1 = f_bb.3 + 0.02
+    let ix0 = rs_clamp(((qx0 - grid.x0) * grid.inv_dx).floor(), 0.0, (grid.nx - 1i64).to_f64()).to_i64()
+    let ix1 = rs_clamp(((qx1 - grid.x0) * grid.inv_dx).floor(), 0.0, (grid.nx - 1i64).to_f64()).to_i64()
+    let iy0 = rs_clamp(((qy0 - grid.y0) * grid.inv_dy).floor(), 0.0, (grid.ny - 1i64).to_f64()).to_i64()
+    let iy1 = rs_clamp(((qy1 - grid.y0) * grid.inv_dy).floor(), 0.0, (grid.ny - 1i64).to_f64()).to_i64()
+    let iy = iy0
+    while iy <= iy1 {
+        let row = iy * grid.nx
+        let ix = ix0
+        while ix <= ix1 {
+            let ci = (row + ix).to_u64()
+            if grid.cell_max_w[ci] <= w_clip {
+                ix += 1i64
+                continue
+            }
+            for ti in grid.cells[ci] {
+                let t = ax_tris[ti]
+                if std.f64.max(t.a.z, std.f64.max(t.b.z, t.c.z)) <= w_clip { continue }
+                let sx0 = std.f64.min(t.a.x, std.f64.min(t.b.x, t.c.x))
+                let sx1 = std.f64.max(t.a.x, std.f64.max(t.b.x, t.c.x))
+                let sy0 = std.f64.min(t.a.y, std.f64.min(t.b.y, t.c.y))
+                let sy1 = std.f64.max(t.a.y, std.f64.max(t.b.y, t.c.y))
+                if !rs_bbox_overlaps((sx0, sx1, sy0, sy1), f_bb, 0.02) { continue }
+                let t_ix0 = rs_clamp(((sx0 - grid.x0) * grid.inv_dx).floor(), 0.0, (grid.nx - 1i64).to_f64()).to_i64()
+                let t_iy0 = rs_clamp(((sy0 - grid.y0) * grid.inv_dy).floor(), 0.0, (grid.ny - 1i64).to_f64()).to_i64()
+                let f_ix = if t_ix0 > ix0 { t_ix0 } else { ix0 }
+                let f_iy = if t_iy0 > iy0 { t_iy0 } else { iy0 }
+                if ix != f_ix || iy != f_iy { continue }
+                let proj = clip_tri_above_w_proj2d(t, w_clip)
+                if proj.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(proj.view_of()).abs() > 1e-4 {
+                    let pbb = rs_pt2_bbox(proj.view_of())
+                    let hits_face = false
+                    for fi in 0..face_regs.len() {
+                        if rs_poly_overlaps_hole_grid(proj.view_of(), pbb, f_grids[fi]) {
+                            hits_face = true
+                            break
+                        }
+                    }
+                    if hits_face {
+                        shadows.push(d2cnc_brep_core.section_bool2d.PolyRegion2D { outer: proj, holes: [] })
+                    }
+                }
+            }
+            ix += 1i64
+        }
+        iy += 1i64
+    }
+    shadows
+}
+
 pub fn extract_oblique_planar_ops(
     tris: [Tri3],
     wp_origin: d2cnc_brep_core.geom.Pt3,
@@ -3160,10 +3471,12 @@ pub fn extract_oblique_planar_ops(
 ) -> Vec<ObliquePlanarOp> {
     let max_faces = cfg.max_oblique_faces_per_setup
     if !cfg.enable_oblique_planar_faces || max_faces == 0u64 { return [] }
+
+    // Pass 1 (Outer co-normal clustering): group ALL true analytical planar non-cardinal
+    // triangles sharing a unit normal `n` (`dot >= 0.9998`), regardless of plane depth `w`.
     let dirs: Vec<d2cnc_brep_core.geom.Vec3> = []
-    let offs: Vec<f64> = []
-    let areas: Vec<f64> = []
-    let tri_lists: Vec<Vec<u64>> = []
+    let dir_areas: Vec<f64> = []
+    let dir_tris: Vec<Vec<u64>> = []
 
     for ti in 0..tris.len() {
         let t = tris[ti]
@@ -3172,9 +3485,9 @@ pub fn extract_oblique_planar_ops(
         if t.area < 0.02 { continue }
         let .Ok(n) = t.normal.normalize() else { continue }
         if !n.is_finite() { continue }
-        // Exclude exact cardinal faces (`<= ~2.0°`); drafted walls `>= 2°` get clean 3+2 planar finishing!
+        // Exclude exact cardinal faces (`<= ~1.0°`); drafted walls `>= 1°` get clean 3+2 planar finishing!
         let amax = std.f64.max(n.x.abs(), std.f64.max(n.y.abs(), n.z.abs()))
-        if amax > 0.9994 { continue }
+        if amax > 0.99985 { continue }
         // Real 5-axis trunnion travel (`tilt_a <= ~93°`) per setup; flipped Op 2 covers the underside.
         if n.z < -0.05 { continue }
         let da = t.a.sub_pt(wp_origin)
@@ -3184,437 +3497,448 @@ pub fn extract_oblique_planar_ops(
         let dc = t.c.sub_pt(wp_origin).dot(n)
         if (db - d_cur).abs() > 0.03 || (dc - d_cur).abs() > 0.03 { continue }
         let merged = false
-        for ci in 0..dirs.len() {
-            if dirs[ci].dot(n) >= 0.9998 && (offs[ci] - d_cur).abs() <= 0.04 {
-                let w_old = areas[ci]
+        for di in 0..dirs.len() {
+            if dirs[di].dot(n) >= 0.999995 {
+                let w_old = dir_areas[di]
                 let w_new = w_old + t.area
-                let n_sum = dirs[ci].scale(w_old).add(n.scale(t.area))
+                let n_sum = dirs[di].scale(w_old).add(n.scale(t.area))
                 if n_sum.normalize() is .Ok(sn) {
-                    if sn.is_finite() { dirs[ci] = sn }
+                    if sn.is_finite() { dirs[di] = sn }
                 }
-                offs[ci] = (offs[ci] * w_old + d_cur * t.area) / w_new
-                areas[ci] = w_new
-                tri_lists[ci].push(ti)
+                dir_areas[di] = w_new
+                dir_tris[di].push(ti)
                 merged = true
                 break
             }
         }
         if !merged {
             dirs.push(n)
-            offs.push(d_cur)
-            areas.push(t.area)
-            tri_lists.push([ti])
+            dir_areas.push(t.area)
+            dir_tris.push([ti])
         }
     }
 
-    let m = dirs.len()
-    if m == 0u64 { return [] }
-    let order: Vec<u64> = Vec.with_capacity(m)
-    for i in 0..m { order.push(i) }
-    for i in 1..m {
-        let key = order[i]
+    let nd = dirs.len()
+    if nd == 0u64 { return [] }
+    let d_order: Vec<u64> = Vec.with_capacity(nd)
+    for i in 0..nd { d_order.push(i) }
+    for i in 1..nd {
+        let key = d_order[i]
         let j = i
-        while j > 0u64 && areas[order[j - 1u64]] < areas[key] {
-            order[j] = order[j - 1u64]
+        while j > 0u64 && dir_areas[d_order[j - 1u64]] < dir_areas[key] {
+            d_order[j] = d_order[j - 1u64]
             j -= 1u64
         }
-        order[j] = key
+        d_order[j] = key
     }
 
     let out: Vec<ObliquePlanarOp> = []
     let pfx = if is_op2 { "OBL2" } else { "OBL1" }
-    for k in 0..m {
-        if out.len() >= max_faces { break }
-        let ci = order[k]
-        if areas[ci] < 0.10 { break }
-        if tri_lists[ci].len() < 2u64 && areas[ci] < 0.35 { continue }
-        let ax = build_work_axis("${pfx}_${out.len() + 1}", dirs[ci], is_op2, false, true)
-        if ax.tilt_a_deg > 93.0 { continue }
-        let bb = axis_stock_bbox(stock_dx, stock_dy, stock_dz, wp_origin, ax)
-        let w_top = bb.5 + 0.5
+    let max_ops = if max_faces >= 80u64 { 160u64 } else { max_faces }
+    let max_dirs = max_faces
+    let dirs_used: u64 = 0u64
 
-        // Project cluster triangles into `ax` frame and compute exact face plane `w_face`.
-        let w_sum: f64 = 0.0
-        let w_cnt: f64 = 0.0
-        let c_regs: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
-        for idx in tri_lists[ci] {
+    // Pass 2 (Inner multi-depth clustering per unique normal `n`, top-to-bottom):
+    // project triangles into `ax` and build ONE `RsTriGrid2D` per direction, process co-normal
+    // planes in descending `w_face` order, and lower local stock ceiling under already-cleared
+    // shallower pockets of the same direction.
+    for dk in 0..nd {
+        if out.len() >= max_ops || dirs_used >= max_dirs { break }
+        let di = d_order[dk]
+        if dir_areas[di] < 0.10 { break }
+        let ax = build_work_axis("${pfx}_${dirs_used + 1}", dirs[di], is_op2, false, true)
+        if ax.tilt_a_deg > 93.0 { continue }
+
+        // Inner cluster triangles of direction `di` by plane depth `w_face` within `0.04mm`.
+        let p_offs: Vec<f64> = []
+        let p_areas: Vec<f64> = []
+        let p_tris: Vec<Vec<u64>> = []
+        for idx in dir_tris[di] {
             let t = tris[idx]
-            let da = t.a.sub_pt(wp_origin)
-            let db = t.b.sub_pt(wp_origin)
-            let dc = t.c.sub_pt(wp_origin)
-            let wa = da.dot(ax.w_dir); let wb = db.dot(ax.w_dir); let wc = dc.dot(ax.w_dir)
-            w_sum += wa + wb + wc
-            w_cnt += 3.0
-            let lp: Vec<d2cnc_brep_core.geom.Pt2> = [
-                d2cnc_brep_core.geom.Pt2.new(da.dot(ax.u_dir), da.dot(ax.v_dir)),
-                d2cnc_brep_core.geom.Pt2.new(db.dot(ax.u_dir), db.dot(ax.v_dir)),
-                d2cnc_brep_core.geom.Pt2.new(dc.dot(ax.u_dir), dc.dot(ax.v_dir)),
-            ]
-            let sa = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(lp.view_of())
-            if sa.abs() >= 1e-4 {
-                c_regs.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
-                    outer: if sa < 0.0 { rs_reverse_pt2_vec(lp.view_of()) } else { lp },
-                    holes: [],
-                })
+            let wa = t.a.sub_pt(wp_origin).dot(ax.w_dir)
+            let wb = t.b.sub_pt(wp_origin).dot(ax.w_dir)
+            let wc = t.c.sub_pt(wp_origin).dot(ax.w_dir)
+            let w_cur = (wa + wb + wc) / 3.0
+            if (wa - w_cur).abs() > 0.03 || (wb - w_cur).abs() > 0.03 || (wc - w_cur).abs() > 0.03 { continue }
+            let p_m = false
+            for ci in 0..p_offs.len() {
+                if (p_offs[ci] - w_cur).abs() <= 0.04 {
+                    let na = p_areas[ci] + t.area
+                    p_offs[ci] = (p_offs[ci] * p_areas[ci] + w_cur * t.area) / na
+                    p_areas[ci] = na
+                    p_tris[ci].push(idx)
+                    p_m = true
+                    break
+                }
+            }
+            if !p_m {
+                p_offs.push(w_cur)
+                p_areas.push(t.area)
+                p_tris.push([idx])
             }
         }
-        if c_regs.is_empty() || w_cnt < 1.0 { continue }
-        let w_face = w_sum / w_cnt
-        let depth = w_top - w_face
-        if depth < 0.05 || depth > 120.0 { continue }
-
-        let face_regs = union_regions_with_holes(c_regs.view_of())
-        if face_regs.is_empty() { continue }
-
-        // Compute cluster bbox for shadow filtering (vise-jaw clearance is checked per-region below).
-        let fx0 = std.f64.INFINITY; let fx1 = std.f64.NEG_INFINITY
-        let fy0 = std.f64.INFINITY; let fy1 = std.f64.NEG_INFINITY
-        for r in face_regs {
-            let rbb = rs_pt2_bbox(r.outer.view_of())
-            if rbb.0 < fx0 { fx0 = rbb.0 }
-            if rbb.1 > fx1 { fx1 = rbb.1 }
-            if rbb.2 < fy0 { fy0 = rbb.2 }
-            if rbb.3 > fy1 { fy1 = rbb.3 }
+        let valid_planes: Vec<u64> = []
+        let w_min_dir = std.f64.INFINITY
+        for ci in 0..p_offs.len() {
+            if p_areas[ci] < 0.10 { continue }
+            if p_tris[ci].len() < 2u64 && p_areas[ci] < 0.35 { continue }
+            valid_planes.push(ci)
+            if p_offs[ci] < w_min_dir { w_min_dir = p_offs[ci] }
+        }
+        if valid_planes.is_empty() { continue }
+        // Sort co-normal planes DESCENDING by `w_face` (top-to-bottom clearing order!).
+        let np = valid_planes.len()
+        for i in 1..np {
+            let key = valid_planes[i]
+            let j = i
+            while j > 0u64 && p_offs[valid_planes[j - 1u64]] < p_offs[key] {
+                valid_planes[j] = valid_planes[j - 1u64]
+                j -= 1u64
+            }
+            valid_planes[j] = key
         }
 
-        // Strict `0`-gouge upper shadow: subtract ALL mesh geometry above `w_face + 0.008mm`.
-        let w_clip = w_face + 0.008
-        let f_bb = (fx0, fx1, fy0, fy1)
-        let f_grids: Vec<RsLoopGrid> = Vec.with_capacity(face_regs.len())
-        for fi in 0..face_regs.len() { f_grids.push(rs_build_loop_grid(face_regs[fi].outer.view_of())) }
-        let shadows: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+        let bb = axis_stock_bbox(stock_dx, stock_dy, stock_dz, wp_origin, ax)
+        let w_top = bb.5 + 0.5
+        // Single `O(N_tris)` projection for this direction, discarding geometry strictly below
+        // `w_min_dir + 0.004mm` before building ONE spatial `RsTriGrid2D`.
+        let ax_tris: Vec<Tri3> = []
         for t in tris {
             let da = t.a.sub_pt(wp_origin)
             let db = t.b.sub_pt(wp_origin)
             let dc = t.c.sub_pt(wp_origin)
             let wa = da.dot(ax.w_dir); let wb = db.dot(ax.w_dir); let wc = dc.dot(ax.w_dir)
-            if std.f64.max(wa, std.f64.max(wb, wc)) <= w_clip { continue }
+            if std.f64.max(wa, std.f64.max(wb, wc)) <= w_min_dir + 0.004 { continue }
             let pa = d2cnc_brep_core.geom.Pt3.new(da.dot(ax.u_dir), da.dot(ax.v_dir), wa)
             let pb = d2cnc_brep_core.geom.Pt3.new(db.dot(ax.u_dir), db.dot(ax.v_dir), wb)
             let pc = d2cnc_brep_core.geom.Pt3.new(dc.dot(ax.u_dir), dc.dot(ax.v_dir), wc)
-            let sx0 = std.f64.min(pa.x, std.f64.min(pb.x, pc.x))
-            let sx1 = std.f64.max(pa.x, std.f64.max(pb.x, pc.x))
-            let sy0 = std.f64.min(pa.y, std.f64.min(pb.y, pc.y))
-            let sy1 = std.f64.max(pa.y, std.f64.max(pb.y, pc.y))
-            let sbb = (sx0, sx1, sy0, sy1)
-            if !rs_bbox_overlaps(sbb, f_bb, 0.02) { continue }
-            let t_ax = Tri3 { a: pa, b: pb, c: pc, normal: d2cnc_brep_core.geom.Vec3.unit_z(), area: t.area, is_planar: false }
-            let proj = clip_tri_above_w_proj2d(t_ax, w_clip)
-            if proj.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(proj.view_of()).abs() > 1e-4 {
-                let pbb = rs_pt2_bbox(proj.view_of())
-                let hits_face = false
-                for fi in 0..face_regs.len() {
-                    if rs_poly_overlaps_hole_grid(proj.view_of(), pbb, f_grids[fi]) {
-                        hits_face = true
-                        break
-                    }
-                }
-                if hits_face {
-                    shadows.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
-                        outer: proj,
+            ax_tris.push(Tri3 { a: pa, b: pb, c: pc, normal: d2cnc_brep_core.geom.Vec3.unit_z(), area: t.area, is_planar: false })
+        }
+        let ax_grid = if ax_tris.len() > 256u64 {
+            rs_build_tri_grid_2d(ax_tris.view_of())
+        } else {
+            RsTriGrid2D {}
+        }
+
+        // Running cleared ceiling from shallower island-free pockets along this exact normal `n`.
+        let cleared_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+        let cleared_bbs: Vec<(f64, f64, f64, f64)> = []
+        let cleared_ws: Vec<f64> = []
+        let cleared_rads: Vec<f64> = []
+        let emitted_this_dir = false
+
+        for pk in 0..np {
+            if out.len() >= max_ops { break }
+            let ci = valid_planes[pk]
+            // Project cluster triangles into `ax` frame and compute exact face plane `w_face`.
+            let w_sum: f64 = 0.0
+            let w_cnt: f64 = 0.0
+            let c_regs: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+            for idx in p_tris[ci] {
+                let t = tris[idx]
+                let da = t.a.sub_pt(wp_origin)
+                let db = t.b.sub_pt(wp_origin)
+                let dc = t.c.sub_pt(wp_origin)
+                let wa = da.dot(ax.w_dir); let wb = db.dot(ax.w_dir); let wc = dc.dot(ax.w_dir)
+                w_sum += wa + wb + wc
+                w_cnt += 3.0
+                let lp: Vec<d2cnc_brep_core.geom.Pt2> = [
+                    d2cnc_brep_core.geom.Pt2.new(da.dot(ax.u_dir), da.dot(ax.v_dir)),
+                    d2cnc_brep_core.geom.Pt2.new(db.dot(ax.u_dir), db.dot(ax.v_dir)),
+                    d2cnc_brep_core.geom.Pt2.new(dc.dot(ax.u_dir), dc.dot(ax.v_dir)),
+                ]
+                let sa = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(lp.view_of())
+                if sa.abs() >= 1e-4 {
+                    c_regs.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                        outer: if sa < 0.0 { rs_reverse_pt2_vec(lp.view_of()) } else { lp },
                         holes: [],
                     })
                 }
             }
-        }
+            if c_regs.is_empty() || w_cnt < 1.0 { continue }
+            let w_face = w_sum / w_cnt
+            let depth = w_top - w_face
+            if depth < 0.05 || depth > 120.0 { continue }
 
-        // Compute `free_regs = face_regs \ shadows` (exact first, local per-region fallback before full raster).
-        let free_regs: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
-        let obl_raster_cell: f64 = 0.0
-        if shadows.is_empty() {
-            free_regs = rs_clone_regions(face_regs.view_of())
-        } else {
-            let sub_ok = false
-            let obl_exact_lim = std.f64.max(cfg.max_overhang_exact_tris.to_f64(), 1600.0).to_u64()
-            if shadows.len() <= obl_exact_lim {
-                let sh_u = union_regions_with_holes(shadows.view_of())
-                let cur = rs_clone_regions(face_regs.view_of())
-                let ok_all = true
-                for ri in 0..sh_u.len() {
-                    if cur.is_empty() { break }
-                    let subj = regions_to_loop_vec(cur.view_of())
-                    let clip = region_to_loop_vec(sh_u[ri])
-                    match d2cnc_brep_core.section_bool2d.boolean_2d(subj.clone(), clip, .Difference) {
-                        .Ok(diffs) => {
-                            let nxt: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
-                            for dr in diffs {
-                                if dr.outer.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(dr.outer.view_of()).abs() >= 0.25 {
-                                    nxt.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
-                                        outer: rs_ensure_winding(dr.outer.view_of(), true),
-                                        holes: rs_clone_holes(dr.holes.view_of()),
-                                    })
-                                }
-                            }
-                            cur = nxt
-                        }
-                        .Err(_) => {
-                            if !sh_u[ri].holes.is_empty() {
-                                ok_all = false
-                                break
-                            }
-                            let one_reg: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = [rs_clone_region(sh_u[ri])]
-                            let rbb1 = rs_pt2_bbox(sh_u[ri].outer.view_of())
-                            let cell1 = std.f64.max(std.f64.max(rbb1.1 - rbb1.0, rbb1.3 - rbb1.2) / 256.0, 0.01)
-                            if cell1 > obl_raster_cell { obl_raster_cell = cell1 }
-                            let sh_one = rs_conservative_cell_cover_ex(one_reg.view_of(), 256i64, 0.01, true)
-                            let one_clip = regions_to_loop_vec(sh_one.view_of())
-                            match d2cnc_brep_core.section_bool2d.boolean_2d(subj, one_clip, .Difference) {
-                                .Ok(diffs) => {
-                                    let nxt: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
-                                    for dr in diffs {
-                                        if dr.outer.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(dr.outer.view_of()).abs() >= 0.25 {
-                                            nxt.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
-                                                outer: rs_ensure_winding(dr.outer.view_of(), true),
-                                                holes: rs_clone_holes(dr.holes.view_of()),
-                                            })
-                                        }
+            let face_regs = union_regions_with_holes(c_regs.view_of())
+            if face_regs.is_empty() { continue }
+
+            // Compute cluster bbox for shadow filtering (vise-jaw clearance is checked per-region below).
+            let fx0 = std.f64.INFINITY; let fx1 = std.f64.NEG_INFINITY
+            let fy0 = std.f64.INFINITY; let fy1 = std.f64.NEG_INFINITY
+            for r in face_regs {
+                let rbb = rs_pt2_bbox(r.outer.view_of())
+                if rbb.0 < fx0 { fx0 = rbb.0 }
+                if rbb.1 > fx1 { fx1 = rbb.1 }
+                if rbb.2 < fy0 { fy0 = rbb.2 }
+                if rbb.3 > fy1 { fy1 = rbb.3 }
+            }
+
+            // Strict `0`-gouge upper shadow: subtract ALL mesh geometry above `w_face + 0.008mm`.
+            let w_clip = w_face + 0.008
+            let f_bb = (fx0, fx1, fy0, fy1)
+            let f_grids: Vec<RsLoopGrid> = Vec.with_capacity(face_regs.len())
+            for fi in 0..face_regs.len() { f_grids.push(rs_build_loop_grid(face_regs[fi].outer.view_of())) }
+            let shadows = rs_collect_oblique_shadows_grid(
+                ax_tris.view_of(), ax_grid, w_clip, f_bb, face_regs.view_of(), f_grids.view_of(),
+            )
+
+            // Compute `free_regs = face_regs \ shadows` (exact first, local per-region fallback before full raster).
+            let free_regs: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+            let obl_raster_cell: f64 = 0.0
+            if shadows.is_empty() {
+                free_regs = rs_clone_regions(face_regs.view_of())
+            } else {
+                let sub_ok = false
+                let obl_exact_lim = std.f64.max(cfg.max_overhang_exact_tris.to_f64(), 1600.0).to_u64()
+                if shadows.len() <= obl_exact_lim {
+                    let sh_u = union_regions_with_holes(shadows.view_of())
+                    let cur = rs_clone_regions(face_regs.view_of())
+                    let ok_all = true
+                    for ri in 0..sh_u.len() {
+                        if cur.is_empty() { break }
+                        let subj = regions_to_loop_vec(cur.view_of())
+                        let clip = region_to_loop_vec(sh_u[ri])
+                        match d2cnc_brep_core.section_bool2d.boolean_2d(subj.clone(), clip, .Difference) {
+                            .Ok(diffs) => {
+                                let nxt: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+                                for dr in diffs {
+                                    if dr.outer.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(dr.outer.view_of()).abs() >= 0.25 {
+                                        nxt.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                                            outer: rs_ensure_winding(dr.outer.view_of(), true),
+                                            holes: rs_clone_holes(dr.holes.view_of()),
+                                        })
                                     }
-                                    cur = nxt
                                 }
-                                .Err(_) => {
+                                cur = nxt
+                            }
+                            .Err(_) => {
+                                if !sh_u[ri].holes.is_empty() {
                                     ok_all = false
                                     break
                                 }
-                            }
-                        }
-                    }
-                }
-                if ok_all {
-                    free_regs = cur
-                    sub_ok = true
-                }
-            }
-            if !sub_ok {
-                let span = std.f64.max(fx1 - fx0, fy1 - fy0)
-                let cells: i64 = rs_clamp((span / 0.08).ceil(), 128.0, 480.0).to_i64()
-                let sh_cell = std.f64.max(span / cells.to_f64(), 0.02)
-                if sh_cell > obl_raster_cell { obl_raster_cell = sh_cell }
-                let sh_cov = rs_conservative_cell_cover_ex(shadows.view_of(), cells, 0.02, true)
-                let subj = regions_to_loop_vec(face_regs.view_of())
-                let clip = regions_to_loop_vec(sh_cov.view_of())
-                match d2cnc_brep_core.section_bool2d.boolean_2d(subj, clip, .Difference) {
-                    .Ok(diffs) => {
-                        for dr in diffs {
-                            if dr.outer.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(dr.outer.view_of()).abs() >= 0.25 {
-                                free_regs.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
-                                    outer: rs_ensure_winding(dr.outer.view_of(), true),
-                                    holes: rs_clone_holes(dr.holes.view_of()),
-                                })
-                            }
-                        }
-                    }
-                    .Err(_) => {}
-                }
-            }
-        }
-
-        for fr in free_regs {
-            let simp = rs_simplify_closed_collinear(fr.outer.view_of(), 0.008, 0.010)
-            if simp.len() < 3u64 { continue }
-            let rbb = rs_pt2_bbox(simp.view_of())
-            let rz_lo = wp_origin.z + rbb.2 * ax.v_dir.z + w_face * ax.w_dir.z
-            let rz_hi = wp_origin.z + rbb.3 * ax.v_dir.z + w_face * ax.w_dir.z
-            let vise_lim = vise_z + 0.25
-            let clipped_vise = false
-            let v_cut: f64 = 0.0
-            let keep_v_hi = true
-            if std.f64.min(rz_lo, rz_hi) < vise_lim {
-                // Full-height oblique walls straddling `vise_lim`:
-                // 1. Never half-plane-clip regions with interior `.holes` (islands could fall
-                //    outside the clipped boundary and invert even-odd parity!).
-                // 2. If the opposite setup clears 100% of this wall unclipped, defer the entire
-                //    wall to the opposite setup (zero coplanar Op1/Op2 seam!).
-                // 3. Only split-clip hole-free walls spanning top-to-bottom, stopping cleanly at
-                //    midplane `-0.5 * stock_dz` so Op 1 and Op 2 meet without overlapping!
-                if !fr.holes.is_empty() { continue }
-                // Only near-vertical walls (`|w.z| <= 0.05`) are reachable from the opposite setup;
-                // upward-tilted faces (`w.z > 0.05`) point downward (`n.z < -0.05`) after flipping
-                // and must NOT be deferred to the opposite setup or truncated at midplane!
-                let can_opp_reach = ax.w_dir.z <= 0.05
-                let opp_covers_all = can_opp_reach && (if !is_op2 {
-                    cfg.enable_op2_flip && std.f64.max(rz_lo, rz_hi) <= -2.25
-                } else {
-                    std.f64.max(rz_lo, rz_hi) <= -8.25
-                })
-                let split_z = if can_opp_reach {
-                    std.f64.max(vise_lim, -0.5 * stock_dz)
-                } else {
-                    vise_lim
-                }
-                if opp_covers_all || std.f64.max(rz_lo, rz_hi) <= split_z + 0.35 || ax.v_dir.z.abs() <= 0.05 {
-                    continue
-                }
-                v_cut = (split_z - wp_origin.z - w_face * ax.w_dir.z) / ax.v_dir.z
-                keep_v_hi = ax.v_dir.z > 0.0
-                simp = rs_clip_poly_y_halfplane(simp.view_of(), v_cut, keep_v_hi)
-                if simp.len() < 3u64 || !rs_is_simple_loop_strict(simp.view_of(), 4096u64) { continue }
-                rbb = rs_pt2_bbox(simp.view_of())
-                clipped_vise = true
-            }
-            let fa = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of()).abs()
-            if fa < 0.08 { continue }
-            let h_span = rs_loop_min_span(simp.view_of())
-            let dia = if fa >= 0.35 {
-                pick_standard_end_mill_dia(h_span, std.f64.max(cfg.min_tool_dia_mm, 0.5))
-            } else {
-                0.0
-            }
-            // Per-region local IPW ceiling: size chamfer prism from `min(dx, dy)` (bevel width,
-            // never strip length!) and exact polygon-distance holder obstacle over THIS region only.
-            let r_loc_top = rs_oblique_local_stock_top(
-                stock_dx, stock_dy, stock_dz, wp_origin, ax.clone(), rbb.0, rbb.1, rbb.2, rbb.3, bb.5,
-            )
-            let obs_d = if dia > 0.0 { dia } else { 2.0 }
-            let r_part_obs = rs_local_holder_obstacle_w_axis_poly(
-                tris, wp_origin, ax.clone(), rbb, simp.view_of(), w_face, obs_d,
-            )
-            let bevel_prism_h = rs_clamp(std.f64.min(rbb.1 - rbb.0, rbb.3 - rbb.2) * 0.5 + 1.0, 1.0, 8.0)
-            let reg_w_top = std.f64.max(
-                std.f64.min(r_loc_top + 0.5, std.f64.max(r_part_obs + 0.5, w_face + bevel_prism_h)),
-                w_face + 0.25,
-            )
-            let reg_depth = reg_w_top - w_face
-            if reg_depth < 0.05 || reg_depth > 120.0 { continue }
-
-            let bnd_out = rs_ensure_winding(simp.view_of(), true)
-            let bnd_set: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(bnd_out.view_of())]
-            let isls: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
-            for hi in 0..fr.holes.len() {
-                let hp = fr.holes[hi].view_of()
-                let hp_use = if clipped_vise {
-                    rs_clip_poly_y_halfplane(hp, v_cut, keep_v_hi)
-                } else {
-                    rs_clone_pt2_vec(hp)
-                }
-                if hp_use.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(hp_use.view_of()).abs() >= 0.05 {
-                    let hp_ccw = rs_ensure_winding(hp_use.view_of(), true)
-                    // Simplify rasterized oblique shadow keep-out islands strictly outward (`0`-gouge
-                    // coverage of every original shadow vertex + strictly inside `bnd_out`).
-                    if obl_raster_cell > 0.0 && hp_ccw.len() >= 24u64 {
-                        let obl_tooth_cap = std.f64.max(0.32, std.f64.min(0.85 * obl_raster_cell, 2.0))
-                        let simp_base = rs_simplify_raster_staircase_outward_ccw_ex(hp_ccw.view_of(), obl_raster_cell, obl_tooth_cap)
-                        // Second-order coarse-raster sawtooth compaction (`obl_raster_cell > 0.08mm`):
-                        // collapse residual ~0.7*cell sawteeth strictly outward (`d_left >= -0.0002`),
-                        // falling back to 1st-pass `simp_base` if the coarser envelope ever touches `bnd_out`.
-                        let cands: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
-                        if obl_raster_cell > 0.08 && simp_base.len() >= 32u64 {
-                            let obl_env_tol = std.f64.min(0.85 * obl_raster_cell, 0.65)
-                            let simp_c = rs_clone_pt2_vec(simp_base.view_of())
-                            for _ in 0..3u64 {
-                                let nxt_c = rs_simplify_closed_outward_ccw(simp_c.view_of(), obl_env_tol, 0.004)
-                                if nxt_c.len() >= 3u64 && nxt_c.len() < simp_c.len() && rs_is_clean_simple_island(nxt_c.view_of()) {
-                                    simp_c = nxt_c
-                                } else {
-                                    break
-                                }
-                            }
-                            if simp_c.len() < simp_base.len() {
-                                cands.push(simp_c)
-                            }
-                        }
-                        cands.push(simp_base)
-                        for simp_h in cands {
-                            if simp_h.len() >= 3u64 && simp_h.len() < hp_ccw.len() && rs_is_clean_simple_island(simp_h.view_of()) {
-                                let s_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(simp_h.view_of())]
-                                let s_bbs: Vec<(f64, f64, f64, f64)> = [rs_pt2_bbox(simp_h.view_of())]
-                                if rs_loop_contained_in_union(hp_ccw.view_of(), s_loops.view_of(), s_bbs.view_of(), 0.002) {
-                                    let in_bnd = true
-                                    for sp in simp_h {
-                                        if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(sp, bnd_set.clone(), 1e-4) is .Outside {
-                                            in_bnd = false
-                                            break
+                                let one_reg: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = [rs_clone_region(sh_u[ri])]
+                                let rbb1 = rs_pt2_bbox(sh_u[ri].outer.view_of())
+                                let cell1 = std.f64.max(std.f64.max(rbb1.1 - rbb1.0, rbb1.3 - rbb1.2) / 256.0, 0.01)
+                                if cell1 > obl_raster_cell { obl_raster_cell = cell1 }
+                                let sh_one = rs_conservative_cell_cover_ex(one_reg.view_of(), 256i64, 0.01, true)
+                                let one_clip = regions_to_loop_vec(sh_one.view_of())
+                                match d2cnc_brep_core.section_bool2d.boolean_2d(subj, one_clip, .Difference) {
+                                    .Ok(diffs) => {
+                                        let nxt: Vec<d2cnc_brep_core.section_bool2d.PolyRegion2D> = []
+                                        for dr in diffs {
+                                            if dr.outer.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(dr.outer.view_of()).abs() >= 0.25 {
+                                                nxt.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                                                    outer: rs_ensure_winding(dr.outer.view_of(), true),
+                                                    holes: rs_clone_holes(dr.holes.view_of()),
+                                                })
+                                            }
                                         }
+                                        cur = nxt
                                     }
-                                    if in_bnd {
-                                        hp_ccw = simp_h.clone()
+                                    .Err(_) => {
+                                        ok_all = false
                                         break
                                     }
                                 }
                             }
                         }
                     }
-                    isls.push(hp_ccw)
+                    if ok_all {
+                        free_regs = cur
+                        sub_ok = true
+                    }
+                }
+                if !sub_ok {
+                    let span = std.f64.max(fx1 - fx0, fy1 - fy0)
+                    let cells: i64 = rs_clamp((span / 0.08).ceil(), 128.0, 480.0).to_i64()
+                    let sh_cell = std.f64.max(span / cells.to_f64(), 0.02)
+                    if sh_cell > obl_raster_cell { obl_raster_cell = sh_cell }
+                    let sh_cov = rs_conservative_cell_cover_ex(shadows.view_of(), cells, 0.02, true)
+                    let subj = regions_to_loop_vec(face_regs.view_of())
+                    let clip = regions_to_loop_vec(sh_cov.view_of())
+                    match d2cnc_brep_core.section_bool2d.boolean_2d(subj, clip, .Difference) {
+                        .Ok(diffs) => {
+                            for dr in diffs {
+                                if dr.outer.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(dr.outer.view_of()).abs() >= 0.25 {
+                                    free_regs.push(d2cnc_brep_core.section_bool2d.PolyRegion2D {
+                                        outer: rs_ensure_winding(dr.outer.view_of(), true),
+                                        holes: rs_clone_holes(dr.holes.view_of()),
+                                    })
+                                }
+                            }
+                        }
+                        .Err(_) => {}
+                    }
                 }
             }
-            // Open-sky & one-sided shoulder-clear bevel clearing (0-gouge half-space prism theorem):
-            // try symmetric expansion first; if blocked on one side by a shoulder wall, shift the
-            // cutter strictly onto the open-sky side (`+0.02mm` wall inset) while verifying zero
-            // part geometry exists above `w_face + 0.012mm` anywhere inside the swept prism.
-            // When axis-aligned expansion is blocked on a diagonally rotated strip, fall back to
-            // the exact minimum-width Oriented Bounding Box (OBB) along the strip's own long axis!
-            let has_legal_exact_dia = dia > 0.0 &&
-                reg_depth <= d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * dia - rs_law3_rc_pad(dia)
-            let need_open_upsize = !has_legal_exact_dia || h_span < 1.8 || (reg_depth > 7.5 * dia) ||
-                (dia < 4.0 && rs_hole_max_concave_cusp(simp.view_of(), dia) > 0.04)
-            let used_open_box = false
-            if isls.is_empty() && need_open_upsize {
-                let cand_ds: [f64; 11] = [12.0, 10.0, 8.0, 6.0, 4.0, 3.0, 2.0, 1.5, 1.0, 0.8, 0.5]
-                let cand_ds_asc: [f64; 11] = [0.5, 0.8, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 10.0, 12.0]
-                // Phase 1: open-ended boxes (0: symmetric open-sky; 1..4: one-sided shoulder-clear
-                // with open ends — zero end-wall corner fillets, so largest rigid cutter wins).
-                for cd in cand_ds {
-                    if cd < cfg.min_tool_dia_mm { continue }
-                    let rc_p = rs_law3_rc_pad(cd)
-                    if reg_depth > d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * cd - rc_p { continue }
-                    let r = 0.5 * cd
-                    let e = r + 0.15
-                    let w_in = 0.025
-                    let boxes: [(f64, f64, f64, f64); 5] = [
-                        (rbb.0 - e, rbb.1 + e, rbb.2 - e, rbb.3 + e),
-                        (rbb.0 + w_in, rbb.1 + 2.0 * e, rbb.2 - e, rbb.3 + e),
-                        (rbb.0 - 2.0 * e, rbb.1 - w_in, rbb.2 - e, rbb.3 + e),
-                        (rbb.0 - e, rbb.1 + e, rbb.2 + w_in, rbb.3 + 2.0 * e),
-                        (rbb.0 - e, rbb.1 + e, rbb.2 - 2.0 * e, rbb.3 - w_in),
-                    ]
-                    for bi in 0..5u64 {
-                        if (bi == 1u64 || bi == 2u64) && (rbb.1 - rbb.0) >= cd + 0.3 { continue }
-                        if (bi == 3u64 || bi == 4u64) && (rbb.3 - rbb.2) >= cd + 0.3 { continue }
-                        let exp_rect = boxes[bi]
-                        if (exp_rect.1 - exp_rect.0) < cd + 0.05 || (exp_rect.3 - exp_rect.2) < cd + 0.05 { continue }
-                        let bz_lo = wp_origin.z + exp_rect.2 * ax.v_dir.z + w_face * ax.w_dir.z
-                        let bz_hi = wp_origin.z + exp_rect.3 * ax.v_dir.z + w_face * ax.w_dir.z
-                        if std.f64.min(bz_lo, bz_hi) < vise_lim { continue }
-                        let pad_chk = if bi == 0u64 { 0.05 } else { 0.015 }
-                        if !rs_has_tri_above_w_in_rect(tris, wp_origin, ax.clone(), w_face + 0.012, exp_rect, pad_chk) {
-                            let rect_pts: Vec<d2cnc_brep_core.geom.Pt2> = [
-                                d2cnc_brep_core.geom.Pt2.new(exp_rect.0, exp_rect.2),
-                                d2cnc_brep_core.geom.Pt2.new(exp_rect.1, exp_rect.2),
-                                d2cnc_brep_core.geom.Pt2.new(exp_rect.1, exp_rect.3),
-                                d2cnc_brep_core.geom.Pt2.new(exp_rect.0, exp_rect.3),
-                            ]
-                            dia = cd
-                            bnd_out = rect_pts
-                            used_open_box = true
+
+            for fr in free_regs {
+                if out.len() >= max_ops { break }
+                let simp = rs_simplify_closed_collinear(fr.outer.view_of(), 0.008, 0.010)
+                if simp.len() < 3u64 { continue }
+                let rbb = rs_pt2_bbox(simp.view_of())
+                let rz_lo = wp_origin.z + rbb.2 * ax.v_dir.z + w_face * ax.w_dir.z
+                let rz_hi = wp_origin.z + rbb.3 * ax.v_dir.z + w_face * ax.w_dir.z
+                let vise_lim = vise_z + 0.25
+                let clipped_vise = false
+                let v_cut: f64 = 0.0
+                let keep_v_hi = true
+                if std.f64.min(rz_lo, rz_hi) < vise_lim {
+                    if !fr.holes.is_empty() { continue }
+                    let can_opp_reach = ax.w_dir.z <= 0.05
+                    let opp_covers_all = can_opp_reach && (if !is_op2 {
+                        cfg.enable_op2_flip && std.f64.max(rz_lo, rz_hi) <= -2.25
+                    } else {
+                        std.f64.max(rz_lo, rz_hi) <= -8.25
+                    })
+                    let split_z = if can_opp_reach {
+                        std.f64.max(vise_lim, -0.5 * stock_dz)
+                    } else {
+                        vise_lim
+                    }
+                    if opp_covers_all || std.f64.max(rz_lo, rz_hi) <= split_z + 0.35 || ax.v_dir.z.abs() <= 0.05 {
+                        continue
+                    }
+                    v_cut = (split_z - wp_origin.z - w_face * ax.w_dir.z) / ax.v_dir.z
+                    keep_v_hi = ax.v_dir.z > 0.0
+                    simp = rs_clip_poly_y_halfplane(simp.view_of(), v_cut, keep_v_hi)
+                    if simp.len() < 3u64 || !rs_is_simple_loop_strict(simp.view_of(), 4096u64) { continue }
+                    rbb = rs_pt2_bbox(simp.view_of())
+                    clipped_vise = true
+                }
+                let fa = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of()).abs()
+                if fa < 0.08 { continue }
+                let h_span = rs_loop_min_span(simp.view_of())
+                let dia = if fa >= 0.35 {
+                    pick_standard_end_mill_dia(h_span, std.f64.max(cfg.min_tool_dia_mm, 0.5))
+                } else {
+                    0.0
+                }
+                // Per-region local IPW ceiling: size chamfer prism from `min(dx, dy)` and exact
+                // polygon-distance holder obstacle over THIS region using `ax_grid`, and lower
+                // local raw-stock ceiling when a shallower co-normal pocket already cleared above it.
+                let r_loc_top = rs_oblique_local_stock_top(
+                    stock_dx, stock_dy, stock_dz, wp_origin, ax.clone(), rbb.0, rbb.1, rbb.2, rbb.3, bb.5,
+                )
+                for cli in 0..cleared_loops.len() {
+                    let cw = cleared_ws[cli]
+                    if cw <= w_face + 0.02 || cw >= r_loc_top { continue }
+                    let cbb = cleared_bbs[cli]
+                    let crad = cleared_rads[cli]
+                    if rbb.0 < cbb.0 + crad || rbb.1 > cbb.1 - crad || rbb.2 < cbb.2 + crad || rbb.3 > cbb.3 - crad { continue }
+                    let clp = cleared_loops[cli].view_of()
+                    let all_in = true
+                    for sp in simp {
+                        if !rs_pt_in_poly_ray(sp.x, sp.y, clp) || rs_min_dist_to_poly(sp.x, sp.y, clp) < crad {
+                            all_in = false
                             break
                         }
                     }
-                    if used_open_box { break }
+                    if all_in {
+                        r_loc_top = std.f64.min(r_loc_top, cw)
+                    }
                 }
-                // Phase 2: end-wall-clamped one-sided boxes (ONLY when exact polygon has no
-                // Law-3-legal cutter; pick smallest rigid cutter to minimize end-wall fillets!).
-                if !used_open_box && !has_legal_exact_dia {
-                    for cd in cand_ds_asc {
+                let obs_d = if dia > 0.0 { dia } else { 2.0 }
+                let r_part_obs = rs_local_holder_obstacle_w_grid(
+                    ax_tris.view_of(), ax_grid, rbb, simp.view_of(), w_face, obs_d,
+                )
+                let bevel_prism_h = rs_clamp(std.f64.min(rbb.1 - rbb.0, rbb.3 - rbb.2) * 0.5 + 1.0, 1.0, 8.0)
+                let reg_w_top = std.f64.max(
+                    std.f64.min(r_loc_top + 0.5, std.f64.max(r_part_obs + 0.5, w_face + bevel_prism_h)),
+                    w_face + 0.25,
+                )
+                let reg_depth = reg_w_top - w_face
+                if reg_depth < 0.05 || reg_depth > 120.0 { continue }
+
+                let bnd_out = rs_ensure_winding(simp.view_of(), true)
+                let bnd_set: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(bnd_out.view_of())]
+                let isls: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+                for hi in 0..fr.holes.len() {
+                    let hp = fr.holes[hi].view_of()
+                    let hp_use = if clipped_vise {
+                        rs_clip_poly_y_halfplane(hp, v_cut, keep_v_hi)
+                    } else {
+                        rs_clone_pt2_vec(hp)
+                    }
+                    if hp_use.len() >= 3u64 && d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(hp_use.view_of()).abs() >= 0.05 {
+                        let hp_ccw = rs_ensure_winding(hp_use.view_of(), true)
+                        if obl_raster_cell > 0.0 && hp_ccw.len() >= 24u64 {
+                            let obl_tooth_cap = std.f64.max(0.32, std.f64.min(0.85 * obl_raster_cell, 2.0))
+                            let simp_base = rs_simplify_raster_staircase_outward_ccw_ex(hp_ccw.view_of(), obl_raster_cell, obl_tooth_cap)
+                            let cands: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+                            if obl_raster_cell > 0.08 && simp_base.len() >= 32u64 {
+                                let obl_env_tol = std.f64.min(0.85 * obl_raster_cell, 0.65)
+                                let simp_c = rs_clone_pt2_vec(simp_base.view_of())
+                                for _ in 0..3u64 {
+                                    let nxt_c = rs_simplify_closed_outward_ccw(simp_c.view_of(), obl_env_tol, 0.004)
+                                    if nxt_c.len() >= 3u64 && nxt_c.len() < simp_c.len() && rs_is_clean_simple_island(nxt_c.view_of()) {
+                                        simp_c = nxt_c
+                                    } else {
+                                        break
+                                    }
+                                }
+                                if simp_c.len() < simp_base.len() {
+                                    cands.push(simp_c)
+                                }
+                            }
+                            cands.push(simp_base)
+                            for simp_h in cands {
+                                if simp_h.len() >= 3u64 && simp_h.len() < hp_ccw.len() && rs_is_clean_simple_island(simp_h.view_of()) {
+                                    let s_loops: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = [rs_clone_pt2_vec(simp_h.view_of())]
+                                    let s_bbs: Vec<(f64, f64, f64, f64)> = [rs_pt2_bbox(simp_h.view_of())]
+                                    if rs_loop_contained_in_union(hp_ccw.view_of(), s_loops.view_of(), s_bbs.view_of(), 0.002) {
+                                        let in_bnd = true
+                                        for sp in simp_h {
+                                            if d2cnc_brep_core.section_bool2d.point_in_poly_set_2d(sp, bnd_set.clone(), 1e-4) is .Outside {
+                                                in_bnd = false
+                                                break
+                                            }
+                                        }
+                                        if in_bnd {
+                                            hp_ccw = simp_h.clone()
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        isls.push(hp_ccw)
+                    }
+                }
+                let has_legal_exact_dia = dia > 0.0 &&
+                    reg_depth <= d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * dia - rs_law3_rc_pad(dia)
+                let need_open_upsize = !has_legal_exact_dia || h_span < 1.8 || (reg_depth > 7.5 * dia) ||
+                    (dia < 4.0 && rs_hole_max_concave_cusp(simp.view_of(), dia) > 0.04)
+                let used_open_box = false
+                if isls.is_empty() && need_open_upsize {
+                    let cand_ds: [f64; 11] = [12.0, 10.0, 8.0, 6.0, 4.0, 3.0, 2.0, 1.5, 1.0, 0.8, 0.5]
+                    let cand_ds_asc: [f64; 11] = [0.5, 0.8, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 10.0, 12.0]
+                    // Phase 1: open-ended boxes (0: symmetric open-sky; 1..4: one-sided shoulder-clear).
+                    for cd in cand_ds {
                         if cd < cfg.min_tool_dia_mm { continue }
                         let rc_p = rs_law3_rc_pad(cd)
                         if reg_depth > d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * cd - rc_p { continue }
                         let r = 0.5 * cd
                         let e = r + 0.15
                         let w_in = 0.025
-                        let cboxes: [(f64, f64, f64, f64); 4] = [
-                            (rbb.0 + w_in, rbb.1 + 2.0 * e, rbb.2 + w_in, rbb.3 - w_in),
-                            (rbb.0 - 2.0 * e, rbb.1 - w_in, rbb.2 + w_in, rbb.3 - w_in),
-                            (rbb.0 + w_in, rbb.1 - w_in, rbb.2 + w_in, rbb.3 + 2.0 * e),
-                            (rbb.0 + w_in, rbb.1 - w_in, rbb.2 - 2.0 * e, rbb.3 - w_in),
+                        let boxes: [(f64, f64, f64, f64); 5] = [
+                            (rbb.0 - e, rbb.1 + e, rbb.2 - e, rbb.3 + e),
+                            (rbb.0 + w_in, rbb.1 + 2.0 * e, rbb.2 - e, rbb.3 + e),
+                            (rbb.0 - 2.0 * e, rbb.1 - w_in, rbb.2 - e, rbb.3 + e),
+                            (rbb.0 - e, rbb.1 + e, rbb.2 + w_in, rbb.3 + 2.0 * e),
+                            (rbb.0 - e, rbb.1 + e, rbb.2 - 2.0 * e, rbb.3 - w_in),
                         ]
-                        for bi in 0..4u64 {
-                            if (bi == 0u64 || bi == 1u64) && (rbb.1 - rbb.0) >= cd + 0.3 { continue }
-                            if (bi == 2u64 || bi == 3u64) && (rbb.3 - rbb.2) >= cd + 0.3 { continue }
-                            let exp_rect = cboxes[bi]
+                        for bi in 0..5u64 {
+                            if (bi == 1u64 || bi == 2u64) && (rbb.1 - rbb.0) >= cd + 0.3 { continue }
+                            if (bi == 3u64 || bi == 4u64) && (rbb.3 - rbb.2) >= cd + 0.3 { continue }
+                            let exp_rect = boxes[bi]
                             if (exp_rect.1 - exp_rect.0) < cd + 0.05 || (exp_rect.3 - exp_rect.2) < cd + 0.05 { continue }
                             let bz_lo = wp_origin.z + exp_rect.2 * ax.v_dir.z + w_face * ax.w_dir.z
                             let bz_hi = wp_origin.z + exp_rect.3 * ax.v_dir.z + w_face * ax.w_dir.z
                             if std.f64.min(bz_lo, bz_hi) < vise_lim { continue }
-                            if !rs_has_tri_above_w_in_rect(tris, wp_origin, ax.clone(), w_face + 0.012, exp_rect, 0.015) {
+                            let pad_chk = if bi == 0u64 { 0.05 } else { 0.015 }
+                            if !rs_has_tri_above_w_in_rect_grid(ax_tris.view_of(), ax_grid, w_face + 0.012, exp_rect, pad_chk) {
                                 let rect_pts: Vec<d2cnc_brep_core.geom.Pt2> = [
                                     d2cnc_brep_core.geom.Pt2.new(exp_rect.0, exp_rect.2),
                                     d2cnc_brep_core.geom.Pt2.new(exp_rect.1, exp_rect.2),
@@ -3629,83 +3953,84 @@ pub fn extract_oblique_planar_ops(
                         }
                         if used_open_box { break }
                     }
-                }
-                if !used_open_box && simp.len() <= 64u64 {
-                    let (otx, oty, ou0, ou1, ov0, ov1) = rs_min_width_obb_2d(simp.view_of())
-                    let aabb_min = std.f64.min(rbb.1 - rbb.0, rbb.3 - rbb.2)
-                    let obb_w = ov1 - ov0
-                    if otx.abs() > 0.05 && oty.abs() > 0.05 && obb_w > 0.05 && obb_w < 0.92 * aabb_min {
-                        let onx = -oty; let ony = otx
-                        let u_rot = ax.u_dir.scale(otx).add(ax.v_dir.scale(oty))
-                        let v_rot = ax.u_dir.scale(onx).add(ax.v_dir.scale(ony))
-                        for cd in cand_ds {
+                    // Phase 2: end-wall-clamped one-sided boxes (ONLY when exact polygon has no legal cutter).
+                    if !used_open_box && !has_legal_exact_dia {
+                        for cd in cand_ds_asc {
                             if cd < cfg.min_tool_dia_mm { continue }
                             let rc_p = rs_law3_rc_pad(cd)
                             if reg_depth > d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * cd - rc_p { continue }
                             let r = 0.5 * cd
                             let e = r + 0.15
                             let w_in = 0.025
-                            let oboxes: [(f64, f64, f64, f64); 5] = [
-                                (ou0 - e, ou1 + e, ov0 - e, ov1 + e),
-                                (ou0 - e, ou1 + e, ov0 + w_in, ov1 + 2.0 * e),
-                                (ou0 - e, ou1 + e, ov0 - 2.0 * e, ov1 - w_in),
-                                (ou0 + w_in, ou1 + 2.0 * e, ov0 - e, ov1 + e),
-                                (ou0 - 2.0 * e, ou1 - w_in, ov0 - e, ov1 + e),
+                            let cboxes: [(f64, f64, f64, f64); 4] = [
+                                (rbb.0 + w_in, rbb.1 + 2.0 * e, rbb.2 + w_in, rbb.3 - w_in),
+                                (rbb.0 - 2.0 * e, rbb.1 - w_in, rbb.2 + w_in, rbb.3 - w_in),
+                                (rbb.0 + w_in, rbb.1 - w_in, rbb.2 + w_in, rbb.3 + 2.0 * e),
+                                (rbb.0 + w_in, rbb.1 - w_in, rbb.2 - 2.0 * e, rbb.3 - w_in),
                             ]
-                            for bi in 0..5u64 {
-                                if (bi == 1u64 || bi == 2u64) && (ov1 - ov0) >= cd + 0.3 { continue }
-                                if (bi == 3u64 || bi == 4u64) && (ou1 - ou0) >= cd + 0.3 { continue }
-                                let orect = oboxes[bi]
-                                if (orect.1 - orect.0) < cd + 0.05 || (orect.3 - orect.2) < cd + 0.05 { continue }
-                                let q0 = d2cnc_brep_core.geom.Pt2.new(orect.0 * otx + orect.2 * onx, orect.0 * oty + orect.2 * ony)
-                                let q1 = d2cnc_brep_core.geom.Pt2.new(orect.1 * otx + orect.2 * onx, orect.1 * oty + orect.2 * ony)
-                                let q2 = d2cnc_brep_core.geom.Pt2.new(orect.1 * otx + orect.3 * onx, orect.1 * oty + orect.3 * ony)
-                                let q3 = d2cnc_brep_core.geom.Pt2.new(orect.0 * otx + orect.3 * onx, orect.0 * oty + orect.3 * ony)
-                                let qy_min = std.f64.min(std.f64.min(q0.y, q1.y), std.f64.min(q2.y, q3.y))
-                                let qy_max = std.f64.max(std.f64.max(q0.y, q1.y), std.f64.max(q2.y, q3.y))
-                                let bz_lo = wp_origin.z + qy_min * ax.v_dir.z + w_face * ax.w_dir.z
-                                let bz_hi = wp_origin.z + qy_max * ax.v_dir.z + w_face * ax.w_dir.z
+                            for bi in 0..4u64 {
+                                if (bi == 0u64 || bi == 1u64) && (rbb.1 - rbb.0) >= cd + 0.3 { continue }
+                                if (bi == 2u64 || bi == 3u64) && (rbb.3 - rbb.2) >= cd + 0.3 { continue }
+                                let exp_rect = cboxes[bi]
+                                if (exp_rect.1 - exp_rect.0) < cd + 0.05 || (exp_rect.3 - exp_rect.2) < cd + 0.05 { continue }
+                                let bz_lo = wp_origin.z + exp_rect.2 * ax.v_dir.z + w_face * ax.w_dir.z
+                                let bz_hi = wp_origin.z + exp_rect.3 * ax.v_dir.z + w_face * ax.w_dir.z
                                 if std.f64.min(bz_lo, bz_hi) < vise_lim { continue }
-                                let opad_chk = if bi == 0u64 { 0.05 } else { 0.015 }
-                                if !rs_has_tri_above_w_in_obb(tris, wp_origin, u_rot, v_rot, ax.w_dir, w_face + 0.012, orect, opad_chk) {
-                                    let qv: Vec<d2cnc_brep_core.geom.Pt2> = [q0, q1, q2, q3]
+                                if !rs_has_tri_above_w_in_rect_grid(ax_tris.view_of(), ax_grid, w_face + 0.012, exp_rect, 0.015) {
+                                    let rect_pts: Vec<d2cnc_brep_core.geom.Pt2> = [
+                                        d2cnc_brep_core.geom.Pt2.new(exp_rect.0, exp_rect.2),
+                                        d2cnc_brep_core.geom.Pt2.new(exp_rect.1, exp_rect.2),
+                                        d2cnc_brep_core.geom.Pt2.new(exp_rect.1, exp_rect.3),
+                                        d2cnc_brep_core.geom.Pt2.new(exp_rect.0, exp_rect.3),
+                                    ]
                                     dia = cd
-                                    bnd_out = rs_ensure_winding(qv.view_of(), true)
+                                    bnd_out = rect_pts
                                     used_open_box = true
                                     break
                                 }
                             }
                             if used_open_box { break }
                         }
-                        if !used_open_box && !has_legal_exact_dia {
-                            for cd in cand_ds_asc {
+                    }
+                    if !used_open_box && simp.len() <= 64u64 {
+                        let (otx, oty, ou0, ou1, ov0, ov1) = rs_min_width_obb_2d(simp.view_of())
+                        let aabb_min = std.f64.min(rbb.1 - rbb.0, rbb.3 - rbb.2)
+                        let obb_w = ov1 - ov0
+                        if otx.abs() > 0.05 && oty.abs() > 0.05 && obb_w > 0.05 && obb_w < 0.92 * aabb_min {
+                            let onx = -oty; let ony = otx
+                            for cd in cand_ds {
                                 if cd < cfg.min_tool_dia_mm { continue }
                                 let rc_p = rs_law3_rc_pad(cd)
                                 if reg_depth > d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * cd - rc_p { continue }
                                 let r = 0.5 * cd
                                 let e = r + 0.15
                                 let w_in = 0.025
-                                let ocboxes: [(f64, f64, f64, f64); 4] = [
-                                    (ou0 + w_in, ou1 - w_in, ov0 + w_in, ov1 + 2.0 * e),
-                                    (ou0 + w_in, ou1 - w_in, ov0 - 2.0 * e, ov1 - w_in),
-                                    (ou0 + w_in, ou1 + 2.0 * e, ov0 + w_in, ov1 - w_in),
-                                    (ou0 - 2.0 * e, ou1 - w_in, ov0 + w_in, ov1 - w_in),
+                                let oboxes: [(f64, f64, f64, f64); 5] = [
+                                    (ou0 - e, ou1 + e, ov0 - e, ov1 + e),
+                                    (ou0 - e, ou1 + e, ov0 + w_in, ov1 + 2.0 * e),
+                                    (ou0 - e, ou1 + e, ov0 - 2.0 * e, ov1 - w_in),
+                                    (ou0 + w_in, ou1 + 2.0 * e, ov0 - e, ov1 + e),
+                                    (ou0 - 2.0 * e, ou1 - w_in, ov0 - e, ov1 + e),
                                 ]
-                                for bi in 0..4u64 {
-                                    if (bi == 0u64 || bi == 1u64) && (ov1 - ov0) >= cd + 0.3 { continue }
-                                    if (bi == 2u64 || bi == 3u64) && (ou1 - ou0) >= cd + 0.3 { continue }
-                                    let orect = ocboxes[bi]
+                                for bi in 0..5u64 {
+                                    if (bi == 1u64 || bi == 2u64) && (ov1 - ov0) >= cd + 0.3 { continue }
+                                    if (bi == 3u64 || bi == 4u64) && (ou1 - ou0) >= cd + 0.3 { continue }
+                                    let orect = oboxes[bi]
                                     if (orect.1 - orect.0) < cd + 0.05 || (orect.3 - orect.2) < cd + 0.05 { continue }
                                     let q0 = d2cnc_brep_core.geom.Pt2.new(orect.0 * otx + orect.2 * onx, orect.0 * oty + orect.2 * ony)
                                     let q1 = d2cnc_brep_core.geom.Pt2.new(orect.1 * otx + orect.2 * onx, orect.1 * oty + orect.2 * ony)
                                     let q2 = d2cnc_brep_core.geom.Pt2.new(orect.1 * otx + orect.3 * onx, orect.1 * oty + orect.3 * ony)
                                     let q3 = d2cnc_brep_core.geom.Pt2.new(orect.0 * otx + orect.3 * onx, orect.0 * oty + orect.3 * ony)
+                                    let qx_min = std.f64.min(std.f64.min(q0.x, q1.x), std.f64.min(q2.x, q3.x))
+                                    let qx_max = std.f64.max(std.f64.max(q0.x, q1.x), std.f64.max(q2.x, q3.x))
                                     let qy_min = std.f64.min(std.f64.min(q0.y, q1.y), std.f64.min(q2.y, q3.y))
                                     let qy_max = std.f64.max(std.f64.max(q0.y, q1.y), std.f64.max(q2.y, q3.y))
                                     let bz_lo = wp_origin.z + qy_min * ax.v_dir.z + w_face * ax.w_dir.z
                                     let bz_hi = wp_origin.z + qy_max * ax.v_dir.z + w_face * ax.w_dir.z
                                     if std.f64.min(bz_lo, bz_hi) < vise_lim { continue }
-                                    if !rs_has_tri_above_w_in_obb(tris, wp_origin, u_rot, v_rot, ax.w_dir, w_face + 0.012, orect, 0.015) {
+                                    let opad_chk = if bi == 0u64 { 0.05 } else { 0.015 }
+                                    let qbb = (qx_min, qx_max, qy_min, qy_max)
+                                    if !rs_has_tri_above_w_in_obb_grid(ax_tris.view_of(), ax_grid, otx, oty, onx, ony, w_face + 0.012, orect, qbb, opad_chk) {
                                         let qv: Vec<d2cnc_brep_core.geom.Pt2> = [q0, q1, q2, q3]
                                         dia = cd
                                         bnd_out = rs_ensure_winding(qv.view_of(), true)
@@ -3715,26 +4040,82 @@ pub fn extract_oblique_planar_ops(
                                 }
                                 if used_open_box { break }
                             }
+                            if !used_open_box && !has_legal_exact_dia {
+                                for cd in cand_ds_asc {
+                                    if cd < cfg.min_tool_dia_mm { continue }
+                                    let rc_p = rs_law3_rc_pad(cd)
+                                    if reg_depth > d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * cd - rc_p { continue }
+                                    let r = 0.5 * cd
+                                    let e = r + 0.15
+                                    let w_in = 0.025
+                                    let ocboxes: [(f64, f64, f64, f64); 4] = [
+                                        (ou0 + w_in, ou1 - w_in, ov0 + w_in, ov1 + 2.0 * e),
+                                        (ou0 + w_in, ou1 - w_in, ov0 - 2.0 * e, ov1 - w_in),
+                                        (ou0 + w_in, ou1 + 2.0 * e, ov0 + w_in, ov1 - w_in),
+                                        (ou0 - 2.0 * e, ou1 - w_in, ov0 + w_in, ov1 - w_in),
+                                    ]
+                                    for bi in 0..4u64 {
+                                        if (bi == 0u64 || bi == 1u64) && (ov1 - ov0) >= cd + 0.3 { continue }
+                                        if (bi == 2u64 || bi == 3u64) && (ou1 - ou0) >= cd + 0.3 { continue }
+                                        let orect = ocboxes[bi]
+                                        if (orect.1 - orect.0) < cd + 0.05 || (orect.3 - orect.2) < cd + 0.05 { continue }
+                                        let q0 = d2cnc_brep_core.geom.Pt2.new(orect.0 * otx + orect.2 * onx, orect.0 * oty + orect.2 * ony)
+                                        let q1 = d2cnc_brep_core.geom.Pt2.new(orect.1 * otx + orect.2 * onx, orect.1 * oty + orect.2 * ony)
+                                        let q2 = d2cnc_brep_core.geom.Pt2.new(orect.1 * otx + orect.3 * onx, orect.1 * oty + orect.3 * ony)
+                                        let q3 = d2cnc_brep_core.geom.Pt2.new(orect.0 * otx + orect.3 * onx, orect.0 * oty + orect.3 * ony)
+                                        let qx_min = std.f64.min(std.f64.min(q0.x, q1.x), std.f64.min(q2.x, q3.x))
+                                        let qx_max = std.f64.max(std.f64.max(q0.x, q1.x), std.f64.max(q2.x, q3.x))
+                                        let qy_min = std.f64.min(std.f64.min(q0.y, q1.y), std.f64.min(q2.y, q3.y))
+                                        let qy_max = std.f64.max(std.f64.max(q0.y, q1.y), std.f64.max(q2.y, q3.y))
+                                        let bz_lo = wp_origin.z + qy_min * ax.v_dir.z + w_face * ax.w_dir.z
+                                        let bz_hi = wp_origin.z + qy_max * ax.v_dir.z + w_face * ax.w_dir.z
+                                        if std.f64.min(bz_lo, bz_hi) < vise_lim { continue }
+                                        let qbb = (qx_min, qx_max, qy_min, qy_max)
+                                        if !rs_has_tri_above_w_in_obb_grid(ax_tris.view_of(), ax_grid, otx, oty, onx, ony, w_face + 0.012, orect, qbb, 0.015) {
+                                            let qv: Vec<d2cnc_brep_core.geom.Pt2> = [q0, q1, q2, q3]
+                                            dia = cd
+                                            bnd_out = rs_ensure_winding(qv.view_of(), true)
+                                            used_open_box = true
+                                            break
+                                        }
+                                    }
+                                    if used_open_box { break }
+                                }
+                            }
                         }
                     }
                 }
+                if dia <= 0.0 { continue }
+                if rs_loop_has_thin_hairpin(bnd_out.view_of()) {
+                    let san_b = rs_sanitize_loop_2d(bnd_out.view_of(), false)
+                    if san_b.len() >= 3u64 && !rs_loop_has_thin_hairpin(san_b.view_of()) {
+                        bnd_out = rs_ensure_winding(san_b.view_of(), true)
+                    } else {
+                        continue
+                    }
+                }
+                let rc_pad_chk = rs_law3_rc_pad(dia)
+                if reg_depth > d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * dia - rc_pad_chk { continue }
+                if isls.is_empty() {
+                    cleared_loops.push(rs_clone_pt2_vec(bnd_out.view_of()))
+                    cleared_bbs.push(rs_pt2_bbox(bnd_out.view_of()))
+                    cleared_ws.push(w_face)
+                    cleared_rads.push(0.5 * dia)
+                }
+                out.push(ObliquePlanarOp {
+                    axis: ax.clone(),
+                    w_top: reg_w_top,
+                    w_face,
+                    boundary: bnd_out,
+                    islands: isls,
+                    dia,
+                    area: fa,
+                    is_open_box: used_open_box,
+                })
+                emitted_this_dir = true
             }
-            // Enforce strict Law 3 physical tool-rigidity envelope (`reach <= 8×D`): never emit
-            // an oblique groove whose required depth exceeds the selected cutter's rigid reach.
-            if dia <= 0.0 { continue }
-            let rc_pad_chk = rs_law3_rc_pad(dia)
-            if reg_depth > d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * dia - rc_pad_chk { continue }
-            out.push(ObliquePlanarOp {
-                axis: ax.clone(),
-                w_top: reg_w_top,
-                w_face,
-                boundary: bnd_out,
-                islands: isls,
-                dia,
-                area: fa,
-                is_open_box: used_open_box,
-            })
         }
+        if emitted_this_dir { dirs_used += 1u64 }
     }
     out
 }
@@ -3780,101 +4161,129 @@ priv fn rs_emit_oblique_planar_ops(
     setup_tag: str,
 ) -> u64 {
     let emitted: u64 = 0u64
-    for oi in 0..ops.len() {
-        let op = ops[oi]
-        let depth = std.f64.max(op.w_top - op.w_face, 0.2)
-        let rc_pad = rs_law3_rc_pad(op.dia)
-        let fl_pad = rs_clamp(0.25 * op.dia, 0.10, 1.0)
-        // Strict Law 3 gate: oblique face must be fully reachable within `8×D`.
-        if depth > d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * op.dia - rc_pad { continue }
-        let passes = rs_law3_depth_passes(op.w_top, op.w_top, op.w_face, op.dia)
-        if passes.is_empty() { continue }
-        let max_pass_d: f64 = 0.0
-        for ps in passes {
-            let pd = ps.0 - ps.1
-            if pd > max_pass_d { max_pass_d = pd }
-        }
-        let req_fl = std.f64.min(max_pass_d + fl_pad, d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_FLUTE_LD * op.dia)
-        let req_rc = depth + rc_pad
-        let tnm = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, op.dia, req_fl, req_rc)
-        let bnm = "rs_obl_${setup_tag}_${oi + 1}"
-        emit_contour_decl(mut contours, bnm.clone(), op.boundary.view_of())
-        let inms: Vec<str> = []
-        for ii in 0..op.islands.len() {
-            let inm = "rs_obl_${setup_tag}_${oi + 1}_i${ii + 1}"
-            emit_island_contour_decl(mut contours, inm.clone(), op.islands[ii].view_of())
-            inms.push(inm)
-        }
-        // Bounded oblique pockets/floors roughed with >=D1.2mm leave Law-1 corner fillets;
-        // emit an inline Law-3 rigid corner-finish pocket inside the exact same work_plane
-        // (`0` extra contours, `0` extra work_plane headers, strictly skipped for open-sky boxes).
-        let fin_tnm = ""
-        let fin_passes: Vec<(f64, f64)> = []
-        if !op.is_open_box && op.dia >= 1.2 &&
-           (!inms.is_empty() || rs_hole_max_concave_cusp(op.boundary.view_of(), op.dia) > 0.04) {
-            let eff_min_ob = if depth <= 3.0 { 0.3 } else { 0.5 }
-            let ob_cands: [f64; 11] = [0.3, 0.4, 0.5, 0.8, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0]
-            for cd in ob_cands {
-                if cd < eff_min_ob || cd >= op.dia - 0.35 { continue }
-                let rc_pf = rs_law3_rc_pad(cd)
-                if depth + rc_pf > d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * cd { continue }
-                let fp = rs_law3_depth_passes(op.w_top, op.w_top, op.w_face, cd)
-                if fp.is_empty() { continue }
-                let max_fpd: f64 = 0.0
-                for ps in fp {
-                    let pd = ps.0 - ps.1
-                    if pd > max_fpd { max_fpd = pd }
-                }
-                let fl_pf = rs_clamp(0.25 * cd, 0.10, 1.0)
-                let req_fl_f = std.f64.min(max_fpd + fl_pf, d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_FLUTE_LD * cd)
-                fin_tnm = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, cd, req_fl_f, depth + rc_pf)
-                fin_passes = fp
+    let grp_idx: u64 = 0u64
+    let n_ops = ops.len()
+    let oi: u64 = 0u64
+    while oi < n_ops {
+        let a0 = ops[oi].axis.tilt_a_deg
+        let c0 = ops[oi].axis.rotate_c_deg
+        let oj = oi + 1u64
+        while oj < n_ops {
+            let da = (ops[oj].axis.tilt_a_deg - a0).abs()
+            let dc_raw = (ops[oj].axis.rotate_c_deg - c0).abs()
+            let dc = std.f64.min(dc_raw, (360.0 - dc_raw).abs())
+            if da <= 0.005 && dc <= 0.005 {
+                oj += 1u64
+            } else {
                 break
             }
         }
-        for pi in 0..passes.len() {
-            let zt = passes[pi].0
-            let zb = passes[pi].1
-            let suf = if passes.len() > 1u64 { " T${pi + 1}" } else { "" }
-            let wp_suf = if passes.len() > 1u64 { "_T${pi + 1}" } else { "" }
-            steps.push("\n  step \"Residual Oblique ${setup_tag} Face ${oi + 1}${suf} (A${rs_fmt_3(op.axis.tilt_a_deg)} C${rs_fmt_3(op.axis.rotate_c_deg)})\" {\n")
-            steps.push("    work_plane \"OBL_${setup_tag}_${oi + 1}${wp_suf}\" (tilt_a: ${rs_fmt_3(op.axis.tilt_a_deg)}deg, rotate_c: ${rs_fmt_3(op.axis.rotate_c_deg)}deg, origin: (${rs_fmt_3(wp_origin.x)}mm, ${rs_fmt_3(wp_origin.y)}mm, ${rs_fmt_3(wp_origin.z)}mm)) {\n")
-            steps.push("      pocket {\n")
-            steps.push("        tool:      ${tnm}\n")
-            steps.push("        boundary:  ${bnm}\n")
-            if !inms.is_empty() {
-                steps.push("        islands:   [")
-                for k in 0..inms.len() {
-                    if k > 0u64 { steps.push(", ") }
-                    steps.push(inms[k].clone())
-                }
-                steps.push("]\n")
+        let body = ""
+        let grp_cnt: u64 = 0u64
+        let k = oi
+        while k < oj {
+            let op = ops[k]
+            let depth = std.f64.max(op.w_top - op.w_face, 0.2)
+            let rc_pad = rs_law3_rc_pad(op.dia)
+            let fl_pad = rs_clamp(0.25 * op.dia, 0.10, 1.0)
+            if depth > d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * op.dia - rc_pad {
+                k += 1u64
+                continue
             }
-            steps.push("        z_top:     ${rs_fmt_3(zt)}mm\n")
-            steps.push("        z_bottom:  ${rs_fmt_3(zb)}mm\n")
-            steps.push("      }\n")
-            if pi + 1u64 == passes.len() && !fin_passes.is_empty() {
-                for fpi in 0..fin_passes.len() {
-                    steps.push("      pocket {\n")
-                    steps.push("        tool:      ${fin_tnm}\n")
-                    steps.push("        boundary:  ${bnm}\n")
-                    if !inms.is_empty() {
-                        steps.push("        islands:   [")
-                        for k in 0..inms.len() {
-                            if k > 0u64 { steps.push(", ") }
-                            steps.push(inms[k].clone())
-                        }
-                        steps.push("]\n")
+            let passes = rs_law3_depth_passes(op.w_top, op.w_top, op.w_face, op.dia)
+            if passes.is_empty() {
+                k += 1u64
+                continue
+            }
+            let max_pass_d: f64 = 0.0
+            for ps in passes {
+                let pd = ps.0 - ps.1
+                if pd > max_pass_d { max_pass_d = pd }
+            }
+            let req_fl = std.f64.min(max_pass_d + fl_pad, d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_FLUTE_LD * op.dia)
+            let req_rc = depth + rc_pad
+            let tnm = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, op.dia, req_fl, req_rc)
+            let bnm = "rs_obl_${setup_tag}_${k + 1}"
+            emit_contour_decl(mut contours, bnm.clone(), op.boundary.view_of())
+            let inms: Vec<str> = []
+            for ii in 0..op.islands.len() {
+                let inm = "rs_obl_${setup_tag}_${k + 1}_i${ii + 1}"
+                emit_island_contour_decl(mut contours, inm.clone(), op.islands[ii].view_of())
+                inms.push(inm)
+            }
+            let fin_tnm = ""
+            let fin_passes: Vec<(f64, f64)> = []
+            if !op.is_open_box && op.dia >= 1.2 &&
+               (!inms.is_empty() || rs_hole_max_concave_cusp(op.boundary.view_of(), op.dia) > 0.04) {
+                let eff_min_ob = if depth <= 3.0 { 0.3 } else { 0.5 }
+                let ob_cands: [f64; 11] = [0.3, 0.4, 0.5, 0.8, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0]
+                for cd in ob_cands {
+                    if cd < eff_min_ob || cd >= op.dia - 0.35 { continue }
+                    let rc_pf = rs_law3_rc_pad(cd)
+                    if depth + rc_pf > d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_REACH_LD * cd { continue }
+                    let fp = rs_law3_depth_passes(op.w_top, op.w_top, op.w_face, cd)
+                    if fp.is_empty() { continue }
+                    let max_fpd: f64 = 0.0
+                    for ps in fp {
+                        let pd = ps.0 - ps.1
+                        if pd > max_fpd { max_fpd = pd }
                     }
-                    steps.push("        z_top:     ${rs_fmt_3(fin_passes[fpi].0)}mm\n")
-                    steps.push("        z_bottom:  ${rs_fmt_3(fin_passes[fpi].1)}mm\n")
-                    steps.push("      }\n")
+                    let fl_pf = rs_clamp(0.25 * cd, 0.10, 1.0)
+                    let req_fl_f = std.f64.min(max_fpd + fl_pf, d2cnc_defeature_cam.cam_common.LAW3_MAX_MILL_FLUTE_LD * cd)
+                    fin_tnm = ensure_tool(mut tool_names, mut tool_dias, mut tool_flutes, mut tool_reaches, cd, req_fl_f, depth + rc_pf)
+                    fin_passes = fp
+                    break
                 }
             }
+            for pi in 0..passes.len() {
+                let zt = passes[pi].0
+                let zb = passes[pi].1
+                body.push("      pocket {\n")
+                body.push("        tool:      ${tnm}\n")
+                body.push("        boundary:  ${bnm}\n")
+                if !inms.is_empty() {
+                    body.push("        islands:   [")
+                    for ik in 0..inms.len() {
+                        if ik > 0u64 { body.push(", ") }
+                        body.push(inms[ik].clone())
+                    }
+                    body.push("]\n")
+                }
+                body.push("        z_top:     ${rs_fmt_3(zt)}mm\n")
+                body.push("        z_bottom:  ${rs_fmt_3(zb)}mm\n")
+                body.push("      }\n")
+                if pi + 1u64 == passes.len() && !fin_passes.is_empty() {
+                    for fpi in 0..fin_passes.len() {
+                        body.push("      pocket {\n")
+                        body.push("        tool:      ${fin_tnm}\n")
+                        body.push("        boundary:  ${bnm}\n")
+                        if !inms.is_empty() {
+                            body.push("        islands:   [")
+                            for ik in 0..inms.len() {
+                                if ik > 0u64 { body.push(", ") }
+                                body.push(inms[ik].clone())
+                            }
+                            body.push("]\n")
+                        }
+                        body.push("        z_top:     ${rs_fmt_3(fin_passes[fpi].0)}mm\n")
+                        body.push("        z_bottom:  ${rs_fmt_3(fin_passes[fpi].1)}mm\n")
+                        body.push("      }\n")
+                    }
+                }
+            }
+            grp_cnt += 1u64
+            k += 1u64
+        }
+        if grp_cnt > 0u64 {
+            grp_idx += 1u64
+            steps.push("\n  step \"Residual Oblique ${setup_tag} Plane ${grp_idx} (A${rs_fmt_3(a0)} C${rs_fmt_3(c0)})\" {\n")
+            steps.push("    work_plane \"OBL_${setup_tag}_${grp_idx}\" (tilt_a: ${rs_fmt_3(a0)}deg, rotate_c: ${rs_fmt_3(c0)}deg, origin: (${rs_fmt_3(wp_origin.x)}mm, ${rs_fmt_3(wp_origin.y)}mm, ${rs_fmt_3(wp_origin.z)}mm)) {\n")
+            steps.push(body)
             steps.push("    }\n")
             steps.push("  }\n")
+            emitted += grp_cnt
         }
-        emitted += 1u64
+        oi = oj
     }
     emitted
 }

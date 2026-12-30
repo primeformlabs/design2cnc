@@ -2201,3 +2201,51 @@ test "rs_simplify_raster_staircase_outward_ccw collapses (2:1, 1:1) raster sawte
     let a1 = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(simp.view_of())
     assert(a1 >= a0 - 1e-6)
 }
+
+test "extract_oblique_planar_ops groups co-normal stepped depths top-to-bottom under one shared work_plane and captures 1.5deg draft" {
+    let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {
+        enable_3p2_cardinal: true,
+        enable_3p2_tilted: false,
+        enable_op2_flip: false,
+        enable_oblique_planar_faces: true,
+    }
+    let wp = d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -15.0)
+    let tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    // Two co-normal 45deg stepped terraces (`n = (0.7071, 0, 0.7071)`) side-by-side in Y at different depths `w_hi > w_lo`:
+    let u1 = make_tri(2.0, -9.0, -6.0, 6.0, -9.0, -10.0, 6.0, -1.0, -10.0)
+    let u2 = make_tri(2.0, -9.0, -6.0, 6.0, -1.0, -10.0, 2.0, -1.0, -6.0)
+    let l1 = make_tri(-1.0, 1.0, -9.0, 3.0, 1.0, -13.0, 3.0, 9.0, -13.0)
+    let l2 = make_tri(-1.0, 1.0, -9.0, 3.0, 9.0, -13.0, -1.0, 9.0, -9.0)
+    for t in [u1, u2, l1, l2] {
+        tris.push(d2cnc_defeature_cam.residual_slicer.Tri3 {
+            a: t.a, b: t.b, c: t.c, normal: t.normal, area: t.area, is_planar: true,
+        })
+    }
+    let ops = d2cnc_defeature_cam.residual_slicer.extract_oblique_planar_ops(
+        tris.view_of(), wp, 30.0, 30.0, 30.0, -28.0, false, cfg,
+    )
+    assert(ops.len() == 2u64)
+    assert(ops[0].w_face > ops[1].w_face + 3.0)
+    assert((ops[0].axis.tilt_a_deg - ops[1].axis.tilt_a_deg).abs() < 0.01)
+
+    // Verify synthesis emits ONE shared `work_plane "OBL_OP1_1"` containing BOTH pockets!
+    let .Ok((dsl, _sum)) = d2cnc_defeature_cam.residual_slicer.synthesize_residual_slicer_from_tris(
+        tris.view_of(), 30.0, 30.0, 30.0, "stepped_obl", cfg,
+    ) else { assert(false); return }
+    assert(dsl.contains("work_plane \"OBL_OP1_1\""))
+    assert(!dsl.contains("work_plane \"OBL_OP1_2\""))
+    assert(dsl.contains("rs_obl_OP1_1") && dsl.contains("rs_obl_OP1_2"))
+
+    // Verify a 1.5-degree near-cardinal drafted wall (`cos(1.5deg) = 0.99966 < 0.99985`) is captured!
+    let dx = 10.0 * (1.5 * std.f64.PI / 180.0).tan()
+    let d1 = make_tri(8.0, -6.0, -2.0, 8.0 + dx, -6.0, -12.0, 8.0 + dx, 6.0, -12.0)
+    let d2 = make_tri(8.0, -6.0, -2.0, 8.0 + dx, 6.0, -12.0, 8.0, 6.0, -2.0)
+    let draft_tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = [
+        d2cnc_defeature_cam.residual_slicer.Tri3 { a: d1.a, b: d1.b, c: d1.c, normal: d1.normal, area: d1.area, is_planar: true },
+        d2cnc_defeature_cam.residual_slicer.Tri3 { a: d2.a, b: d2.b, c: d2.c, normal: d2.normal, area: d2.area, is_planar: true },
+    ]
+    let d_ops = d2cnc_defeature_cam.residual_slicer.extract_oblique_planar_ops(
+        draft_tris.view_of(), wp, 30.0, 30.0, 30.0, -28.0, false, cfg,
+    )
+    assert(d_ops.len() == 1u64)
+}
