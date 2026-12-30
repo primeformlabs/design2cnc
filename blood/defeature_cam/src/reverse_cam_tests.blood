@@ -178,3 +178,69 @@ test "rounded_rect_segs folds R>0.25mm and keeps R<=0.25mm as start/line/arc" {
     ]
     assert d2cnc_defeature_cam.reverse_cam.try_render_rounded_rect_segs("rr_tiny", rr_tiny.view_of()).is_none()
 }
+
+priv fn validate_level0_rc(
+    move raw: d2cnc_brep_core.validate.UncheckedBrep,
+) -> Result<d2cnc_brep_core.validate.ValidatedBrep, d2cnc_brep_core.error.CadError> {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    match d2cnc_brep_core.validate.validate_brep(move raw, .Level0, mut fuel) {
+        .Ok(v) => .Ok(v)
+        .Err((bad, failure)) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move bad)
+            .Err(.TopologyInvalid(failure))
+        }
+    }
+}
+
+test "concentric double-sided bearing ring emits pure circles for front and back face grooves (zero polygons)" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(f0) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    // Outer ring OD=60 (R=30), L=16 (z=0..16), through bore ID=24 (R=12)
+    let .Ok(od_raw) = d2cnc_brep_core.build.make_cylinder(f0, 30.0, 16.0, std.f64.TAU) else { assert false; return }
+    let .Ok(od) = validate_level0_rc(move od_raw) else { assert false; return }
+    let .Ok(fb) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -1.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    let .Ok(id_raw) = d2cnc_brep_core.build.make_cylinder(fb, 12.0, 18.0, std.f64.TAU) else { assert false; return }
+    let .Ok(id) = validate_level0_rc(move id_raw) else { assert false; return }
+    let .Ok(ring_raw) = d2cnc_brep_core.boolean3d.boolean_3d(od, id, .Cut, mut fuel) else { assert false; return }
+    let .Ok(ring) = validate_level0_rc(move ring_raw) else { assert false; return }
+    // Front face annular groove: R=[16, 24], z=[13, 16] (depth=3mm)
+    let .Ok(ff_o) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 13.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    let .Ok(fgo_r) = d2cnc_brep_core.build.make_cylinder(ff_o, 24.0, 4.0, std.f64.TAU) else { assert false; return }
+    let .Ok(fgi_r) = d2cnc_brep_core.build.make_cylinder(ff_o, 16.0, 4.0, std.f64.TAU) else { assert false; return }
+    let .Ok(fgo_v) = validate_level0_rc(move fgo_r) else { assert false; return }
+    let .Ok(fgi_v) = validate_level0_rc(move fgi_r) else { assert false; return }
+    let .Ok(fg_front_r) = d2cnc_brep_core.boolean3d.boolean_3d(fgo_v, fgi_v, .Cut, mut fuel) else { assert false; return }
+    let .Ok(fg_front_v) = validate_level0_rc(move fg_front_r) else { assert false; return }
+    let .Ok(r2_raw) = d2cnc_brep_core.boolean3d.boolean_3d(ring, fg_front_v, .Cut, mut fuel) else { assert false; return }
+    let .Ok(r2) = validate_level0_rc(move r2_raw) else { assert false; return }
+    // Rear face annular groove: R=[17, 25], z=[0, 2.5] (depth=2.5mm)
+    let .Ok(fr_o) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -1.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    let .Ok(rgo_r) = d2cnc_brep_core.build.make_cylinder(fr_o, 25.0, 3.5, std.f64.TAU) else { assert false; return }
+    let .Ok(rgi_r) = d2cnc_brep_core.build.make_cylinder(fr_o, 17.0, 3.5, std.f64.TAU) else { assert false; return }
+    let .Ok(rgo_v) = validate_level0_rc(move rgo_r) else { assert false; return }
+    let .Ok(rgi_v) = validate_level0_rc(move rgi_r) else { assert false; return }
+    let .Ok(fg_rear_r) = d2cnc_brep_core.boolean3d.boolean_3d(rgo_v, rgi_v, .Cut, mut fuel) else { assert false; return }
+    let .Ok(fg_rear_v) = validate_level0_rc(move fg_rear_r) else { assert false; return }
+    let .Ok(r3_raw) = d2cnc_brep_core.boolean3d.boolean_3d(r2, fg_rear_v, .Cut, mut fuel) else { assert false; return }
+    let .Ok(snap) = validate_level0_rc(move r3_raw) else { assert false; return }
+
+    let .Ok(plan) = d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(snap, 2.0, 1.5, mut fuel) else { assert false; return }
+    assert plan.axial_face_grooves.len() == 2u64
+    let r_opts = d2cnc_defeature_cam.reverse_cam.ReverseCamOpts {
+        part_name: "bearing_ring",
+        machine_flavor: "mill_turn",
+        radial_allowance_mm: 2.0,
+        axial_allowance_mm: 1.5,
+    }
+    let .Ok(cam) = d2cnc_defeature_cam.reverse_cam.synthesize_reverse_cam(plan, r_opts) else { assert false; return }
+    assert cam.clearnc_source.contains("sub_spindle:    true")
+    assert cam.clearnc_source.contains("B0 Concentric Face Groove")
+    assert cam.clearnc_source.contains("Op 2 Rear Concentric Face Groove")
+    assert cam.clearnc_source.contains("circle center: (0mm, 0mm), dia:")
+    assert !cam.clearnc_source.contains("polygon points:")
+    assert !cam.clearnc_source.contains("speed:")
+    assert !cam.clearnc_source.contains("feed:")
+    assert !cam.clearnc_source.contains("coolant:")
+    assert !cam.clearnc_source.contains("step_down:")
+    assert !cam.clearnc_source.contains("step_over:")
+}

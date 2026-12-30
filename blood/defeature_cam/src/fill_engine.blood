@@ -532,6 +532,8 @@ pub struct DefeaturePlan {
     /// Exact pure B-Rep polar patterns of closed flat-bottom axial bolt-circle counterbores.
     pub axial_bolt_counterbores: Vec<AxialBoltCounterboreSpec> = []
     pub axial_rect_slots: Vec<AxialRectSlotSpec> = []
+    /// Exact pure B-Rep concentric 360-degree axial annular face grooves / recesses (Op 1 front + Op 2 rear).
+    pub axial_face_grooves: Vec<AxialFaceGrooveSpec> = []
 }
 
 // ---------------------------------------------------------------------------
@@ -12952,6 +12954,7 @@ pub fn plan_defeature_to_stock(
     let axial_poly_pockets = extract_axial_poly_pockets(init_snap, frame, stock)
     let axial_bolt_counterbores = extract_axial_bolt_counterbores(init_snap, frame, stock, axial_rim_counterbores.view_of())
     let axial_rect_slots = extract_axial_rect_slots(init_snap, frame, stock)
+    let axial_face_grooves = extract_axial_face_grooves(init_snap, frame, stock)
 
     .Ok(DefeaturePlan {
         stock,
@@ -13003,6 +13006,7 @@ pub fn plan_defeature_to_stock(
         axial_poly_pockets,
         axial_bolt_counterbores,
         axial_rect_slots,
+        axial_face_grooves,
     })
 }
 
@@ -15381,6 +15385,195 @@ priv fn extract_axial_rect_slots(
             r_out_mm: r_back,
             v_min_mm: v_l,
             v_max_mm: v_r,
+        })
+    }
+    out
+}
+
+/// Pure B-Rep concentric 360-degree axial annular face groove / recess opening on an end face.
+@derive(Default, Show, std.Json)
+pub struct AxialFaceGrooveSpec {
+    pub opens_at_z_max: bool = true
+    pub r_in_mm: f64 = 0.0
+    pub r_out_mm: f64 = 0.0
+    pub z_open_mm: f64 = 0.0
+    pub z_floor_mm: f64 = 0.0
+}
+
+priv struct AfgCylBand {
+    r: f64
+    zlo: f64
+    zhi: f64
+    oct_mask: u32
+}
+
+priv fn afg_octant_bit(x: f64, y: f64) -> u32 {
+    let ang = std.f64.rem_euclid(std.f64.atan2(y, x), 2.0 * std.f64.PI)
+    let oct = (ang * (4.0 / std.f64.PI)).floor().to_u32()
+    let clamped = if oct >= 8u32 { 7u32 } else { oct }
+    1u32 << clamped
+}
+
+priv fn afg_popcount8(mask: u32) -> u32 {
+    let c: u32 = 0u32
+    for b in 0..8u32 {
+        if ((mask >> b) & 1u32) != 0u32 { c += 1u32 }
+    }
+    c
+}
+
+priv fn afg_push_cyl(mut bands: Vec<AfgCylBand>, r: f64, zlo: f64, zhi: f64, mask: u32) {
+    for i in 0..bands.len() {
+        if (bands[i].r - r).abs() <= 0.15 && (bands[i].zlo - zlo).abs() <= 0.25 && (bands[i].zhi - zhi).abs() <= 0.25 {
+            bands[i].oct_mask = bands[i].oct_mask | mask
+            return
+        }
+    }
+    bands.push(AfgCylBand { r, zlo, zhi, oct_mask: mask })
+}
+
+/// Detects full-360° coaxial annular flat-bottom face grooves/recesses (`r_in..r_out`) opening
+/// onto the front (`+Z`) or rear (`-Z`) end face of cylindrical parts. Requires both an
+/// inner-facing outer cylinder (`!forward`) and an outer-facing inner cylinder (`forward`)
+/// spanning from `z_floor` to `z_open` with >= 7/8 octant coverage.
+priv fn extract_axial_face_grooves(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    frame: d2cnc_brep_core.geom.Frame3,
+    stock: d2cnc_defeature_cam.surface_graph.StockEnvelope,
+) -> Vec<AxialFaceGrooveSpec> {
+    let out: Vec<AxialFaceGrooveSpec> = []
+    if stock.kind != "cylinder" || stock.part_dia_mm < 10.0 || stock.part_length_mm < 3.0 {
+        return out
+    }
+    let part_r = 0.5 * stock.part_dia_mm
+    let z_min_s = stock.z_min_mm
+    let z_max_s = stock.z_max_mm
+    let nf = snap.face_count()
+
+    let outer_walls: Vec<AfgCylBand> = []
+    let inner_walls: Vec<AfgCylBand> = []
+    for fi in 0..nf {
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        let sid = fr.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        let .Cylinder { frame: cf, radius: rad } = snap.surfaces[sid] else { continue }
+        if cf.z_dir.dot(frame.z_dir).abs() < 0.99 { continue }
+        let cq = cf.origin.sub_pt(frame.origin)
+        if std.f64.hypot(cq.dot(frame.x_dir), cq.dot(frame.y_dir)) > 0.15 { continue }
+        if rad < 0.5 || rad > part_r - 0.3 { continue }
+        let pts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+        if pts.len() < 2u64 { continue }
+        let zlo = std.f64.INFINITY
+        let zhi = std.f64.NEG_INFINITY
+        let mask: u32 = 0u32
+        for pw in pts {
+            let q = pw.sub_pt(frame.origin)
+            let lx = q.dot(frame.x_dir)
+            let ly = q.dot(frame.y_dir)
+            let lz = q.dot(frame.z_dir)
+            if lz < zlo { zlo = lz }
+            if lz > zhi { zhi = lz }
+            mask = mask | afg_octant_bit(lx, ly)
+        }
+        if zhi - zlo < 0.3 { continue }
+        if fr.forward {
+            afg_push_cyl(mut inner_walls, rad, zlo, zhi, mask)
+        } else {
+            afg_push_cyl(mut outer_walls, rad, zlo, zhi, mask)
+        }
+    }
+    if outer_walls.is_empty() || inner_walls.is_empty() {
+        return out
+    }
+
+    for fi in 0..nf {
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        let sid = fr.surf_id.to_u64()
+        if sid >= snap.surfaces.len() { continue }
+        let .Plane { frame: pf } = snap.surfaces[sid] else { continue }
+        let nw = if fr.forward { pf.z_dir } else { pf.z_dir.scale(-1.0) }
+        let nz = nw.dot(frame.z_dir)
+        if nz.abs() < 0.98 { continue }
+        let opens_at_z_max = nz > 0.0
+        let z_seat = pf.origin.sub_pt(frame.origin).dot(frame.z_dir)
+        let z_open = if opens_at_z_max { z_max_s } else { z_min_s }
+        let depth = (z_open - z_seat).abs()
+        if depth < 0.3 || depth > 25.0 { continue }
+        if z_seat <= z_min_s + 0.3 || z_seat >= z_max_s - 0.3 { continue }
+
+        let pts = d2cnc_defeature_cam.surface_graph.fast_face_sample_points(snap, fi.to_u32())
+        if pts.len() < 4u64 { continue }
+        let r_lo = std.f64.INFINITY
+        let r_hi = std.f64.NEG_INFINITY
+        let mask: u32 = 0u32
+        for pw in pts {
+            let q = pw.sub_pt(frame.origin)
+            let lx = q.dot(frame.x_dir)
+            let ly = q.dot(frame.y_dir)
+            let r = std.f64.hypot(lx, ly)
+            if r < r_lo { r_lo = r }
+            if r > r_hi { r_hi = r }
+            mask = mask | afg_octant_bit(lx, ly)
+        }
+        if afg_popcount8(mask) < 7u32 { continue }
+        if r_lo < 0.5 || r_hi > part_r - 0.3 || r_hi - r_lo < 0.6 { continue }
+
+        // Require matching full-360° coaxial inner cylinder (forward) AND outer cylinder (!forward)
+        // touching both `z_seat` and `z_open` (or within 0.5mm bevel/chamfer tolerance).
+        let has_in = false
+        let r_in_match = r_lo
+        for iw in inner_walls {
+            if afg_popcount8(iw.oct_mask) < 7u32 { continue }
+            if (iw.r - r_lo).abs() > 0.20 { continue }
+            let covers_z = if opens_at_z_max {
+                iw.zlo <= z_seat + 0.4 && iw.zhi >= z_open - 0.8
+            } else {
+                iw.zhi >= z_seat - 0.4 && iw.zlo <= z_open + 0.8
+            }
+            if covers_z {
+                has_in = true
+                r_in_match = iw.r
+                break
+            }
+        }
+        if !has_in { continue }
+
+        let has_out = false
+        let r_out_match = r_hi
+        for ow in outer_walls {
+            if afg_popcount8(ow.oct_mask) < 7u32 { continue }
+            if (ow.r - r_hi).abs() > 0.20 { continue }
+            let covers_z = if opens_at_z_max {
+                ow.zlo <= z_seat + 0.4 && ow.zhi >= z_open - 0.8
+            } else {
+                ow.zhi >= z_seat - 0.4 && ow.zlo <= z_open + 0.8
+            }
+            if covers_z {
+                has_out = true
+                r_out_match = ow.r
+                break
+            }
+        }
+        if !has_out || r_out_match <= r_in_match + 0.55 { continue }
+
+        let dup = false
+        for ex in out {
+            if ex.opens_at_z_max == opens_at_z_max
+                && (ex.r_in_mm - r_in_match).abs() <= 0.15
+                && (ex.r_out_mm - r_out_match).abs() <= 0.15
+                && (ex.z_floor_mm - z_seat).abs() <= 0.15
+            {
+                dup = true
+                break
+            }
+        }
+        if dup { continue }
+        out.push(AxialFaceGrooveSpec {
+            opens_at_z_max,
+            r_in_mm: r_in_match,
+            r_out_mm: r_out_match,
+            z_open_mm: z_open,
+            z_floor_mm: z_seat,
         })
     }
     out

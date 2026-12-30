@@ -2455,6 +2455,38 @@ priv fn match_chamfers_to_profile(mut pts: Vec<ProfilePt>, chamfers: [ChamferClu
             }
         }
     }
+    // Symmetric rear-face OD/ID bevel snap on `pts[m - 1]` (matching front `pts[0]` snap).
+    for ch in chamfers {
+        if pts.len() >= 3u64 && ch.size_mm >= 0.3 && ch.size_mm <= 4.0 && ch.outer_dia_mm > ch.dia_mm + 0.5 && ch.repeat_count < 4u32 {
+            let last_i = pts.len() - 1u64
+            let z_end = pts[last_i].z_mm
+            if z_end < -0.5 && (ch.z_mach - z_end).abs() <= ch.size_mm + 0.5 {
+                let d_end = pts[last_i].dia_mm
+                if d_end >= ch.dia_mm - 0.1 && d_end < ch.outer_dia_mm - 0.1 {
+                    let hit_r: u64 = last_i
+                    let k = last_i
+                    while k > 0u64 {
+                        k -= 1u64
+                        if pts[k].z_mm > z_end + ch.size_mm + 0.6 { break }
+                        if (pts[k].dia_mm - ch.outer_dia_mm).abs() <= 0.15 {
+                            hit_r = k
+                            break
+                        }
+                    }
+                    if hit_r < last_i && hit_r > 0u64 && pts[hit_r - 1u64].z_mm >= z_end + ch.size_mm + 0.1 {
+                        if (pts[hit_r - 1u64].dia_mm - ch.outer_dia_mm).abs() <= 0.15 {
+                            pts[last_i] = ProfilePt { dia_mm: ch.dia_mm, z_mm: z_end, chamfer_mm: 0.0, fillet_mm: 0.0 }
+                            pts[hit_r] = ProfilePt { dia_mm: ch.outer_dia_mm, z_mm: z_end + ch.size_mm, chamfer_mm: 0.0, fillet_mm: 0.0 }
+                            while pts.len() > hit_r + 2u64 {
+                                let _ = pts.remove(hit_r + 1u64) ?? pts[0]
+                            }
+                            m = pts.len()
+                        }
+                    }
+                }
+            }
+        }
+    }
     for ch in chamfers {
         for i in 1..(m - 1) {
             let p_prev = pts[i - 1]
@@ -4150,6 +4182,20 @@ priv fn rc_emit_mill_turn(
             let gl_s = std.f64.max(rc_s + 48.0, 90.0)
             src.push("  tool em_ars_${ars_i + 1} { type: flat_end_mill, dia: ${fmt_num(td_s)}mm, flute_len: ${fmt_2(fl_s)}mm, reach: ${fmt_2(rc_s)}mm, holder_dia: ${fmt_2(hd_s)}mm, gauge_len: ${fmt_2(gl_s)}mm }\n")
         }
+        for fg_i in 0..plan.axial_face_grooves.len() {
+            let fg = plan.axial_face_grooves[fg_i]
+            let is_front_fg = (fg.opens_at_z_max && !flip_z) || (!fg.opens_at_z_max && flip_z)
+            if !is_front_fg && !use_sub_spindle { continue }
+            let fg_d = (fg.z_open_mm - fg.z_floor_mm).abs()
+            let fg_w = fg.r_out_mm - fg.r_in_mm
+            if fg_d < 0.25 || fg_w < 0.55 { continue }
+            let td_fg = pick_axial_poly_tool_dia(fg_w, fg_d)
+            if td_fg <= 0.0 || td_fg > fg_w + 0.01 { continue }
+            let (fl_fg, rc_fg) = law3_clamp_flute_reach(td_fg, std.f64.min(fg_d + 2.0, 5.0 * td_fg), std.f64.min(fg_d + 4.0, 8.0 * td_fg))
+            let hd_fg = std.f64.max(td_fg + 4.0, 6.0)
+            let gl_fg = std.f64.max(rc_fg + 48.0, 90.0)
+            src.push("  tool em_fg_${fg_i + 1} { type: flat_end_mill, dia: ${fmt_num(td_fg)}mm, flute_len: ${fmt_2(fl_fg)}mm, reach: ${fmt_2(rc_fg)}mm, holder_dia: ${fmt_2(hd_fg)}mm, gauge_len: ${fmt_2(gl_fg)}mm }\n")
+        }
         src.push("}\n\n")
 
         // Profiles (with real tapers & matched chamfer attributes!)
@@ -4696,6 +4742,18 @@ priv fn rc_emit_mill_turn(
             let neg_y_s = if is_front_s { flip_z } else { !flip_z }
             let cy_m = if neg_y_s { -cy_r } else { cy_r }
             src.push("contour ars_rect_${ars_i + 1} {\n  rect center: (${fmt_5(cx_r)}mm, ${fmt_5(cy_m)}mm), size: (${fmt_5(sx)}mm, ${fmt_5(sy)}mm)\n}\n\n")
+        }
+        for fg_i in 0..plan.axial_face_grooves.len() {
+            let fg = plan.axial_face_grooves[fg_i]
+            let is_front_fg = (fg.opens_at_z_max && !flip_z) || (!fg.opens_at_z_max && flip_z)
+            if !is_front_fg && !use_sub_spindle { continue }
+            let fg_d = (fg.z_open_mm - fg.z_floor_mm).abs()
+            let fg_w = fg.r_out_mm - fg.r_in_mm
+            if fg_d < 0.25 || fg_w < 0.55 { continue }
+            let td_fg = pick_axial_poly_tool_dia(fg_w, fg_d)
+            if td_fg <= 0.0 || td_fg > fg_w + 0.01 { continue }
+            src.push("contour fg_out_${fg_i + 1} {\n  circle center: (0mm, 0mm), dia: ${fmt_4(2.0 * fg.r_out_mm)}mm\n}\n\n")
+            src.push("contour fg_in_${fg_i + 1} {\n  circle center: (0mm, 0mm), dia: ${fmt_4(2.0 * fg.r_in_mm)}mm\n}\n\n")
         }
         for ob_i in 0..plan.radial_obround_slots.len() {
             let rs_o = plan.radial_obround_slots[ob_i]
@@ -6481,6 +6539,37 @@ priv fn rc_emit_mill_turn(
                 "B0 axial rect slot W${fmt_2(ars_w)} depth=${fmt_2(ars_d)}", "Flat-bottom axial rectangular slot",
             )
         }
+        // Pure B-Rep concentric 360° axial annular face grooves (Op 1 B0, pure circle + circle island — 0 polygons!).
+        for fg_i in 0..plan.axial_face_grooves.len() {
+            let fg = plan.axial_face_grooves[fg_i]
+            let is_front_fg = (fg.opens_at_z_max && !flip_z) || (!fg.opens_at_z_max && flip_z)
+            if !is_front_fg { continue }
+            let fg_d = (fg.z_open_mm - fg.z_floor_mm).abs()
+            let fg_w = fg.r_out_mm - fg.r_in_mm
+            if fg_d < 0.25 || fg_w < 0.55 { continue }
+            let td_fg = pick_axial_poly_tool_dia(fg_w, fg_d)
+            if td_fg <= 0.0 || td_fg > fg_w + 0.01 { continue }
+            src.push("\n  step \"B0 Concentric Face Groove ${fg_i + 1} (D${fmt_num(2.0 * fg.r_in_mm)}..D${fmt_num(2.0 * fg.r_out_mm)}mm)\" {\n")
+            src.push("    work_plane (\n")
+            src.push("      tilt_b:   0deg,\n")
+            src.push("      rotate_c: 0deg,\n")
+            src.push("      origin:   (0mm, 0mm, 0mm)\n")
+            src.push("    ) {\n")
+            src.push("      pocket {\n")
+            src.push("        tool:     em_fg_${fg_i + 1}\n")
+            src.push("        boundary: fg_out_${fg_i + 1}\n")
+            src.push("        islands:  [fg_in_${fg_i + 1}]\n")
+            src.push("        z_top:    1mm\n")
+            src.push("        z_bottom: ${fmt_4(-fg_d)}mm\n")
+            src.push("      }\n")
+            src.push("    }\n")
+            src.push("  }\n")
+            cum_vol = push_cam_step(
+                mut cam_steps, cum_vol, total_vol_removed,
+                0u32, "axial_face_groove", "em_fg_${fg_i + 1}", 1u32, 0.0,
+                "B0 concentric face groove D${fmt_num(2.0 * fg.r_in_mm)}..D${fmt_num(2.0 * fg.r_out_mm)} depth=${fmt_2(fg_d)}", "Concentric annular face groove (circles only)",
+            )
+        }
         for pp_i in 0..plan.axial_poly_pockets.len() {
             let pp = plan.axial_poly_pockets[pp_i]
             let is_front_pp = (pp.opens_at_z_max && !flip_z) || (!pp.opens_at_z_max && flip_z)
@@ -6803,6 +6892,18 @@ priv fn rc_emit_mill_turn(
                     "(0mm, 0mm, ${fmt_2(z_org_rc)}mm)"
                 } else {
                     "(${fmt_2(r_mid_emit)}mm * cos(${ang_expr_rc}), ${fmt_2(r_mid_emit)}mm * sin(${ang_expr_rc}), ${fmt_2(z_org_rc)}mm)"
+                }
+                // Pure-ring guard: skip spurious cnt=1 rear spline polygon if already covered by an annular face groove.
+                if cnt_rc == 1u32 {
+                    let covered_by_fg = false
+                    for fg_chk in plan.axial_face_grooves {
+                        let is_rear_fg_c = (fg_chk.opens_at_z_max && flip_z) || (!fg_chk.opens_at_z_max && !flip_z)
+                        if is_rear_fg_c && c.r_min_mm >= fg_chk.r_in_mm - 0.5 && c.r_max_mm <= fg_chk.r_out_mm + 0.5 {
+                            covered_by_fg = true
+                            break
+                        }
+                    }
+                    if covered_by_fg { continue }
                 }
                 src.push("\n  step \"Op 2 Internal Rear Spline/Tooth Ring (${cnt_rc}x, D${fmt_num(2.0 * c.r_min_mm)}..D${fmt_num(2.0 * c.r_max_mm)}mm)\" {\n")
                 src.push("    repeat ${cnt_rc} as i {\n")
@@ -7412,6 +7513,37 @@ priv fn rc_emit_mill_turn(
                     mut cam_steps, cum_vol, total_vol_removed,
                     0u32, "op2_axial_rect_slot", "em_ars_${ars_i + 1}", 1u32, 0.0,
                     "Op 2 B180 axial rect slot W${fmt_2(ars_w)} depth=${fmt_2(ars_d)}", "Op 2 flat-bottom axial rectangular slot",
+                )
+            }
+            // Pure B-Rep concentric 360° axial annular face grooves (Op 2 B180, pure circle + circle island — 0 polygons!).
+            for fg_i in 0..plan.axial_face_grooves.len() {
+                let fg = plan.axial_face_grooves[fg_i]
+                let is_front_fg = (fg.opens_at_z_max && !flip_z) || (!fg.opens_at_z_max && flip_z)
+                if is_front_fg { continue }
+                let fg_d = (fg.z_open_mm - fg.z_floor_mm).abs()
+                let fg_w = fg.r_out_mm - fg.r_in_mm
+                if fg_d < 0.25 || fg_w < 0.55 { continue }
+                let td_fg = pick_axial_poly_tool_dia(fg_w, fg_d)
+                if td_fg <= 0.0 || td_fg > fg_w + 0.01 { continue }
+                src.push("\n  step \"Op 2 Rear Concentric Face Groove ${fg_i + 1} (D${fmt_num(2.0 * fg.r_in_mm)}..D${fmt_num(2.0 * fg.r_out_mm)}mm)\" {\n")
+                src.push("    work_plane (\n")
+                src.push("      tilt_b:   180deg,\n")
+                src.push("      rotate_c: 0deg,\n")
+                src.push("      origin:   (0mm, 0mm, ${fmt_5(-part_len)}mm)\n")
+                src.push("    ) {\n")
+                src.push("      pocket {\n")
+                src.push("        tool:     em_fg_${fg_i + 1}\n")
+                src.push("        boundary: fg_out_${fg_i + 1}\n")
+                src.push("        islands:  [fg_in_${fg_i + 1}]\n")
+                src.push("        z_top:    1mm\n")
+                src.push("        z_bottom: ${fmt_4(-fg_d)}mm\n")
+                src.push("      }\n")
+                src.push("    }\n")
+                src.push("  }\n")
+                cum_vol = push_cam_step(
+                    mut cam_steps, cum_vol, total_vol_removed,
+                    0u32, "op2_axial_face_groove", "em_fg_${fg_i + 1}", 1u32, 0.0,
+                    "Op 2 B180 concentric face groove D${fmt_num(2.0 * fg.r_in_mm)}..D${fmt_num(2.0 * fg.r_out_mm)} depth=${fmt_2(fg_d)}", "Op 2 concentric annular face groove (circles only)",
                 )
             }
             // Pure B-Rep closed-wall axial polygonal pockets (Op 2 B180).
@@ -12630,7 +12762,18 @@ pub fn synthesize_reverse_cam(
             }
         }
     }
-    let use_sub_spindle = flavor == "mill_turn" && (!rear_bores.is_empty() || has_rear_internal_notch || has_rear_csk || has_rear_od_crown || has_rear_rcb || has_rear_poly_pkt || has_rear_acb || has_rear_ars) && part_len <= 400.0
+    let has_rear_fg = false
+    for fg_s in plan.axial_face_grooves {
+        let is_front_fg_s = (fg_s.opens_at_z_max && !flip_z) || (!fg_s.opens_at_z_max && flip_z)
+        if !is_front_fg_s {
+            let fg_d_s = (fg_s.z_open_mm - fg_s.z_floor_mm).abs()
+            let fg_w_s = fg_s.r_out_mm - fg_s.r_in_mm
+            if fg_d_s >= 0.25 && fg_w_s >= 0.55 && pick_axial_poly_tool_dia(fg_w_s, fg_d_s) > 0.0 {
+                has_rear_fg = true
+            }
+        }
+    }
+    let use_sub_spindle = flavor == "mill_turn" && (!rear_bores.is_empty() || has_rear_internal_notch || has_rear_csk || has_rear_od_crown || has_rear_rcb || has_rear_poly_pkt || has_rear_acb || has_rear_ars || has_rear_fg) && part_len <= 400.0
 
     // Bridge axial gaps between deep coaxial front_bore and Op 2 rear_bore (<= 12mm generally,
     // or <= 35mm when matching diameters indicate a split through-bore truncated by a rear shelf)
