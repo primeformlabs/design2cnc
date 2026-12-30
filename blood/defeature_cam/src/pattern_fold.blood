@@ -3865,7 +3865,8 @@ pub fn fold_clearnc_patterns_with_stats(src: str) -> (str, PatternFoldStats) {
     let (pass2wg, wp_sf_grouped) = fold_nonadj_same_pose_sf_work_planes(pass2wp.view_of())
     let (pass2hri, hf_rot_intra) = fold_intra_step_rotational_hf_wps(pass2wg.view_of(), mut stats)
     let (pass2hi, hf_intra) = fold_sibling_wp_heightfields(pass2hri.view_of(), mut stats)
-    let (pass2z, zslab_merged) = fold_contiguous_z_slab_pockets(pass2hi.view_of())
+    let (pass2pi, p2b_intra) = fold_sibling_wp_p2b_surfaces(pass2hi.view_of(), mut stats)
+    let (pass2z, zslab_merged) = fold_contiguous_z_slab_pockets(pass2pi.view_of())
     let pass3 = fold_sibling_wp_ops(pass2z.view_of(), mut stats)
     let (pass3d, dup_cnt) = fold_duplicate_contours(pass3.view_of())
     let (pass3p, pr_cnt) = fold_polar_repeat_contours(pass3d.view_of())
@@ -3911,6 +3912,7 @@ pub fn fold_clearnc_patterns_with_stats(src: str) -> (str, PatternFoldStats) {
         || wp_sf_grouped > 0u32
         || hf_rot_intra > 0u32
         || hf_intra > 0u32
+        || p2b_intra > 0u32
         || zslab_merged > 0u32
         || zslab_post > 0u32
         || apply_merged > 0u32
@@ -5145,6 +5147,74 @@ priv fn fold_p2b_surface_steps(lines: [str], mut stats: PatternFoldStats) -> Vec
             stats.p2b_surfaces_folded += 1u32
             stats.ops_collapsed += 1u32
             did_any = true
+        }
+    }
+
+    // 2P-E: Remaining 2x axis-aligned translated P2B pairs -> `apply grid(nx: 2, ny: 1)` / `(1, 2)`.
+    for a in 0..steps.len() {
+        if step_skip[a] { continue }
+        let sa = steps[a]
+        let use_org = sa.spec.axis[2].abs() >= 0.9999
+        let ax0 = if use_org { sa.spec.origin[0] } else { sa.spec.centroid[0] }
+        let ay0 = if use_org { sa.spec.origin[1] } else { sa.spec.centroid[1] }
+        let found_b: i64 = -1i64
+        for b in (a + 1u64)..steps.len() {
+            if step_skip[b] { continue }
+            let sb = steps[b]
+            if !p2b_base_compatible(sa, sb) { continue }
+            if (sb.spec.centroid[2] - sa.spec.centroid[2]).abs() > tol { continue }
+            if !p2b_reorder_safe(lines, steps.view_of(), a, b) { continue }
+            let bx0 = if use_org { sb.spec.origin[0] } else { sb.spec.centroid[0] }
+            let by0 = if use_org { sb.spec.origin[1] } else { sb.spec.centroid[1] }
+            let dx = bx0 - ax0
+            let dy = by0 - ay0
+            let axis_ok = (dy.abs() <= tol && dx.abs() >= 0.1) || (dx.abs() <= tol && dy.abs() >= 0.1)
+            if !axis_ok { continue }
+            if p2b_grids_match(sa.spec, sb.spec, 0u8, dx, dy, 0.0, tol) {
+                found_b = b.to_i64()
+                break
+            }
+        }
+        if found_b >= 0i64 {
+            let bi = found_b.to_u64()
+            let sb = steps[bi]
+            let bx0 = if use_org { sb.spec.origin[0] } else { sb.spec.centroid[0] }
+            let by0 = if use_org { sb.spec.origin[1] } else { sb.spec.centroid[1] }
+            let dx_raw = bx0 - ax0
+            let dy_raw = by0 - ay0
+            let (ox0, oy0, nx_g, ny_g, dx_g, dy_g) = if dy_raw.abs() <= tol {
+                let x_lo = if ax0 <= bx0 { ax0 } else { bx0 }
+                (x_lo, 0.5 * (ay0 + by0), 2u32, 1u32, dx_raw.abs(), 0.0f64)
+            } else {
+                let y_lo = if ay0 <= by0 { ay0 } else { by0 }
+                (0.5 * (ax0 + bx0), y_lo, 1u32, 2u32, 0.0f64, dy_raw.abs())
+            }
+            let new_ox = sa.spec.origin[0] - ax0
+            let new_oy = sa.spec.origin[1] - ay0
+            let new_oz = sa.spec.origin[2]
+            if new_ox.abs() < 0.0001 { new_ox = 0.0 }
+            if new_oy.abs() < 0.0001 { new_oy = 0.0 }
+            if p2b_surf_expr_with_origin(sa.surf_raw_expr, new_ox, new_oy, new_oz) is .Some(canon_expr) {
+                let ind = sa.indent
+                let repl: Vec<str> = [
+                    "${ind}step \"Patterned P2B ${sa.spec.kind} (2x)\" {",
+                    "${ind}  apply grid(origin: (${fmt_pf(ox0)}mm, ${fmt_pf(oy0)}mm), nx: ${nx_g}, ny: ${ny_g}, dx: ${fmt_pf(dx_g)}mm, dy: ${fmt_pf(dy_g)}mm) {",
+                ]
+                for ol in p2b_emit_op_lines(sa, canon_expr, "${ind}    ") {
+                    repl.push(ol.clone())
+                }
+                repl.push("${ind}  }")
+                repl.push("${ind}}")
+                step_repl_lines[a] = repl
+                step_has_repl[a] = true
+                step_skip[a] = true
+                step_skip[bi] = true
+                for li in sb.start_line..sb.end_line { line_skip[li] = true }
+                stats.grids_folded += 1u32
+                stats.p2b_surfaces_folded += 1u32
+                stats.ops_collapsed += 1u32
+                did_any = true
+            }
         }
     }
 
@@ -11390,4 +11460,362 @@ priv fn fold_nonadj_same_pose_sf_work_planes(lines: [str]) -> (Vec<str>, u32) {
     }
     if grouped_cnt == 0u32 { return (copy_lines(lines), 0u32) }
     (out, grouped_cnt)
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2P-Intra: Sibling Analytic P2B `surface_finish` Folding Inside Step/WP
+// ---------------------------------------------------------------------------
+
+priv fn try_parse_p2b_sf_op(lines: [str], scope_id: u32, sline: u64, eline: u64) -> Option<P2bSurfStep> {
+    if eline <= sline + 3u64 { return .None }
+    if trim_s(lines[sline]) != "surface_finish {" { return .None }
+    let tool = ""
+    let surf_expr = ""
+    let scallop_str = ""
+    let scallop_mm = 0.0
+    let has_scallop = false
+    let extra: Vec<str> = []
+    for li in (sline + 1u64)..(eline - 1u64) {
+        let tl = trim_s(lines[li])
+        if tl.is_empty() || tl.starts_with("//") { continue }
+        if tl.starts_with("tool:") {
+            tool = trim_s(tl[5u64..tl.len()]).clone()
+        } else if tl.starts_with("surface:") {
+            surf_expr = trim_s(tl[8u64..tl.len()]).clone()
+        } else if tl.starts_with("scallop:") {
+            scallop_str = trim_s(tl[8u64..tl.len()]).clone()
+            let .Some(sv) = parse_mm_val(scallop_str) else { return .None }
+            scallop_mm = sv
+            has_scallop = true
+        } else if tl.starts_with("patch_rows:") || tl.starts_with("top_rows:") {
+            return .None
+        } else {
+            extra.push(tl.clone())
+        }
+    }
+    if tool.is_empty() || surf_expr.is_empty() || !has_scallop { return .None }
+    let .Some(spec) = parse_p2b_surface_expr(surf_expr) else { return .None }
+    .Some(P2bSurfStep {
+        setup_id: scope_id,
+        start_line: sline,
+        end_line: eline,
+        indent: leading_spaces(lines[sline]).clone(),
+        tool,
+        scallop_mm,
+        scallop_str,
+        surf_raw_expr: surf_expr,
+        extra_lines: extra,
+        spec,
+    })
+}
+
+/// Pass 2P-Intra: Folds sibling analytic P2B `surface_finish` ops (`cylinder`/`cone`/`torus`/`sphere`)
+/// inside the SAME bare `step` or `work_plane` via `apply bolt_circle`, `apply grid` (`N >= 2`),
+/// and `apply mirror_x` / `apply mirror_y`. Runs after step/work_plane merging and before `Pass 3M`.
+priv fn fold_sibling_wp_p2b_surfaces(lines: [str], mut stats: PatternFoldStats) -> (Vec<str>, u32) {
+    let n = lines.len()
+    if n < 12u64 { return (copy_lines(lines), 0u32) }
+    let ops: Vec<P2bSurfStep> = []
+    let cur_scope_id: u32 = 0u32
+    let setup_depth: i64 = 0i64
+    let step_depth: i64 = 0i64
+    let wp_depth: i64 = 0i64
+    let i: u64 = 0u64
+    while i < n {
+        let t = trim_s(lines[i])
+        if setup_depth == 0i64 && t.starts_with("setup ") && t.ends_with("{") {
+            setup_depth = brace_delta(lines[i])
+            i += 1u64
+            continue
+        }
+        if setup_depth == 1i64 && step_depth == 0i64 && wp_depth == 0i64 && t.starts_with("step ") && t.ends_with("{") {
+            cur_scope_id += 1u32
+            step_depth = brace_delta(lines[i])
+            i += 1u64
+            continue
+        }
+        if step_depth == 1i64 && wp_depth == 0i64 && t.starts_with("work_plane") && t.ends_with("{") {
+            cur_scope_id += 1u32
+            wp_depth = brace_delta(lines[i])
+            i += 1u64
+            continue
+        }
+        let in_op_scope = (wp_depth == 1i64) || (wp_depth == 0i64 && step_depth == 1i64)
+        if in_op_scope && t == "surface_finish {" {
+            let j = i + 1u64
+            let bd: i64 = brace_delta(lines[i])
+            while j < n && bd > 0i64 {
+                bd += brace_delta(lines[j])
+                j += 1u64
+            }
+            if bd == 0i64 {
+                if try_parse_p2b_sf_op(lines, cur_scope_id, i, j) is .Some(st) {
+                    ops.push(st)
+                }
+                i = j
+                continue
+            }
+        }
+        if in_op_scope && t.ends_with("{") {
+            let j = i + 1u64
+            let bd: i64 = brace_delta(lines[i])
+            while j < n && bd > 0i64 {
+                bd += brace_delta(lines[j])
+                j += 1u64
+            }
+            cur_scope_id += 1u32
+            i = j
+            continue
+        }
+        if wp_depth > 0i64 {
+            wp_depth += brace_delta(lines[i])
+            if wp_depth <= 0i64 {
+                wp_depth = 0i64
+                cur_scope_id += 1u32
+            }
+        } else if step_depth > 0i64 {
+            step_depth += brace_delta(lines[i])
+            if step_depth <= 0i64 {
+                step_depth = 0i64
+                cur_scope_id += 1u32
+            }
+        } else if setup_depth > 0i64 {
+            setup_depth += brace_delta(lines[i])
+            if setup_depth <= 0i64 { setup_depth = 0i64 }
+        }
+        i += 1u64
+    }
+    if ops.len() < 2u64 { return (copy_lines(lines), 0u32) }
+
+    let op_skip: Vec<bool> = Vec.with_capacity(ops.len())
+    let op_has_repl: Vec<bool> = Vec.with_capacity(ops.len())
+    let op_repl_lines: Vec<Vec<str>> = Vec.with_capacity(ops.len())
+    for _ in 0..ops.len() {
+        op_skip.push(false)
+        op_has_repl.push(false)
+        op_repl_lines.push([])
+    }
+    let line_skip: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { line_skip.push(false) }
+
+    let tol = 0.02
+    let folded_cnt: u32 = 0u32
+
+    // A. N >= 3 XY-translated clusters -> `bolt_circle` / `grid` / `linear`.
+    for a in 0..ops.len() {
+        if op_skip[a] { continue }
+        let sa = ops[a]
+        let use_org = sa.spec.axis[2].abs() >= 0.9999
+        let ax0 = if use_org { sa.spec.origin[0] } else { sa.spec.centroid[0] }
+        let ay0 = if use_org { sa.spec.origin[1] } else { sa.spec.centroid[1] }
+        let grp: Vec<u64> = [a]
+        let ctrs: Vec<(f64, f64)> = [(ax0, ay0)]
+        for b in (a + 1u64)..ops.len() {
+            if op_skip[b] { continue }
+            let sb = ops[b]
+            if sb.setup_id != sa.setup_id { break }
+            if !p2b_base_compatible(sa, sb) { continue }
+            if (sb.spec.centroid[2] - sa.spec.centroid[2]).abs() > tol { continue }
+            let bx0 = if use_org { sb.spec.origin[0] } else { sb.spec.centroid[0] }
+            let by0 = if use_org { sb.spec.origin[1] } else { sb.spec.centroid[1] }
+            if p2b_grids_match(sa.spec, sb.spec, 0u8, bx0 - ax0, by0 - ay0, 0.0, tol) {
+                grp.push(b)
+                ctrs.push((bx0, by0))
+            }
+        }
+        let rem_local: Vec<u64> = []
+        for k in 0..grp.len() { rem_local.push(k) }
+        while rem_local.len() >= 3u64 {
+            let rem_ctrs: Vec<(f64, f64)> = Vec.with_capacity(rem_local.len())
+            for rk in rem_local { rem_ctrs.push(ctrs[rk]) }
+            let chosen_fp_opt: Option<FoldedPointPattern> = .None
+            let picked_in_rem: Vec<u64> = []
+            if classify_point_fold(rem_ctrs.view_of()) is .Some(fp_all) {
+                if fp_all.kind != "mirror" {
+                    chosen_fp_opt = .Some(fp_all)
+                    for k in 0..rem_local.len() { picked_in_rem.push(k) }
+                }
+            }
+            if chosen_fp_opt is .None {
+                if find_best_grid_or_linear_subset(rem_ctrs.view_of(), FOLD_POS_TOL_MM) is .Some((fp_sub, idxs_sub)) {
+                    if idxs_sub.len() >= 3u64 {
+                        chosen_fp_opt = .Some(fp_sub)
+                        picked_in_rem = idxs_sub
+                    }
+                }
+            }
+            let .Some(fp) = chosen_fp_opt else { break }
+            let sub_local: Vec<u64> = Vec.with_capacity(picked_in_rem.len())
+            let anchor_local = rem_local[picked_in_rem[0u64]]
+            for pk in picked_in_rem {
+                let lk = rem_local[pk]
+                sub_local.push(lk)
+                if lk < anchor_local { anchor_local = lk }
+            }
+            let anc_idx = grp[anchor_local]
+            let s_anc = ops[anc_idx]
+            let anc_px = ctrs[anchor_local].0
+            let anc_py = ctrs[anchor_local].1
+            let new_ox = s_anc.spec.origin[0] - anc_px
+            let new_oy = s_anc.spec.origin[1] - anc_py
+            let new_oz = s_anc.spec.origin[2]
+            if new_ox.abs() < 0.0001 { new_ox = 0.0 }
+            if new_oy.abs() < 0.0001 { new_oy = 0.0 }
+            let .Some(canon_expr) = p2b_surf_expr_with_origin(s_anc.surf_raw_expr, new_ox, new_oy, new_oz) else { break }
+            let ind = s_anc.indent
+            let repl: Vec<str> = ["${ind}apply ${fp.transform_dsl} {"]
+            for ol in p2b_emit_op_lines(s_anc, canon_expr, "${ind}  ") { repl.push(ol.clone()) }
+            repl.push("${ind}}")
+            op_repl_lines[anc_idx] = repl
+            op_has_repl[anc_idx] = true
+            op_skip[anc_idx] = true
+            for lk in sub_local {
+                let gi = grp[lk]
+                op_skip[gi] = true
+                if gi != anc_idx {
+                    for li in ops[gi].start_line..ops[gi].end_line { line_skip[li] = true }
+                }
+            }
+            folded_cnt += 1u32
+            if fp.kind == "bolt_circle" { stats.bolt_circles_folded += 1u32 }
+            else if fp.kind == "grid" { stats.grids_folded += 1u32 }
+            else if fp.kind == "linear" { stats.linear_rows_folded += 1u32 }
+            stats.p2b_surfaces_folded += 1u32
+            stats.ops_collapsed += (sub_local.len() - 1u64).to_u32()
+
+            let next_rem: Vec<u64> = []
+            for rk in rem_local {
+                let used = false
+                for lk in sub_local { if lk == rk { used = true; break } }
+                if !used { next_rem.push(rk) }
+            }
+            rem_local = next_rem
+        }
+    }
+
+    // B. Exact off-axis mirror_x / mirror_y pairs (`N == 2`).
+    for a in 0..ops.len() {
+        if op_skip[a] { continue }
+        let sa = ops[a]
+        let found_b: i64 = -1i64
+        let found_mx = true
+        for b in (a + 1u64)..ops.len() {
+            if op_skip[b] { continue }
+            let sb = ops[b]
+            if sb.setup_id != sa.setup_id { break }
+            if !p2b_base_compatible(sa, sb) { continue }
+            if (sb.spec.centroid[2] - sa.spec.centroid[2]).abs() > tol { continue }
+            if sa.spec.centroid[0].abs() > 0.5 && sa.spec.centroid[0] * sb.spec.centroid[0] < 0.0 {
+                if p2b_grids_match(sa.spec, sb.spec, 3u8, 0.0, 0.0, 0.0, tol) {
+                    found_b = b.to_i64(); found_mx = true; break
+                }
+            }
+            if sa.spec.centroid[1].abs() > 0.5 && sa.spec.centroid[1] * sb.spec.centroid[1] < 0.0 {
+                if p2b_grids_match(sa.spec, sb.spec, 4u8, 0.0, 0.0, 0.0, tol) {
+                    found_b = b.to_i64(); found_mx = false; break
+                }
+            }
+        }
+        if found_b >= 0i64 {
+            let bi = found_b.to_u64()
+            let sb = ops[bi]
+            let m_kw = if found_mx { "mirror_x" } else { "mirror_y" }
+            let keep_a = if found_mx { sa.spec.centroid[0] > 0.0 } else { sa.spec.centroid[1] > 0.0 }
+            let keep_s = if keep_a { sa } else { sb }
+            let ind = sa.indent
+            let repl: Vec<str> = ["${ind}apply ${m_kw} {"]
+            for ol in p2b_emit_op_lines(keep_s, keep_s.surf_raw_expr, "${ind}  ") { repl.push(ol.clone()) }
+            repl.push("${ind}}")
+            op_repl_lines[a] = repl
+            op_has_repl[a] = true
+            op_skip[a] = true
+            op_skip[bi] = true
+            for li in sb.start_line..sb.end_line { line_skip[li] = true }
+            folded_cnt += 1u32
+            stats.mirrors_folded += 1u32
+            stats.p2b_surfaces_folded += 1u32
+            stats.ops_collapsed += 1u32
+        }
+    }
+
+    // C. Remaining 2x axis-aligned translated pairs -> `apply grid(nx: 2, ny: 1)` / `(1, 2)`.
+    for a in 0..ops.len() {
+        if op_skip[a] { continue }
+        let sa = ops[a]
+        let use_org = sa.spec.axis[2].abs() >= 0.9999
+        let ax0 = if use_org { sa.spec.origin[0] } else { sa.spec.centroid[0] }
+        let ay0 = if use_org { sa.spec.origin[1] } else { sa.spec.centroid[1] }
+        let found_b: i64 = -1i64
+        for b in (a + 1u64)..ops.len() {
+            if op_skip[b] { continue }
+            let sb = ops[b]
+            if sb.setup_id != sa.setup_id { break }
+            if !p2b_base_compatible(sa, sb) { continue }
+            if (sb.spec.centroid[2] - sa.spec.centroid[2]).abs() > tol { continue }
+            let bx0 = if use_org { sb.spec.origin[0] } else { sb.spec.centroid[0] }
+            let by0 = if use_org { sb.spec.origin[1] } else { sb.spec.centroid[1] }
+            let dx = bx0 - ax0
+            let dy = by0 - ay0
+            let axis_ok = (dy.abs() <= tol && dx.abs() >= 0.1) || (dx.abs() <= tol && dy.abs() >= 0.1)
+            if !axis_ok { continue }
+            if p2b_grids_match(sa.spec, sb.spec, 0u8, dx, dy, 0.0, tol) {
+                found_b = b.to_i64()
+                break
+            }
+        }
+        if found_b >= 0i64 {
+            let bi = found_b.to_u64()
+            let sb = ops[bi]
+            let bx0 = if use_org { sb.spec.origin[0] } else { sb.spec.centroid[0] }
+            let by0 = if use_org { sb.spec.origin[1] } else { sb.spec.centroid[1] }
+            let dx_raw = bx0 - ax0
+            let dy_raw = by0 - ay0
+            let (ox0, oy0, nx_g, ny_g, dx_g, dy_g) = if dy_raw.abs() <= tol {
+                let x_lo = if ax0 <= bx0 { ax0 } else { bx0 }
+                (x_lo, 0.5 * (ay0 + by0), 2u32, 1u32, dx_raw.abs(), 0.0f64)
+            } else {
+                let y_lo = if ay0 <= by0 { ay0 } else { by0 }
+                (0.5 * (ax0 + bx0), y_lo, 1u32, 2u32, 0.0f64, dy_raw.abs())
+            }
+            let new_ox = sa.spec.origin[0] - ax0
+            let new_oy = sa.spec.origin[1] - ay0
+            let new_oz = sa.spec.origin[2]
+            if new_ox.abs() < 0.0001 { new_ox = 0.0 }
+            if new_oy.abs() < 0.0001 { new_oy = 0.0 }
+            if p2b_surf_expr_with_origin(sa.surf_raw_expr, new_ox, new_oy, new_oz) is .Some(canon_expr) {
+                let ind = sa.indent
+                let repl: Vec<str> = [
+                    "${ind}apply grid(origin: (${fmt_pf(ox0)}mm, ${fmt_pf(oy0)}mm), nx: ${nx_g}, ny: ${ny_g}, dx: ${fmt_pf(dx_g)}mm, dy: ${fmt_pf(dy_g)}mm) {",
+                ]
+                for ol in p2b_emit_op_lines(sa, canon_expr, "${ind}  ") { repl.push(ol.clone()) }
+                repl.push("${ind}}")
+                op_repl_lines[a] = repl
+                op_has_repl[a] = true
+                op_skip[a] = true
+                op_skip[bi] = true
+                for li in sb.start_line..sb.end_line { line_skip[li] = true }
+                folded_cnt += 1u32
+                stats.grids_folded += 1u32
+                stats.p2b_surfaces_folded += 1u32
+                stats.ops_collapsed += 1u32
+            }
+        }
+    }
+
+    if folded_cnt == 0u32 { return (copy_lines(lines), 0u32) }
+    let out: Vec<str> = Vec.with_capacity(n)
+    let li: u64 = 0u64
+    let cur_oi: u64 = 0u64
+    while li < n {
+        while cur_oi < ops.len() && ops[cur_oi].start_line < li { cur_oi += 1u64 }
+        if cur_oi < ops.len() && op_has_repl[cur_oi] && ops[cur_oi].start_line == li {
+            for rl in op_repl_lines[cur_oi] { out.push(rl.clone()) }
+            li = ops[cur_oi].end_line
+            cur_oi += 1u64
+            continue
+        }
+        if !line_skip[li] { out.push(lines[li].clone()) }
+        li += 1u64
+    }
+    (out, folded_cnt)
 }
