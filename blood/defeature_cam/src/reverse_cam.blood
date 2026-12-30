@@ -1959,6 +1959,193 @@ priv fn extend_open_axial_ends(
     out
 }
 
+priv fn fmt_4(v: f64) -> str {
+    if v.is_nan() || v.is_infinite() {
+        return "0"
+    }
+    let clean = if v.abs() < 0.00005 { 0.0 } else { v }
+    let neg = clean < 0.0
+    let scaled = (clean.abs() * 10000.0 + 0.5).floor().to_u64()
+    if scaled == 0 {
+        return "0"
+    }
+    let whole = scaled / 10000
+    let frac = scaled % 10000
+    let s = if neg { "-${whole}" } else { "${whole}" }
+    if frac == 0 {
+        return s
+    }
+    let d1 = frac / 1000
+    let d2 = (frac / 100) % 10
+    let d3 = (frac / 10) % 10
+    let d4 = frac % 10
+    if d4 != 0 {
+        "${s}.${d1}${d2}${d3}${d4}"
+    } else if d3 != 0 {
+        "${s}.${d1}${d2}${d3}"
+    } else if d2 != 0 {
+        "${s}.${d1}${d2}"
+    } else {
+        "${s}.${d1}"
+    }
+}
+
+pub fn try_render_polar_repeat_poly(name: str, pts: [(f64, f64)]) -> Option<str> {
+    let m = pts.len()
+    if m < 6u64 { return .None }
+    let cx = 0.0
+    let cy = 0.0
+    for p in pts {
+        cx += p.0
+        cy += p.1
+    }
+    cx /= m.to_f64()
+    cy /= m.to_f64()
+    let max_n = if m / 2u64 < 1000u64 { m / 2u64 } else { 1000u64 }
+    let tol = 0.005
+    let n = max_n
+    while n >= 3u64 {
+        if m % n == 0u64 {
+            let k = m / n
+            if k >= 2u64 {
+                let step_abs = 2.0 * std.f64.PI / n.to_f64()
+                for sgn in [1.0f64, -1.0f64] {
+                    let ang = sgn * step_abs
+                    let ca = ang.cos()
+                    let sa = ang.sin()
+                    let ok = true
+                    for i in 0..m {
+                        let a = pts[i]
+                        let b = pts[(i + k) % m]
+                        let dx = a.0 - cx
+                        let dy = a.1 - cy
+                        let rx = cx + dx * ca - dy * sa
+                        let ry = cy + dx * sa + dy * ca
+                        if std.f64.hypot(rx - b.0, ry - b.1) > tol {
+                            ok = false
+                            break
+                        }
+                    }
+                    if ok {
+                        let fcx = if cx.abs() < 0.0005 { 0.0 } else { cx }
+                        let fcy = if cy.abs() < 0.0005 { 0.0 } else { cy }
+                        let out = "contour ${name} (polar_repeat: ${n}, center: (${fmt_4(fcx)}mm, ${fmt_4(fcy)}mm)) {\n"
+                        out.push("  start (${fmt_4(pts[0u64].0)}mm, ${fmt_4(pts[0u64].1)}mm);\n")
+                        for j in 1..(k + 1u64) {
+                            let pj = pts[j % m]
+                            out.push("  line to (${fmt_4(pj.0)}mm, ${fmt_4(pj.1)}mm);\n")
+                        }
+                        out.push("}\n")
+                        return .Some(out)
+                    }
+                }
+            }
+        }
+        n -= 1u64
+    }
+    .None
+}
+
+pub fn try_render_polar_repeat_segs(
+    name: str,
+    segs: [d2cnc_defeature_cam.fill_engine.ContourSeg2],
+) -> Option<str> {
+    if segs.len() < 7u64 { return .None }
+    let (sx, sy) = match segs[0u64] {
+        .Start { x, y } => (x, y),
+        _ => { return .None },
+    }
+    let m = segs.len() - 1u64
+    // Gather endpoints and segment metadata; require strictly closed Start + Line/Arc loop.
+    let e_x: Vec<f64> = []
+    let e_y: Vec<f64> = []
+    let is_arc: Vec<bool> = []
+    let rads: Vec<f64> = []
+    let cws: Vec<bool> = []
+    for si in 1..segs.len() {
+        match segs[si] {
+            .Line { x, y } => {
+                e_x.push(x); e_y.push(y); is_arc.push(false); rads.push(0.0); cws.push(false)
+            }
+            .Arc { x, y, radius_mm, cw } => {
+                e_x.push(x); e_y.push(y); is_arc.push(true); rads.push(radius_mm); cws.push(cw)
+            }
+            _ => { return .None },
+        }
+    }
+    if std.f64.hypot(e_x[m - 1u64] - sx, e_y[m - 1u64] - sy) > 0.02 {
+        return .None
+    }
+    let cx = 0.0
+    let cy = 0.0
+    for i in 0..m {
+        cx += e_x[i]
+        cy += e_y[i]
+    }
+    cx /= m.to_f64()
+    cy /= m.to_f64()
+    let max_n = if m / 2u64 < 1000u64 { m / 2u64 } else { 1000u64 }
+    let tol = 0.005
+    let n = max_n
+    while n >= 3u64 {
+        if m % n == 0u64 {
+            let k = m / n
+            if k >= 2u64 {
+                let step_abs = 2.0 * std.f64.PI / n.to_f64()
+                for sgn in [1.0f64, -1.0f64] {
+                    let ang = sgn * step_abs
+                    let ca = ang.cos()
+                    let sa = ang.sin()
+                    let ok = true
+                    for i in 0..m {
+                        let j = (i + k) % m
+                        if is_arc[i] != is_arc[j] || cws[i] != cws[j] || (rads[i] - rads[j]).abs() > tol {
+                            ok = false
+                            break
+                        }
+                        let dx = e_x[i] - cx
+                        let dy = e_y[i] - cy
+                        let rx = cx + dx * ca - dy * sa
+                        let ry = cy + dx * sa + dy * ca
+                        if std.f64.hypot(rx - e_x[j], ry - e_y[j]) > tol {
+                            ok = false
+                            break
+                        }
+                    }
+                    // Double-check sector closure against `start` matches ClearNC CNC-U17 with 10x margin.
+                    if ok {
+                        let dxs = sx - cx
+                        let dys = sy - cy
+                        let rxs = cx + dxs * ca - dys * sa
+                        let rys = cy + dxs * sa + dys * ca
+                        if std.f64.hypot(rxs - e_x[k - 1u64], rys - e_y[k - 1u64]) > tol {
+                            ok = false
+                        }
+                    }
+                    if ok {
+                        let fcx = if cx.abs() < 0.0005 { 0.0 } else { cx }
+                        let fcy = if cy.abs() < 0.0005 { 0.0 } else { cy }
+                        let out = "contour ${name} (polar_repeat: ${n}, center: (${fmt_4(fcx)}mm, ${fmt_4(fcy)}mm)) {\n"
+                        out.push("  start (${fmt_4(sx)}mm, ${fmt_4(sy)}mm);\n")
+                        for j in 0..k {
+                            if is_arc[j] {
+                                let dir_kw = if cws[j] { "cw" } else { "ccw" }
+                                out.push("  arc to (${fmt_4(e_x[j])}mm, ${fmt_4(e_y[j])}mm) rad ${fmt_4(rads[j])}mm ${dir_kw};\n")
+                            } else {
+                                out.push("  line to (${fmt_4(e_x[j])}mm, ${fmt_4(e_y[j])}mm);\n")
+                            }
+                        }
+                        out.push("}\n")
+                        return .Some(out)
+                    }
+                }
+            }
+        }
+        n -= 1u64
+    }
+    .None
+}
+
 priv fn render_contour_from_segs_mode(
     name: str,
     segs: [d2cnc_defeature_cam.fill_engine.ContourSeg2],
@@ -2035,6 +2222,9 @@ priv fn render_contour_from_segs_mode(
             }
         }
         let clean_pts = sanitize_pocket_polygon(pts_xy.view_of())
+        if try_render_polar_repeat_poly(name, clean_pts.view_of()) is .Some(pr_out) {
+            return pr_out
+        }
         let out = "contour ${name} {\n  polygon points: [\n"
         for pi in 0..clean_pts.len() {
             if pi > 0 { out.push(",\n") }
@@ -2043,7 +2233,11 @@ priv fn render_contour_from_segs_mode(
         out.push("\n  ]\n}\n")
         return out
     }
-    // Exact CAD path contour preserving `start`/`line`/`arc` segments (ClearNC bare `ccw`/`cw` syntax)!
+    // Exact CAD path contour preserving `start`/`line`/`arc` segments (auto-fold exact N-fold
+    // rotational periodicity into compact ClearNC `polar_repeat` syntax).
+    if try_render_polar_repeat_segs(name, segs) is .Some(pr_out) {
+        return pr_out
+    }
     let out = "contour ${name} {\n"
     let sx = 0.0
     let sy = 0.0

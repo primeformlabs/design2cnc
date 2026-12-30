@@ -1,0 +1,129 @@
+/// Unit tests for Wave 60 `polar_repeat` contour auto-folding in `reverse_cam`.
+namespace d2cnc_defeature_cam.reverse_cam_tests
+
+fn rot_xy(x: f64, y: f64, cx: f64, cy: f64, ang: f64) -> (f64, f64) {
+    let dx = x - cx
+    let dy = y - cy
+    let c = ang.cos()
+    let s = ang.sin()
+    (cx + dx * c - dy * s, cy + dx * s + dy * c)
+}
+
+test "polar_repeat folds 10-tooth arc contour around origin" {
+    let segs: Vec<d2cnc_defeature_cam.fill_engine.ContourSeg2> = []
+    let n: u64 = 10u64
+    let step = 2.0 * std.f64.PI / n.to_f64()
+    // Build a 10-tooth sector (6 segments/tooth: line, arc cw, line, arc cw, line, arc ccw)
+    let p0: (f64, f64) = (10.0, 0.0)
+    let p1: (f64, f64) = (11.5, 0.4)
+    let p2: (f64, f64) = (12.0, 0.9)
+    let p3: (f64, f64) = (12.0, 1.8)
+    let p4: (f64, f64) = (11.5, 2.3)
+    let p5: (f64, f64) = (10.0, 2.7)
+    let p6 = rot_xy(p0.0, p0.1, 0.0, 0.0, step)
+    segs.push(.Start { x: p0.0, y: p0.1 })
+    for k in 0..n {
+        let a = k.to_f64() * step
+        let q1 = rot_xy(p1.0, p1.1, 0.0, 0.0, a)
+        let q2 = rot_xy(p2.0, p2.1, 0.0, 0.0, a)
+        let q3 = rot_xy(p3.0, p3.1, 0.0, 0.0, a)
+        let q4 = rot_xy(p4.0, p4.1, 0.0, 0.0, a)
+        let q5 = rot_xy(p5.0, p5.1, 0.0, 0.0, a)
+        let q6 = rot_xy(p6.0, p6.1, 0.0, 0.0, a)
+        segs.push(.Line { x: q1.0, y: q1.1 })
+        segs.push(.Arc { x: q2.0, y: q2.1, radius_mm: 0.5, cw: true })
+        segs.push(.Line { x: q3.0, y: q3.1 })
+        segs.push(.Arc { x: q4.0, y: q4.1, radius_mm: 0.5, cw: true })
+        segs.push(.Line { x: q5.0, y: q5.1 })
+        segs.push(.Arc { x: q6.0, y: q6.1, radius_mm: 10.0, cw: false })
+    }
+    let out = d2cnc_defeature_cam.reverse_cam.try_render_polar_repeat_segs("pulley_od", segs.view_of())
+    match out {
+        .Some(txt) => {
+            assert txt.contains("contour pulley_od (polar_repeat: 10, center: (0mm, 0mm))")
+            assert txt.contains("start (10mm, 0mm);")
+            assert txt.contains("rad 0.5mm cw;")
+            assert txt.contains("rad 10mm ccw;")
+        }
+        .None => assert false,
+    }
+}
+
+test "polar_repeat folds offset-center 4-fold contour" {
+    let cx: f64 = 12.5
+    let cy: f64 = -7.25
+    let step = 2.0 * std.f64.PI / 4.0
+    let p0: (f64, f64) = (cx + 8.0, cy)
+    let p1: (f64, f64) = (cx + 10.0, cy + 2.0)
+    let p2: (f64, f64) = (cx + 10.0, cy + 4.0)
+    let segs: Vec<d2cnc_defeature_cam.fill_engine.ContourSeg2> = []
+    segs.push(.Start { x: p0.0, y: p0.1 })
+    for k in 0..4u64 {
+        let a = k.to_f64() * step
+        let q1 = rot_xy(p1.0, p1.1, cx, cy, a)
+        let q2 = rot_xy(p2.0, p2.1, cx, cy, a)
+        let q3 = rot_xy(p0.0, p0.1, cx, cy, (k + 1u64).to_f64() * step)
+        segs.push(.Line { x: q1.0, y: q1.1 })
+        segs.push(.Arc { x: q2.0, y: q2.1, radius_mm: 1.25, cw: false })
+        segs.push(.Line { x: q3.0, y: q3.1 })
+    }
+    let out = d2cnc_defeature_cam.reverse_cam.try_render_polar_repeat_segs("lobe4", segs.view_of())
+    match out {
+        .Some(txt) => {
+            assert txt.contains("contour lobe4 (polar_repeat: 4, center: (12.5mm, -7.25mm))")
+            assert txt.contains("rad 1.25mm ccw;")
+        }
+        .None => assert false,
+    }
+}
+
+test "polar_repeat rejects asymmetric and open contours" {
+    let segs: Vec<d2cnc_defeature_cam.fill_engine.ContourSeg2> = []
+    let step = 2.0 * std.f64.PI / 4.0
+    segs.push(.Start { x: 8.0, y: 0.0 })
+    for k in 0..4u64 {
+        let a = k.to_f64() * step
+        let r_off = if k == 2u64 { 0.4 } else { 0.0 }
+        let q1 = rot_xy(10.0 + r_off, 2.0, 0.0, 0.0, a)
+        let q2 = rot_xy(8.0, 0.0, 0.0, 0.0, (k + 1u64).to_f64() * step)
+        segs.push(.Line { x: q1.0, y: q1.1 })
+        segs.push(.Line { x: q2.0, y: q2.1 })
+    }
+    assert d2cnc_defeature_cam.reverse_cam.try_render_polar_repeat_segs("asym", segs.view_of()).is_none()
+
+    // Open contour
+    let open_segs: Vec<d2cnc_defeature_cam.fill_engine.ContourSeg2> = [
+        .Start { x: 10.0, y: 0.0 },
+        .Line { x: 10.0, y: 5.0 },
+        .Line { x: 5.0, y: 10.0 },
+        .Line { x: -5.0, y: 10.0 },
+        .Line { x: -10.0, y: 5.0 },
+        .Line { x: -10.0, y: 0.0 },
+        .Line { x: -5.0, y: -5.0 },
+    ]
+    assert d2cnc_defeature_cam.reverse_cam.try_render_polar_repeat_segs("open", open_segs.view_of()).is_none()
+}
+
+test "polar_repeat_poly folds 3-fold 12-vertex star and rejects irregular hex" {
+    let pts: Vec<(f64, f64)> = []
+    let step = 2.0 * std.f64.PI / 3.0
+    for k in 0..3u64 {
+        let a = k.to_f64() * step
+        pts.push(rot_xy(10.0, 0.0, 0.0, 0.0, a))
+        pts.push(rot_xy(6.0, 2.0, 0.0, 0.0, a))
+        pts.push(rot_xy(7.0, 4.0, 0.0, 0.0, a))
+        pts.push(rot_xy(4.0, 5.0, 0.0, 0.0, a))
+    }
+    let out = d2cnc_defeature_cam.reverse_cam.try_render_polar_repeat_poly("star3", pts.view_of())
+    match out {
+        .Some(txt) => {
+            assert txt.contains("contour star3 (polar_repeat: 3, center: (0mm, 0mm))")
+        }
+        .None => assert false,
+    }
+
+    let irreg: Vec<(f64, f64)> = [
+        (10.0, 0.0), (5.0, 8.0), (-5.0, 8.6), (-10.0, 0.0), (-5.0, -8.6), (5.0, -8.6),
+    ]
+    assert d2cnc_defeature_cam.reverse_cam.try_render_polar_repeat_poly("irreg", irreg.view_of()).is_none()
+}
