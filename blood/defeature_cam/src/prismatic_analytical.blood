@@ -413,7 +413,7 @@ priv fn pa_local_stock_top_w(
 }
 
 /// Discovers distinct 3+2 oblique AND horizontal non-cardinal axes from concave cylinders
-/// and dominant tilted planar banks (`>= 3` faces), appending them to `axes` (`idx >= 6`)
+/// and dominant tilted planar banks (`>= 2` faces or `>= 40mm²` area), appending them to `axes` (`idx >= 6`)
 /// so holes, drill tips, countersinks, and angled mounting pads fold into shared `work_plane`s.
 priv fn pa_append_oblique_hole_axes(
     snap: d2cnc_brep_core.topo.BrepSnapshot,
@@ -425,6 +425,7 @@ priv fn pa_append_oblique_hole_axes(
     let nf = snap.faces.len()
     let c_dirs: Vec<d2cnc_brep_core.geom.Vec3> = []
     let c_cnts: Vec<u64> = []
+    let c_areas: Vec<f64> = []
     let c_is_cyl: Vec<bool> = []
     let c_is_horiz: Vec<bool> = []
     for fi in 0..nf {
@@ -465,9 +466,10 @@ priv fn pa_append_oblique_hole_axes(
                         break
                     }
                 }
-                if !merged && c_dirs.len() < 24u64 {
+                if !merged && c_dirs.len() < 36u64 {
                     c_dirs.push(canon)
                     c_cnts.push(1u64)
+                    c_areas.push(0.0)
                     c_is_cyl.push(true)
                     c_is_horiz.push(is_h)
                 }
@@ -480,7 +482,9 @@ priv fn pa_append_oblique_hole_axes(
                 }
                 let is_h = (n.z).abs() < 0.05
                 if !is_h && n.z < 0.15 { continue }
-                // Exclude exact 45° chamfer planes (handled by dedicated bevel/chamfer stages unless paired with holes).
+                let f_area = d2cnc_defeature_cam.surface_graph.fast_face_area_proxy(snap, fi.to_u32())
+                // Exclude exact 45° chamfer planes from early oblique-axis promotion (so universal `edge_break`
+                // runs first; any uncovered 45° pad/ramp is then handled cleanly by `pa_stage_oblique_bevels`!).
                 if !is_h && (n.z - 0.7071).abs() < 0.04 { continue }
                 let dir_c = if is_h { pa_canonical_axis(n) } else { n }
                 let merged = false
@@ -489,13 +493,15 @@ priv fn pa_append_oblique_hole_axes(
                     let match_c = if is_h { dot_c.abs() >= 0.9998 } else { dot_c >= 0.9998 }
                     if match_c {
                         c_cnts[ci] += 1u64
+                        c_areas[ci] += f_area
                         merged = true
                         break
                     }
                 }
-                if !merged && c_dirs.len() < 24u64 {
+                if !merged && c_dirs.len() < 36u64 {
                     c_dirs.push(dir_c)
                     c_cnts.push(1u64)
+                    c_areas.push(f_area)
                     c_is_cyl.push(false)
                     c_is_horiz.push(is_h)
                 }
@@ -503,14 +509,15 @@ priv fn pa_append_oblique_hole_axes(
             _ => {}
         }
     }
-    // Sort by face count descending (preferring cylinder-backed axes first, then >= 3-face planar banks).
+    // Sort by face count descending (preferring cylinder-backed axes first, then multi-face/large planar banks).
     for i in 0..c_dirs.len() {
         for j in (i + 1)..c_dirs.len() {
             let sc_i = c_cnts[i] + (if c_is_cyl[i] { 1000u64 } else { 0u64 })
             let sc_j = c_cnts[j] + (if c_is_cyl[j] { 1000u64 } else { 0u64 })
-            if sc_j > sc_i {
+            if sc_j > sc_i || (sc_j == sc_i && c_areas[j] > c_areas[i]) {
                 let td = c_dirs[i]; c_dirs[i] = c_dirs[j]; c_dirs[j] = td
                 let tc = c_cnts[i]; c_cnts[i] = c_cnts[j]; c_cnts[j] = tc
+                let ta = c_areas[i]; c_areas[i] = c_areas[j]; c_areas[j] = ta
                 let ty = c_is_cyl[i]; c_is_cyl[i] = c_is_cyl[j]; c_is_cyl[j] = ty
                 let th = c_is_horiz[i]; c_is_horiz[i] = c_is_horiz[j]; c_is_horiz[j] = th
             }
@@ -518,13 +525,12 @@ priv fn pa_append_oblique_hole_axes(
     }
     let added: u64 = 0u64
     for k in 0..c_dirs.len() {
-        if added >= 12u64 { break }
-        if !c_is_cyl[k] && c_cnts[k] < 3u64 { continue }
-        if c_is_horiz[k] && c_is_cyl[k] && c_cnts[k] < 2u64 { continue }
+        if added >= 24u64 { break }
+        if !c_is_cyl[k] && c_cnts[k] < 2u64 { continue }
         let idx1 = axes.len().to_u8()
         added += 1u64
         axes.push(pa_build_oblique_card_axis(idx1, "OBL_${added}", c_dirs[k]))
-        if c_is_horiz[k] && added < 12u64 {
+        if c_is_horiz[k] && added < 24u64 {
             // Horizontal non-cardinal axes (`tilt_a = 90°`) are accessible from BOTH `+w` and `-w`!
             let idx2 = axes.len().to_u8()
             added += 1u64
@@ -2214,7 +2220,7 @@ priv fn synthesize_analytical_prismatic_impl(
         pa_stage_split_thru_pockets(op1_z_top, op1_z_bot, outer_tiers.view_of(), mut pockets, mut tools)
     }
     let (obl_pockets, obl_axes) = pa_stage_oblique_bevels(
-        snap, stock_to_op1, cfg, op1_tris.view_of(),
+        snap, stock_to_op1, cfg, cloud, op1_tris.view_of(),
         part_dx, part_dy, stock_dz, op1_z_top, op1_z_bot,
         mut covered, mut tools,
     )
@@ -9211,10 +9217,36 @@ priv fn pa_stage_arch_channels(
     }
 }
 
+priv fn pa_translate_loop2(
+    lp: d2cnc_defeature_cam.cam_common.Loop2Cam,
+    du: f64,
+    dv: f64,
+) -> d2cnc_defeature_cam.cam_common.Loop2Cam {
+    if lp.is_full_circle {
+        return d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam {
+            is_full_circle: true,
+            circ_cx: lp.circ_cx + du,
+            circ_cy: lp.circ_cy + dv,
+            circ_rad: lp.circ_rad,
+        })
+    }
+    let sh_segs: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = Vec.with_capacity(lp.segs.len())
+    for s in lp.segs {
+        sh_segs.push(d2cnc_defeature_cam.cam_common.Seg2Cam {
+            x0: s.x0 + du, y0: s.y0 + dv,
+            x1: s.x1 + du, y1: s.y1 + dv,
+            is_arc: s.is_arc, rad: s.rad, cw: s.cw,
+            cx: s.cx + du, cy: s.cy + dv,
+        })
+    }
+    d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam { segs: sh_segs })
+}
+
 priv fn pa_stage_oblique_bevels(
     snap: d2cnc_brep_core.topo.BrepSnapshot,
     stock_to_op1: d2cnc_brep_core.geom.Frame3,
     cfg: AnalyticalPrismaticConfig,
+    cloud: PaPartCloud,
     op1_tris: [d2cnc_defeature_cam.cam_common.Tri3Cam],
     part_dx: f64,
     part_dy: f64,
@@ -9227,29 +9259,229 @@ priv fn pa_stage_oblique_bevels(
     let nf = snap.faces.len()
     let stock_half_x = part_dx * 0.5
     let stock_half_y = part_dy * 0.5
-    // 5d. Automatic open-side tilted `3+2` `work_plane` routing for undercut cavities (`#1815`):
-    //     Clusters connected uncovered planar faces whose outward normals sum to a non-zero
-    //     open-mouth vector `w_open` (opposing side walls cancel cleanly!), verifies full
-    //     collision-free sky access along `+w_open`, and emits a real tilted `3+2` pocket.
+    // 5d. Generalized 3+2 oblique pockets, ramps & open-side undercut cavities (`#1815`, `#448` F5b):
+    //     Pass 1 handles standalone non-cardinal planar faces (Op 1 upward `n.z in [0.20, 0.96]`
+    //     AND Op 2 downward `n.z in [-0.96, -0.20]` when `cfg.emit_op2_flip`) with inner-island
+    //     extraction & perpendicular side-wall coverage up to 512 non-cardinal planes.
+    //     Pass 2 clusters connected uncovered planar faces (`<= 128` faces) into open-mouth 3+2 cavities.
     let obl_pockets: Vec<PlanarPocketOp> = []
     let obl_axes: Vec<CardAxis> = []
     if cfg.enable_side_axes && !op1_tris.is_empty() {
+        let noncard_fis: Vec<u64> = []
         let cand_fis: Vec<u64> = []
         for fi in 0..nf {
             if covered[fi] { continue }
             let .Some(fr) = snap.get_face(fi) else { continue }
             let sid = fr.surf_id.to_u64()
             if sid >= snap.surfaces.len() { continue }
-            if snap.surfaces[sid] is .Plane { .. } {
+            if snap.surfaces[sid] is .Plane { frame: pf_chk } {
                 cand_fis.push(fi)
+                let nv_chk = pa_unit(pa_world_to_frame_vec(stock_to_op1, pf_chk.z_dir))
+                let n_chk = if !fr.forward { nv_chk.neg() } else { nv_chk }
+                let abs_nz = n_chk.z.abs()
+                if abs_nz >= 0.20 && abs_nz <= 0.96 && n_chk.x.abs() <= 0.96 && n_chk.y.abs() <= 0.96 {
+                    noncard_fis.push(fi)
+                }
             }
         }
-        let nc = cand_fis.len()
-        if nc >= 1 && nc <= 128 {
+        // Pass 1 (`#369` + `#448` F5b): standalone tilted planar facing & pockets with inner islands
+        // on EVERY uncovered non-cardinal planar face (Op 1 upward & Op 2 downward), pre-filtered
+        // to non-cardinal faces (`<= 512`) so large housings with >128 cardinal faces are never skipped!
+        if !noncard_fis.is_empty() && noncard_fis.len() <= 512u64 {
+            for fi_s in noncard_fis {
+                if covered[fi_s] || obl_pockets.len() >= 120u64 { continue }
+                let .Some(fr_s) = snap.get_face(fi_s) else { continue }
+                let sid_s = fr_s.surf_id.to_u64()
+                if sid_s >= snap.surfaces.len() { continue }
+                let .Plane { frame: pf_s } = snap.surfaces[sid_s] else { continue }
+                let nv_s = pa_unit(pa_world_to_frame_vec(stock_to_op1, pf_s.z_dir))
+                let n_s = if !fr_s.forward { nv_s.neg() } else { nv_s }
+                let is_o2_obl = n_s.z < 0.0
+                if is_o2_obl && !cfg.emit_op2_flip { continue }
+                if fi_s >= cloud.face_pts_op1.len() || cloud.face_pts_op1[fi_s].is_empty() { continue }
+                let fpts_s = cloud.face_pts_op1[fi_s]
+
+                let (tilt_rad_s, rot_rad_s, u_s, v_s, dv_emit, dw_emit): (f64, f64, d2cnc_brep_core.geom.Vec3, d2cnc_brep_core.geom.Vec3, f64, f64) = if !is_o2_obl {
+                    let tr_s = n_s.z.max(-1.0).min(1.0).acos()
+                    let rr_s = n_s.x.atan2(-n_s.y)
+                    if rr_s < 0.0 { rr_s += std.f64.TAU }
+                    if (rr_s - std.f64.TAU).abs() <= 1e-6 || rr_s.abs() <= 1e-6 { rr_s = 0.0 }
+                    let uu_s = d2cnc_brep_core.geom.Vec3.new(rr_s.cos(), rr_s.sin(), 0.0)
+                    let vv_s = pa_unit((n_s).cross(uu_s))
+                    (tr_s, rr_s, uu_s, vv_s, 0.0, 0.0)
+                } else {
+                    // Exact Op 2 `"flip_front_to_back"` workplane (`p2 = (x, -y, -stock_dz - z)`):
+                    // `n2 = (nx, -ny, -nz)` faces +Z in Op 2; `(u_op1, v_op1, n_s)` is right-handed (`det=+1`)
+                    // in Op 1 for collision guards, and shifts `(dv, dw) = (-stock_dz * v2.z, -stock_dz * n2.z)`
+                    // map Op 1 projections directly into Op 2 `origin: (0, 0, 0)`!
+                    let n2 = d2cnc_brep_core.geom.Vec3.new(n_s.x, -n_s.y, -n_s.z)
+                    let tr_2 = n2.z.max(-1.0).min(1.0).acos()
+                    let rr_2 = n2.x.atan2(-n2.y)
+                    if rr_2 < 0.0 { rr_2 += std.f64.TAU }
+                    if (rr_2 - std.f64.TAU).abs() <= 1e-6 || rr_2.abs() <= 1e-6 { rr_2 = 0.0 }
+                    let u2 = d2cnc_brep_core.geom.Vec3.new(rr_2.cos(), rr_2.sin(), 0.0)
+                    let v2 = pa_unit((n2).cross(u2))
+                    let uu_s = d2cnc_brep_core.geom.Vec3.new(u2.x, -u2.y, 0.0)
+                    let vv_s = d2cnc_brep_core.geom.Vec3.new(v2.x, -v2.y, -v2.z)
+                    (tr_2, rr_2, uu_s, vv_s, -stock_dz * v2.z, -stock_dz * n2.z)
+                }
+
+                let s_lp_opt: Option<d2cnc_defeature_cam.cam_common.Loop2Cam> = pa_extract_loop_2d(snap, stock_to_op1, fr_s.outer_loop.to_u64(), u_s, v_s, n_s)
+                let used_s_bbox = false
+                if s_lp_opt is .None {
+                    let bu0 = 1e30; let bu1 = -1e30; let bv0 = 1e30; let bv1 = -1e30
+                    for p_b in fpts_s {
+                        let pu = p_b.x * u_s.x + p_b.y * u_s.y + p_b.z * u_s.z
+                        let pv = p_b.x * v_s.x + p_b.y * v_s.y + p_b.z * v_s.z
+                        if pu < bu0 { bu0 = pu }; if pu > bu1 { bu1 = pu }
+                        if pv < bv0 { bv0 = pv }; if pv > bv1 { bv1 = pv }
+                    }
+                    let b_area = (bu1 - bu0) * (bv1 - bv0)
+                    let f_area = d2cnc_defeature_cam.surface_graph.fast_face_area_proxy(snap, fi_s.to_u32())
+                    let max_b_ratio = if (bu1 - bu0).min(bv1 - bv0) >= 0.80 { 2.2 } else { 1.15 }
+                    if bu1 - bu0 >= 0.4 && bv1 - bv0 >= 0.4 && (f_area <= 0.1 || b_area <= f_area * max_b_ratio) {
+                        let bs: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = [
+                            d2cnc_defeature_cam.cam_common.Seg2Cam { x0: bu0, y0: bv0, x1: bu1, y1: bv0, is_arc: false },
+                            d2cnc_defeature_cam.cam_common.Seg2Cam { x0: bu1, y0: bv0, x1: bu1, y1: bv1, is_arc: false },
+                            d2cnc_defeature_cam.cam_common.Seg2Cam { x0: bu1, y0: bv1, x1: bu0, y1: bv1, is_arc: false },
+                            d2cnc_defeature_cam.cam_common.Seg2Cam { x0: bu0, y0: bv1, x1: bu0, y1: bv0, is_arc: false },
+                        ]
+                        s_lp_opt = .Some(d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam { segs: bs }))
+                        used_s_bbox = true
+                    }
+                }
+                if s_lp_opt is .Some(s_lp) {
+                    if (s_lp.signed_area).abs() >= cfg.min_pocket_area_mm2 {
+                        let w_f = fpts_s[0u64].x * n_s.x + fpts_s[0u64].y * n_s.y + fpts_s[0u64].z * n_s.z
+                        let w_ext_glob = -1e30
+                        for ix in 0..2 {
+                            let sx_c = if ix == 0 { -stock_half_x } else { stock_half_x }
+                            for iy in 0..2 {
+                                let sy_c = if iy == 0 { -stock_half_y } else { stock_half_y }
+                                for iz in 0..2 {
+                                    let sz_c = if iz == 0 { -stock_dz } else { 0.0 }
+                                    let w_c = sx_c * n_s.x + sy_c * n_s.y + sz_c * n_s.z
+                                    if w_c > w_ext_glob { w_ext_glob = w_c }
+                                }
+                            }
+                        }
+                        let ca_tmp = CardAxis {
+                            idx: 0u8, label: "", tilt_a_deg: 0.0, rotate_c_deg: 0.0,
+                            u: u_s, v: v_s, w: n_s, is_op1_z: false, is_op2_z: false,
+                        }
+                        let w_ext_s = pa_local_stock_top_w(s_lp, ca_tmp, stock_half_x, stock_half_y, op1_z_top, op1_z_bot, w_f, w_ext_glob)
+                        // Extract solid inner island loops on oblique pockets (`F5b`), keeping ONLY
+                        // true rising bosses (`tris_block_prism == true`) and skipping open holes!
+                        let s_isls: Vec<d2cnc_defeature_cam.cam_common.Loop2Cam> = []
+                        let isls_ok = true
+                        if !used_s_bbox && fr_s.loop_count > 1u32 {
+                            let ol_s = fr_s.outer_loop.to_u64()
+                            let ls_s = fr_s.loop_start.to_u64()
+                            let lc_s = fr_s.loop_count.to_u64()
+                            for li_s in 0..lc_s {
+                                let l_idx_s = ls_s + li_s
+                                if l_idx_s == ol_s { continue }
+                                if pa_extract_loop_2d(snap, stock_to_op1, l_idx_s, u_s, v_s, n_s) is .Some(ilp_s) {
+                                    if d2cnc_defeature_cam.cam_common.tris_block_prism(
+                                        op1_tris, ilp_s, [], u_s, v_s, n_s, w_f + 0.05, w_ext_s - 0.05,
+                                        d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.02 },
+                                    ) {
+                                        s_isls.push(ilp_s)
+                                    }
+                                } else {
+                                    isls_ok = false
+                                    break
+                                }
+                            }
+                        }
+                        if !isls_ok { continue }
+                        let s_gtol = if used_s_bbox { 0.015 } else { 0.05 }
+                        let s_wpad = if used_s_bbox { 0.02 } else { 0.05 }
+                        if w_ext_s > w_f + 0.08 && !d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, s_lp, s_isls.view_of(), u_s, v_s, n_s, w_f + s_wpad, w_ext_s - 0.05, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: s_gtol }) {
+                            let depth_s = (w_ext_s - w_f).max(0.5)
+                            let span_s = (s_lp.max_x - s_lp.min_x).min(s_lp.max_y - s_lp.min_y)
+                            let td_s = pa_pick_rigid_for_depth((span_s * 0.80).min(6.0).max(0.5), 0.0, depth_s)
+                            let s_lp_orig = s_lp.clone()
+                            for pad_b in [td_s + 0.5, td_s * 0.5 + 0.25] {
+                                let s_lp_ext = d2cnc_defeature_cam.cam_common.extend_open_edges_clear_sky(op1_tris, u_s, v_s, n_s, w_f, w_ext_s, s_lp, pad_b, d2cnc_defeature_cam.cam_common.TolerancePolicy.default_cnc()).extended_loop
+                                if !d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, s_lp_ext, s_isls.view_of(), u_s, v_s, n_s, w_f + 0.02, w_ext_s - 0.02, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.005 }) {
+                                    s_lp = s_lp_ext
+                                    break
+                                }
+                            }
+                            let final_span_s = (s_lp.max_x - s_lp.min_x).min(s_lp.max_y - s_lp.min_y)
+                            if final_span_s >= td_s * 1.02 {
+                                let tn_s = pa_register_tool(mut tools, td_s, depth_s)
+                                let o_idx_s = obl_pockets.len() + 1
+                                let cov_s: Vec<u32> = [fi_s.to_u32()]
+                                covered[fi_s] = true
+                                // Mark matching perpendicular side walls of exact oblique pockets covered (`F5b`)!
+                                if !used_s_bbox && !s_lp_orig.is_full_circle && !s_lp_orig.segs.is_empty() && s_lp_orig.segs.len() <= 64u64 {
+                                    for fi2 in 0..nf {
+                                        if covered[fi2] { continue }
+                                        let hit_w = pa_face_matches_seg_wall(snap, stock_to_op1, cloud, fi2, s_lp_orig.segs.view_of(), u_s, v_s, n_s, w_ext_s, w_f, cfg.plane_z_tol_mm)
+                                        if !hit_w {
+                                            for il_w in s_isls {
+                                                if !il_w.is_full_circle && !il_w.segs.is_empty() && il_w.segs.len() <= 32u64
+                                                    && pa_face_matches_seg_wall(snap, stock_to_op1, cloud, fi2, il_w.segs.view_of(), u_s, v_s, n_s, w_ext_s, w_f, cfg.plane_z_tol_mm)
+                                                {
+                                                    hit_w = true
+                                                    break
+                                                }
+                                            }
+                                        }
+                                        if hit_w {
+                                            covered[fi2] = true
+                                            cov_s.push(fi2.to_u32())
+                                        }
+                                    }
+                                }
+                                let outer_emit = if is_o2_obl { pa_translate_loop2(s_lp, 0.0, dv_emit) } else { s_lp }
+                                let isls_emit: Vec<d2cnc_defeature_cam.cam_common.Loop2Cam> = Vec.with_capacity(s_isls.len())
+                                let isl_cnames_s: Vec<str> = Vec.with_capacity(s_isls.len())
+                                for ii_e in 0..s_isls.len() {
+                                    isls_emit.push(if is_o2_obl { pa_translate_loop2(s_isls[ii_e], 0.0, dv_emit) } else { s_isls[ii_e].clone() })
+                                    isl_cnames_s.push("pa_bev_${o_idx_s}_i${ii_e + 1}")
+                                }
+                                obl_axes.push(CardAxis {
+                                    idx: (100u64 + o_idx_s - 1).to_u8(),
+                                    label: "BEV_${o_idx_s}",
+                                    tilt_a_deg: tilt_rad_s * (180.0 / std.f64.PI),
+                                    rotate_c_deg: rot_rad_s * (180.0 / std.f64.PI),
+                                    u: u_s, v: v_s, w: n_s,
+                                    is_op1_z: false, is_op2_z: is_o2_obl,
+                                })
+                                obl_pockets.push(PlanarPocketOp {
+                                    floor_face: fi_s.to_u32(),
+                                    axis_idx: (100u64 + o_idx_s - 1).to_u8(),
+                                    outer: outer_emit,
+                                    islands: isls_emit,
+                                    z_top: w_ext_s + dw_emit,
+                                    z_bot: w_f + dw_emit,
+                                    tool_dia: td_s,
+                                    tool_name: tn_s,
+                                    cname: "pa_bev_${o_idx_s}",
+                                    island_cnames: isl_cnames_s,
+                                    covered_faces: cov_s,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 2 (`#1815`): open-mouth connected-component tilted 3+2 cavity routing (<= 128 remaining planes).
+        let rem_fis: Vec<u64> = []
+        for fi_r in cand_fis {
+            if !covered[fi_r] { rem_fis.push(fi_r) }
+        }
+        let nc = rem_fis.len()
+        if nc >= 2 && nc <= 128 {
             let c_norms: Vec<d2cnc_brep_core.geom.Vec3> = Vec.with_capacity(nc)
             let c_pts: Vec<Vec<d2cnc_brep_core.geom.Pt3>> = Vec.with_capacity(nc)
             for ci in 0..nc {
-                let fi = cand_fis[ci]
+                let fi = rem_fis[ci]
                 let .Some(fr) = snap.get_face(fi) else {
                     c_norms.push(d2cnc_brep_core.geom.Vec3.unit_z())
                     c_pts.push([])
@@ -9270,113 +9502,6 @@ priv fn pa_stage_oblique_bevels(
             }
             let visited: Vec<bool> = Vec.with_capacity(nc)
             for _ in 0..nc { visited.push(false) }
-            // First pass (`#369`): try standalone tilted planar facing on EVERY uncovered tilted
-            // planar face (`0.20 <= |n.z| <= 0.96`) regardless of whether it touches an uncovered
-            // vertical wall (e.g. sloped gusset rib tops!), strictly guarded by `tris_block_prism`.
-            for si_t in 0..nc {
-                if c_pts[si_t].is_empty() { continue }
-                let fi_s = cand_fis[si_t]
-                if covered[fi_s] { continue }
-                let n_s = c_norms[si_t]
-                if n_s.z >= 0.20 && n_s.z <= 0.96 && (n_s.x).abs() <= 0.96 && (n_s.y).abs() <= 0.96 {
-                    if snap.get_face(fi_s) is .Some(fr_s) {
-                        let tilt_rad_s = n_s.z.max(-1.0).min(1.0).acos()
-                        let rot_rad_s = n_s.x.atan2(-n_s.y)
-                        if rot_rad_s < 0.0 { rot_rad_s += std.f64.TAU }
-                        if (rot_rad_s - std.f64.TAU).abs() <= 1e-6 || rot_rad_s.abs() <= 1e-6 { rot_rad_s = 0.0 }
-                        let u_s = d2cnc_brep_core.geom.Vec3.new(rot_rad_s.cos(), rot_rad_s.sin(), 0.0)
-                        let v_s = pa_unit((n_s).cross(u_s))
-                        let s_lp_opt: Option<d2cnc_defeature_cam.cam_common.Loop2Cam> = pa_extract_loop_2d(snap, stock_to_op1, fr_s.outer_loop.to_u64(), u_s, v_s, n_s)
-                        let used_s_bbox = false
-                        if s_lp_opt is .None {
-                            let bu0 = 1e30; let bu1 = -1e30; let bv0 = 1e30; let bv1 = -1e30
-                            for p_b in c_pts[si_t] {
-                                let pu = p_b.x * u_s.x + p_b.y * u_s.y + p_b.z * u_s.z
-                                let pv = p_b.x * v_s.x + p_b.y * v_s.y + p_b.z * v_s.z
-                                if pu < bu0 { bu0 = pu }; if pu > bu1 { bu1 = pu }
-                                if pv < bv0 { bv0 = pv }; if pv > bv1 { bv1 = pv }
-                            }
-                            let b_area = (bu1 - bu0) * (bv1 - bv0)
-                            let f_area = d2cnc_defeature_cam.surface_graph.fast_face_area_proxy(snap, fi_s.to_u32())
-                            let max_b_ratio = if (bu1 - bu0).min(bv1 - bv0) >= 0.80 { 2.2 } else { 1.15 }
-                            if bu1 - bu0 >= 0.4 && bv1 - bv0 >= 0.4 && (f_area <= 0.1 || b_area <= f_area * max_b_ratio) {
-                                let bs: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = [
-                                    d2cnc_defeature_cam.cam_common.Seg2Cam { x0: bu0, y0: bv0, x1: bu1, y1: bv0, is_arc: false },
-                                    d2cnc_defeature_cam.cam_common.Seg2Cam { x0: bu1, y0: bv0, x1: bu1, y1: bv1, is_arc: false },
-                                    d2cnc_defeature_cam.cam_common.Seg2Cam { x0: bu1, y0: bv1, x1: bu0, y1: bv1, is_arc: false },
-                                    d2cnc_defeature_cam.cam_common.Seg2Cam { x0: bu0, y0: bv1, x1: bu0, y1: bv0, is_arc: false },
-                                ]
-                                s_lp_opt = .Some(d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam { segs: bs }))
-                                used_s_bbox = true
-                            }
-                        }
-                        if s_lp_opt is .Some(s_lp) {
-                            if (s_lp.signed_area).abs() >= cfg.min_pocket_area_mm2 {
-                                let w_f = c_pts[si_t][0].x * n_s.x + c_pts[si_t][0].y * n_s.y + c_pts[si_t][0].z * n_s.z
-                                let w_ext_glob = -1e30
-                                for ix in 0..2 {
-                                    let sx_c = if ix == 0 { -stock_half_x } else { stock_half_x }
-                                    for iy in 0..2 {
-                                        let sy_c = if iy == 0 { -stock_half_y } else { stock_half_y }
-                                        for iz in 0..2 {
-                                            let sz_c = if iz == 0 { -stock_dz } else { 0.0 }
-                                            let w_c = sx_c * n_s.x + sy_c * n_s.y + sz_c * n_s.z
-                                            if w_c > w_ext_glob { w_ext_glob = w_c }
-                                        }
-                                    }
-                                }
-                                let ca_tmp = CardAxis {
-                                    idx: 0u8, label: "", tilt_a_deg: 0.0, rotate_c_deg: 0.0,
-                                    u: u_s, v: v_s, w: n_s, is_op1_z: false, is_op2_z: false,
-                                }
-                                let w_ext_s = pa_local_stock_top_w(s_lp, ca_tmp, stock_half_x, stock_half_y, op1_z_top, op1_z_bot, w_f, w_ext_glob)
-                                let s_gtol = if used_s_bbox { 0.015 } else { 0.05 }
-                                let s_wpad = if used_s_bbox { 0.02 } else { 0.05 }
-                                if w_ext_s > w_f + 0.08 && !d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, s_lp, [], u_s, v_s, n_s, w_f + s_wpad, w_ext_s - 0.05, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: s_gtol }) {
-                                    let depth_s = (w_ext_s - w_f).max(0.5)
-                                    let span_s = (s_lp.max_x - s_lp.min_x).min(s_lp.max_y - s_lp.min_y)
-                                    let td_s = pa_pick_rigid_for_depth((span_s * 0.80).min(6.0).max(0.5), 0.0, depth_s)
-                                    for pad_b in [td_s + 0.5, td_s * 0.5 + 0.25] {
-                                        let s_lp_ext = d2cnc_defeature_cam.cam_common.extend_open_edges_clear_sky(op1_tris, u_s, v_s, n_s, w_f, w_ext_s, s_lp, pad_b, d2cnc_defeature_cam.cam_common.TolerancePolicy.default_cnc()).extended_loop
-                                        if !d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, s_lp_ext, [], u_s, v_s, n_s, w_f + 0.02, w_ext_s - 0.02, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.005 }) {
-                                            s_lp = s_lp_ext
-                                            break
-                                        }
-                                    }
-                                    let final_span_s = (s_lp.max_x - s_lp.min_x).min(s_lp.max_y - s_lp.min_y)
-                                    if final_span_s >= td_s * 1.02 {
-                                        let tn_s = pa_register_tool(mut tools, td_s, depth_s)
-                                        let o_idx_s = obl_pockets.len() + 1
-                                        covered[fi_s] = true
-                                        visited[si_t] = true
-                                        obl_axes.push(CardAxis {
-                                            idx: (100u64 + o_idx_s - 1).to_u8(),
-                                            label: "BEV_${o_idx_s}",
-                                            tilt_a_deg: tilt_rad_s * (180.0 / std.f64.PI),
-                                            rotate_c_deg: rot_rad_s * (180.0 / std.f64.PI),
-                                            u: u_s, v: v_s, w: n_s,
-                                            is_op1_z: false, is_op2_z: false,
-                                        })
-                                        obl_pockets.push(PlanarPocketOp {
-                                            floor_face: fi_s.to_u32(),
-                                            axis_idx: (100u64 + o_idx_s - 1).to_u8(),
-                                            outer: s_lp,
-                                            islands: [],
-                                            z_top: w_ext_s,
-                                            z_bot: w_f,
-                                            tool_dia: td_s,
-                                            tool_name: tn_s,
-                                            cname: "pa_bev_${o_idx_s}",
-                                            island_cnames: [],
-                                            covered_faces: [fi_s.to_u32()],
-                                        })
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
             for si in 0..nc {
                 if visited[si] || c_pts[si].is_empty() { continue }
                 let comp: Vec<u64> = [si]
@@ -9401,7 +9526,7 @@ priv fn pa_stage_oblique_bevels(
                         }
                     }
                 }
-                if comp.len() == 1 { continue }
+                if comp.len() == 1 || obl_pockets.len() >= 120u64 { continue }
                 let sx = 0.0; let sy = 0.0; let sz = 0.0
                 for idx in comp {
                     sx += c_norms[idx].x; sy += c_norms[idx].y; sz += c_norms[idx].z
@@ -9461,8 +9586,8 @@ priv fn pa_stage_oblique_bevels(
                 let cov_o: Vec<u32> = []
                 for idx in comp {
                     if (c_norms[idx]).dot(w_op) > -0.05 {
-                        cov_o.push(cand_fis[idx].to_u32())
-                        covered[cand_fis[idx]] = true
+                        cov_o.push(rem_fis[idx].to_u32())
+                        covered[rem_fis[idx]] = true
                     }
                 }
                 obl_axes.push(CardAxis {
@@ -9474,7 +9599,7 @@ priv fn pa_stage_oblique_bevels(
                     is_op1_z: false, is_op2_z: false,
                 })
                 obl_pockets.push(PlanarPocketOp {
-                    floor_face: cand_fis[comp[0]].to_u32(),
+                    floor_face: rem_fis[comp[0]].to_u32(),
                     axis_idx: (100u64 + o_idx - 1).to_u8(),
                     outer: r_lp,
                     islands: [],
@@ -9487,73 +9612,73 @@ priv fn pa_stage_oblique_bevels(
                     covered_faces: cov_o,
                 })
             }
-            // Merge coplanar tilted clear-sky facing passes (`#1930`): when two separate bevel strips
-            // lie on the exact same plane (`dot(w) >= 0.9999`, `|z_bot_a - z_bot_b| <= 0.02mm`) and
-            // their unified bounding rectangle has clear sky along `+w`, emit ONE single full-width
-            // pass with a rigid larger cutter (eliminates center-bridge sliver wedges!).
-            if obl_pockets.len() >= 2 {
-                let alive: Vec<bool> = Vec.with_capacity(obl_pockets.len())
-                for _ in 0..obl_pockets.len() { alive.push(true) }
-                for ai in 0..obl_pockets.len() {
-                    if !alive[ai] || !obl_pockets[ai].islands.is_empty() { continue }
-                    let ax_a = obl_axes[ai]
-                    let merged_any = true
-                    while merged_any {
-                        merged_any = false
-                        for bi in (ai + 1)..obl_pockets.len() {
-                            if !alive[bi] || !obl_pockets[bi].islands.is_empty() { continue }
-                            let ax_b = obl_axes[bi]
-                            if (ax_a.w).dot(ax_b.w) < 0.9999 { continue }
-                            if (obl_pockets[ai].z_bot - obl_pockets[bi].z_bot).abs() > 0.02 { continue }
-                            let u0_m = obl_pockets[ai].outer.min_x.min(obl_pockets[bi].outer.min_x)
-                            let u1_m = obl_pockets[ai].outer.max_x.max(obl_pockets[bi].outer.max_x)
-                            let v0_m = obl_pockets[ai].outer.min_y.min(obl_pockets[bi].outer.min_y)
-                            let v1_m = obl_pockets[ai].outer.max_y.max(obl_pockets[bi].outer.max_y)
-                            let w_f_m = obl_pockets[ai].z_bot.min(obl_pockets[bi].z_bot)
-                            let w_ext_m = obl_pockets[ai].z_top.max(obl_pockets[bi].z_top)
-                            let uni_lp = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam { segs: [
-                                d2cnc_defeature_cam.cam_common.Seg2Cam { x0: u0_m, y0: v0_m, x1: u1_m, y1: v0_m, is_arc: false },
-                                d2cnc_defeature_cam.cam_common.Seg2Cam { x0: u1_m, y0: v0_m, x1: u1_m, y1: v1_m, is_arc: false },
-                                d2cnc_defeature_cam.cam_common.Seg2Cam { x0: u1_m, y0: v1_m, x1: u0_m, y1: v1_m, is_arc: false },
-                                d2cnc_defeature_cam.cam_common.Seg2Cam { x0: u0_m, y0: v1_m, x1: u0_m, y1: v0_m, is_arc: false },
-                            ]})
-                            if d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, uni_lp, [], ax_a.u, ax_a.v, ax_a.w, w_f_m + 0.05, w_ext_m - 0.05, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.05 }) {
-                                continue
-                            }
-                            let depth_m = (w_ext_m - w_f_m).max(0.5)
-                            let span_m = (u1_m - u0_m).min(v1_m - v0_m)
-                            let td_m = pa_pick_rigid_for_depth((span_m * 0.80).min(6.0).max(0.5), 0.0, depth_m)
-                            // Re-pad open-air edges for the delta to the larger merged tool radius (unified helper).
-                            let prev_td = obl_pockets[ai].tool_dia.max(obl_pockets[bi].tool_dia)
-                            let pad_delta = ((td_m - prev_td) * 0.5).max(0.0)
-                            uni_lp = d2cnc_defeature_cam.cam_common.extend_open_edges_clear_sky(op1_tris, ax_a.u, ax_a.v, ax_a.w, w_f_m, w_ext_m, uni_lp, pad_delta, d2cnc_defeature_cam.cam_common.TolerancePolicy.default_cnc()).extended_loop
-                            if (uni_lp.max_x - uni_lp.min_x).min(uni_lp.max_y - uni_lp.min_y) < td_m * 1.02 { continue }
-                            let tn_m = pa_register_tool(mut tools, td_m, depth_m)
-                            obl_pockets[ai].outer = uni_lp
-                            obl_pockets[ai].z_bot = w_f_m
-                            obl_pockets[ai].z_top = w_ext_m
-                            obl_pockets[ai].tool_dia = td_m
-                            obl_pockets[ai].tool_name = tn_m
-                            let bi_cov = obl_pockets[bi].covered_faces.clone()
-                            for cf in bi_cov {
-                                obl_pockets[ai].covered_faces.push(cf)
-                            }
-                            alive[bi] = false
-                            merged_any = true
+        }
+        // Merge coplanar Op 1 tilted clear-sky facing passes (`#1930`): when two separate bevel strips
+        // lie on the exact same plane (`dot(w) >= 0.9999`, `|z_bot_a - z_bot_b| <= 0.02mm`) and
+        // their unified bounding rectangle has clear sky along `+w`, emit ONE single full-width
+        // pass with a rigid larger cutter (eliminates center-bridge sliver wedges!).
+        if obl_pockets.len() >= 2 {
+            let alive: Vec<bool> = Vec.with_capacity(obl_pockets.len())
+            for _ in 0..obl_pockets.len() { alive.push(true) }
+            for ai in 0..obl_pockets.len() {
+                if !alive[ai] || !obl_pockets[ai].islands.is_empty() || obl_axes[ai].is_op2_z { continue }
+                let ax_a = obl_axes[ai]
+                let merged_any = true
+                while merged_any {
+                    merged_any = false
+                    for bi in (ai + 1)..obl_pockets.len() {
+                        if !alive[bi] || !obl_pockets[bi].islands.is_empty() || obl_axes[bi].is_op2_z { continue }
+                        let ax_b = obl_axes[bi]
+                        if (ax_a.w).dot(ax_b.w) < 0.9999 { continue }
+                        if (obl_pockets[ai].z_bot - obl_pockets[bi].z_bot).abs() > 0.02 { continue }
+                        let u0_m = obl_pockets[ai].outer.min_x.min(obl_pockets[bi].outer.min_x)
+                        let u1_m = obl_pockets[ai].outer.max_x.max(obl_pockets[bi].outer.max_x)
+                        let v0_m = obl_pockets[ai].outer.min_y.min(obl_pockets[bi].outer.min_y)
+                        let v1_m = obl_pockets[ai].outer.max_y.max(obl_pockets[bi].outer.max_y)
+                        let w_f_m = obl_pockets[ai].z_bot.min(obl_pockets[bi].z_bot)
+                        let w_ext_m = obl_pockets[ai].z_top.max(obl_pockets[bi].z_top)
+                        let uni_lp = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam { segs: [
+                            d2cnc_defeature_cam.cam_common.Seg2Cam { x0: u0_m, y0: v0_m, x1: u1_m, y1: v0_m, is_arc: false },
+                            d2cnc_defeature_cam.cam_common.Seg2Cam { x0: u1_m, y0: v0_m, x1: u1_m, y1: v1_m, is_arc: false },
+                            d2cnc_defeature_cam.cam_common.Seg2Cam { x0: u1_m, y0: v1_m, x1: u0_m, y1: v1_m, is_arc: false },
+                            d2cnc_defeature_cam.cam_common.Seg2Cam { x0: u0_m, y0: v1_m, x1: u0_m, y1: v0_m, is_arc: false },
+                        ]})
+                        if d2cnc_defeature_cam.cam_common.tris_block_prism(op1_tris, uni_lp, [], ax_a.u, ax_a.v, ax_a.w, w_f_m + 0.05, w_ext_m - 0.05, d2cnc_defeature_cam.cam_common.TolerancePolicy { collision_guard_tol_mm: 0.05 }) {
+                            continue
                         }
+                        let depth_m = (w_ext_m - w_f_m).max(0.5)
+                        let span_m = (u1_m - u0_m).min(v1_m - v0_m)
+                        let td_m = pa_pick_rigid_for_depth((span_m * 0.80).min(6.0).max(0.5), 0.0, depth_m)
+                        // Re-pad open-air edges for the delta to the larger merged tool radius (unified helper).
+                        let prev_td = obl_pockets[ai].tool_dia.max(obl_pockets[bi].tool_dia)
+                        let pad_delta = ((td_m - prev_td) * 0.5).max(0.0)
+                        uni_lp = d2cnc_defeature_cam.cam_common.extend_open_edges_clear_sky(op1_tris, ax_a.u, ax_a.v, ax_a.w, w_f_m, w_ext_m, uni_lp, pad_delta, d2cnc_defeature_cam.cam_common.TolerancePolicy.default_cnc()).extended_loop
+                        if (uni_lp.max_x - uni_lp.min_x).min(uni_lp.max_y - uni_lp.min_y) < td_m * 1.02 { continue }
+                        let tn_m = pa_register_tool(mut tools, td_m, depth_m)
+                        obl_pockets[ai].outer = uni_lp
+                        obl_pockets[ai].z_bot = w_f_m
+                        obl_pockets[ai].z_top = w_ext_m
+                        obl_pockets[ai].tool_dia = td_m
+                        obl_pockets[ai].tool_name = tn_m
+                        let bi_cov = obl_pockets[bi].covered_faces.clone()
+                        for cf in bi_cov {
+                            obl_pockets[ai].covered_faces.push(cf)
+                        }
+                        alive[bi] = false
+                        merged_any = true
                     }
                 }
-                let k_p: Vec<PlanarPocketOp> = []
-                let k_a: Vec<CardAxis> = []
-                for ki in 0..obl_pockets.len() {
-                    if alive[ki] {
-                        k_p.push(obl_pockets[ki].clone())
-                        k_a.push(obl_axes[ki].clone())
-                    }
-                }
-                obl_pockets = k_p
-                obl_axes = k_a
             }
+            let k_p: Vec<PlanarPocketOp> = []
+            let k_a: Vec<CardAxis> = []
+            for ki in 0..obl_pockets.len() {
+                if alive[ki] {
+                    k_p.push(obl_pockets[ki].clone())
+                    k_a.push(obl_axes[ki].clone())
+                }
+            }
+            obl_pockets = k_p
+            obl_axes = k_a
         }
     }
 
@@ -9797,6 +9922,9 @@ priv fn pa_stage_emit_dsl(
         }
         for er in top_edge_rounds {
             if er.axis_idx == 1u8 { any_nz = true }
+        }
+        for oa_h in obl_axes {
+            if oa_h.is_op2_z { any_nz = true }
         }
         any_nz
     })
@@ -10141,6 +10269,9 @@ priv fn pa_stage_emit_dsl(
     }
     for op in obl_pockets {
         pa_intern_contour(op.cname.clone(), pa_emit_loop_contour(op.cname.clone(), op.outer), mut seen_ckeys, mut seen_cnames, mut alias_from, mut alias_to, mut contours_dsl)
+        for ii in 0..op.islands.len() {
+            pa_intern_contour(op.island_cnames[ii].clone(), pa_emit_loop_contour(op.island_cnames[ii].clone(), op.islands[ii]), mut seen_ckeys, mut seen_cnames, mut alias_from, mut alias_to, mut contours_dsl)
+        }
     }
     for er in top_edge_rounds {
         if er.is_open && er.contour.segs.len() == 1u64 && !er.contour.segs[0u64].is_arc {
@@ -10516,16 +10647,17 @@ priv fn pa_stage_emit_dsl(
         op1_steps_dsl.push("    }\n")
         op1_steps_dsl.push("  }\n\n")
     }
-    // Op 1 tilted 3+2 open-side undercut cavities & bevels (`#1815` Step 5d), grouping co-oriented
-    // passes (identical `tilt_a_deg` & `rotate_c_deg` within `0.05°`) into a single `work_plane`.
+    // Op 1 tilted 3+2 open-side undercut cavities & bevels (`#1815` Step 5d + `#448` F5b), grouping
+    // co-oriented Op 1 passes (`!oa.is_op2_z`, identical `tilt_a_deg` & `rotate_c_deg` within `0.05°`)
+    // into a single `work_plane`.
     let obl_emitted: Vec<bool> = Vec.with_capacity(obl_pockets.len())
     for _ in 0..obl_pockets.len() { obl_emitted.push(false) }
     for oi in 0..obl_pockets.len() {
-        if obl_emitted[oi] { continue }
+        if obl_emitted[oi] || obl_axes[oi].is_op2_z { continue }
         let oa = obl_axes[oi]
         let grp_o: Vec<u64> = []
         for oj in oi..obl_pockets.len() {
-            if obl_emitted[oj] { continue }
+            if obl_emitted[oj] || obl_axes[oj].is_op2_z { continue }
             let ob = obl_axes[oj]
             if (oa.tilt_a_deg - ob.tilt_a_deg).abs() <= 0.05 && (oa.rotate_c_deg - ob.rotate_c_deg).abs() <= 0.05 {
                 obl_emitted[oj] = true
@@ -10539,7 +10671,9 @@ priv fn pa_stage_emit_dsl(
             let op = obl_pockets[g_idx]
             op_count += 1
             let rc_op = pa_resolve_cname(op.cname, alias_from.view_of(), alias_to.view_of())
-            op1_steps_dsl.push(pa_emit_pocket_inline("      ", op.tool_name, rc_op, [], op.z_top, op.z_bot, op.tool_dia, true))
+            let rc_oisls: Vec<str> = Vec.with_capacity(op.island_cnames.len())
+            for ic in op.island_cnames { rc_oisls.push(pa_resolve_cname(ic, alias_from.view_of(), alias_to.view_of())) }
+            op1_steps_dsl.push(pa_emit_pocket_inline("      ", op.tool_name, rc_op, rc_oisls.view_of(), op.z_top, op.z_bot, op.tool_dia, true))
         }
         op1_steps_dsl.push("    }\n")
         op1_steps_dsl.push("  }\n\n")
@@ -10769,6 +10903,35 @@ priv fn pa_stage_emit_dsl(
             op2_steps_dsl.push("      z_face:  ${d2cnc_defeature_cam.cam_common.fmt_4(zf_o2)}mm\n")
             op2_steps_dsl.push("      size:    ${d2cnc_defeature_cam.cam_common.fmt_4(cs.size)}mm\n")
             op2_steps_dsl.push("      angle:   ${d2cnc_defeature_cam.cam_common.fmt_3(cs.angle_deg)}deg\n")
+            op2_steps_dsl.push("    }\n")
+            op2_steps_dsl.push("  }\n\n")
+        }
+        // Op 2 downward-facing 3+2 oblique ramps & pockets (`#448` F5b), grouped by `(tilt_a, rotate_c)`.
+        let obl_o2_emitted: Vec<bool> = Vec.with_capacity(obl_pockets.len())
+        for _ in 0..obl_pockets.len() { obl_o2_emitted.push(false) }
+        for oi in 0..obl_pockets.len() {
+            if obl_o2_emitted[oi] || !obl_axes[oi].is_op2_z { continue }
+            let oa = obl_axes[oi]
+            let grp_o: Vec<u64> = []
+            for oj in oi..obl_pockets.len() {
+                if obl_o2_emitted[oj] || !obl_axes[oj].is_op2_z { continue }
+                let ob = obl_axes[oj]
+                if (oa.tilt_a_deg - ob.tilt_a_deg).abs() <= 0.05 && (oa.rotate_c_deg - ob.rotate_c_deg).abs() <= 0.05 {
+                    obl_o2_emitted[oj] = true
+                    grp_o.push(oj)
+                }
+            }
+            let op0 = obl_pockets[grp_o[0u64]]
+            op2_steps_dsl.push("  step \"Op2 3+2 Tilted Cavity ${op0.cname} (${oa.label})\" {\n")
+            op2_steps_dsl.push("    work_plane \"PA_O2_${oa.label}\" (tilt_a: ${d2cnc_defeature_cam.cam_common.fmt_3(oa.tilt_a_deg)}deg, rotate_c: ${d2cnc_defeature_cam.cam_common.fmt_3(oa.rotate_c_deg)}deg, origin: (0mm, 0mm, 0mm)) {\n")
+            for g_idx in grp_o {
+                let op = obl_pockets[g_idx]
+                op_count += 1
+                let rc_op = pa_resolve_cname(op.cname, alias_from.view_of(), alias_to.view_of())
+                let rc_oisls: Vec<str> = Vec.with_capacity(op.island_cnames.len())
+                for ic in op.island_cnames { rc_oisls.push(pa_resolve_cname(ic, alias_from.view_of(), alias_to.view_of())) }
+                op2_steps_dsl.push(pa_emit_pocket_inline("      ", op.tool_name, rc_op, rc_oisls.view_of(), op.z_top, op.z_bot, op.tool_dia, true))
+            }
             op2_steps_dsl.push("    }\n")
             op2_steps_dsl.push("  }\n\n")
         }
