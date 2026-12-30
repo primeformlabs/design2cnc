@@ -2414,12 +2414,13 @@ pub fn extract_critical_w_levels(
     // genuine flat horizontal floors (`t.is_planar && planar_area >= min_shelf_area_mm2`) get up to
     // `+8` bonus slots so true planar pocket/step floors are never evicted by slab budget saturation,
     // while non-planar curved-crest horizons stay strictly capped at `max_slabs_per_axis`.
-    let planar_bonus_cap = if cfg.max_slabs_per_axis >= 14u64 {
+    let planar_bonus_cap = if cfg.max_slabs_per_axis >= 12u64 {
         cfg.max_slabs_per_axis + 8u64
     } else {
         cfg.max_slabs_per_axis
     }
-    if kept.len() >= cfg.max_slabs_per_axis && kept.len() < planar_bonus_cap {
+    if kept.len() < planar_bonus_cap {
+        let planar_min_gap = std.f64.min(cfg.min_slab_depth_mm, 0.15)
         for k in 0..nc {
             if kept.len() >= planar_bonus_cap { break }
             let idx = order[k]
@@ -2427,7 +2428,7 @@ pub fn extract_critical_w_levels(
             let wc = cand_w[idx]
             let too_close = false
             for e in kept {
-                if (e - wc).abs() < cfg.min_slab_depth_mm {
+                if (e - wc).abs() < planar_min_gap {
                     too_close = true
                     break
                 }
@@ -2480,13 +2481,22 @@ pub fn extract_critical_w_levels(
         }
     }
     let out: Vec<f64> = []
+    let planar_gap = std.f64.min(cfg.min_slab_depth_mm, 0.15)
     for w in sorted {
-        if w >= w_top_stock - cfg.min_slab_depth_mm { continue }
         let is_pk = false
         for pw in peak_w {
             if (pw - w).abs() < 1e-6 { is_pk = true; break }
         }
-        let gap_req = if is_pk { 0.08 } else { cfg.min_slab_depth_mm }
+        let is_pl = false
+        for ci in 0..nc {
+            if cand_is_planar[ci] && (cand_w[ci] - w).abs() < 1e-6 {
+                is_pl = true
+                break
+            }
+        }
+        let top_gap = if is_pl { planar_gap } else { cfg.min_slab_depth_mm }
+        if w >= w_top_stock - top_gap { continue }
+        let gap_req = if is_pk { 0.08 } else if is_pl { planar_gap } else { cfg.min_slab_depth_mm }
         if out.is_empty() || (out[out.len() - 1] - w) >= gap_req {
             out.push(w)
         }

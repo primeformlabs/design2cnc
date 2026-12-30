@@ -2382,3 +2382,35 @@ test "extract_compound_fragment_from_tris emits prefixed corner-finish passes on
     assert(frag.op1_steps_dsl.contains("Corner Finish"))
     assert(frag.tools_dsl.contains("tool cmp_cf_em_0p3"))
 }
+
+test "extract_critical_w_levels preserves close planar shelves through Pass 3 and final filter" {
+    // Stepped block with exact 0.200mm- and 0.180mm-spaced planar shelves (`z = -4.600`,
+    // `-4.800`, `-5.000`, `-5.180`) plus a deeper planar shelf at `-7.000` (inside a tall
+    // vertical span where `spread_gap > 0.7mm` would block Pass 1 on `max_slabs_per_axis = 12`).
+    let tris: Vec<d2cnc_defeature_cam.residual_slicer.Tri3> = []
+    push_box_tris(mut tris, -25.0, 25.0, -25.0, 25.0, -10.0, -7.0)
+    push_box_tris(mut tris, -20.0, 20.0, -20.0, 20.0, -7.0, -6.3)
+    push_box_tris(mut tris, -18.0, 18.0, -18.0, 18.0, -6.3, -5.18)
+    push_box_tris(mut tris, -15.0, 15.0, -15.0, 15.0, -5.18, -5.0)
+    push_box_tris(mut tris, -12.0, 12.0, -12.0, 12.0, -5.0, -4.8)
+    push_box_tris(mut tris, -9.0, 9.0, -9.0, 9.0, -4.8, -4.6)
+    push_box_tris(mut tris, -5.0, 5.0, -5.0, 5.0, -4.6, 0.0)
+    let cfg = d2cnc_defeature_cam.residual_slicer.ResidualSlicerConfig {
+        max_slabs_per_axis: 12u64,
+        min_slab_depth_mm: 0.20,
+    }
+    let lvls = d2cnc_defeature_cam.residual_slicer.extract_critical_w_levels(
+        tris.view_of(), 0.0, -10.0, cfg,
+    )
+    let targets: [f64; 5] = [-4.6, -4.8, -5.0, -5.18, -7.0]
+    for tw in targets {
+        let found = false
+        for w in lvls {
+            if (w - tw).abs() < 0.02 {
+                found = true
+                break
+            }
+        }
+        assert(found)
+    }
+}
