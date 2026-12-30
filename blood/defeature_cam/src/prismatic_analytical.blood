@@ -2325,6 +2325,7 @@ priv fn pa_stage_outer_tiers(
     //     for stepped / rounded / L-bracket / dogbone parts whose single top face didn't enclose
     //     the entire [op1_z_bot, op1_z_top] volume!
     let tier_is_fallback: Vec<bool> = []
+    let tier_from_cum_3b: Vec<bool> = []
     if outer_tiers.is_empty() {
         let z_levels: Vec<f64> = [op1_z_top, op1_z_bot]
         for fi in 0..nf {
@@ -2676,6 +2677,7 @@ priv fn pa_stage_outer_tiers(
         }
         // Only emit tiers that actually trim away stock outside the silhouette!
         let stock_area = stock_dx * stock_dy
+        let cum_ok_3b: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
         for bi in 0..band_polys.len() {
             let blist = band_polys[bi].clone()
             let zt = band_zt[bi]
@@ -2830,6 +2832,113 @@ priv fn pa_stage_outer_tiers(
                         }
                     }
                     if uncovered { band_blocked = true }
+                }
+            }
+            // Cumulative-hull pre-fallback recovery (Wave 78-L): when a lower interior Z-band
+            // `[zb, zt]` fails `+Z` Guardrail #1 ONLY because an upper flange/lip (`0..bi-1`)
+            // overhangs part of `blist`, union `blist` with the cumulative upper silhouette
+            // `cum_ok_3b` and re-verify against the exact same full-column `op1_tris` + `cloud`
+            // zero-gouge guard BEFORE falling back to a coarse stock bounding rectangle!
+            let recovered_cum = false
+            if band_blocked && !cum_ok_3b.is_empty() && h_b >= 0.15 {
+                let c_tol = 0.008
+                let cand_u = pa_union_outer_polys(cum_ok_3b.clone(), blist.clone())
+                let cand_a = d2cnc_defeature_cam.cam_common.poly_area_sum(cand_u.view_of())
+                if !cand_u.is_empty()
+                    && cand_a > 0.05
+                    && cand_a < stock_area * 0.998
+                    && pa_polys_cover_all_pts(cand_u.view_of(), cum_ok_3b.view_of(), c_tol)
+                    && pa_polys_cover_all_pts(cand_u.view_of(), blist.view_of(), c_tol)
+                {
+                    let c_grids: Vec<PaLoopGrid> = Vec.with_capacity(cand_u.len())
+                    for cply in cand_u { c_grids.push(pa_build_loop_grid(pa_poly_to_loop2d(cply.view_of()))) }
+                    let c_blk = false
+                    for tr_g in op1_tris {
+                        let tz_max = tr_g.a.z.max(tr_g.b.z).max(tr_g.c.z)
+                        if tz_max <= z_chk_lo { continue }
+                        for tp in [tr_g.a, tr_g.b, tr_g.c] {
+                            if tp.z < z_chk_lo { continue }
+                            let ok_t = false
+                            for gr in c_grids {
+                                if pa_loop_grid_covers_pt(gr, tp.x, tp.y, c_tol) { ok_t = true; break }
+                            }
+                            if !ok_t { c_blk = true; break }
+                        }
+                        if c_blk { break }
+                        for eg in [(tr_g.a, tr_g.b), (tr_g.b, tr_g.c), (tr_g.c, tr_g.a)] {
+                            let pa = eg.0; let pb = eg.1
+                            if pa.z < z_chk_lo && pb.z < z_chk_lo { continue }
+                            let dz_e = pb.z - pa.z
+                            let dxy2_e = (pb.x - pa.x) * (pb.x - pa.x) + (pb.y - pa.y) * (pb.y - pa.y)
+                            let (qa_x, qa_y, qb_x, qb_y) = if pa.z >= z_chk_lo && pb.z >= z_chk_lo {
+                                (pa.x, pa.y, pb.x, pb.y)
+                            } else if dz_e.abs() > 1e-9 {
+                                let f = (z_chk_lo - pa.z) / dz_e
+                                let hx = pa.x + (pb.x - pa.x) * f
+                                let hy = pa.y + (pb.y - pa.y) * f
+                                let ok_h = false
+                                for gr in c_grids {
+                                    if pa_loop_grid_covers_pt(gr, hx, hy, c_tol) { ok_h = true; break }
+                                }
+                                if !ok_h { c_blk = true; break }
+                                if pa.z >= z_chk_lo { (pa.x, pa.y, hx, hy) } else { (hx, hy, pb.x, pb.y) }
+                            } else {
+                                (pa.x, pa.y, pb.x, pb.y)
+                            }
+                            if !c_blk && dxy2_e > 0.09 {
+                                for s_f in [0.20f64, 0.40, 0.50, 0.60, 0.80] {
+                                    let sx = qa_x + (qb_x - qa_x) * s_f
+                                    let sy = qa_y + (qb_y - qa_y) * s_f
+                                    let ok_s = false
+                                    for gr in c_grids {
+                                        if pa_loop_grid_covers_pt(gr, sx, sy, c_tol) { ok_s = true; break }
+                                    }
+                                    if !ok_s { c_blk = true; break }
+                                }
+                            }
+                            if c_blk { break }
+                        }
+                        if c_blk { break }
+                    }
+                    if !c_blk && h_b > 0.14 {
+                        for p in cloud.verts_op1 {
+                            if p.z < zb + eps_b || p.z > zt - eps_b { continue }
+                            let ok = false
+                            for gr in c_grids {
+                                if pa_loop_grid_covers_pt(gr, p.x, p.y, c_tol) { ok = true; break }
+                            }
+                            if !ok { c_blk = true; break }
+                        }
+                    }
+                    if !c_blk && h_b > 0.14 {
+                        for p in cloud.edge_pts_op1 {
+                            if p.z < zb + eps_b || p.z > zt - eps_b { continue }
+                            let ok = false
+                            for gr in c_grids {
+                                if pa_loop_grid_covers_pt(gr, p.x, p.y, c_tol) { ok = true; break }
+                            }
+                            if !ok { c_blk = true; break }
+                        }
+                    }
+                    if !c_blk {
+                        blist = cand_u
+                        band_blocked = false
+                        tier_op2_only = false
+                        recovered_cum = true
+                    }
+                }
+            }
+            if !band_blocked && !tier_op2_only {
+                if cum_ok_3b.is_empty() {
+                    cum_ok_3b = blist.clone()
+                } else {
+                    let next_cum = pa_union_outer_polys(cum_ok_3b.clone(), blist.clone())
+                    if !next_cum.is_empty()
+                        && pa_polys_cover_all_pts(next_cum.view_of(), cum_ok_3b.view_of(), guard_tol)
+                        && pa_polys_cover_all_pts(next_cum.view_of(), blist.view_of(), guard_tol)
+                    {
+                        cum_ok_3b = next_cum
+                    }
                 }
             }
             // Column-envelope fallback for sloped/beveled mid-bands: when a Z-band `[zb, zt]` fails
@@ -3002,6 +3111,7 @@ priv fn pa_stage_outer_tiers(
                 covered_faces: cov_3b,
             })
             tier_is_fallback.push(is_fb_tier)
+            tier_from_cum_3b.push(recovered_cum)
         }
     }
 
@@ -3044,8 +3154,8 @@ priv fn pa_stage_outer_tiers(
                 // undercuts!): `cur_list` strictly contains `cum_hull` iff both are single polygons,
                 // `area(C) + 0.05 >= area(H)`, `C` covers all vertices of `H`, AND NO vertex of `C`
                 // lies strictly inside `H` (with 0.05mm margin so inner U-channel corners fail!).
-                let cur_strictly_covers = false
-                if cur_list.len() == 1 && !cum_hull.is_empty() {
+                let cur_strictly_covers = ti_h < tier_from_cum_3b.len() && tier_from_cum_3b[ti_h]
+                if !cur_strictly_covers && cur_list.len() == 1 && !cum_hull.is_empty() {
                     let a_cur = d2cnc_defeature_cam.cam_common.poly_area_sum(cur_list.view_of())
                     let a_cum = d2cnc_defeature_cam.cam_common.poly_area_sum(cum_hull.view_of())
                     if a_cur + 0.05 >= a_cum && pa_polys_cover_all_pts(cur_list.view_of(), cum_hull.view_of(), 0.05) {
@@ -13658,9 +13768,72 @@ priv fn pa_dedup_micro_pts(pts: [d2cnc_brep_core.geom.Pt2], min_step_mm: f64) ->
     }
 }
 
+/// Strictly-outward micro-zigzag cleaner for exterior island polygons: removes concave spikes
+/// (expanding outward = 0-gouge) and sub-`0.008mm` chord micro-jags, while NEVER clipping real
+/// convex island corners (`chord_height > 0.008mm`).
+priv fn pa_clean_island_micro_zigzags_outward(
+    pts_in: [d2cnc_brep_core.geom.Pt2],
+) -> Vec<d2cnc_brep_core.geom.Pt2> {
+    let cur: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(pts_in.len())
+    for p in pts_in { cur.push(p) }
+    if cur.len() < 8u64 { return cur }
+    let s_ccw = if d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(cur.view_of()) >= 0.0 { 1.0 } else { -1.0 }
+
+    for _pass in 0..4u64 {
+        let n = cur.len()
+        if n < 8u64 { break }
+        let next_pts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+        let removed_any = false
+        let removed_prev = false
+        let removed_first = false
+        for i in 0..n {
+            let p_prev = cur[(i + n - 1u64) % n]
+            let p = cur[i]
+            let p_next = cur[(i + 1u64) % n]
+            let can_drop = !removed_prev && !(i + 1u64 == n && removed_first) && (n - next_pts.len() + (n - i) > 4u64)
+            let is_spike = false
+            if can_drop {
+                let ax = p.x - p_prev.x; let ay = p.y - p_prev.y
+                let bx = p_next.x - p.x; let by = p_next.y - p.y
+                let la = (ax * ax + ay * ay).sqrt()
+                let lb = (bx * bx + by * by).sqrt()
+                let sx = p_next.x - p_prev.x; let sy = p_next.y - p_prev.y
+                let ls = (sx * sx + sy * sy).sqrt()
+                let short_ok = (la < 0.20 && lb < 0.20) || ((la < 0.16 || lb < 0.16) && ls <= 0.35)
+                if short_ok && la > 1e-9 && lb > 1e-9 {
+                    let dot_u = (ax * bx + ay * by) / (la * lb)
+                    if dot_u < 0.25 {
+                        let cr = ax * by - ay * bx
+                        let is_concave = cr * s_ccw < 0.0
+                        let chord_h = if ls > 1e-9 { cr.abs() / ls } else { la.min(lb) }
+                        if is_concave || chord_h <= 0.008 {
+                            is_spike = true
+                        }
+                    }
+                }
+            }
+            if is_spike {
+                removed_any = true
+                removed_prev = true
+                if i == 0u64 { removed_first = true }
+            } else {
+                next_pts.push(p)
+                removed_prev = false
+            }
+        }
+        cur = next_pts
+        if !removed_any { break }
+    }
+    cur
+}
+
 priv fn pa_emit_poly_contour(cname: str, pts_in: [d2cnc_brep_core.geom.Pt2], brep_cyls: [BrepCyl2D], is_island: bool) -> str {
     let dedup_pts = pa_dedup_micro_pts(pts_in, 0.02)
-    let clean_pts = d2cnc_defeature_cam.cam_common.clean_contour_micro_zigzags(dedup_pts.view_of())
+    let clean_pts = if is_island {
+        pa_clean_island_micro_zigzags_outward(dedup_pts.view_of())
+    } else {
+        d2cnc_defeature_cam.cam_common.clean_contour_micro_zigzags(dedup_pts.view_of())
+    }
     let pts = clean_pts.view_of()
     let fit_tol_c: f64 = if is_island { 0.030 } else { 0.010 }
     if pa_fit_circle_to_poly(pts, fit_tol_c) is .Some((cx, cy, r)) {
