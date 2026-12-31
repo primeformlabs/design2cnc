@@ -9,8 +9,11 @@ use design2cnc::{
     ProcessOverride, StepSession, StepToNcRequest,
 };
 
+/// Where `test_files` is: the d2o repository, around this one or in the folder next to it.
 fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..")
+    let around = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let beside = around.join("d2o");
+    if beside.join("test_files").is_dir() { beside } else { around }
 }
 
 #[test]
@@ -334,7 +337,7 @@ fn issue_2293_taper_2grooves_simple_bore_preserves_shoulder_and_uses_tailstock_w
     let src = &res.clearnc_source;
 
     // 1. OD profile must preserve the Ø22 journal & vertical shoulder corner at Z=-16mm
-    assert!(src.contains("line dia 19mm, z 0mm"), "missing front chamfer start:\n{src}");
+    assert!(src.contains("start dia 19mm, z 0mm"), "missing front chamfer start:\n{src}");
     assert!(src.contains("line dia 22mm, z -1.5mm"), "missing front chamfer end:\n{src}");
     assert!(src.contains("line dia 22mm, z -16mm"), "dropped OD shoulder corner (dia 22mm, z -16mm):\n{src}");
     assert!(src.contains("line dia 30mm, z -16mm"), "missing shoulder top (dia 30mm, z -16mm):\n{src}");
@@ -365,7 +368,8 @@ fn issue_2293_taper_2grooves_simple_bore_preserves_shoulder_and_uses_tailstock_w
     // 3. 60-degree DIN 333 center-drill tool geometry & plunge depth past pilot length
     assert!(src.contains("angle: 60deg"), "center_drill missing angle: 60deg:\n{src}");
     assert!(src.contains("shank_dia:"), "center_drill missing shank_dia:\n{src}");
-    assert!(!src.contains("body_dia:"), "must not emit unsupported body_dia:\n{src}");
+    // ClearNC knows body_dia (countersink body of a stepped center drill) since its validator checks it against dia.
+    assert!(src.contains("body_dia: 5mm"), "center_drill missing body_dia:\n{src}");
 
     // 4. Zero ClearNC validation diagnostics (0 errors, 0 warnings including 0 CNC-L12)
     let diags = res

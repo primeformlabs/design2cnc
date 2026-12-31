@@ -7,6 +7,7 @@
 pub mod clearnc_adapter;
 pub mod clearnc_compact;
 pub mod clearnc_geom_verify;
+mod clearnc_contacts;
 pub mod clearnc_holding;
 pub mod clearnc_lathe;
 pub mod clearnc_milling;

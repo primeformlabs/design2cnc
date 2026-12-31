@@ -22,6 +22,7 @@
 //! jaws), the plate's first natural frequency against the tooth-pass frequency and its harmonics,
 //! and the bending under the cut including resonance. Reported next to the holding verdict.
 
+use crate::clearnc_contacts::{least_forces, load_factor, Case, Press};
 use d2cnc_milling_cam::cutting_forces::{cutting_material, CuttingMaterial};
 use serde_json::{json, Value};
 use std::f64::consts::PI;
@@ -154,6 +155,21 @@ impl Field {
         for j in j0..j1 {
             for i in i0..i1 {
                 m = m.max(self.z[j * self.nx + i]);
+            }
+        }
+        m
+    }
+    /// Greatest height above the bottom, near (x, y), of what is still there in `finished`.
+    fn wall_near(&self, finished: &Field, x: f64, y: f64, r: f64) -> f64 {
+        let mut m = 0.0f64;
+        let n = 16;
+        for ring in [0.5, 1.0] {
+            for k in 0..n {
+                let t = 2.0 * PI * k as f64 / n as f64;
+                let (px, py) = (x + ring * r * t.cos(), y + ring * r * t.sin());
+                if finished.at(px, py) - self.zmin > 0.5 {
+                    m = m.max(self.at(px, py) - self.zmin);
+                }
             }
         }
         m
@@ -311,7 +327,8 @@ const SLIDE: usize = 0;
 const TWIST: usize = 1;
 const TIP: usize = 2;
 const LIFT: usize = 3;
-const CHECKS: [&str; 4] = ["sliding", "twisting", "tipping", "lift"];
+const CONTACT: usize = 4;
+const CHECKS: [&str; 5] = ["sliding", "twisting", "tipping", "lift", "contacts"];
 
 fn ratio(need: f64, hold: f64) -> f64 {
     if need <= 1e-9 {
@@ -325,14 +342,14 @@ fn ratio(need: f64, hold: f64) -> f64 {
 
 /// Utilisation of the four checks (1 = at the limit, safety factor included) under load `l` at
 /// `p`, with every clamp force multiplied by `k`.
-fn utilisation(h: &Holder, part: &Part, l: &Load, p: [f64; 3], o: &HoldingOptions, k: f64) -> [f64; 4] {
+fn utilisation(h: &Holder, part: &Part, l: &Load, p: [f64; 3], o: &HoldingOptions, k: f64) -> [f64; 5] {
     let (sf, mu) = (o.safety_factor, o.friction);
     let fxy = l.fx.hypot(l.fy);
     let (up, down) = (l.fz.max(0.0), (-l.fz).max(0.0));
     let b = part.bounds;
     let dead = (part.w + down - up).max(0.0); // presses the part on the table without clamps
     let span = (b[1] - b[0]).hypot(b[3] - b[2]) / 1000.0;
-    let mut u = [0.0; 4];
+    let mut u = [0.0; 5]; // the contacts are balanced apart: `contact_figures`
     // tipping about the bottom edge the side force pushes toward
     let tip_over = |clamps: &[&Clamp]| {
         if fxy < 1e-6 {
@@ -558,6 +575,184 @@ struct CheckAcc {
     seg: u64,
 }
 
+/// Points along a move, a quarter of the tool diameter apart (arcs about their centre).
+fn segment_points(seg: &Value, kind: &str, a: [f64; 3], b: [f64; 3], dia: f64) -> Vec<[f64; 3]> {
+    let mut pts: Vec<[f64; 3]> = vec![];
+    let len_xy = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+    if kind.starts_with("arc") {
+        if let (Some(c), Some(sw)) = (xyz(seg.get("arc_center")), num(seg.get("arc_sweep_rad"))) {
+            let r0 = ((a[0] - c[0]).powi(2) + (a[1] - c[1]).powi(2)).sqrt();
+            let a0 = (a[1] - c[1]).atan2(a[0] - c[0]);
+            let sgn = if kind == "arc_cw" { -1.0 } else { 1.0 };
+            let n = ((r0 * sw.abs()) / (dia / 4.0).max(1.0)).ceil().max(1.0) as usize;
+            for k in 1..=n {
+                let f = k as f64 / n as f64;
+                let ang = a0 + sgn * sw.abs() * f;
+                pts.push([c[0] + r0 * ang.cos(), c[1] + r0 * ang.sin(), a[2] + (b[2] - a[2]) * f]);
+            }
+        }
+    }
+    if pts.is_empty() {
+        let n = (len_xy / (dia / 4.0).max(1.0)).ceil().max(1.0) as usize;
+        for k in 1..=n {
+            let f = k as f64 / n as f64;
+            pts.push([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f]);
+        }
+    }
+    pts
+}
+
+/// Utilisation of the contacts at the rated clamp forces with the case that gives it, and the least
+/// force (N) of each clamp over all cases.
+fn contact_figures(on: &[&Clamp], cases: &[Case], o: &HoldingOptions) -> (f64, usize, Option<Vec<f64>>) {
+    let press = presses(on);
+    let (mut worst, mut at) = (0.0, 0);
+    let mut least = Some(vec![0.0f64; on.len()]);
+    for (i, c) in cases.iter().enumerate() {
+        let u = ratio(o.safety_factor, load_factor(&press, c, o.friction));
+        if u > worst {
+            (worst, at) = (u, i);
+        }
+        least = match (least, least_forces(&press, c, o.friction, o.safety_factor)) {
+            (Some(a), Some(b)) => Some(a.iter().zip(&b).map(|(x, y)| x.max(*y)).collect()),
+            _ => None,
+        };
+    }
+    (worst, at, least)
+}
+
+fn presses(on: &[&Clamp]) -> Vec<Press> {
+    on.iter().map(|c| Press { x: c.px, y: c.py, force_n: c.force_n }).collect()
+}
+
+/// Size of a strap that is proposed: width, bite on the part, length beyond the edge, height (mm).
+const STRAP: [f64; 4] = [32.0, 16.0, 46.0, 18.0];
+
+/// Up to three more clamps that hold the feature, on places at the edge of the part that the tool
+/// does not reach while these clamps are on. Greedy: each time the place that helps most.
+fn more_clamps(on: &[&Clamp], all: &[Clamp], cases: &[Case], swept: &Swept, finished: &Field, b: [f64; 4], o: &HoldingOptions) -> Value {
+    let [width, bite, beyond, height] = STRAP;
+    let contact = |set: &[&Clamp]| {
+        let press = presses(set);
+        cases.iter().map(|c| ratio(o.safety_factor, load_factor(&press, c, o.friction))).fold(0.0, f64::max)
+    };
+    let together = |set: &[&Clamp]| {
+        cases
+            .iter()
+            .flat_map(|c| {
+                let part = Part { bounds: c.bounds, bottom: c.bottom, w: c.weight_n, gx: c.cg.0, gy: c.cg.1 };
+                let l = Load { fx: c.force[0], fy: c.force[1], fz: c.force[2], torque: c.torque_nm };
+                utilisation(&Holder::Straps(set), &part, &l, c.at, o, 1.0)
+            })
+            .fold(0.0, f64::max)
+    };
+    let names: Vec<&String> = on.iter().map(|c| &c.name).collect();
+    // every stage in which these clamps are on together
+    let cells: Vec<&([f64; 3], f64)> =
+        swept.0.iter().filter(|(k, _)| names.iter().all(|n| k.contains(n))).flat_map(|(_, m)| m.values()).collect();
+    let force_n = if on.is_empty() { o.strap_kn * 1000.0 } else { on.iter().map(|c| c.force_n).sum::<f64>() / on.len() as f64 };
+    // (pad centre, strap box)
+    let mut places: Vec<([f64; 2], [f64; 4])> = vec![];
+    for (side, lo, hi) in [(0, b[2], b[3]), (1, b[2], b[3]), (2, b[0], b[1]), (3, b[0], b[1])] {
+        let n = ((hi - lo - width) / 10.0).floor().max(0.0) as usize;
+        for i in 0..=n {
+            let c = lo + (hi - lo - n as f64 * 10.0) / 2.0 + i as f64 * 10.0;
+            let (a, z) = (c - width / 2.0, c + width / 2.0);
+            let (pad, strap) = match side {
+                0 => ([b[0] + bite / 2.0, c], [b[0] - beyond, b[0] + bite, a, z]),
+                1 => ([b[1] - bite / 2.0, c], [b[1] - bite, b[1] + beyond, a, z]),
+                2 => ([c, b[2] + bite / 2.0], [a, z, b[2] - beyond, b[2] + bite]),
+                _ => ([c, b[3] - bite / 2.0], [a, z, b[3] - bite, b[3] + beyond]),
+            };
+            // solid and level under the pad, and nothing in the way
+            let reach = bite / 2.0 - 1.0;
+            let under: Vec<f64> = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0), (0.0, 0.0)]
+                .iter()
+                .map(|(x, y)| finished.at(pad[0] + x * reach, pad[1] + y * reach) - finished.zmin)
+                .collect();
+            let level = under.iter().all(|h| (h - under[4]).abs() < 0.1) && under[4] > 3.0;
+            let gap = |x: f64, y: f64| (strap[0] - x).max(x - strap[1]).max(0.0).hypot((strap[2] - y).max(y - strap[3]).max(0.0));
+            let clear = cells.iter().all(|(p, r)| gap(p[0], p[1]) > r + 2.0 + 4.0);
+            let apart = all.iter().filter(|c| names.contains(&&c.name)).all(|c| (c.px - pad[0]).hypot(c.py - pad[1]) > width + 4.0);
+            if level && clear && apart {
+                places.push((pad, strap));
+            }
+        }
+    }
+    let mut added: Vec<Clamp> = vec![];
+    let mut rows: Vec<Value> = vec![];
+    let mut now = if on.is_empty() { f64::INFINITY } else { together(on).max(contact(on)) };
+    while now > 1.0 && rows.len() < 3 {
+        // the contact balance is slow: only for the places that do best in the other checks
+        let mut tried: Vec<(f64, [f64; 4], Clamp)> = places
+            .iter()
+            .filter(|(q, _)| added.iter().all(|c| (c.px - q[0]).hypot(c.py - q[1]) > width + 4.0))
+            .map(|(q, strap)| {
+                let c = Clamp { name: String::new(), px: q[0], py: q[1], force_n, installed: None, released: None };
+                let set: Vec<&Clamp> = on.iter().copied().chain(&added).chain(std::iter::once(&c)).collect();
+                (together(&set), *strap, c.clone())
+            })
+            .collect();
+        tried.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let every = (tried.len() / 12).max(1);
+        let best = tried
+            .into_iter()
+            .step_by(every)
+            .map(|(u, strap, c)| {
+                let set: Vec<&Clamp> = on.iter().copied().chain(&added).chain(std::iter::once(&c)).collect();
+                (u.max(contact(&set)), strap, c.clone())
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        let Some((u, strap, c)) = best.filter(|b| b.0 < now) else { break };
+        let r = |v: f64| (v * 100.0).round() / 100.0;
+        let top = finished.at(c.px, c.py) + height;
+        rows.push(json!({
+            "pad": [r(c.px), r(c.py)],
+            "force_kn": r(force_n / 1000.0),
+            "worst_utilisation_with_it": r(u),
+            "clearnc": format!(
+                "clamp(name: \"added_{}\", center: ({}mm, {}mm), size: ({}mm, {}mm), z_top: {}mm)",
+                rows.len() + 1, r((strap[0] + strap[1]) / 2.0), r((strap[2] + strap[3]) / 2.0), r(strap[1] - strap[0]), r(strap[3] - strap[2]), r(top)
+            ),
+        }));
+        added.push(c);
+        now = u;
+    }
+    json!({ "holds": now <= 1.0, "free_places": places.len(), "clamps": rows })
+}
+
+/// The stock as this setup leaves it: what is not in it is scrap.
+fn finished_field(start: &Field, segs: &[Value], tools: &Value) -> Field {
+    let mut f = Field { z: start.z.clone(), ..*start };
+    for seg in segs {
+        let kind = seg.get("kind").and_then(Value::as_str).unwrap_or("");
+        if !matches!(kind, "cut" | "linear" | "arc_cw" | "arc_ccw" | "drill") {
+            continue;
+        }
+        let (Some(a), Some(b)) = (xyz(seg.get("from")), xyz(seg.get("to"))) else { continue };
+        let name = seg.get("tool_name").and_then(Value::as_str).unwrap_or("");
+        let dia = tools.get(name).and_then(|t| num(t.get("dia_mm"))).unwrap_or(10.0);
+        for p in segment_points(seg, kind, a, b, dia) {
+            f.carve(p[0], p[1], dia / 2.0, p[2]);
+        }
+    }
+    f
+}
+
+/// Where the tool goes while a given set of clamps is on: 4 mm cells, with the largest radius and
+/// the lowest tip.
+#[derive(Default)]
+struct Swept(std::collections::HashMap<Vec<String>, std::collections::HashMap<(i64, i64), ([f64; 3], f64)>>);
+
+impl Swept {
+    fn add(&mut self, active: &[&Clamp], p: [f64; 3], r: f64) {
+        let key: Vec<String> = active.iter().map(|c| c.name.clone()).collect();
+        let e = self.0.entry(key).or_default().entry(((p[0] / 4.0) as i64, (p[1] / 4.0) as i64)).or_insert((p, r));
+        e.0[2] = e.0[2].min(p[2]);
+        e.1 = e.1.max(r);
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct OpAcc {
     setup: usize,
@@ -577,7 +772,9 @@ struct OpAcc {
     max_torque: f64,
     clamps: Vec<String>,
     no_clamp: usize,
-    checks: [CheckAcc; 4],
+    checks: [CheckAcc; 5],
+    /// The largest cut per direction (8) and region of the part (3 x 3).
+    cases: std::collections::BTreeMap<(u8, u8, u8), (Case, u64)>,
     vib: Option<VibAcc>,
 }
 
@@ -694,6 +891,9 @@ pub fn check_holding(compiled: &Value, o: &HoldingOptions) -> Value {
             ((mid - half, mid + half), (bounds[2], bounds[3]), (base, top))
         });
         let vise_n = num(mill.get("clamp_force_kn")).unwrap_or(o.vise_kn) * 1000.0;
+        let finished = finished_field(&field, &segs, &tools);
+        let mut swept = Swept::default();
+        let mut single_kn: std::collections::BTreeMap<String, f64> = Default::default();
         let supports = Supports::from_mill(mill, bounds, field.zmin, vise.map(|v| v.0));
         let mut per_op: Vec<OpAcc> = vec![];
         let mut key_of: std::collections::HashMap<(i64, String, String), usize> = Default::default();
@@ -736,29 +936,7 @@ pub fn check_holding(compiled: &Value, o: &HoldingOptions) -> Value {
                 per_op.len() - 1
             });
             let op = &mut per_op[oi];
-            // sample points along the segment (arcs as chords through the arc centre)
-            let mut pts: Vec<[f64; 3]> = vec![];
-            let len_xy = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
-            if kind.starts_with("arc") {
-                if let (Some(c), Some(sw)) = (xyz(seg.get("arc_center")), num(seg.get("arc_sweep_rad"))) {
-                    let r0 = ((a[0] - c[0]).powi(2) + (a[1] - c[1]).powi(2)).sqrt();
-                    let a0 = (a[1] - c[1]).atan2(a[0] - c[0]);
-                    let sgn = if kind == "arc_cw" { -1.0 } else { 1.0 };
-                    let n = ((r0 * sw.abs()) / (dia / 4.0).max(1.0)).ceil().max(1.0) as usize;
-                    for k in 1..=n {
-                        let f = k as f64 / n as f64;
-                        let ang = a0 + sgn * sw.abs() * f;
-                        pts.push([c[0] + r0 * ang.cos(), c[1] + r0 * ang.sin(), a[2] + (b[2] - a[2]) * f]);
-                    }
-                }
-            }
-            if pts.is_empty() {
-                let n = (len_xy / (dia / 4.0).max(1.0)).ceil().max(1.0) as usize;
-                for k in 1..=n {
-                    let f = k as f64 / n as f64;
-                    pts.push([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f]);
-                }
-            }
+            let pts = segment_points(seg, kind, a, b, dia);
             let active: Vec<&Clamp> = clamps.iter().filter(|c| c.active(idx)).collect();
             for c in &active {
                 if !op.clamps.contains(&c.name) {
@@ -802,6 +980,10 @@ pub fn check_holding(compiled: &Value, o: &HoldingOptions) -> Value {
                     None => active.iter().map(|c| c.force_n).sum::<f64>() / active.len().max(1) as f64,
                 };
                 let mut fz_peak = 0.0f64;
+                let pad_top = active.iter().map(|c| field.at(c.px, c.py)).fold(f64::NEG_INFINITY, f64::max).max(field.zmin);
+                if !active.is_empty() {
+                    swept.add(&active, p, dia / 2.0);
+                }
                 for l in &loads {
                     let fxy = l.fx.hypot(l.fy);
                     if fxy + l.fz.abs() < 1e-3 {
@@ -812,9 +994,28 @@ pub fn check_holding(compiled: &Value, o: &HoldingOptions) -> Value {
                     op.max_up = op.max_up.max(l.fz);
                     op.max_torque = op.max_torque.max(l.torque.abs());
                     fz_peak = fz_peak.max(l.fz.abs());
+                    let case = Case {
+                        force: [l.fx, l.fy, l.fz],
+                        torque_nm: l.torque,
+                        at: p,
+                        bounds,
+                        bottom: field.zmin,
+                        top: pad_top,
+                        weight_n: w,
+                        cg: (gx, gy),
+                    };
+                    if matches!(holder, Holder::Straps(c) if !c.is_empty()) {
+                        let third = |v: f64, a: f64, b: f64| ((v - a) / (b - a).max(1.0) * 3.0).floor().clamp(0.0, 2.0) as u8;
+                        let way = ((l.fy.atan2(l.fx) / (PI / 4.0)).round() as i64).rem_euclid(8) as u8;
+                        let size = |c: &Case| c.force[0].hypot(c.force[1]) + c.force[2].max(0.0);
+                        let e = op.cases.entry((way, third(p[0], bounds[0], bounds[1]), third(p[1], bounds[2], bounds[3]))).or_insert((case, idx));
+                        if size(&case) > size(&e.0) {
+                            *e = (case, idx);
+                        }
+                    }
                     let u = utilisation(&holder, &part, l, p, o, 1.0);
                     for (i, acc) in op.checks.iter_mut().enumerate() {
-                        if u[i] > acc.util {
+                        if i < CONTACT && u[i] > acc.util {
                             // for one holding the force needed grows with the utilisation
                             *acc = CheckAcc {
                                 util: u[i],
@@ -836,12 +1037,12 @@ pub fn check_holding(compiled: &Value, o: &HoldingOptions) -> Value {
                                 let f = (k as f64 + 0.5) / 8.0;
                                 let x = (un.from.0 + (p[0] - un.from.0) * f).clamp(bounds[0] + 0.1, bounds[1] - 0.1);
                                 let y = (un.from.1 + (p[1] - un.from.1) * f).clamp(bounds[2] + 0.1, bounds[3] - 0.1);
-                                (field.at(x, y) - field.zmin).max(0.0)
+                                if finished.at(x, y) - field.zmin > 0.5 { (field.at(x, y) - field.zmin).max(0.0) } else { 0.0 }
                             })
                             .collect();
                         // cutting through: the skin below is scrap, the wall beside the cutter bends
                         let thick = if p[2] - field.zmin <= 0.5 {
-                            field.zmax_near(p[0], p[1], dia / 2.0 + 1.0) - field.zmin
+                            field.wall_near(&finished, p[0], p[1], dia / 2.0 + 1.0)
                         } else {
                             path.iter().sum::<f64>() / 8.0
                         };
@@ -870,7 +1071,7 @@ pub fn check_holding(compiled: &Value, o: &HoldingOptions) -> Value {
                 since_weight = 0;
             }
         }
-        for op in &per_op {
+        for op in &mut per_op {
             if op.cutting == 0 {
                 continue;
             }
@@ -881,10 +1082,23 @@ pub fn check_holding(compiled: &Value, o: &HoldingOptions) -> Value {
             } else {
                 format!("{} clamp(s)", op.clamps.len())
             };
+            let cases: Vec<Case> = op.cases.values().map(|c| c.0).collect();
+            let on: Vec<&Clamp> = clamps.iter().filter(|c| op.clamps.contains(&c.name)).collect();
+            let contacts = !cases.is_empty() && !on.is_empty();
+            if contacts {
+                let (util, k, least) = contact_figures(&on, &cases, o);
+                let (at, seg) = op.cases.values().nth(k).map(|(c, seg)| (c.at, *seg)).unwrap_or_default();
+                let need_kn = least.as_ref().map(|f| f.iter().fold(0.0, |a: f64, b| a.max(*b)) / 1000.0);
+                op.checks[CONTACT] = CheckAcc { util, need_kn, at, seg };
+                for (c, f) in on.iter().zip(least.iter().flatten()) {
+                    let e = single_kn.entry(c.name.clone()).or_insert(0.0);
+                    *e = e.max(*f);
+                }
+            }
             let checks: Vec<Value> = CHECKS
                 .iter()
                 .zip(&op.checks)
-                .filter(|(name, _)| **name != "lift" || op.max_up > 0.0)
+                .filter(|(name, _)| (**name != "lift" || op.max_up > 0.0) && (**name != "contacts" || contacts))
                 .map(|(name, c)| {
                     json!({
                         "check": name,
@@ -915,7 +1129,10 @@ pub fn check_holding(compiled: &Value, o: &HoldingOptions) -> Value {
                 })
             });
             let r1 = |v: f64| (v * 10.0).round() / 10.0;
+            let more = (u > 1.0 && vise.is_none() && pins.is_empty() && !cases.is_empty())
+                .then(|| more_clamps(&on, &clamps, &cases, &swept, &finished, bounds, o));
             ops_out.push(json!({
+                "add_clamps": more,
                 "setup": op.setup,
                 "setup_title": op.setup_title,
                 "step": op.step_title,
@@ -940,6 +1157,7 @@ pub fn check_holding(compiled: &Value, o: &HoldingOptions) -> Value {
             }));
         }
         setups_out.push(json!({
+            "least_clamp_forces_kn": single_kn.iter().map(|(k, f)| (k.clone(), json!((f / 10.0).ceil() / 100.0))).collect::<serde_json::Map<_, _>>(),
             "setup": setup_idx,
             "title": title,
             "workholding_type": wh_type,
@@ -1046,7 +1264,7 @@ pub fn holding_report_text(r: &Value) -> String {
             "\n== Setup {}: {} ({}, part {} N, {})\n",
             st["setup"], st["title"].as_str().unwrap_or(""), st["workholding_type"].as_str().unwrap_or(""), st["part_weight_n"], held_by
         ));
-        s.push_str("  line  stage  op               tool      clamps  side N  down N  lift N  T N·m  slide  twist   tip  lift  need kN  bend mm  verdict\n");
+        s.push_str("  line  stage  op               tool      clamps  side N  down N  lift N  T N·m  slide  twist   tip  lift  contact  need kN  bend mm  verdict\n");
         for op in r["operations"].as_array().into_iter().flatten().filter(|o| o["setup"] == st["setup"]) {
             let get = |name: &str| -> String {
                 op["checks"]
@@ -1075,14 +1293,31 @@ pub fn holding_report_text(r: &Value) -> String {
                 verdict.push_str(if v["amplitude_mm"].as_f64() > v["static_mm"].as_f64().map(|x| 2.0 * x) { ", VIBRATES" } else { ", BENDS" });
             }
             s.push_str(&format!(
-                "  {:>4}  {:<5}  {:<16} {:<9} {:>6}  {:>6.0}  {:>6.0}  {:>6.0}  {:>5.1}  {:>5}  {:>5}  {:>4}  {:>4}  {:>7}  {:>7}  {}\n",
+                "  {:>4}  {:<5}  {:<16} {:<9} {:>6}  {:>6.0}  {:>6.0}  {:>6.0}  {:>5.1}  {:>5}  {:>5}  {:>4}  {:>4}  {:>7}  {:>7}  {:>7}  {}\n",
                 op["line"], stage_tag(op["step"].as_str().unwrap_or("")), op["op_kind"].as_str().unwrap_or(""), op["tool"].as_str().unwrap_or(""),
                 op["active_clamps"].as_array().map(|a| a.len()).unwrap_or(0),
                 op["peak_side_n"].as_f64().unwrap_or(0.0), op["peak_down_n"].as_f64().unwrap_or(0.0),
                 op["peak_lift_n"].as_f64().unwrap_or(0.0), op["peak_torque_nm"].as_f64().unwrap_or(0.0),
-                get("sliding"), get("twisting"), get("tipping"), get("lift"),
+                get("sliding"), get("twisting"), get("tipping"), get("lift"), get("contacts"),
                 needed_kn(op).map(|n| format!("{n:.2}")).unwrap_or("-".into()), bend, verdict
             ));
+        }
+    }
+    for st in r["setups"].as_array().into_iter().flatten() {
+        let Some(m) = st["least_clamp_forces_kn"].as_object().filter(|m| !m.is_empty()) else { continue };
+        s.push_str(&format!("\nSetup {}, least force of each clamp:\n", st["setup"]));
+        for (name, kn) in m {
+            s.push_str(&format!("  {name}: at least {kn} kN\n"));
+        }
+    }
+    let mut first = true;
+    for op in r["operations"].as_array().into_iter().flatten() {
+        let lines = add_clamps_text(&op["add_clamps"]);
+        if !lines.is_empty() {
+            if std::mem::take(&mut first) {
+                s.push_str("\nPlaces for more clamps (compile again to check them against the toolpath):\n");
+            }
+            s.push_str(&format!(" line {} {}:\n{}\n", op["line"], stage_tag(op["step"].as_str().unwrap_or("")), lines.join("\n")));
         }
     }
     let f = r["clearnc_workholding_findings"].as_array().cloned().unwrap_or_default();
@@ -1265,6 +1500,7 @@ pub fn hold_by_feed(
                 "worst_utilisation": op["worst_utilisation"],
                 "needed_kn_per_clamp": need,
                 "needed_clamps_at_this_force": clamps,
+                "add_clamps": op["add_clamps"],
             })
         })
         .collect();
@@ -1273,6 +1509,25 @@ pub fn hold_by_feed(
         .map(|(line, (from, to))| json!({"line": line, "feed_from": from, "feed_to": to, "factor": (to / from * 1000.0).round() / 1000.0}))
         .collect();
     Ok(HoldFix { source: src, report, before, changes, open })
+}
+
+/// The proposed clamps of an operation row, one line each, as they go into `keep_out`.
+fn add_clamps_text(more: &Value) -> Vec<String> {
+    let rows = more["clamps"].as_array().map_or(&[][..], Vec::as_slice);
+    if more.is_null() {
+        return vec![];
+    }
+    if rows.is_empty() {
+        return vec!["  no free place at the edge of the part where one more clamp would help".to_string()];
+    }
+    let mut out: Vec<String> = rows
+        .iter()
+        .map(|c| format!("  add {}  (then {} of the limit)", c["clearnc"].as_str().unwrap_or(""), c["worst_utilisation_with_it"]))
+        .collect();
+    if more["holds"] == false {
+        out.push("  that helps but is not enough".to_string());
+    }
+    out
 }
 
 /// Plain-text summary of what [`hold_by_feed`] changed and what is still open.
@@ -1289,6 +1544,7 @@ pub fn hold_fix_text(f: &HoldFix) -> Vec<String> {
             _ => "needs a clamp that holds the part down".to_string(),
         };
         out.push(format!("line {} ({}) still moves the part: {need}", w["line"], stage_tag(w["step"].as_str().unwrap_or(""))));
+        out.extend(add_clamps_text(&w["add_clamps"]));
     }
     out
 }
@@ -1457,6 +1713,27 @@ setup "Op 1" (axis: +Z) {
         assert_eq!(f.report["ok"], false);
         assert!(f.open[0]["needed_kn_per_clamp"].as_f64().unwrap() > 0.2);
         assert!(f.open[0]["needed_clamps_at_this_force"].as_u64().unwrap() > 2);
+    }
+
+    #[test]
+    fn proposed_clamps_compile_and_hold() {
+        let o = HoldingOptions::default();
+        let u = check_holding(&compile(&PLATE.replace("FORCE", "25")).unwrap(), &o)["worst_utilisation"].as_f64().unwrap();
+        // the two clamps give 60 % of what is needed
+        let weak = PLATE.replace("FORCE", &format!("{:.2}", 25.0 * u * 0.6));
+        let r = check_holding(&compile(&weak).unwrap(), &o);
+        let more = &r["operations"][0]["add_clamps"];
+        assert_eq!(more["holds"], true, "{r}");
+        let lines: Vec<&str> = more["clamps"].as_array().unwrap().iter().map(|c| c["clearnc"].as_str().unwrap()).collect();
+        let fixed = weak.replace("mirror: [x])", &format!("mirror: [x]),\n      {}", lines.join(",\n      ")));
+        let v = compile(&fixed).unwrap();
+        assert!(!v["validation"]["diagnostics"].to_string().contains("CNC-SIM02"), "{}", v["validation"]["diagnostics"]);
+        let r = check_holding(&v, &o);
+        assert_eq!(r["setups"][0]["clamps"].as_array().unwrap().len(), 2 + lines.len());
+        assert_eq!(r["ok"], true, "{}", holding_report_text(&r));
+        // each clamp by itself needs no more than the rated force
+        let kn = r["setups"][0]["clamps"][0]["force_kn"].as_f64().unwrap();
+        assert!(r["setups"][0]["least_clamp_forces_kn"].as_object().unwrap().values().all(|f| f.as_f64().unwrap() <= kn), "{r}");
     }
 
     /// The table agrees with ClearNC's own specific cutting force at a chip of a normal cut.

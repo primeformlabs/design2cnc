@@ -71,13 +71,21 @@ The code is in `crates/d2cnc-clearnc/src/clearnc_holding.rs`, and the CLI is in 
    - **twisting**: SF·√((F/Fmax)² + (Mz/Mmax)²) ≤ 1. Mz is taken about the centre of the active clamps and includes the spindle torque. Mmax = Σ 2μ·N·rᵢ + table friction. This is the elliptic limit surface for planar sliding with friction (Goyal; Howe & Cutkosky).
    - **tipping**: SF·Fxy·h about the bottom edge the force pushes toward ≤ Σ N·armᵢ + W·arm_g
    - **lift**: SF·Fup ≤ ΣN + W
+   - **contacts** (straps only): the four checks above treat the clamps together. This one treats each clamp pad and the
+     part's corners on the table as separate contacts, each with its own friction limit, and asks whether any set of
+     contact forces balances the cut (a linear program, `clearnc_contacts.rs`; 16-sided friction cones). It uses the
+     largest cut for each of 8 directions in each of 9 areas of the part. It is often the strictest check.
    - For each check it also gives the clamp force each clamp needs to pass.
+   For strap setups the same calculation also gives the **least force of each single clamp**. For a feature that does not
+   hold, it tries up to 3 more clamps at free places along the part edge (clear of the tool path and the other clamps)
+   and prints ready `clamp(...)` lines. A test compiles a program with the proposed clamps and checks that it holds.
 5. **Report.** It reports per feature and per stage: peak side, down and lift force, torque, the four utilisations (1.00 = at the limit with the safety factor), the kN needed per clamp, and the worst position and segment. It also lists ClearNC's own workholding findings (M19–M24, SIM02).
 
    - **Vise:** the jaws close along Y. Along X friction holds (2 μ N); along Y the jaws themselves do. Tipping and lift use the grip height (`jaw_top_z`) and the jaw width (`--jaw-width`, 150 mm).
    - **Dowel pins:** the pins carry all side force and twisting. A pin's limit is the smaller of its shear strength (250 MPa) and the bearing of the hole wall at yield. Pins do not resist lift or tipping: only hold-down clamps and weight do.
    - **Studs and under-supports** in ClearNC's clamp list are not counted as clamps.
-6. **Bending and vibration.** Where the cut is over an unsupported span or overhang (between parallels, beyond the vise jaws, between under-supports) it computes the bending under the cut, the first natural frequency of that plate strip, and how much the tooth-pass frequency (and its 2nd and 3rd harmonic) raises the bending. Limit `--vibration-limit`, 0.05 mm; damping ratio 0.03. A part flat on the table counts as supported.
+6. **Bending and vibration.** Where the cut is over an unsupported span or overhang (between parallels, beyond the vise jaws, between under-supports) it computes the bending under the cut, the first natural frequency of that plate strip, and how much the tooth-pass frequency (and its 2nd and 3rd harmonic) raises the bending. Limit `--vibration-limit`, 0.05 mm; damping ratio 0.03. A part flat on the table counts as supported. Stock
+   outside the finished part (scrap) is ignored.
 
 **Material numbers** are in one table, `crates/d2cnc-milling-math/src/cutting_forces.rs`, used by the
 planner and by this check. A test compares it with ClearNC's own values. The planner uses one fixed
@@ -98,7 +106,14 @@ changing them changes every program; the holding check after the compile uses th
 The values were kept. The averages are on the safe side, and a lower table would put the measured peaks (which include
 runout) further above the calculated ones. The safety factor of 2.5 covers the 0.83. Three cuts were left out: two
 where the steady part of the record was not found cleanly, and one (setup 1, pass 13) whose force is half of what its
-listed depth and width give. **Stainless steel, the other steels and titanium have not been compared with measured cuts.**
+listed depth and width give. 
+
+**Stainless steel 304 compared with one published test.** Side milling of 304 with an 8 mm, 4-flute HSS end mill (0.04 mm per
+tooth, 3 mm deep, 0.5 mm wide) gave measured cutting coefficients of 5532 N/mm² tangential and 2851 N/mm² radial
+(Machines 13(1), 72: https://pdfs.semanticscholar.org/c6f9/1a27f676100198875d468ba6637912ee9254.pdf). At that mean chip of about
+0.01 mm the table (kc1 2000, mc 0.21) gives about 5300 N/mm², 5 % lower. The measured radial ratio is 0.52, the check uses 0.4.
+This is one cutting condition with thin chips, so it supports the row but does not prove it for thick chips.
+**Carbon steels and titanium have not been compared with measured cuts.**
 
 **Assumed, not measured:** the rest of the force table is handbook-level (about +/-25 %), as are friction, pin
 strength and damping. The bending model is a simple beam strip, not a finite-element plate.
@@ -111,9 +126,12 @@ distance. If a stage does not hold, it tries more clamps, and then the existing 
 
 **Bedplate** (mocha01_bedplate_multistage_mill3, SUS304, 10 kN per strap, μ 0.15, SF 2.5):
 
-- 88 feature-stage rows. 4 do not hold, by up to 9 %: `profile_outside` with rough_12, lines 362-365, stage 2A (1.01-1.09).
-- `--fix` lowers those four feeds from 440 to 384, 418, 418 and 423 mm/min, and everything holds (0.98).
-- At Carr Lane's M16 strap rating (4000 lbf, about 17.8 kN at the part) the worst value is 0.61.
+- 88 feature-stage rows. 4 do not hold: `profile_outside` with rough_12, lines 362-365, stage 2A, worst 1.43. The four
+  combined checks alone gave 1.09; the contact check shows that the two end clamps carry most of the load.
+- Least force of each clamp: setup 1 end clamps 9.8 kN, edge clamps 1.8 kN; setup 2 end clamps 14.3 kN, edge clamps 2.3 kN.
+- With 14.4 kN on each strap everything holds (1.00). At Carr Lane's M16 rating (4000 lbf, about 17.8 kN) the worst is 0.81.
+- `--fix` lowers those four feeds from 440 to 272, 301, 298 and 316 mm/min, and everything holds at 10 kN (0.98).
+- There is no free place at the part edge for one more clamp in stage 2A.
 - **Line 187**, the worst row before (1.70), was a fault in ClearNC. Where a finish pass is split at a clamp keep-out,
   its 4 mm lead-in arc swung out of the roughed corridor into 14 mm of uncut stock at about X323 Y-36. A separate
   carve in Python showed the same. ClearNC now enters such an uncut wall end straight, and the row holds.
@@ -122,17 +140,13 @@ distance. If a stage does not hold, it tries more clamps, and then the existing 
 NOT HELD DOWN: its pins take the side force easily (0.08 or less), but the program has no clamp or screw
 that holds the part down.
 
-`curved_arm_two_hole_g68` holds, but gets a bending warning at line 91 (0.10 mm): a 1.2 mm scrap flap at the stock
-corner, outside the part, as the profile cuts through. The check cannot tell scrap from part, so read such warnings
-with the position they give.
-
 **`design2cnc compile`** on `examples/step/hard_jaw_pocket_plate.step` in SS304:
 
 | Vise force | Feed changes | Worst after |
 |---|---|---|
 | 25 kN (default) | none | 0.32 |
 | 7 kN | second-side profile 260 to 210 mm/min | 0.98 |
-| 5 kN | profiles 260 to 244 and 260 to 137 mm/min | 0.98 |
+| 5 kN | profiles 260 to 244 and 260 to 137 mm/min | 0.99 |
 
 When the shop asks for straps but the planner finds no strap positions that hold, the program is written for a vise.
 That was silent before; now it is a warning.
@@ -142,7 +156,7 @@ That was silent before; now it is a warning.
 **Papers and standards**
 - **Carr Lane:** "Guide to calculating clamping force" (2-D free body, μ ≈ 0.19, SF 2:1; warns that too much force distorts the part) and "Clamp strap" tables (M16 at 84 ft·lb gives ≈ 4000 lbf at the part with a 2:1 lever, and 2× that in the stud). These give the defaults the shop can use in place of 10 kN. https://www.carrlane.com/engineering-resources/fixture-design-priciples/clamping-force , https://www.carrlane.com/engineering-resources/technical-design-information/clamp-strap
 - **Kang, Rong, Yang:** "Computer-aided fixture design verification", parts 1–3 (Assembly Automation 2002; IJAMT 2003). Verification framework: geometry, accessibility, stability (fixture stiffness matrix), clamping force. Our check follows the same split. https://www.doi.org/10.1108/01445150210446229
-- **Screw theory and LP/QP stability models** for minimum clamping force with friction cones: Chou 1989, Wu 1995, Trappey & Liu 1992, Xiong 1998, and "Quantitative optimization of workpiece–fixture system's clamping forces" (BIT). These are the next step if we want true minimum-norm clamp forces in place of the lumped capacity. https://pure.bit.edu.cn:443/en/publications/quantitative-optimization-of-workpiecefixture-systems-clamping-fo
+- **Screw theory and LP/QP stability models** for minimum clamping force with friction cones: Chou 1989, Wu 1995, Trappey & Liu 1992, Xiong 1998, and "Quantitative optimization of workpiece–fixture system's clamping forces" (BIT). The contacts check in section 2 follows this idea. https://pure.bit.edu.cn:443/en/publications/quantitative-optimization-of-workpiecefixture-systems-clamping-fo
 - **Static friction of workpiece–fixture pairs** (IJMTM 40(4), 2000). Friction depends on fixture element geometry, surface finish, clamp force and coolant, not on material alone, so μ should be an input per setup (0.15 dry steel, lower with coolant). https://pure.psu.edu/en/publications/experimental-evaluation-of-coefficients-of-static-friction-of-com/
 - **Thin-plate clamping layout and deflection** (Stuttgart, open access): https://elib.uni-stuttgart.de/bitstream/11682/12933/1/s11740-021-01073-z.pdf , and face-milling clamping prediction (Gdańsk): https://mostwiedzy.pl/pl/publication/download/1/experimentally-aided-operational-virtual-prototyping-to-predict-best-clamping-conditions-for-face-mi_97110.pdf
 
@@ -157,7 +171,16 @@ That was silent before; now it is a warning.
 
 ## 5. Still open
 
-1. **Measured cuts in stainless steel and carbon steel.** Aluminium is compared above. No open set for SUS304 was used; the Mendeley Inconel set needs a download by hand.
-2. **Contact-point reactions with friction cones** (LP), as in the patent and in Wu 1995, for the minimum force of each single clamp.
-3. **Adding clamps to a finished program.** The planner tries more clamps, but `--fix` and the check after the compile only lower the feed and say how many clamps are needed.
-4. **Measured damping and stiffness** (a tap test) for the vibration check.
+1. **Measured cuts in carbon steel, and more in stainless.** Stainless rests on one published test. The ETH Ck45 set (Zenodo)
+   refused the download (rate limit); the Mendeley Inconel set needs a download by hand.
+2. **Measured damping and stiffness** (a tap test on the machine) for the vibration check.
+3. **Real strap force of the shop** (or the tightening torque), in place of the assumed 10 kN.
+4. **Proposed clamps are printed, not written into the program.** Someone must check that the T-slots allow the place.
+5. **Vise and dowel-pin setups** still use the combined checks only, not the contact check.
+
+## 6. Tests
+
+`staged_and_oneshot` reads part files from `test_files` of the d2o repository, in the folder around design2cnc or in `d2o` next to it.
+
+Three `d2cnc-milling-cam` library tests fail, on main (913886a) as well: `config_key_changes_when_feature_intents_toggle...` and
+two `finish_envelope_...` tests. Seven milling-cam test files need the `sc_occ` crate, which is not in this repository.
