@@ -1581,6 +1581,99 @@ pub fn build_solid_from_step(
                 added_loops += 1u32
             }
 
+            // OpenCASCADE 7.8 and similar exporters frequently emit ALL face loops as `FACE_BOUND`
+            // without `FACE_OUTER_BOUND` and may place an inner hole/island loop before the outer
+            // boundary. Pick the geometrically enclosing outer loop by largest 2D enclosed area
+            // (on planes) or largest 3D bounding-box area (on curved faces).
+            if !has_explicit_outer && added_loops > 1u32 {
+                let best_li: u32 = 0u32
+                let best_score: f64 = -1.0
+                let surf_ref = builder.surfaces[surf_id.to_u64()]
+                for li in 0u32..added_loops {
+                    let lidx = (loop_start + li).to_u64()
+                    let lrow = builder.loops[lidx]
+                    let u_start = lrow.use_start.to_u64()
+                    let u_cnt = lrow.use_count.to_u64()
+                    let pts: Vec<d2cnc_brep_core.geom.Pt3> = []
+                    for ui in 0u64..u_cnt {
+                        let eu = builder.edge_uses[u_start + ui]
+                        let eidx = eu.edge_id.to_u64()
+                        let .Some(erow) = builder.get_edge(eidx) else { continue }
+                        let c3 = builder.curves3[erow.curve3_id.to_u64()]
+                        let t0 = if eu.forward { erow.t_min } else { erow.t_max }
+                        let t1 = if eu.forward { erow.t_max } else { erow.t_min }
+                        for s_step in 0..4 {
+                            let frac = s_step.to_f64() * 0.25
+                            let t = t0 + (t1 - t0) * frac
+                            if d2cnc_brep_core.curves_surfs.eval_curve3_point(c3, t) is .Ok(pt) {
+                                pts.push(pt)
+                            }
+                        }
+                    }
+                    let score: f64 = if pts.len() >= 3u64 {
+                        match surf_ref {
+                            .Plane { frame } => {
+                                let sum2: f64 = 0.0
+                                let np = pts.len()
+                                for pi in 0u64..np {
+                                    let p0 = pts[pi]
+                                    let p1 = pts[(pi + 1u64) % np]
+                                    let dx0 = p0.x - frame.origin.x
+                                    let dy0 = p0.y - frame.origin.y
+                                    let dz0 = p0.z - frame.origin.z
+                                    let dx1 = p1.x - frame.origin.x
+                                    let dy1 = p1.y - frame.origin.y
+                                    let dz1 = p1.z - frame.origin.z
+                                    let x0 = dx0 * frame.x_dir.x + dy0 * frame.x_dir.y + dz0 * frame.x_dir.z
+                                    let y0 = dx0 * frame.y_dir.x + dy0 * frame.y_dir.y + dz0 * frame.y_dir.z
+                                    let x1 = dx1 * frame.x_dir.x + dy1 * frame.x_dir.y + dz1 * frame.x_dir.z
+                                    let y1 = dx1 * frame.y_dir.x + dy1 * frame.y_dir.y + dz1 * frame.y_dir.z
+                                    sum2 += x0 * y1 - x1 * y0
+                                }
+                                std.f64.abs(sum2) * 0.5
+                            }
+                            _ => {
+                                let mnx = std.f64.INFINITY
+                                let mny = std.f64.INFINITY
+                                let mnz = std.f64.INFINITY
+                                let mxx = std.f64.NEG_INFINITY
+                                let mxy = std.f64.NEG_INFINITY
+                                let mxz = std.f64.NEG_INFINITY
+                                for p in pts {
+                                    if p.x < mnx { mnx = p.x }
+                                    if p.x > mxx { mxx = p.x }
+                                    if p.y < mny { mny = p.y }
+                                    if p.y > mxy { mxy = p.y }
+                                    if p.z < mnz { mnz = p.z }
+                                    if p.z > mxz { mxz = p.z }
+                                }
+                                let bx = mxx - mnx
+                                let by = mxy - mny
+                                let bz = mxz - mnz
+                                bx * by + by * bz + bz * bx
+                            }
+                        }
+                    } else {
+                        0.0
+                    }
+                    if score > best_score {
+                        best_score = score
+                        best_li = li
+                    }
+                }
+                outer_loop_id = loop_start + best_li
+                for li in 0u32..added_loops {
+                    let lidx = (loop_start + li).to_u64()
+                    let old = builder.loops[lidx]
+                    builder.loops[lidx] = d2cnc_brep_core.topo.LoopEntry {
+                        face_id: old.face_id,
+                        use_start: old.use_start,
+                        use_count: old.use_count,
+                        is_outer: li == best_li,
+                    }
+                }
+            }
+
             let u_max_init = if u_per { std.f64.TAU } else { 1.0 }
             let v_max_init = if v_per { std.f64.TAU } else { 1.0 }
             let fid = builder.add_face(d2cnc_brep_core.topo.FaceRow {

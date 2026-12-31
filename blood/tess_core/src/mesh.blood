@@ -3829,6 +3829,268 @@ priv fn try_tessellate_nurbs_seam_band(
     .Some((out_tris, uv_map))
 }
 
+/// Watertightly tessellates a closed seam-band `SURFACE_OF_LINEAR_EXTRUSION` face whose single
+/// loop has the topology `[seam_fwd, closed_ring_a, seam_rev, closed_ring_b]` (e.g. an extruded
+/// closed B-spline badge perimeter or slot wall exported by OpenCASCADE). Uses ONLY the exact
+/// shared boundary vertex IDs along both rings and the seam, completely avoiding UV collapse
+/// across the non-periodic seam and preserving exact zero-chord-error straight rulings along `dir`.
+priv fn try_tessellate_extrusion_seam_band(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face: d2cnc_brep_core.topo.FaceRow,
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    edge_polylines: [EdgePolyline],
+    mut positions: Vec<d2cnc_brep_core.geom.Pt3>,
+) -> Option<(Vec<MeshTri>, Map<u64, d2cnc_brep_core.geom.Pt2>)> {
+    let .Extrusion { dir, .. } = surf else {
+        return .None
+    }
+    let d_len = dir.norm()
+    if !dir.is_finite() || d_len <= d2cnc_brep_core.geom.ZERO_TOL {
+        return .None
+    }
+    let d_hat = dir.scale(1.0 / d_len)
+    if face.loop_count != 1u32 {
+        return .None
+    }
+    let lp = snap.loops[face.loop_start.to_u64()]
+    let uc = lp.use_count.to_u64()
+    if uc < 4 {
+        return .None
+    }
+    let u0 = lp.use_start.to_u64()
+    let s0_opt: Option<u64> = .None
+    let s2_opt: Option<u64> = .None
+    let rep_cnt: u64 = 0
+    for i in 0..uc {
+        let ei = snap.edge_uses[u0 + i].edge_id
+        for j in (i + 1)..uc {
+            let ej = snap.edge_uses[u0 + j].edge_id
+            if ei == ej {
+                rep_cnt += 1
+                s0_opt = .Some(i)
+                s2_opt = .Some(j)
+            }
+        }
+    }
+    if rep_cnt != 1 {
+        return .None
+    }
+    let .Some(s0) = s0_opt else { return .None }
+    let .Some(s2) = s2_opt else { return .None }
+    let eu_seam = snap.edge_uses[u0 + s0]
+    let eu_seam2 = snap.edge_uses[u0 + s2]
+    if eu_seam.forward == eu_seam2.forward {
+        return .None
+    }
+    let len_a = s2 - s0 - 1
+    let len_b = uc - (s2 - s0) - 1
+    if len_a < 1 || len_b < 1 {
+        return .None
+    }
+
+    let seam_poly = edge_polylines[eu_seam.edge_id.to_u64()]
+    let seam_v_len = seam_poly.vertex_indices.len()
+    if seam_v_len < 2 {
+        return .None
+    }
+    let seam_v0 = seam_poly.vertex_indices[0]
+    let seam_v1 = seam_poly.vertex_indices[seam_v_len - 1]
+    if seam_v0 == seam_v1 {
+        return .None
+    }
+
+    let a_chain: Vec<u32> = []
+    for off in 1..=len_a {
+        let eu = snap.edge_uses[u0 + ((s0 + off) % uc)]
+        let edge_opt = snap.get_edge(eu.edge_id.to_u64())
+        if edge_opt is .Some(er) && er.degenerated { continue }
+        append_oriented_edge_vids(eu, edge_polylines[eu.edge_id.to_u64()], mut a_chain)
+    }
+    let b_chain: Vec<u32> = []
+    for off in 1..=len_b {
+        let eu = snap.edge_uses[u0 + ((s2 + off) % uc)]
+        let edge_opt = snap.get_edge(eu.edge_id.to_u64())
+        if edge_opt is .Some(er) && er.degenerated { continue }
+        append_oriented_edge_vids(eu, edge_polylines[eu.edge_id.to_u64()], mut b_chain)
+    }
+    let a_len = a_chain.len()
+    let b_len = b_chain.len()
+    if a_len < 4 || b_len < 4 {
+        return .None
+    }
+    if a_chain[0] != a_chain[a_len - 1] || b_chain[0] != b_chain[b_len - 1] {
+        return .None
+    }
+
+    let a_anchor = a_chain[0]
+    let b_anchor = b_chain[0]
+    let seam_vids: Vec<u32> = Vec.with_capacity(seam_v_len)
+    if a_anchor == seam_v0 && b_anchor == seam_v1 {
+        for k in 0..seam_v_len { seam_vids.push(seam_poly.vertex_indices[k]) }
+    } else if a_anchor == seam_v1 && b_anchor == seam_v0 {
+        for k in 0..seam_v_len { seam_vids.push(seam_poly.vertex_indices[seam_v_len - 1 - k]) }
+    } else {
+        return .None
+    }
+
+    let a_vids: Vec<u32> = Vec.with_capacity(a_len - 1)
+    for k in 0..(a_len - 1) { a_vids.push(a_chain[k]) }
+    let b_vids: Vec<u32> = Vec.with_capacity(b_len - 1)
+    for k in 0..(b_len - 1) { b_vids.push(b_chain[k]) }
+
+    // Align ring B's traversal sense with ring A by comparing perpendicular-to-`dir` distances at
+    // quarter-ring stations (immune to sharp corners/cusps right at the seam vertex).
+    let na = a_vids.len()
+    let nb = b_vids.len()
+    let fwd_err = 0.0
+    let rev_err = 0.0
+    let stations: [f64; 3] = [0.25, 0.5, 0.75]
+    for si in 0..3u64 {
+        let ia = (stations[si] * na.to_f64()).to_u64() % na
+        let ib_f = (stations[si] * nb.to_f64()).to_u64() % nb
+        let ib_r = (nb - ib_f) % nb
+        let pa = positions[a_vids[ia].to_u64()]
+        let pbf = positions[b_vids[ib_f].to_u64()]
+        let pbr = positions[b_vids[ib_r].to_u64()]
+        let df = pbf.sub_pt(pa)
+        let pf = df.sub(d_hat.scale(df.dot(d_hat)))
+        fwd_err += pf.norm_sq()
+        let dr = pbr.sub_pt(pa)
+        let pr = dr.sub(d_hat.scale(dr.dot(d_hat)))
+        rev_err += pr.norm_sq()
+    }
+    if rev_err < fwd_err {
+        b_vids = reverse_ring_vids_keep_zero(b_vids.view_of())
+    }
+
+    let a_us = ring_arc_params_tau(a_vids.view_of(), positions.view_of())
+    let b_us = ring_arc_params_tau(b_vids.view_of(), positions.view_of())
+    let out_tris: Vec<MeshTri> = []
+
+    if seam_vids.len() <= 2 {
+        stitch_two_rings(a_vids.view_of(), a_us.view_of(), b_vids.view_of(), b_us.view_of(), mut out_tris)
+        if out_tris.is_empty() { return .None }
+        return .Some((out_tris, Map.new()))
+    }
+
+    // Multi-segment seam along `dir`: translate ring A linearly to each intermediate seam height
+    // (exact on a linear extrusion) while pinning index 0 to `seam_vids[r]`.
+    let p_a0 = positions[a_vids[0].to_u64()]
+    let prev_vids: Vec<u32> = Vec.with_capacity(na)
+    for av in a_vids { prev_vids.push(av) }
+    for r in 1..(seam_vids.len() - 1) {
+        let s_vid = seam_vids[r]
+        let delta = positions[s_vid.to_u64()].sub_pt(p_a0)
+        let shift = d_hat.scale(delta.dot(d_hat))
+        let mid_vids: Vec<u32> = Vec.with_capacity(na)
+        mid_vids.push(s_vid)
+        for k in 1..na {
+            let pt = positions[a_vids[k].to_u64()].add_vec(shift)
+            let vid = positions.len().to_u32()
+            positions.push(pt)
+            mid_vids.push(vid)
+        }
+        stitch_two_rings(prev_vids.view_of(), a_us.view_of(), mid_vids.view_of(), a_us.view_of(), mut out_tris)
+        prev_vids = move mid_vids
+    }
+    stitch_two_rings(prev_vids.view_of(), a_us.view_of(), b_vids.view_of(), b_us.view_of(), mut out_tris)
+    if out_tris.is_empty() { return .None }
+    .Some((out_tris, Map.new()))
+}
+
+/// Structured watertight tessellation for an open `SURFACE_OF_LINEAR_EXTRUSION` ribbon bounded
+/// by two straight ruling edges parallel to `dir` separating two curve rails. Uses ONLY shared
+/// boundary vertex IDs stitched by normalized arc length via `stitch_open_chains`.
+priv fn try_tessellate_extrusion_ruled_ribbon(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face: d2cnc_brep_core.topo.FaceRow,
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    edge_polylines: [EdgePolyline],
+    positions: [d2cnc_brep_core.geom.Pt3],
+) -> Option<(Vec<MeshTri>, Map<u64, d2cnc_brep_core.geom.Pt2>)> {
+    let .Extrusion { dir, .. } = surf else {
+        return .None
+    }
+    let d_len = dir.norm()
+    if !dir.is_finite() || d_len <= d2cnc_brep_core.geom.ZERO_TOL {
+        return .None
+    }
+    let d_hat = dir.scale(1.0 / d_len)
+    if face.loop_count != 1u32 {
+        return .None
+    }
+    let lp = snap.loops[face.loop_start.to_u64()]
+    let uc = lp.use_count.to_u64()
+    if uc < 4 {
+        return .None
+    }
+    let u0 = lp.use_start.to_u64()
+    for i in 0..uc {
+        let ei = snap.edge_uses[u0 + i].edge_id
+        for j in (i + 1)..uc {
+            if ei == snap.edge_uses[u0 + j].edge_id {
+                return .None
+            }
+        }
+    }
+    // Find exactly two non-adjacent straight ruling edges parallel to `dir`.
+    let ruling_idxs: Vec<u64> = []
+    for i in 0..uc {
+        let eu = snap.edge_uses[u0 + i]
+        let er_opt = snap.get_edge(eu.edge_id.to_u64())
+        if er_opt is .Some(er) && er.degenerated { continue }
+        let poly = edge_polylines[eu.edge_id.to_u64()]
+        if poly.vertex_indices.len() == 2 {
+            let p0 = positions[poly.vertex_indices[0].to_u64()]
+            let p1 = positions[poly.vertex_indices[1].to_u64()]
+            let ev = p1.sub_pt(p0)
+            let el = ev.norm()
+            if el > 1e-9 && ev.dot(d_hat).abs() > 0.999 * el {
+                ruling_idxs.push(i)
+            }
+        }
+    }
+    if ruling_idxs.len() != 2 {
+        return .None
+    }
+    let r0 = ruling_idxs[0]
+    let r1 = ruling_idxs[1]
+    let len_a = r1 - r0 - 1
+    let len_b = uc - (r1 - r0) - 1
+    if len_a < 1 || len_b < 1 {
+        return .None
+    }
+    let a_raw: Vec<u32> = []
+    for off in 1..=len_a {
+        let eu = snap.edge_uses[u0 + ((r0 + off) % uc)]
+        let er_opt = snap.get_edge(eu.edge_id.to_u64())
+        if er_opt is .Some(er) && er.degenerated { continue }
+        append_oriented_edge_vids(eu, edge_polylines[eu.edge_id.to_u64()], mut a_raw)
+    }
+    let b_raw: Vec<u32> = []
+    for off in 1..=len_b {
+        let eu = snap.edge_uses[u0 + ((r1 + off) % uc)]
+        let er_opt = snap.get_edge(eu.edge_id.to_u64())
+        if er_opt is .Some(er) && er.degenerated { continue }
+        append_oriented_edge_vids(eu, edge_polylines[eu.edge_id.to_u64()], mut b_raw)
+    }
+    if a_raw.len() < 2 || b_raw.len() < 2 || (a_raw.len() < 3 && b_raw.len() < 3) {
+        return .None
+    }
+    let b_vids: Vec<u32> = Vec.with_capacity(b_raw.len())
+    for k in 0..b_raw.len() {
+        b_vids.push(b_raw[b_raw.len() - 1 - k])
+    }
+    let a_ts = chain_arc_params_unit(a_raw.view_of(), positions)
+    let b_ts = chain_arc_params_unit(b_vids.view_of(), positions)
+    let out_tris: Vec<MeshTri> = []
+    stitch_open_chains(a_raw.view_of(), a_ts.view_of(), b_vids.view_of(), b_ts.view_of(), mut out_tris)
+    if out_tris.is_empty() {
+        return .None
+    }
+    .Some((out_tris, Map.new()))
+}
+
 /// Estimates average `(su, sv) = (|dS/du|, |dS/dv|)` across a face's UV bbox so UV ear clipping
 /// operates in approximately isometric 3D metric units on `NurbsSurf`, `Extrusion`, and
 /// `Revolution` surfaces (preventing extreme UV anisotropy from collapsing thin curved ribbons
@@ -6044,6 +6306,18 @@ priv fn evaluate_tessellation_inner(
                 uv_by_vid = nmap
                 did_periodic = true
             } else if try_tessellate_nurbs_ruled_ribbon(snap, face, surf, edge_polylines.view_of(), positions.view_of()) is .Some((rtris, rmap)) {
+                face_tris = rtris
+                uv_by_vid = rmap
+                did_periodic = true
+            }
+        }
+
+        if !did_periodic && (surf is .Extrusion { .. }) {
+            if try_tessellate_extrusion_seam_band(snap, face, surf, edge_polylines.view_of(), mut positions) is .Some((etris, emap)) {
+                face_tris = etris
+                uv_by_vid = emap
+                did_periodic = true
+            } else if try_tessellate_extrusion_ruled_ribbon(snap, face, surf, edge_polylines.view_of(), positions.view_of()) is .Some((rtris, rmap)) {
                 face_tris = rtris
                 uv_by_vid = rmap
                 did_periodic = true

@@ -2220,6 +2220,156 @@ priv fn try_nurbs_seam_band_uv_grid(
     .Some(d2cnc_brep_core.quadrature.UvTriangulation { points: pts, triangles: tris })
 }
 
+/// Detects a closed seam-band `SURFACE_OF_LINEAR_EXTRUSION` face (`[seam_fwd, closed_ring_a,
+/// seam_rev, closed_ring_b]`) whose trimmed domain spans the full closed profile curve parameter
+/// interval `[u_min, u_max]` and `[v_lo, v_hi]` along the extrusion vector `dir`. Returns an
+/// exact span-aligned UV triangulation ready for Gauss-Kronrod / Dunavant divergence quadrature.
+priv fn try_extrusion_seam_band_uv_grid(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face: d2cnc_brep_core.topo.FaceRow,
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+) -> Option<d2cnc_brep_core.quadrature.UvTriangulation> {
+    let .Extrusion { profile_curve3, dir } = surf else {
+        return .None
+    }
+    let d2 = dir.norm_sq()
+    if !dir.is_finite() || d2 <= d2cnc_brep_core.geom.ZERO_TOL * d2cnc_brep_core.geom.ZERO_TOL {
+        return .None
+    }
+    let ci = profile_curve3.to_u64()
+    if ci >= snap.curves3.len() {
+        return .None
+    }
+    if face.loop_count != 1u32 {
+        return .None
+    }
+    let lp = snap.loops[face.loop_start.to_u64()]
+    let uc = lp.use_count.to_u64()
+    if uc < 4u64 {
+        return .None
+    }
+    let u0 = lp.use_start.to_u64()
+    let s0_opt: Option<u64> = .None
+    let s2_opt: Option<u64> = .None
+    let rep_cnt: u64 = 0u64
+    for i in 0..uc {
+        let ei = snap.edge_uses[u0 + i].edge_id
+        for j in (i + 1u64)..uc {
+            if ei == snap.edge_uses[u0 + j].edge_id {
+                rep_cnt += 1u64
+                s0_opt = .Some(i)
+                s2_opt = .Some(j)
+            }
+        }
+    }
+    if rep_cnt != 1u64 {
+        return .None
+    }
+    let .Some(s0) = s0_opt else { return .None }
+    let .Some(s2) = s2_opt else { return .None }
+    let eu_seam = snap.edge_uses[u0 + s0]
+    let eu_seam2 = snap.edge_uses[u0 + s2]
+    if eu_seam.forward == eu_seam2.forward {
+        return .None
+    }
+    let .Some(e_seam) = snap.get_edge(eu_seam.edge_id.to_u64()) else { return .None }
+    if e_seam.v_start == e_seam.v_end {
+        return .None
+    }
+    let .Some(pa) = snap.vertex_pt3(e_seam.v_start.to_u64()) else { return .None }
+    let .Some(pb) = snap.vertex_pt3(e_seam.v_end.to_u64()) else { return .None }
+
+    let profile = snap.curves3[ci]
+    let u_vals: Vec<f64> = []
+    let (u_min, u_max): (f64, f64) = match profile {
+        .Nurbs3 { degree, knots, poles, .. } => {
+            let .Some((t0, t1)) = nurbs_domain_1d_m(knots.view_of(), degree, poles.len()) else {
+                return .None
+            }
+            // Collect exact distinct knot spans within [t0, t1] so every UV quad lies on a single
+            // smooth polynomial segment of the B-spline (exact Dunavant quadrature at depth 0!).
+            let p_deg = degree.to_u64()
+            let np = poles.len()
+            u_vals.push(t0)
+            for ki in (p_deg + 1u64)..=np {
+                let kv = knots[ki]
+                if kv > u_vals[u_vals.len() - 1u64] + 1e-12 && kv <= t1 + 1e-12 {
+                    u_vals.push(if kv > t1 { t1 } else { kv })
+                }
+            }
+            if u_vals[u_vals.len() - 1u64] < t1 - 1e-12 {
+                u_vals.push(t1)
+            }
+            (t0, t1)
+        }
+        .Circle { .. } => {
+            for k in 0..=32u64 {
+                u_vals.push(std.f64.TAU * (k.to_f64() / 32.0))
+            }
+            (0.0, std.f64.TAU)
+        }
+        .Ellipse { .. } => {
+            for k in 0..=40u64 {
+                u_vals.push(std.f64.TAU * (k.to_f64() / 40.0))
+            }
+            (0.0, std.f64.TAU)
+        }
+        _ => { return .None }
+    }
+
+    let p_u0 = d2cnc_brep_core.curves_surfs.eval_curve3_point(profile, u_min).ok()?
+    let p_u1 = d2cnc_brep_core.curves_surfs.eval_curve3_point(profile, u_max).ok()?
+    if p_u0.distance(p_u1) > 0.5 {
+        return .None
+    }
+
+    let uv_a = d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves(surf, snap.curves3.view_of(), pa).ok()?
+    let va = uv_a.y
+    let vb = va + pb.sub_pt(pa).dot(dir) / d2
+    let v_lo = std.f64.min(va, vb)
+    let v_hi = std.f64.max(va, vb)
+    if v_hi <= v_lo + 1e-12 {
+        return .None
+    }
+
+    // Ensure at least 16 intervals and cap at 1024 intervals.
+    if u_vals.len() < 17u64 {
+        let nu = 32u64
+        let uniform: Vec<f64> = Vec.with_capacity(nu + 1u64)
+        for i in 0..=nu {
+            uniform.push(u_min + (u_max - u_min) * (i.to_f64() / nu.to_f64()))
+        }
+        u_vals = uniform
+    } else if u_vals.len() > 1025u64 {
+        let nu = 1024u64
+        let uniform: Vec<f64> = Vec.with_capacity(nu + 1u64)
+        for i in 0..=nu {
+            uniform.push(u_min + (u_max - u_min) * (i.to_f64() / nu.to_f64()))
+        }
+        u_vals = uniform
+    }
+
+    let n_u = u_vals.len() - 1u64
+    let stride = n_u + 1u64
+    let pts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(stride * 2u64)
+    for i in 0..=n_u {
+        pts.push(d2cnc_brep_core.geom.Pt2.new(u_vals[i], v_lo))
+    }
+    for i in 0..=n_u {
+        pts.push(d2cnc_brep_core.geom.Pt2.new(u_vals[i], v_hi))
+    }
+    let tris: Vec<d2cnc_brep_core.quadrature.UvTri> = Vec.with_capacity(n_u * 2u64)
+    for i in 0..n_u {
+        let i00 = i.to_u32()
+        let i10 = (i + 1u64).to_u32()
+        let i11 = (stride + i + 1u64).to_u32()
+        let i01 = (stride + i).to_u32()
+        tris.push(d2cnc_brep_core.quadrature.UvTri { i0: i00, i1: i10, i2: i11 })
+        tris.push(d2cnc_brep_core.quadrature.UvTri { i0: i00, i1: i11, i2: i01 })
+    }
+    .Some(d2cnc_brep_core.quadrature.UvTriangulation { points: pts, triangles: tris })
+}
+
 priv fn compute_face_mass_accum(
     snap: d2cnc_brep_core.topo.BrepSnapshot,
     face_idx: u32,
@@ -2241,8 +2391,11 @@ priv fn compute_face_mass_accum(
     }
 
     let n_sign = if face.forward { 1.0 } else { -1.0 }
-    let nurbs_grid = try_nurbs_seam_band_uv_grid(snap, face, surf)
-    let tri = match nurbs_grid {
+    let seam_grid: Option<d2cnc_brep_core.quadrature.UvTriangulation> = match try_nurbs_seam_band_uv_grid(snap, face, surf) {
+        .Some(g) => .Some(move g)
+        .None => try_extrusion_seam_band_uv_grid(snap, face, surf)
+    }
+    let tri = match seam_grid {
         .Some(g) => move g
         .None => {
             let (_, _, loops) = extract_face_loops(snap, face_idx)?

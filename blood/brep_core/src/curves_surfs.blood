@@ -776,10 +776,86 @@ priv fn invert_extrusion_uv(
 
     // General profile curve (Ellipse / Nurbs3 / skew Circle): minimize ||perp(C(u) - p)||^2.
     let (u_min, u_max) = curve3_param_range(curve)
+    let inv_phi: f64 = 0.6180339887498949
+
+    // Fast exact O(n_poles) Greville-pole seed for Nurbs3 so high-pole closed splines (e.g. 500+
+    // poles) converge cleanly without coarse-grid branch jumping or 200+ redundant spline evals.
+    if curve is .Nurbs3 { degree, knots, poles, .. } {
+        let p_deg = degree.to_u64()
+        let n_poles = poles.len()
+        if n_poles >= 2 && knots.len() > n_poles {
+            let best_i: u64 = 0
+            let best_pd2 = std.f64.INFINITY
+            let sec_i: u64 = 0
+            let sec_pd2 = std.f64.INFINITY
+            for i in 0..n_poles {
+                let diff = poles[i].sub_pt(p)
+                let perp = diff.sub(d_hat.scale(diff.dot(d_hat)))
+                let d2_p = perp.norm_sq()
+                if d2_p < best_pd2 {
+                    sec_pd2 = best_pd2
+                    sec_i = best_i
+                    best_pd2 = d2_p
+                    best_i = i
+                } else if d2_p < sec_pd2 {
+                    sec_pd2 = d2_p
+                    sec_i = i
+                }
+            }
+            let cands: [u64; 2] = [best_i, sec_i]
+            let seeded_u = u_min
+            let seeded_err2 = std.f64.INFINITY
+            let base_step = (u_max - u_min) / std.f64.max(n_poles.to_f64(), 16.0)
+            for ci in 0..2u64 {
+                let idx = cands[ci]
+                let ug = greville_abscissa(knots.view_of(), p_deg, idx, u_min, u_max)
+                let k_lo = knots[idx]
+                let k_hi_idx = if idx + p_deg + 1 < knots.len() { idx + p_deg + 1 } else { knots.len() - 1 }
+                let k_hi = knots[k_hi_idx]
+                let half_w = std.f64.max(2.0 * base_step, k_hi - k_lo)
+                let lo = std.f64.max(u_min, ug - half_w)
+                let hi = std.f64.min(u_max, ug + half_w)
+                for _ in 0..24u64 {
+                    let m1 = hi - inv_phi * (hi - lo)
+                    let m2 = lo + inv_phi * (hi - lo)
+                    let e1 = match eval_curve3_point(curve, m1) {
+                        .Ok(cu) => {
+                            let diff = cu.sub_pt(p)
+                            diff.sub(d_hat.scale(diff.dot(d_hat))).norm_sq()
+                        }
+                        .Err(_) => std.f64.INFINITY
+                    }
+                    let e2 = match eval_curve3_point(curve, m2) {
+                        .Ok(cu) => {
+                            let diff = cu.sub_pt(p)
+                            diff.sub(d_hat.scale(diff.dot(d_hat))).norm_sq()
+                        }
+                        .Err(_) => std.f64.INFINITY
+                    }
+                    if e1 < e2 { hi = m2 } else { lo = m1 }
+                }
+                let u_try = 0.5 * (lo + hi)
+                if eval_curve3_point(curve, u_try) is .Ok(cu_try) {
+                    let diff = cu_try.sub_pt(p)
+                    let e_try = diff.sub(d_hat.scale(diff.dot(d_hat))).norm_sq()
+                    if e_try < seeded_err2 {
+                        seeded_err2 = e_try
+                        seeded_u = u_try
+                    }
+                }
+            }
+            if seeded_err2 <= 1e-4 {
+                let cu_opt = eval_curve3_point(curve, seeded_u)?
+                let v_opt = p.sub_pt(cu_opt).dot(dir) / d2
+                return .Ok(d2cnc_brep_core.geom.Pt2.new(seeded_u, v_opt))
+            }
+        }
+    }
+
     let samples: u64 = match curve {
         .Nurbs3 { poles, .. } => {
-            let n = poles.len()
-            if n < 32 { 32 } else if n > 192 { 192 } else { n }
+            let n = poles.len() * 2
+            if n < 64 { 64 } else if n > 1024 { 1024 } else { n }
         }
         _ => 32
     }
@@ -800,7 +876,6 @@ priv fn invert_extrusion_uv(
     let step = (u_max - u_min) / samples.to_f64()
     let lo = std.f64.max(u_min, best_u - step)
     let hi = std.f64.min(u_max, best_u + step)
-    let inv_phi: f64 = 0.6180339887498949
     for _ in 0..24u64 {
         let m1 = hi - inv_phi * (hi - lo)
         let m2 = lo + inv_phi * (hi - lo)
