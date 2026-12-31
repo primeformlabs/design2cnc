@@ -346,3 +346,31 @@ test "synthetic_turnmill_clevis_ears_preserves_full_od_and_clamps_id_bore" {
         assert id_d <= 25.5
     }
 }
+
+test "synthetic_back_expanding_bore_triggers_two_setup_op2_id_bore" {
+    // Stepped OD (Ø32 front -> Ø36 rear, zero OD back steps) with an internal bore that
+    // expands toward the back (Ø22 front throat -> Ø32 back chamber): Op 1 turns the full OD
+    // and front bore, and Op 2 MUST flip into soft jaws to bore the back-facing ID chamber.
+    let od_front = make_cyl_z(0.0, 0.0, 0.0, 16.0, 12.0)
+    let od_rear = make_cyl_z(0.0, 0.0, 12.0, 18.0, 22.0)
+    let body = bool_op(od_front, od_rear, .Fuse)
+    let bore_thru = make_cyl_z(0.0, 0.0, -1.0, 11.0, 36.0)
+    let bore_back = make_cyl_z(0.0, 0.0, 10.0, 16.0, 25.0)
+    let part = bool_op(bool_op(body, bore_thru, .Cut), bore_back, .Cut)
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(m) = d2cnc_mfg_model.model.build_mfg_part_model(part, mut fuel) else {
+        assert false; return
+    }
+    let rep = d2cnc_classifier.classify.classify_mfg_model(m)
+    let cfg = d2cnc_lathe_cam.types.LathePlanConfig.default_steel()
+    let .Ok(plan) = d2cnc_lathe_cam.planner.plan_lathe_from_model("nozzle_insert", m, rep, cfg, mut fuel) else {
+        assert false; return
+    }
+    assert plan.meridian.has_id_back_steps
+    assert plan.setups.len() == 2
+    assert plan.setups[1].flipped
+    assert plan.setups[1].workholding.soft_jaws
+    assert setup_has_op_kind(plan.setups[1], .IdRough)
+    assert setup_has_op_kind(plan.setups[1], .IdFinish)
+}
