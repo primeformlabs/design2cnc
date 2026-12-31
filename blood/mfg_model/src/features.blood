@@ -974,9 +974,12 @@ pub fn extract_pockets(t0: d2cnc_mfg_model.tier0.Tier0Model) -> Vec<PocketFeatur
         }
 
         // Collect outer-loop openness (including non-vertical drop-offs like chamfers/fillets)
-        // and outer-boundary vs all-wall inward normal angles for 2D enclosure analysis.
+        // and outer-boundary rising wall inward normals + depth for 2D confinement & enclosure analysis.
+        // Rising concave walls on INNER loops belong to protruding bosses/islands/shafts standing on
+        // the face — they can sit inside a pocket whose outer loop already confines it, but an open
+        // shoulder/flange with rising walls only on inner loops is never a pocket.
         let outer_wall_angles: Vec<f64> = []
-        let all_wall_angles: Vec<f64> = []
+        let outer_max_depth = 0.0
         let outer_loop_idx_opt: Option<u64> = match snap.get_face(fi) {
             .Some(fr) => {
                 let oli = fr.outer_loop.to_u64()
@@ -1010,24 +1013,24 @@ pub fn extract_pockets(t0: d2cnc_mfg_model.tier0.Tier0Model) -> Vec<PocketFeatur
                 if on_outer && ((is_cvx && drop > 0.1) || (is_tan && drop > 0.1 && rise <= 0.1)) {
                     has_open_edge = true
                 }
-                if is_ccv && face_list_contains(walls.view_of(), nf.face_id) {
-                    push_wall_inward_angles(snap, ei, nf, n, u, v, mut all_wall_angles)
-                    if on_outer {
-                        push_wall_inward_angles(snap, ei, nf, n, u, v, mut outer_wall_angles)
-                    }
+                if on_outer && is_ccv && face_list_contains(walls.view_of(), nf.face_id) {
+                    if rise > outer_max_depth { outer_max_depth = rise }
+                    push_wall_inward_angles(snap, ei, nf, n, u, v, mut outer_wall_angles)
                 }
             }
         }
 
-        // Open 2-wall non-opposing L-corners (and chamfered/filleted 90-deg corner steps whose
-        // rising wall normals all lie within a single narrow sector) are steps, not pockets.
-        if !walls_confine_pocket(all_wall_angles.view_of()) {
+        // Open 2-wall non-opposing L-corners (steps) and open shoulders/flanges whose only rising
+        // walls sit on inner loops (protruding bosses/straps/shafts) do not confine a pocket on
+        // their outer boundary.
+        if !walls_confine_pocket(outer_wall_angles.view_of()) {
             continue
         }
 
         // A planar floor is enclosed (`is_open = false`) only when its outer loop has no open
         // drop-off edge AND its outer rising walls positively span 360 deg (max cyclic gap < 178 deg).
         let is_enclosed = !has_open_edge && walls_enclose_floor(outer_wall_angles.view_of())
+        let eff_depth = if outer_max_depth > 0.0 { outer_max_depth } else { max_depth }
         let (width_mm, length_mm) = match outer_loop_idx_opt {
             .Some(oli) => loop_obb_spans_2d(snap, oli, n, f.bbox)
             .None => {
@@ -1044,7 +1047,7 @@ pub fn extract_pockets(t0: d2cnc_mfg_model.tier0.Tier0Model) -> Vec<PocketFeatur
             floor_face: f.face_id,
             wall_faces: walls,
             normal: n,
-            depth_mm: max_depth,
+            depth_mm: eff_depth,
             floor_area_mm2: f.area_mm2,
             width_mm,
             length_mm,

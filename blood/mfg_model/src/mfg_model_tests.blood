@@ -701,3 +701,39 @@ test "test12_concentric_housing_cup_never_merges_into_small_center_hole" {
     }
     assert found_small
 }
+
+test "test13_protruding_boss_on_shoulder_not_pocket_and_pocket_with_tall_island_keeps_outer_depth" {
+    // 1. Flat collar/shoulder with a tall protruding rectangular strap/boss sticking out
+    // (like a push-rod eye): the shoulder's outer loop is completely open drop-offs and
+    // its only rising concave walls sit on an inner loop -> MUST NOT emit any pocket.
+    let collar = make_box_at(0.0, 0.0, 0.0, 20.0, 12.0, 6.0)
+    let strap = make_box_at(6.0, 4.0, 6.0, 8.0, 4.0, 56.0)
+    let boss_part = bool_op(collar, strap, .Fuse)
+
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(m_boss) = d2cnc_mfg_model.model.build_mfg_part_model(boss_part, mut fuel) else {
+        assert false
+        return
+    }
+    assert m_boss.pockets.is_empty()
+
+    // 2. Real closed 40x30x8 mm pocket containing a 20 mm tall rectangular boss island
+    // protruding above the top face: MUST still recognize the closed pocket, and its depth
+    // must be the outer pocket wall depth (8 mm), NOT inflated to the 20 mm boss height.
+    let base = make_box_at(0.0, 0.0, 0.0, 60.0, 50.0, 16.0)
+    let pocket_cut = make_box_at(10.0, 10.0, 8.0, 40.0, 30.0, 10.0)
+    let pocketed = bool_op(base, pocket_cut, .Cut)
+    let tall_island = make_box_at(26.0, 21.0, 8.0, 8.0, 8.0, 20.0)
+    let island_part = bool_op(pocketed, tall_island, .Fuse)
+
+    let .Ok(m_island) = d2cnc_mfg_model.model.build_mfg_part_model(island_part, mut fuel) else {
+        assert false
+        return
+    }
+    assert m_island.pockets.len() == 1
+    let pi = m_island.pockets[0]
+    assert !pi.is_open
+    assert approx(pi.depth_mm, 8.0, 0.05)
+    assert approx(pi.width_mm, 30.0, 0.05)
+    assert approx(pi.length_mm, 40.0, 0.05)
+}
