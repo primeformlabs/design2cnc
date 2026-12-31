@@ -3293,7 +3293,7 @@ priv fn pa_stage_outer_tiers(
             let eff_d = if can_split_o2 { 0.5 * tier_depth_c + 0.10 } else { tier_depth_c }
             if eff_d > 22.0 { continue }
             let min_rig_d = (eff_d / 7.95).max(0.5)
-            let rig_std: [f64; 16] = [0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.9, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0]
+            let rig_std: [f64; 27] = [0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0, 2.2, 2.5, 3.0, 4.0, 5.0, 6.0]
             let td_fin = outer_tiers[ti_c].tool_dia
             for rd in rig_std {
                 if rd >= min_rig_d - 1e-6 {
@@ -7049,7 +7049,15 @@ priv fn pa_stage_planar_pockets(
         } else {
             (min_r * 2.0).min(12.0).max(if depth <= 8.0 { 0.40 } else { 0.8 })
         }
-        let td = pa_pick_rigid_for_depth(pref_p, max_fit_p, depth)
+        let td = if !used_obl_bbox && n_sharp > 0u64 && pkt_area <= 600.0 && !ol_lp.is_full_circle && (ax_i == 0u8 || ax_i == 1u8) {
+            let d_floor_f = if (pkt_area <= 180.0 && depth <= 12.0) || (pkt_area <= 350.0 && depth <= 5.0) { 0.40 } else { 1.5 }
+            let d_req_f = (depth.max(0.5) / 7.80).max(d_floor_f)
+            let d_cap_f = max_fit_p.min(min_r * 2.0)
+            let d_fine = pa_pick_min_rigid_dia(d_req_f, d_cap_f)
+            if d_fine > 0.0 { d_fine } else { pa_pick_rigid_for_depth(pref_p, max_fit_p, depth) }
+        } else {
+            pa_pick_rigid_for_depth(pref_p, max_fit_p, depth)
+        }
         if td <= 0.0 { continue }
         let tn = pa_register_tool(mut tools, td, depth)
         let rest_td_p = 0.0
@@ -7203,7 +7211,7 @@ priv fn pa_stage_planar_pockets(
                         }
                         if has_sharp_pk {
                             let min_fin_d = (depth / 7.8).max(1.0)
-                            let fin_std: [f64; 8] = [1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0]
+                            let fin_std: [f64; 17] = [1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0, 2.2, 2.5, 3.0, 4.0, 5.0, 6.0]
                             for fd in fin_std {
                                 if fd >= min_fin_d - 1e-6 && fd < td * 0.70 {
                                     rest_td_p = fd
@@ -7223,7 +7231,7 @@ priv fn pa_stage_planar_pockets(
                 && (ax_i == 0u8 || ax_i == 1u8) && depth <= 22.0 && td >= 3.0
             {
                 let min_fin_s = (depth / 7.8).max(0.8)
-                let fin_std_s: [f64; 9] = [0.8, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0]
+                let fin_std_s: [f64; 21] = [0.8, 0.85, 0.9, 0.95, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0, 2.2, 2.5, 3.0, 4.0, 5.0, 6.0]
                 for fd in fin_std_s {
                     if fd >= min_fin_s - 1e-6 && fd < td * 0.65 {
                         let max_rgh = (fd * 4.5).max(2.0)
@@ -11041,7 +11049,15 @@ priv fn pa_stage_thru_and_open_pockets(
             } else {
                 (min_rs * 2.0).min(12.0).max(if depth_s <= 8.0 { 0.40 } else { 0.8 })
             }
-            let td_s = pa_pick_rigid_for_depth(pref_s, (span_s * 0.94).min(25.0), depth_s)
+            let td_s = if n_sharp_s > 0u64 && area_s <= 600.0 && (ax_i_s == 0u8 || ax_i_s == 1u8) {
+                let d_floor_sf = if (area_s <= 180.0 && depth_s <= 12.0) || (area_s <= 350.0 && depth_s <= 5.0) { 0.40 } else { 1.5 }
+                let d_req_sf = (depth_s.max(0.5) / 7.80).max(d_floor_sf)
+                let d_cap_sf = (span_s * 0.94).min(25.0).min(min_rs * 2.0)
+                let d_fine_s = pa_pick_min_rigid_dia(d_req_sf, d_cap_sf)
+                if d_fine_s > 0.0 { d_fine_s } else { pa_pick_rigid_for_depth(pref_s, (span_s * 0.94).min(25.0), depth_s) }
+            } else {
+                pa_pick_rigid_for_depth(pref_s, (span_s * 0.94).min(25.0), depth_s)
+            }
             if td_s <= 0.0 { continue }
             let tn_s = pa_register_tool(mut tools, td_s, depth_s)
             // Suppress redundant pinched end-cap circles strictly enclosed inside this stadium slot!
@@ -14870,8 +14886,10 @@ priv fn pa_flip_loop_y_ccw(lp: d2cnc_defeature_cam.cam_common.Loop2Cam) -> d2cnc
 /// Picks the smallest standard metric flat endmill diameter inside `[min_dia_mm, max_dia_mm]`
 /// to enforce strict cutting L/D rigidity while minimizing concave corner fillets.
 priv fn pa_pick_min_rigid_dia(min_dia_mm: f64, max_dia_mm: f64) -> f64 {
-    let std_dias: [f64; 16] = [
-        0.3, 0.4, 0.5, 0.6, 0.8, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0,
+    let std_dias: [f64; 32] = [
+        0.3, 0.4, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 1.0,
+        1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0, 2.2, 2.5, 3.0,
+        4.0, 5.0, 6.0, 8.0, 10.0, 12.0,
     ]
     for d in std_dias {
         if d >= min_dia_mm - 1e-6 && d <= max_dia_mm + 1e-6 {
