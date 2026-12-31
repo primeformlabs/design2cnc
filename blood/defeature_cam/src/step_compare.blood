@@ -1090,9 +1090,26 @@ pub fn compare_breps_with_labels(
     }
     let cnt_uncovered: u64 = 0u64
 
+    // Per-face sample accumulators so a single stray edge/seam sample never turns an entire matched face red.
+    let n_orig_faces: u64 = orig.snap.face_count()
+    let f_tot: Vec<u64> = []
+    let f_bad: Vec<u64> = []
+    let f_max_e: Vec<f64> = []
+    let f_best_ub: Vec<u64> = []
+    for _ in 0..n_orig_faces {
+        f_tot.push(0u64)
+        f_bad.push(0u64)
+        f_max_e.push(0.0)
+        f_best_ub.push(0u64)
+    }
+
     // Pass 1: original -> machined (detects GOUGES: material missing on machined part).
     for s in orig_samples {
         let p = s.pt
+        let fidx = s.face_id.to_u64()
+        if fidx < n_orig_faces {
+            f_tot[fidx] += 1u64
+        }
         let (dist, near_tri): (f64, u32) = match d2cnc_tess_core.bvh.bvh_closest_point(bvh_mach, mach_local, p) {
             .Some(res) => (res.distance_mm, res.tri_idx),
             .None => (0.0, 0u32),
@@ -1129,12 +1146,12 @@ pub fn compare_breps_with_labels(
             if p.z > unc_z1[ub] { unc_z1[ub] = p.z }
             if rr < unc_r0[ub] { unc_r0[ub] = rr }
             if rr > unc_r1[ub] { unc_r1[ub] = rr }
-            if unc_fids[ub].len() < 512u64 {
-                let dup_f = false
-                for ex_f in unc_fids[ub] {
-                    if ex_f == s.face_id { dup_f = true; break }
+            if fidx < n_orig_faces {
+                f_bad[fidx] += 1u64
+                if dist > f_max_e[fidx] {
+                    f_max_e[fidx] = dist
+                    f_best_ub[fidx] = ub
                 }
-                if !dup_f { unc_fids[ub].push(s.face_id) }
             }
         }
 
@@ -1306,9 +1323,31 @@ pub fn compare_breps_with_labels(
         }
     }
 
+    // Populate uncovered zone face IDs ONLY for genuinely deviated faces:
+    // require meaningful per-face coverage (>= 20% of the face's samples > eff_tol, or >= 5% with max error > 5x eff_tol)
+    // AND max face error above tessellation chord noise (>= max(eff_tol, 0.20 mm)).
+    let min_highlight_err = std.f64.max(eff_tol, 0.20)
+    for fidx in 0..n_orig_faces {
+        let tot = f_tot[fidx]
+        let bad = f_bad[fidx]
+        if tot == 0u64 || bad == 0u64 { continue }
+        let max_e = f_max_e[fidx]
+        if max_e <= min_highlight_err { continue }
+        let ratio = bad.to_f64() / tot.to_f64()
+        let is_deviated = (bad >= 2u64 && ratio >= 0.20)
+            || (tot == 1u64 && bad == 1u64 && max_e > std.f64.max(eff_tol * 2.0, 0.30))
+            || (bad >= 2u64 && ratio >= 0.05 && max_e > std.f64.max(eff_tol * 5.0, 0.50))
+        if is_deviated {
+            let ub = f_best_ub[fidx]
+            if ub < n_ub && unc_fids[ub].len() < 512u64 {
+                unc_fids[ub].push(fidx.to_u32())
+            }
+        }
+    }
+
     let unc_order: Vec<u64> = []
     for ub in 0..n_ub {
-        if unc_cnt[ub] > 0u64 { unc_order.push(ub) }
+        if !unc_fids[ub].is_empty() { unc_order.push(ub) }
     }
     for i in 1..unc_order.len() {
         let j = i
