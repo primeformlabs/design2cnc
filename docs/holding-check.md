@@ -62,7 +62,7 @@ The code is in `crates/d2cnc-clearnc/src/clearnc_holding.rs`, and the CLI is in 
    - `ap` = stock top − tool tip
    - `h = fz·sin φ·sin κ`
    - `Ft = kc1.1 · ap/sin κ · h^(1−mc)`
-   - `Fr = 0.4 Ft`
+   - `Fr = 0.5 Ft` (0.4 until 31 Dec 2026; see the measurements below)
    - Axial force: 0.3 Ft. End mills pull the part up (right-hand helix); face mills push it down.
    - Torque on the part: Ft·r, clockwise for M03.
    - Drills use thrust ≈ 0.6 Fc.
@@ -100,9 +100,10 @@ changing them changes every program; the holding check after the compile uses th
 |---|---|---|
 | Table mean force / measured | 1.21 (1.03-1.40) | 1.32 (1.24-1.48) |
 | Table peak force / measured | 0.83-1.51 | 0.84-0.91 |
-| Radial / tangential, fitted (check uses 0.4) | 0.59 | 0.48 |
+| Radial / tangential, fitted (check uses 0.5) | 0.59 | 0.48 |
 | Axial / tangential (check uses 0.3) | 0.07-0.23 up | 0.39-0.55 down |
 
+The two force rows of the table above were computed with a radial ratio of 0.4; with 0.5 they are about 4 % higher.
 The values were kept. The averages are on the safe side, and a lower table would put the measured peaks (which include
 runout) further above the calculated ones. The safety factor of 2.5 covers the 0.83. Three cuts were left out: two
 where the steady part of the record was not found cleanly, and one (setup 1, pass 13) whose force is half of what its
@@ -111,9 +112,26 @@ listed depth and width give.
 **Stainless steel 304 compared with one published test.** Side milling of 304 with an 8 mm, 4-flute HSS end mill (0.04 mm per
 tooth, 3 mm deep, 0.5 mm wide) gave measured cutting coefficients of 5532 N/mm² tangential and 2851 N/mm² radial
 (Machines 13(1), 72: https://pdfs.semanticscholar.org/c6f9/1a27f676100198875d468ba6637912ee9254.pdf). At that mean chip of about
-0.01 mm the table (kc1 2000, mc 0.21) gives about 5300 N/mm², 5 % lower. The measured radial ratio is 0.52, the check uses 0.4.
+0.01 mm the table (kc1 2000, mc 0.21) gives about 5300 N/mm², 5 % lower. The measured radial ratio is 0.52, the check uses 0.5.
 This is one cutting condition with thin chips, so it supports the row but does not prove it for thick chips.
-**Carbon steels and titanium have not been compared with measured cuts.**
+**Carbon steel Ck45 and titanium Ti-6Al-4V compared with measured cuts.** ETH Zurich, 519 dry orthogonal turning tests, forces per mm
+width in tables B.14 and B.15 of arXiv 2209.04197 (only the 368 tests marked "ok" with a force are used; uncoated carbide, 0° rake,
+edge radius about 40 µm). Chips of 0.01-0.2 mm, table kc / mean measured kc:
+
+| | up to 75 m/min | above 75 m/min |
+|---|---|---|
+| Ck45 (kc1 1700, mc 0.25) | 0.81-1.26 | 0.94-1.19 |
+| Ti-6Al-4V (kc1 1400, mc 0.23) | 0.78 at 0.01 mm, else 0.99-1.16 | 1.01-1.24 |
+
+Both rows were kept: they are inside the +/-25 % assumed, and the safety factor covers the low points (thick chips in Ck45,
+very thin chips in titanium). The feed force is 0.6-0.9 of the cutting force in Ck45 and 0.5-1.8 in titanium. With the 0.48-0.59
+of the milling tests above, this is why the radial ratio went from 0.4 to 0.5. Side forces rise by about 4 %.
+
+**Inconel 718 milling (Mendeley 3k79zyvysr, 24 usable runs).** Inconel was treated as carbon steel; it now has its own row (kc1 2900,
+mc 0.25, handbook-level from memory, no source checked). For 22 runs the model gives 1.4-3.9 times the measured mean side force
+(2.6 on average, 1.9 if runout makes one tooth do all the cutting). The set cannot calibrate the row: the cut is only 0.2 mm wide with
+chips of about 0.005 mm, one force channel is clipped in the 12 mm deep runs, and two runs the authors call abnormal are 2-3 times
+higher and match the model (0.94). It says nothing about SUS304.
 
 **Assumed, not measured:** the rest of the force table is handbook-level (about +/-25 %), as are friction, pin
 strength and damping. The bending model is a simple beam strip, not a finite-element plate.
@@ -127,10 +145,10 @@ distance. If a stage does not hold, it tries more clamps, and then the existing 
 **Bedplate** (mocha01_bedplate_multistage_mill3, SUS304, 10 kN per strap, μ 0.15, SF 2.5):
 
 - 88 feature-stage rows. 4 do not hold: `profile_outside` with rough_12, lines 362-365, stage 2A, worst 1.43. The four
-  combined checks alone gave 1.09; the contact check shows that the two end clamps carry most of the load.
-- Least force of each clamp: setup 1 end clamps 9.8 kN, edge clamps 1.8 kN; setup 2 end clamps 14.3 kN, edge clamps 2.3 kN.
-- With 14.4 kN on each strap everything holds (1.00). At Carr Lane's M16 rating (4000 lbf, about 17.8 kN) the worst is 0.81.
-- `--fix` lowers those four feeds from 440 to 272, 301, 298 and 316 mm/min, and everything holds at 10 kN (0.98).
+  combined checks alone give 1.11; the contact check shows that the two end clamps carry most of the load.
+- Least force of each clamp: setup 1 end clamps 9.7 kN, edge clamps 1.9 kN; setup 2 end clamps 14.3 kN, edge clamps 2.4 kN.
+- With 14.4 kN on each strap everything holds (0.99). At Carr Lane's M16 rating (4000 lbf, about 17.8 kN) the worst is 0.80.
+- `--fix` lowers those four feeds from 440 to 272, 298, 296 and 310 mm/min, and everything holds at 10 kN (0.98).
 - There is no free place at the part edge for one more clamp in stage 2A.
 - **Line 187**, the worst row before (1.70), was a fault in ClearNC. Where a finish pass is split at a clamp keep-out,
   its 4 mm lead-in arc swung out of the roughed corridor into 14 mm of uncut stock at about X323 Y-36. A separate
@@ -146,7 +164,7 @@ that holds the part down.
 |---|---|---|
 | 25 kN (default) | none | 0.32 |
 | 7 kN | second-side profile 260 to 210 mm/min | 0.98 |
-| 5 kN | profiles 260 to 244 and 260 to 137 mm/min | 0.99 |
+| 5 kN | profiles 260 to 219 and 260 to 137 mm/min | 0.99 |
 
 When the shop asks for straps but the planner finds no strap positions that hold, the program is written for a vise.
 That was silent before; now it is a warning.
@@ -166,13 +184,13 @@ That was silent before; now it is a warning.
 **Datasets.** No public dataset of clamp force against part movement was found. The usable ones are cutting-force datasets for calibrating kc1.1, mc and the force ratios:
 - **NIST "Cutting Force Monitoring Experiment 01/02":** table dynamometer and accelerometers, several mills, NIST open licence. https://data.nist.gov/od/id/mds2-3023
 - **Mendeley "Inconel 718 end milling cutting forces":** Kistler 9257B, 10 mm 4-flute, 27-run Box–Behnken, raw CSV, CC BY 4.0. https://data.mendeley.com/datasets/3k79zyvysr/1
-- **ETH "Dry cutting experiments database Ti6Al4V and Ck45":** 520 orthogonal tests with Kienzle coefficients fitted. https://arxiv.org/pdf/2209.04197
+- **ETH "Dry cutting experiments database Ti6Al4V and Ck45":** 520 orthogonal tests, forces tabulated in the paper (used above). https://arxiv.org/pdf/2209.04197
+  Raw force records: https://e1.pcloud.link/publink/show?code=kZqCC4ZnPc3kxsujyVIFiCN1bma05xPpv9V
 - **KIT multimodal CNC milling dataset** (process monitoring, anomalies). https://publikationen.bibliothek.kit.edu/en/1000182633
 
 ## 5. Still open
 
-1. **Measured cuts in carbon steel, and more in stainless.** Stainless rests on one published test. The ETH Ck45 set (Zenodo)
-   refused the download (rate limit); the Mendeley Inconel set needs a download by hand.
+1. **More measured cuts in stainless steel.** SUS304 rests on one published test.
 2. **Measured damping and stiffness** (a tap test on the machine) for the vibration check.
 3. **Real strap force of the shop** (or the tightening torque), in place of the assumed 10 kN.
 4. **Proposed clamps are printed, not written into the program.** Someone must check that the T-slots allow the place.

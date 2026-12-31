@@ -6,7 +6,8 @@
 //!   `milling_holding_force`). It is the Kienzle curve at a thick chip of about 0.5 mm, so it is
 //!   low for the 0.02-0.1 mm chips of small end mills; [`thin_chip_factor`] gives the ratio.
 //!
-//! Handbook-level values, not calibrated on measured cuts: expect +/-25 %.
+//! Handbook-level values; aluminium, stainless steel, carbon steel and titanium are compared with measured
+//! cuts (docs/holding-check.md). Expect +/-25 %.
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CuttingMaterial {
@@ -33,7 +34,7 @@ const fn m(
     CuttingMaterial { name, group, kc1, mc, kc_plan, rho, e_gpa, yield_mpa }
 }
 
-pub const CUTTING_MATERIALS: [CuttingMaterial; 10] = [
+pub const CUTTING_MATERIALS: [CuttingMaterial; 11] = [
     m("carbon steel", "CN-ST", 1700.0, 0.25, 2000.0, 7850.0, 200.0, 300.0),
     m("alloy steel", "CN-ST", 2100.0, 0.25, 2000.0, 7850.0, 205.0, 650.0),
     m("stainless steel", "CN-SS", 2000.0, 0.21, 2300.0, 7930.0, 193.0, 205.0),
@@ -41,6 +42,8 @@ pub const CUTTING_MATERIALS: [CuttingMaterial; 10] = [
     m("copper alloy", "CN-CU", 780.0, 0.18, 1300.0, 8500.0, 100.0, 125.0),
     m("cast iron", "CN-ST", 1100.0, 0.28, 2000.0, 7200.0, 110.0, 200.0),
     m("titanium", "CN-HD", 1400.0, 0.23, 3000.0, 4430.0, 114.0, 830.0),
+    // assumed: no source checked, and the one Inconel 718 milling set available is no use for calibration
+    m("nickel alloy", "CN-HD", 2900.0, 0.25, 3000.0, 8190.0, 200.0, 1000.0),
     m("hardened steel", "CN-HD", 2900.0, 0.25, 3000.0, 7850.0, 205.0, 1200.0),
     m("plastic", "CN-PL", 150.0, 0.20, 300.0, 1400.0, 3.0, 60.0),
     m("glass-fibre laminate", "CN-GF", 350.0, 0.25, 600.0, 1850.0, 20.0, 250.0),
@@ -68,7 +71,9 @@ pub fn thin_chip_factor(m: &CuttingMaterial, h_mm: f64) -> f64 {
 pub fn cutting_material(text: &str) -> &'static CuttingMaterial {
     let t = text.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| t.contains(w));
-    let name = if has(&["stainless", "sus", "304", "316", "303", "17-4", "410", "420"]) {
+    let name = if has(&["inconel", "nickel", "superalloy", "hastelloy", "monel", "waspaloy"]) {
+        "nickel alloy"
+    } else if has(&["stainless", "sus", "304", "316", "303", "17-4", "410", "420"]) {
         "stainless steel"
     } else if has(&["alumin", "6061", "7075", "2024", "5052", "6082"]) {
         "aluminium"
@@ -121,7 +126,7 @@ mod tests {
     fn names_and_grades() {
         for (text, name) in [
             ("SUS304", "stainless steel"), ("AL6061-T6", "aluminium"), ("EN8", "carbon steel"),
-            ("4140", "alloy steel"), ("Ti-6Al-4V", "titanium"), ("", "carbon steel"),
+            ("4140", "alloy steel"), ("Ti-6Al-4V", "titanium"), ("Inconel 718", "nickel alloy"), ("", "carbon steel"),
         ] {
             assert_eq!(cutting_material(text).name, name, "{text}");
         }
@@ -153,6 +158,22 @@ mod tests {
             let share = teeth * engaged / 360.0 / n as f64;
             let ratio = f64::hypot(normal, feed) * share / measured;
             assert!((1.0..=1.5).contains(&ratio), "fz {fz}: {ratio:.2}");
+        }
+    }
+
+    /// Orthogonal dry cuts, uncoated carbide, mean of the "ok" tests (ETH, arXiv 2209.04197, tables B.14 and
+    /// B.15; up to 75 m/min): chip thickness mm, measured kc N/mm².
+    #[test]
+    fn steel_and_titanium_against_measured_cuts() {
+        for (grade, low, high, cuts) in [
+            ("Ck45 carbon steel", 0.9, 1.3, [(0.01, 4259.0), (0.02, 3632.0), (0.06, 2898.0), (0.1, 2972.0), (0.2, 2802.0)]),
+            ("Ti-6Al-4V", 0.75, 1.2, [(0.01, 5172.0), (0.02, 3479.0), (0.06, 2409.0), (0.1, 2112.0), (0.2, 1760.0)]),
+        ] {
+            let m = cutting_material(grade);
+            for (h, measured) in cuts {
+                let ratio = m.kc(h) / measured;
+                assert!((low..=high).contains(&ratio), "{grade} h {h}: {ratio:.2}");
+            }
         }
     }
 }

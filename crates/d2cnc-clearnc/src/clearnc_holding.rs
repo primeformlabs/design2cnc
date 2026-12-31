@@ -64,7 +64,7 @@ impl Default for HoldingOptions {
             vise_kn: 20.0,
             friction: 0.15,
             safety_factor: 2.5,
-            radial_ratio: 0.4,
+            radial_ratio: 0.5,
             axial_ratio: 0.3,
             face_kappa_deg: 90.0,
             angle_steps: 12,
