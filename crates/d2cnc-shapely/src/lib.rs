@@ -320,7 +320,7 @@ impl Geometry {
             (GeoGeom::MultiPolygon(mp), GeoGeom::Point(pt)) => return Ok(mp.contains(pt)),
             _ => {}
         }
-        Ok(self.inner.relate(&other.inner).is_contains())
+        Ok(self.inner.relate(&other.inner).is_contains() && !line_leaves(&self.inner, &other.inner))
     }
 
     /// Vectorized `shapely.contains_xy(self, xs, ys)` using direct per-polygon AABB pre-filtering
@@ -404,7 +404,7 @@ impl Geometry {
             (GeoGeom::Point(pt), GeoGeom::MultiPolygon(mp)) => return Ok(mp.contains(pt)),
             _ => {}
         }
-        Ok(self.inner.relate(&other.inner).is_within())
+        Ok(self.inner.relate(&other.inner).is_within() && !line_leaves(&other.inner, &self.inner))
     }
 
     /// `a.covers(b)`.
@@ -422,7 +422,7 @@ impl Geometry {
             (GeoGeom::MultiPolygon(mp), GeoGeom::Point(pt)) => return Ok(mp.intersects(pt)),
             _ => {}
         }
-        Ok(self.inner.relate(&other.inner).is_covers())
+        Ok(self.inner.relate(&other.inner).is_covers() && !line_leaves(&self.inner, &other.inner))
     }
 
     /// `a.touches(b)`.
@@ -924,4 +924,73 @@ mod tests {
         assert!(ccw.is_valid().unwrap());
         assert!((ccw.area().unwrap() - 25.0).abs() < 1e-6);
     }
+}
+
+/// Does a line leave a polygon? Checked apart from `relate`, which calls a line across a hole covered
+/// when both its ends lie on (within rounding of) the edge of the hole. False for other shapes.
+fn line_leaves(area: &GeoGeom<f64>, line: &GeoGeom<f64>) -> bool {
+    const NEAR: f64 = 1e-7;
+    let polygons: Vec<&Polygon<f64>> = match area {
+        GeoGeom::Polygon(p) => vec![p],
+        GeoGeom::MultiPolygon(mp) => mp.0.iter().collect(),
+        _ => return false,
+    };
+    let lines: Vec<&LineString<f64>> = match line {
+        GeoGeom::LineString(l) => vec![l],
+        GeoGeom::MultiLineString(ml) => ml.0.iter().collect(),
+        _ => return false,
+    };
+    let edges: Vec<geo::Line<f64>> = polygons
+        .iter()
+        .flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors()))
+        .flat_map(|ring| ring.lines())
+        .collect();
+    let mut cuts: Vec<f64> = vec![];
+    for seg in lines.iter().flat_map(|l| l.lines()) {
+        let (a, dx, dy) = (seg.start, seg.dx(), seg.dy());
+        let len2 = dx * dx + dy * dy;
+        if len2 <= NEAR * NEAR {
+            continue;
+        }
+        // where the segment meets the outline: between two neighbours it is all inside or all outside
+        cuts.clear();
+        cuts.extend([0.0, 1.0]);
+        for e in &edges {
+            let side = |c: GeoCoord<f64>| dx * (c.y - a.y) - dy * (c.x - a.x);
+            let (s0, s1) = (side(e.start), side(e.end));
+            let along = |c: GeoCoord<f64>| ((c.x - a.x) * dx + (c.y - a.y) * dy) / len2;
+            let near = NEAR * len2.sqrt();
+            if s0.abs() <= near {
+                cuts.push(along(e.start));
+            }
+            if s1.abs() <= near {
+                cuts.push(along(e.end));
+            }
+            if (s0 < 0.0) != (s1 < 0.0) {
+                let f = s0 / (s0 - s1);
+                cuts.push(along(GeoCoord { x: e.start.x + e.dx() * f, y: e.start.y + e.dy() * f }));
+            }
+        }
+        cuts.retain(|t| (0.0..=1.0).contains(t));
+        cuts.sort_by(f64::total_cmp);
+        for w in cuts.windows(2) {
+            if (w[1] - w[0]) * len2.sqrt() <= NEAR {
+                continue;
+            }
+            let t = (w[0] + w[1]) / 2.0;
+            let mid = GeoCoord { x: a.x + dx * t, y: a.y + dy * t };
+            if polygons.iter().any(|p| p.intersects(&mid)) {
+                continue;
+            }
+            let on_edge = edges.iter().any(|e| {
+                let l2 = e.dx() * e.dx() + e.dy() * e.dy();
+                let f = if l2 > 0.0 { (((mid.x - e.start.x) * e.dx() + (mid.y - e.start.y) * e.dy()) / l2).clamp(0.0, 1.0) } else { 0.0 };
+                (e.start.x + e.dx() * f - mid.x).hypot(e.start.y + e.dy() * f - mid.y) <= NEAR
+            });
+            if !on_edge {
+                return true;
+            }
+        }
+    }
+    false
 }
