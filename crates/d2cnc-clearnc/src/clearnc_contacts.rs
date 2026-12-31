@@ -1,5 +1,8 @@
 //! Forces at each single contact of a clamped part.
 //!
+//! For a vise the contacts are the corners of both jaw faces and the parallels; for dowel pins the
+//! pins, the table and the hold-down clamps.
+//!
 //! The four checks in [`crate::clearnc_holding`] add the clamps together. Here every contact has
 //! its own force: each clamp presses on top (and holds sideways by friction), the table presses back
 //! under each clamp and at the corners of the part. A linear program looks for forces that balance
@@ -38,44 +41,144 @@ fn wrench(p: [f64; 3], f: [f64; 3]) -> [f64; 6] {
     [f[0], f[1], f[2], r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]]
 }
 
+/// What sets the force across one contact.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum By {
+    /// The clamp with this index: the forces of its contacts add up to the clamp force.
+    Clamp(usize),
+    /// Presses back as hard as needed (table, parallels, fixed jaw).
+    Support,
+    /// Dowel pin: any side force up to this limit (N).
+    Pin(f64),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Contact {
+    p: [f64; 3],
+    /// Direction of the force on the part (not used for a pin).
+    push: [f64; 3],
+    by: By,
+}
+
+/// Everything that touches the part, and the force of each clamp (N).
+#[derive(Clone, Debug)]
+pub(crate) struct Grip {
+    contacts: Vec<Contact>,
+    clamps: Vec<f64>,
+    /// Pins take the side force before friction can: friction is then not counted.
+    friction: bool,
+}
+
+const UP: [f64; 3] = [0.0, 0.0, 1.0];
+
+fn corners(b: [f64; 4]) -> [(f64, f64); 4] {
+    [(b[0], b[2]), (b[1], b[2]), (b[1], b[3]), (b[0], b[3])]
+}
+
+/// Clamps on top, table under each clamp and under the corners of the part.
+pub(crate) fn strap_grip(clamps: &[Press], c: &Case) -> Grip {
+    let b = c.bounds;
+    let mut contacts: Vec<Contact> = clamps
+        .iter()
+        .enumerate()
+        .map(|(i, k)| Contact { p: [k.x, k.y, c.top], push: [0.0, 0.0, -1.0], by: By::Clamp(i) })
+        .collect();
+    let under = clamps.iter().map(|k| (k.x.clamp(b[0], b[1]), k.y.clamp(b[2], b[3])));
+    contacts.extend(under.chain(corners(b)).map(|(x, y)| Contact { p: [x, y, c.bottom], push: UP, by: By::Support }));
+    Grip { contacts, clamps: clamps.iter().map(|k| k.force_n).collect(), friction: true }
+}
+
+/// Jaws that close along Y on `x` by `z` of the part, the part on parallels between them. The moving
+/// jaw presses with the vise force, spread over its face as the cut asks; the fixed jaw presses back.
+pub(crate) fn vise_grip(force_n: f64, x: (f64, f64), y: (f64, f64), z: (f64, f64), fixed_at_high_y: bool) -> Grip {
+    let mut contacts = vec![];
+    for (at, dir, fixed) in [(y.0, 1.0, !fixed_at_high_y), (y.1, -1.0, fixed_at_high_y)] {
+        for (px, pz) in corners([x.0, x.1, z.0, z.1]) {
+            contacts.push(Contact { p: [px, at, pz], push: [0.0, dir, 0.0], by: if fixed { By::Support } else { By::Clamp(0) } });
+        }
+    }
+    for (px, py) in corners([x.0, x.1, y.0, y.1]) {
+        contacts.push(Contact { p: [px, py, z.0], push: UP, by: By::Support });
+    }
+    Grip { contacts, clamps: vec![force_n], friction: true }
+}
+
+/// Dowel pins (x, y, height of the force, limit in N) that take all side force, with the clamps that
+/// hold the part down on them.
+pub(crate) fn pin_grip(pins: &[(f64, f64, f64, f64)], clamps: &[Press], c: &Case) -> Grip {
+    let mut g = strap_grip(clamps, c);
+    g.friction = false;
+    g.contacts.extend(pins.iter().map(|&(x, y, z, cap)| Contact { p: [x, y, z], push: UP, by: By::Pin(cap) }));
+    g
+}
+
 struct Rows {
-    /// Columns of the contact forces: wrench, and the clamp or support they belong to.
     a: Vec<Vec<f64>>,
     b: Vec<f64>,
 }
 
-/// Equality rows (6 of balance, then friction and force limits with their slacks) for the columns
-/// `[clamp forces][clamp friction][support forces][support friction]`, plus extra columns.
-fn columns(clamps: &[Press], c: &Case, mu: f64) -> (Vec<[f64; 6]>, Vec<(usize, f64)>, usize) {
-    // column wrenches; per column (cone row, coefficient); number of cone rows
-    let mut cols = vec![];
-    let mut cone = vec![];
-    let ring = |p: [f64; 3], row: usize, cols: &mut Vec<[f64; 6]>, cone: &mut Vec<(usize, f64)>| {
-        for k in 0..SIDES {
-            let t = std::f64::consts::TAU * k as f64 / SIDES as f64;
-            cols.push(wrench(p, [t.cos(), t.sin(), 0.0]));
-            cone.push((row, 1.0));
-        }
-    };
+/// One column per force that can act at the contacts.
+struct Column {
+    wrench: [f64; 6],
+    /// Row of the friction cone or pin limit, and the coefficient there.
+    cone: Option<(usize, f64)>,
+    /// The clamp whose force this is part of.
+    clamp: Option<usize>,
+}
+
+/// The columns, and the right side of each cone / pin row (kN).
+fn columns(g: &Grip, c: &Case, mu: f64) -> (Vec<Column>, Vec<f64>) {
     let mid = [(c.bounds[0] + c.bounds[1]) / 2.0, (c.bounds[2] + c.bounds[3]) / 2.0];
-    for (i, k) in clamps.iter().enumerate() {
-        cols.push(wrench([k.x - mid[0], k.y - mid[1], c.top - c.bottom], [0.0, 0.0, -1.0]));
-        cone.push((i, -mu));
+    let (mut cols, mut limits) = (vec![], vec![]);
+    for k in &g.contacts {
+        let p = [k.p[0] - mid[0], k.p[1] - mid[1], k.p[2] - c.bottom];
+        let row = limits.len();
+        let pin = matches!(k.by, By::Pin(_));
+        let rubs = pin || (g.friction && mu > 0.0);
+        if !pin {
+            let clamp = if let By::Clamp(i) = k.by { Some(i) } else { None };
+            cols.push(Column { wrench: wrench(p, k.push), cone: rubs.then_some((row, -mu)), clamp });
+        }
+        if rubs {
+            for s in 0..SIDES {
+                let (sin, cos) = (std::f64::consts::TAU * s as f64 / SIDES as f64).sin_cos();
+                let dir = if k.push[1] != 0.0 { [cos, 0.0, sin] } else { [cos, sin, 0.0] };
+                cols.push(Column { wrench: wrench(p, dir), cone: Some((row, 1.0)), clamp: None });
+            }
+            limits.push(if let By::Pin(cap) = k.by { cap / 1000.0 } else { 0.0 });
+        }
     }
-    for (i, k) in clamps.iter().enumerate() {
-        ring([k.x - mid[0], k.y - mid[1], c.top - c.bottom], i, &mut cols, &mut cone);
+    (cols, limits)
+}
+
+/// The rows of balance, of the cones, and of the sum of each clamp, over `width` unknowns with the
+/// slacks of the cones from `slack` on.
+fn rows(cols: &[Column], limits: &[f64], clamps: usize, width: usize, slack: usize) -> Rows {
+    let mut r = Rows { a: vec![], b: vec![] };
+    for k in 0..6 {
+        let mut row = vec![0.0; width];
+        for (j, col) in cols.iter().enumerate() {
+            row[j] = col.wrench[k];
+        }
+        r.a.push(row);
+        r.b.push(0.0);
     }
-    let mut rows = clamps.len();
-    let b = c.bounds;
-    let under = clamps.iter().map(|k| (k.x.clamp(b[0], b[1]), k.y.clamp(b[2], b[3])));
-    for (x, y) in under.chain([(b[0], b[2]), (b[1], b[2]), (b[1], b[3]), (b[0], b[3])]) {
-        let p = [x - mid[0], y - mid[1], 0.0];
-        cols.push(wrench(p, [0.0, 0.0, 1.0]));
-        cone.push((rows, -mu));
-        ring(p, rows, &mut cols, &mut cone);
-        rows += 1;
+    for (q, limit) in limits.iter().enumerate() {
+        let mut row = vec![0.0; width];
+        for (j, col) in cols.iter().enumerate() {
+            if let Some((_, v)) = col.cone.filter(|x| x.0 == q) {
+                row[j] = v;
+            }
+        }
+        row[slack + q] = 1.0;
+        r.a.push(row);
+        r.b.push(*limit);
     }
-    (cols, cone, rows)
+    for i in 0..clamps {
+        r.a.push((0..width).map(|j| if j < cols.len() && cols[j].clamp == Some(i) { 1.0 } else { 0.0 }).collect());
+        r.b.push(0.0);
+    }
+    r
 }
 
 fn load(c: &Case) -> ([f64; 6], [f64; 6]) {
@@ -88,91 +191,63 @@ fn load(c: &Case) -> ([f64; 6], [f64; 6]) {
 }
 
 /// How many times the cut the clamps at their full force can hold.
-pub(crate) fn load_factor(clamps: &[Press], c: &Case, mu: f64) -> f64 {
+pub(crate) fn load_factor(g: &Grip, c: &Case, mu: f64) -> f64 {
     const MOST: f64 = 1000.0;
-    let (cols, cone, cones) = columns(clamps, c, mu);
+    let (cols, limits) = columns(g, c, mu);
     let (cut, weight) = load(c);
-    let n = clamps.len();
-    // the clamp forces are given: only the other columns and the factor are free
-    let free = cols.len() - n;
-    let width = free + 1 + cones + 1;
-    let mut r = Rows { a: vec![], b: vec![] };
+    // forces, factor, slacks of the cones, slack of the largest factor
+    let m = cols.len();
+    let width = m + 1 + limits.len() + 1;
+    let mut r = rows(&cols, &limits, g.clamps.len(), width, m + 1);
     for k in 0..6 {
-        let mut row = vec![0.0; width];
-        for j in 0..free {
-            row[j] = cols[n + j][k];
-        }
-        row[free] = cut[k];
-        r.a.push(row);
-        r.b.push(-weight[k] - (0..n).map(|i| cols[i][k] * clamps[i].force_n / 1000.0).sum::<f64>());
+        r.a[k][m] = cut[k];
+        r.b[k] = -weight[k];
     }
-    for q in 0..cones {
-        let mut row = vec![0.0; width];
-        for j in 0..free {
-            if cone[n + j].0 == q {
-                row[j] = cone[n + j].1;
-            }
-        }
-        row[free + 1 + q] = 1.0;
-        r.a.push(row);
-        r.b.push(if q < n { mu * clamps[q].force_n / 1000.0 } else { 0.0 });
+    for (i, f) in g.clamps.iter().enumerate() {
+        r.b[6 + limits.len() + i] = f / 1000.0;
     }
     let mut row = vec![0.0; width];
-    row[free] = 1.0;
+    row[m] = 1.0;
     row[width - 1] = 1.0;
     r.a.push(row);
     r.b.push(MOST);
     let mut cost = vec![0.0; width];
-    cost[free] = -1.0;
-    minimise(r, &cost).map_or(0.0, |x| x[free])
+    cost[m] = -1.0;
+    minimise(r, &cost).map_or(0.0, |x| x[m])
 }
 
 /// The clamp forces (N) that hold `sf` times the cut with the largest one as small as possible, and
 /// no clamp tighter than it has to be. `None` when no force holds the part.
-pub(crate) fn least_forces(clamps: &[Press], c: &Case, mu: f64, sf: f64) -> Option<Vec<f64>> {
-    let (cols, cone, cones) = columns(clamps, c, mu);
+pub(crate) fn least_forces(g: &Grip, c: &Case, mu: f64, sf: f64) -> Option<Vec<f64>> {
+    let (cols, limits) = columns(g, c, mu);
     let (cut, weight) = load(c);
-    let n = clamps.len();
+    let n = g.clamps.len();
     if n == 0 {
         return None;
     }
-    // columns, largest force, slack of the cones, slack of "force <= largest"
-    let (m, top) = (cols.len(), cols.len());
-    let width = m + 1 + cones + n;
-    let mut r = Rows { a: vec![], b: vec![] };
+    // forces, clamp forces, largest of them, slacks of the cones, slacks of "force <= largest"
+    let m = cols.len();
+    let top = m + n;
+    let width = top + 1 + limits.len() + n;
+    let mut r = rows(&cols, &limits, n, width, top + 1);
     for k in 0..6 {
-        let mut row = vec![0.0; width];
-        for j in 0..m {
-            row[j] = cols[j][k];
-        }
-        r.a.push(row);
-        r.b.push(-weight[k] - sf * cut[k]);
-    }
-    for q in 0..cones {
-        let mut row = vec![0.0; width];
-        for j in 0..m {
-            if cone[j].0 == q {
-                row[j] = cone[j].1;
-            }
-        }
-        row[m + 1 + q] = 1.0;
-        r.a.push(row);
-        r.b.push(0.0);
+        r.b[k] = -weight[k] - sf * cut[k];
     }
     for i in 0..n {
+        r.a[6 + limits.len() + i][m + i] = -1.0;
         let mut row = vec![0.0; width];
-        row[i] = 1.0;
+        row[m + i] = 1.0;
         row[top] = -1.0;
-        row[m + 1 + cones + i] = 1.0;
+        row[top + 1 + limits.len() + i] = 1.0;
         r.a.push(row);
         r.b.push(0.0);
     }
     let mut cost = vec![0.0; width];
     cost[top] = 1.0;
     for i in 0..n {
-        cost[i] = 0.01 / n as f64;
+        cost[m + i] = 0.01 / n as f64;
     }
-    minimise(r, &cost).map(|x| x[..n].iter().map(|f| f * 1000.0).collect())
+    minimise(r, &cost).map(|x| x[m..m + n].iter().map(|f| f * 1000.0).collect())
 }
 
 /// `min cost·x` with `a x = b`, `x >= 0`: two-phase simplex on a dense table.
@@ -265,9 +340,9 @@ mod tests {
     #[test]
     fn a_push_between_two_clamps_is_held_by_friction_on_both_faces() {
         let c = plate([1000.0, 0.0, 0.0], [0.0, 0.0, 10.0]);
-        let k = load_factor(&[at(0.0, 40.0), at(0.0, -40.0)], &c, MU);
+        let k = load_factor(&strap_grip(&[at(0.0, 40.0), at(0.0, -40.0)], &c), &c, MU);
         assert!((k - 6.0).abs() < 0.01, "{k}"); // 2 * 0.15 * 20 kN = 6 kN
-        let f = least_forces(&[at(0.0, 40.0), at(0.0, -40.0)], &c, MU, 2.5).unwrap();
+        let f = least_forces(&strap_grip(&[at(0.0, 40.0), at(0.0, -40.0)], &c), &c, MU, 2.5).unwrap();
         assert!(f.iter().all(|f| (f - 2500.0 / 0.6).abs() < 5.0), "{f:?}");
     }
 
@@ -275,11 +350,11 @@ mod tests {
     #[test]
     fn a_push_near_one_clamp_loads_that_clamp_more() {
         let c = plate([0.0, 1000.0, 0.0], [80.0, 0.0, 0.0]);
-        let (l, r) = (load_factor(&[at(80.0, 0.0)], &c, MU), load_factor(&[at(-80.0, 0.0)], &c, MU));
+        let (l, r) = (load_factor(&strap_grip(&[at(80.0, 0.0)], &c), &c, MU), load_factor(&strap_grip(&[at(-80.0, 0.0)], &c), &c, MU));
         assert!(l > 2.0 * r, "{l} {r}");
         let two = [Press { force_n: 2000.0, ..at(-80.0, 0.0) }, at(80.0, 0.0)];
         let other = [at(-80.0, 0.0), Press { force_n: 2000.0, ..at(80.0, 0.0) }];
-        assert!(load_factor(&two, &c, MU) > load_factor(&other, &c, MU));
+        assert!(load_factor(&strap_grip(&two, &c), &c, MU) > load_factor(&strap_grip(&other, &c), &c, MU));
     }
 
     /// Lift outside a single clamp: it turns the part over the far edge; lever 180 mm against 100 mm,
@@ -287,17 +362,17 @@ mod tests {
     #[test]
     fn lift_far_from_the_clamp_needs_more_than_the_lift() {
         let c = plate([0.0, 0.0, 1000.0], [80.0, 0.0, 20.0]);
-        let f = least_forces(&[at(0.0, 0.0)], &c, MU, 1.0).unwrap();
+        let f = least_forces(&strap_grip(&[at(0.0, 0.0)], &c), &c, MU, 1.0).unwrap();
         assert!((f[0] - 1776.7).abs() < 1.0, "{f:?}");
     }
 
     #[test]
     fn no_clamp_holds_nothing_and_weight_alone_holds_a_little() {
         let mut c = plate([1000.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
-        assert_eq!(load_factor(&[], &c, MU), 0.0);
-        assert!(least_forces(&[], &c, MU, 1.0).is_none());
+        assert_eq!(load_factor(&strap_grip(&[], &c), &c, MU), 0.0);
+        assert!(least_forces(&strap_grip(&[], &c), &c, MU, 1.0).is_none());
         c.weight_n = 1000.0;
-        assert!((load_factor(&[], &c, MU) - 0.15).abs() < 1e-3);
+        assert!((load_factor(&strap_grip(&[], &c), &c, MU) - 0.15).abs() < 1e-3);
     }
 
     /// Pure twist: two clamps 160 mm apart. Friction at 80 mm above; below, the table can press at the
@@ -306,7 +381,7 @@ mod tests {
     fn a_twist_is_held_by_the_distance_between_the_clamps() {
         let mut c = plate([0.0; 3], [0.0; 3]);
         c.torque_nm = 100.0;
-        let k = load_factor(&[at(80.0, 0.0), at(-80.0, 0.0)], &c, MU);
+        let k = load_factor(&strap_grip(&[at(80.0, 0.0), at(-80.0, 0.0)], &c), &c, MU);
         assert!((4.8..5.76).contains(&k), "{k}");
     }
 
@@ -331,8 +406,55 @@ mod tests {
         for (k, (clamps, force, torque_nm, p, expected)) in cases.iter().enumerate() {
             let c = Case { torque_nm: *torque_nm, weight_n: 30.0, ..plate(*force, *p) };
             let press: Vec<Press> = clamps.iter().map(|&(x, y, force_n)| Press { x, y, force_n }).collect();
-            let got = load_factor(&press, &c, MU);
+            let got = load_factor(&strap_grip(&press, &c), &c, MU);
             assert!((0.98 * expected - 0.001..=expected * 1.001 + 0.001).contains(&got), "case {k}: {got} against {expected}");
         }
+    }
+
+    fn vise(force_n: f64) -> Grip {
+        vise_grip(force_n, (-75.0, 75.0), (-50.0, 50.0), (0.0, 20.0), true)
+    }
+
+    /// 20 kN vise: 2 mu N = 6 kN along the jaws and upward (weight zero).
+    #[test]
+    fn a_vise_holds_by_friction_along_the_jaws_and_upward() {
+        for force in [[1000.0, 0.0, 0.0], [0.0, 0.0, 1000.0]] {
+            let c = plate(force, [0.0, 0.0, 10.0]);
+            let k = load_factor(&vise(20_000.0), &c, MU);
+            assert!((k - 6.0).abs() < 0.05, "{force:?} {k}");
+            let f = least_forces(&vise(1.0), &c, MU, 2.5).unwrap();
+            assert!((f[0] - 2500.0 / 0.3).abs() < 100.0, "{f:?}");
+        }
+    }
+
+    /// Across the jaws the fixed one stops the part at any force; the moving one gives way at the vise
+    /// force (and the little that friction on the parallels adds).
+    #[test]
+    fn only_the_moving_jaw_gives_way() {
+        let push = |fy: f64| load_factor(&vise(20_000.0), &plate([0.0, fy, 0.0], [0.0, 0.0, 10.0]), MU);
+        assert!(push(1000.0) > 100.0, "{}", push(1000.0));
+        assert!((20.0..21.0).contains(&push(-1000.0)), "{}", push(-1000.0));
+    }
+
+    /// High above a shallow grip the vise holds far less than at the jaws.
+    #[test]
+    fn a_vise_holds_less_high_above_the_jaws() {
+        let at = |z: f64| load_factor(&vise(20_000.0), &plate([0.0, 1000.0, 0.0], [0.0, 0.0, z]), MU);
+        // moment about the fixed jaw's top edge: 20 kN * 20 mm + 0.15 * 20 kN * 100 mm = 700 N m, lever 80 mm
+        assert!((at(100.0) - 700.0 / 80.0).abs() < 0.6, "{}", at(100.0));
+    }
+
+    /// Two pins 100 mm apart, 5 kN each: 10 kN sideways, 5 kN * 100 mm of twist, nothing upward.
+    #[test]
+    fn pins_hold_sideways_and_against_turning_only() {
+        let pins = [(-50.0, 0.0, 0.0, 5000.0), (50.0, 0.0, 0.0, 5000.0)];
+        let hold = |c: &Case| load_factor(&pin_grip(&pins, &[at(0.0, 0.0)], c), c, MU);
+        assert!((hold(&plate([0.0, 1000.0, 0.0], [0.0, 0.0, 0.0])) - 10.0).abs() < 0.01);
+        let mut c = plate([0.0; 3], [0.0; 3]);
+        c.torque_nm = 100.0;
+        assert!((hold(&c) - 5.0).abs() < 0.01);
+        let up = plate([0.0, 0.0, 1000.0], [0.0, 0.0, 0.0]);
+        assert!((hold(&up) - 10.0).abs() < 0.01);
+        assert_eq!(load_factor(&pin_grip(&pins, &[], &up), &up, MU), 0.0);
     }
 }

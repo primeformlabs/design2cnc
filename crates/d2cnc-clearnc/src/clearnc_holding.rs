@@ -22,7 +22,7 @@
 //! jaws), the plate's first natural frequency against the tooth-pass frequency and its harmonics,
 //! and the bending under the cut including resonance. Reported next to the holding verdict.
 
-use crate::clearnc_contacts::{least_forces, load_factor, Case, Press};
+use crate::clearnc_contacts::{least_forces, load_factor, pin_grip, strap_grip, vise_grip, Case, Grip, Press};
 use d2cnc_milling_cam::cutting_forces::{cutting_material, CuttingMaterial};
 use serde_json::{json, Value};
 use std::f64::consts::PI;
@@ -604,19 +604,21 @@ fn segment_points(seg: &Value, kind: &str, a: [f64; 3], b: [f64; 3], dia: f64) -
 
 /// Utilisation of the contacts at the rated clamp forces with the case that gives it, and the least
 /// force (N) of each clamp over all cases.
-fn contact_figures(on: &[&Clamp], cases: &[Case], o: &HoldingOptions) -> (f64, usize, Option<Vec<f64>>) {
-    let press = presses(on);
+/// `grips`: the ways the part may be held in a case (a vise whose fixed jaw is not known has two).
+fn contact_figures(clamps: usize, cases: &[Case], o: &HoldingOptions, grips: impl Fn(&Case) -> Vec<Grip>) -> (f64, usize, Option<Vec<f64>>) {
     let (mut worst, mut at) = (0.0, 0);
-    let mut least = Some(vec![0.0f64; on.len()]);
+    let mut least = Some(vec![0.0f64; clamps]);
     for (i, c) in cases.iter().enumerate() {
-        let u = ratio(o.safety_factor, load_factor(&press, c, o.friction));
-        if u > worst {
-            (worst, at) = (u, i);
+        for g in grips(c) {
+            let u = ratio(o.safety_factor, load_factor(&g, c, o.friction));
+            if u > worst {
+                (worst, at) = (u, i);
+            }
+            least = match (least, least_forces(&g, c, o.friction, o.safety_factor)) {
+                (Some(a), Some(b)) => Some(a.iter().zip(&b).map(|(x, y)| x.max(*y)).collect()),
+                _ => None,
+            };
         }
-        least = match (least, least_forces(&press, c, o.friction, o.safety_factor)) {
-            (Some(a), Some(b)) => Some(a.iter().zip(&b).map(|(x, y)| x.max(*y)).collect()),
-            _ => None,
-        };
     }
     (worst, at, least)
 }
@@ -634,7 +636,7 @@ fn more_clamps(on: &[&Clamp], all: &[Clamp], cases: &[Case], swept: &Swept, fini
     let [width, bite, beyond, height] = STRAP;
     let contact = |set: &[&Clamp]| {
         let press = presses(set);
-        cases.iter().map(|c| ratio(o.safety_factor, load_factor(&press, c, o.friction))).fold(0.0, f64::max)
+        cases.iter().map(|c| ratio(o.safety_factor, load_factor(&strap_grip(&press, c), c, o.friction))).fold(0.0, f64::max)
     };
     let together = |set: &[&Clamp]| {
         cases
@@ -773,8 +775,9 @@ struct OpAcc {
     clamps: Vec<String>,
     no_clamp: usize,
     checks: [CheckAcc; 5],
-    /// The largest cut per direction (8) and region of the part (3 x 3).
-    cases: std::collections::BTreeMap<(u8, u8, u8), (Case, u64)>,
+    /// The largest cut per direction (8) and region of the part (3 x 3): by force, and by force
+    /// times height, which tips the part.
+    cases: std::collections::BTreeMap<(u8, u8, u8, u8), (Case, u64)>,
     vib: Option<VibAcc>,
 }
 
@@ -1004,13 +1007,17 @@ pub fn check_holding(compiled: &Value, o: &HoldingOptions) -> Value {
                         weight_n: w,
                         cg: (gx, gy),
                     };
-                    if matches!(holder, Holder::Straps(c) if !c.is_empty()) {
+                    if !matches!(holder, Holder::Straps(c) if c.is_empty()) {
                         let third = |v: f64, a: f64, b: f64| ((v - a) / (b - a).max(1.0) * 3.0).floor().clamp(0.0, 2.0) as u8;
                         let way = ((l.fy.atan2(l.fx) / (PI / 4.0)).round() as i64).rem_euclid(8) as u8;
                         let size = |c: &Case| c.force[0].hypot(c.force[1]) + c.force[2].max(0.0);
-                        let e = op.cases.entry((way, third(p[0], bounds[0], bounds[1]), third(p[1], bounds[2], bounds[3]))).or_insert((case, idx));
-                        if size(&case) > size(&e.0) {
-                            *e = (case, idx);
+                        let tip = |c: &Case| size(c) * (c.at[2] - c.bottom).max(0.0);
+                        let (i, j) = (third(p[0], bounds[0], bounds[1]), third(p[1], bounds[2], bounds[3]));
+                        for (k, score) in [(0, &size as &dyn Fn(&Case) -> f64), (1, &tip)] {
+                            let e = op.cases.entry((k, way, i, j)).or_insert((case, idx));
+                            if score(&case) > score(&e.0) {
+                                *e = (case, idx);
+                            }
                         }
                     }
                     let u = utilisation(&holder, &part, l, p, o, 1.0);
@@ -1084,14 +1091,22 @@ pub fn check_holding(compiled: &Value, o: &HoldingOptions) -> Value {
             };
             let cases: Vec<Case> = op.cases.values().map(|c| c.0).collect();
             let on: Vec<&Clamp> = clamps.iter().filter(|c| op.clamps.contains(&c.name)).collect();
-            let contacts = !cases.is_empty() && !on.is_empty();
+            let contacts = !cases.is_empty() && (!on.is_empty() || vise.is_some() || !pins.is_empty());
             if contacts {
-                let (util, k, least) = contact_figures(&on, &cases, o);
+                let (util, k, least) = contact_figures(if vise.is_some() { 1 } else { on.len() }, &cases, o, |c| match vise {
+                    Some((x, y, z)) => vec![vise_grip(vise_n, x, y, z, true), vise_grip(vise_n, x, y, z, false)],
+                    None if !pins.is_empty() => {
+                        let at: Vec<_> = pins.iter().zip(&pin_cap).map(|(q, cap)| (q.x, q.y, c.bottom + q.height / 2.0, *cap)).collect();
+                        vec![pin_grip(&at, &presses(&on), c)]
+                    }
+                    None => vec![strap_grip(&presses(&on), c)],
+                });
                 let (at, seg) = op.cases.values().nth(k).map(|(c, seg)| (c.at, *seg)).unwrap_or_default();
                 let need_kn = least.as_ref().map(|f| f.iter().fold(0.0, |a: f64, b| a.max(*b)) / 1000.0);
                 op.checks[CONTACT] = CheckAcc { util, need_kn, at, seg };
-                for (c, f) in on.iter().zip(least.iter().flatten()) {
-                    let e = single_kn.entry(c.name.clone()).or_insert(0.0);
+                let names: Vec<&str> = if vise.is_some() { vec!["vise"] } else { on.iter().map(|c| c.name.as_str()).collect() };
+                for (name, f) in names.iter().zip(least.iter().flatten()) {
+                    let e = single_kn.entry(name.to_string()).or_insert(0.0);
                     *e = e.max(*f);
                 }
             }

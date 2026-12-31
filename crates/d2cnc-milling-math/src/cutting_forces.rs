@@ -176,4 +176,25 @@ mod tests {
             }
         }
     }
+
+    /// Dry turning of AISI 304 with a coated insert (0.8 mm nose, 75° edge) on a Kistler 9121: IJIEC 6 (2015)
+    /// 539-552, table 2. Speed m/min, feed mm/rev, depth mm, measured main force N. The slow cuts (as in
+    /// milling 304) take the most force; faster ones less than the table.
+    #[test]
+    fn stainless_304_against_measured_cuts() {
+        let m = cutting_material("SUS304");
+        for (speed, f, a, measured) in [
+            (60, 0.08, 0.25, 94.93), (60, 0.12, 0.50, 208.21), (60, 0.16, 0.75, 346.12), (60, 0.20, 1.00, 540.18),
+            (90, 0.08, 0.50, 132.57), (90, 0.12, 0.25, 86.01), (90, 0.16, 1.00, 390.61), (90, 0.20, 0.75, 381.56),
+            (150, 0.08, 1.00, 199.55), (150, 0.12, 0.75, 213.09), (150, 0.16, 0.50, 191.24), (150, 0.20, 0.25, 109.13),
+        ] {
+            // length of the edge in the cut: round nose, then the straight edge
+            let (r, edge) = (0.8, f64::to_radians(75.0));
+            let nose = r * (1.0 - edge.cos());
+            let b = if a <= nose { r * f64::acos(1.0 - a / r) } else { r * edge + (a - nose) / edge.sin() };
+            let ratio = m.kc(a * f / b) * a * f / measured;
+            let high = if speed <= 60 { 1.2 } else { 1.6 };
+            assert!((0.85..=high).contains(&ratio), "{speed} m/min f {f} a {a}: {ratio:.2}");
+        }
+    }
 }

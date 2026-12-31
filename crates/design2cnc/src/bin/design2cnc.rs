@@ -95,7 +95,7 @@ enum Commands {
     /// Export an editable starter shop machine & tool-crib JSON template
     InitShop(InitShopArgs),
     /// Check that a ClearNC milling program's clamps hold the part against the cutting forces of
-    /// every feature (sliding, twisting, tipping, lift), stage by stage
+    /// every feature (sliding, twisting, tipping, lift, each contact by itself), stage by stage
     CheckHolding(CheckHoldingArgs),
 }
 

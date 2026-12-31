@@ -71,12 +71,19 @@ The code is in `crates/d2cnc-clearnc/src/clearnc_holding.rs`, and the CLI is in 
    - **twisting**: SF·√((F/Fmax)² + (Mz/Mmax)²) ≤ 1. Mz is taken about the centre of the active clamps and includes the spindle torque. Mmax = Σ 2μ·N·rᵢ + table friction. This is the elliptic limit surface for planar sliding with friction (Goyal; Howe & Cutkosky).
    - **tipping**: SF·Fxy·h about the bottom edge the force pushes toward ≤ Σ N·armᵢ + W·arm_g
    - **lift**: SF·Fup ≤ ΣN + W
-   - **contacts** (straps only): the four checks above treat the clamps together. This one treats each clamp pad and the
+   - **contacts**: the four checks above treat the clamps together. This one treats each clamp pad and the
      part's corners on the table as separate contacts, each with its own friction limit, and asks whether any set of
      contact forces balances the cut (a linear program, `clearnc_contacts.rs`; 16-sided friction cones). It uses the
-     largest cut for each of 8 directions in each of 9 areas of the part. It is often the strictest check.
+     largest cut for each of 8 directions in each of 9 areas of the part, and the one with the most
+     tipping. It is often the strictest check.
+     - *Vise:* the contacts are the corners of both jaw faces and of the parallels. The moving jaw presses with the vise force and no
+       more; the fixed jaw presses back as hard as needed. The program does not say which jaw is fixed, so both ways are checked and
+       the worse one counts.
+     - *Dowel pins:* the pins take all side force and turning, each up to its limit; only hold-down clamps and weight act against lift
+       and tipping. Friction is not counted, because the pin fit has play before the pins carry.
+     - The part is taken as rigid, and the parallels as one support as long as the jaws.
    - For each check it also gives the clamp force each clamp needs to pass.
-   For strap setups the same calculation also gives the **least force of each single clamp**. For a feature that does not
+   The same calculation also gives the **least force of each single clamp**, or of the vise. For strap setups: for a feature that does not
    hold, it tries up to 3 more clamps at free places along the part edge (clear of the tool path and the other clamps)
    and prints ready `clamp(...)` lines. A test compiles a program with the proposed clamps and checks that it holds.
 5. **Report.** It reports per feature and per stage: peak side, down and lift force, torque, the four utilisations (1.00 = at the limit with the safety factor), the kN needed per clamp, and the worst position and segment. It also lists ClearNC's own workholding findings (M19–M24, SIM02).
@@ -114,6 +121,19 @@ tooth, 3 mm deep, 0.5 mm wide) gave measured cutting coefficients of 5532 N/mm²
 (Machines 13(1), 72: https://pdfs.semanticscholar.org/c6f9/1a27f676100198875d468ba6637912ee9254.pdf). At that mean chip of about
 0.01 mm the table (kc1 2000, mc 0.21) gives about 5300 N/mm², 5 % lower. The measured radial ratio is 0.52, the check uses 0.5.
 This is one cutting condition with thin chips, so it supports the row but does not prove it for thick chips.
+**AISI 304 and close relatives, turning.** No open table of measured SS304 milling forces was found beyond the test above, so these are
+turning tests, with the chip thickness worked out from nose radius and edge angle:
+
+| Steel, source | Cuts | Chip mm | Speed m/min | Table force / measured |
+|---|---|---|---|---|
+| AISI 304, coated, [IJIEC 6 (2015) 539-552](https://www.growingscience.com/ijiec/Vol6/IJIEC_2015_15.pdf) | 16 | 0.03-0.14 | 60 / 90 / 120 / 150 | 0.88-1.13 / 1.17-1.33 / 1.27-1.44 / 1.41-1.57 |
+| 1.4541 (321), uncoated cermet, [SV-JME](https://www.sv-jme.eu/?ns_articles_pdf=%2Fns_articles%2Ffiles%2Fojs%2F4430%2Fpublic%2F4430-24710-1-PB.pdf&id=3374) | 21 | 0.02-0.11 | 210 | 0.87-1.24, mean 1.04 |
+| 316, TiCN, -6° rake, [IASJ](https://iasj.rdd.edu.iq/journals/uploads/2025/01/13/eeba9da6a8ee0cffcec9392280088941.pdf) | 15 conditions | 0.05-0.26 | 20-100 | 0.70-0.96, mean 0.82 |
+
+The stainless row was kept. For 304 at the 60-70 m/min used on the bedplate it fits; at higher speed it is on the safe side. For 316 it
+can be 30 % low, which the safety factor of 2.5 covers but which uses part of it (the 316 paper calls its steel 304 in the title). A
+fourth 304 turning table (Manufacturing Review 2021) was left out: its force hardly changes with the depth of cut.
+
 **Carbon steel Ck45 and titanium Ti-6Al-4V compared with measured cuts.** ETH Zurich, 519 dry orthogonal turning tests, forces per mm
 width in tables B.14 and B.15 of arXiv 2209.04197 (only the 368 tests marked "ok" with a force are used; uncoated carbide, 0° rake,
 edge radius about 40 µm). Chips of 0.01-0.2 mm, table kc / mean measured kc:
@@ -154,17 +174,22 @@ distance. If a stage does not hold, it tries more clamps, and then the existing 
   its 4 mm lead-in arc swung out of the roughed corridor into 14 mm of uncut stock at about X323 Y-36. A separate
   carve in Python showed the same. ClearNC now enters such an uncut wall end straight, and the row holds.
 
-**The other 9 ClearNC milling examples:** 8 hold (0.01-0.50). `curved_link_dowel_pins` setup 2 is reported
+**The other 9 ClearNC milling examples:** 8 hold (0.01-0.57). `curved_link_dowel_pins` setup 2 is reported
 NOT HELD DOWN: its pins take the side force easily (0.08 or less), but the program has no clamp or screw
-that holds the part down.
+that holds the part down. The contact check now says the same.
+
+With the shop's U3510 vise (39.2 kN) `intent_only_manifold` is at 0.29 and `l_bracket_complex` at 0.18; they need at least 11.4 and
+6.9 kN from the vise.
 
 **`design2cnc compile`** on `examples/step/hard_jaw_pocket_plate.step` in SS304:
 
 | Vise force | Feed changes | Worst after |
 |---|---|---|
-| 25 kN (default) | none | 0.32 |
-| 7 kN | second-side profile 260 to 210 mm/min | 0.98 |
-| 5 kN | profiles 260 to 219 and 260 to 137 mm/min | 0.99 |
+| 25 kN (default) | none | 0.35 |
+| 7 kN | second-side profile 260 to 189 mm/min | 0.97 |
+| 5 kN | profiles 260 to 187 and 260 to 123 mm/min | 1.00 |
+
+Without lowering any feed the vise needs at least 8.7 kN (second side).
 
 When the shop asks for straps but the planner finds no strap positions that hold, the program is written for a vise.
 That was silent before; now it is a warning.
@@ -190,11 +215,12 @@ That was silent before; now it is a warning.
 
 ## 5. Still open
 
-1. **More measured cuts in stainless steel.** SUS304 rests on one published test.
+1. **Measured milling in stainless steel with thicker chips.** SUS304 now rests on one milling and 16 turning cuts.
 2. **Measured damping and stiffness** (a tap test on the machine) for the vibration check.
 3. **Real strap force of the shop** (or the tightening torque), in place of the assumed 10 kN.
+   M16 stud, nut factor 0.2: force at the pad (kN) = torque (N·m) / 3.2 x (heel to stud) / (heel to pad). Stud halfway: 92 N·m
+   gives 14.4 kN. Thread friction changes this by 25-30 %.
 4. **Proposed clamps are printed, not written into the program.** Someone must check that the T-slots allow the place.
-5. **Vise and dowel-pin setups** still use the combined checks only, not the contact check.
 
 ## 6. Tests
 
