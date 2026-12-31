@@ -126,4 +126,33 @@ mod tests {
             assert_eq!(cutting_material(text).name, name, "{text}");
         }
     }
+
+    /// Mean force of six cuts in 6061-T6 measured on a dynamometer (NIST mds2-3023, setups 2 and 3).
+    /// The table has to stay on the safe side, but not by more than half.
+    #[test]
+    fn aluminium_against_measured_cuts() {
+        let al = cutting_material("6061-T6");
+        // teeth, axial depth mm, engaged angle deg, feed per tooth mm, measured mean side force N
+        for (teeth, ap, engaged, fz, measured) in [
+            (3.0, 6.35, 60.0, 0.0254, 79.0),
+            (3.0, 6.35, 60.0, 0.0762, 169.0),
+            (3.0, 6.35, 60.0, 0.1524, 258.0),
+            (8.0, 0.762, 180.0, 0.0254, 55.0),
+            (8.0, 0.762, 180.0, 0.0508, 103.0),
+            (8.0, 0.762, 180.0, 0.0889, 156.0),
+        ] {
+            let n = 2000;
+            let (mut normal, mut feed) = (0.0, 0.0);
+            for i in 0..n {
+                let a = f64::to_radians(engaged) * (i as f64 + 0.5) / n as f64;
+                let h = fz * a.sin();
+                let (ft, fr) = (al.kc(h) * ap * h, 0.4 * al.kc(h) * ap * h);
+                normal += ft * a.sin() + fr * a.cos();
+                feed += -ft * a.cos() + fr * a.sin();
+            }
+            let share = teeth * engaged / 360.0 / n as f64;
+            let ratio = f64::hypot(normal, feed) * share / measured;
+            assert!((1.0..=1.5).contains(&ratio), "fz {fz}: {ratio:.2}");
+        }
+    }
 }

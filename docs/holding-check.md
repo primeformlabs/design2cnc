@@ -85,7 +85,22 @@ kc per material, which corresponds to a thick chip; at the 0.02-0.1 mm chips of 
 the real value is 1.5 to 2 times higher. The planner's own numbers were left as they are, because
 changing them changes every program; the holding check after the compile uses the full curve.
 
-**Assumed, not measured:** the force table is handbook-level (about +/-25 %), as are friction, pin
+**Aluminium compared with measured cuts.** 34 dynamometer cuts in 6061-T6 (NIST mds2-3023: 12.7 mm end mill and
+76 mm shell mill, 0.025-0.15 mm per tooth, 2500 and 5000 rpm) against the table's kc1 700, mc 0.25:
+
+| | End mill (22 cuts) | Shell mill (12 cuts) |
+|---|---|---|
+| Table mean force / measured | 1.21 (1.03-1.40) | 1.32 (1.24-1.48) |
+| Table peak force / measured | 0.83-1.51 | 0.84-0.91 |
+| Radial / tangential, fitted (check uses 0.4) | 0.59 | 0.48 |
+| Axial / tangential (check uses 0.3) | 0.07-0.23 up | 0.39-0.55 down |
+
+The values were kept. The averages are on the safe side, and a lower table would put the measured peaks (which include
+runout) further above the calculated ones. The safety factor of 2.5 covers the 0.83. Three cuts were left out: two
+where the steady part of the record was not found cleanly, and one (setup 1, pass 13) whose force is half of what its
+listed depth and width give. **Stainless steel, the other steels and titanium have not been compared with measured cuts.**
+
+**Assumed, not measured:** the rest of the force table is handbook-level (about +/-25 %), as are friction, pin
 strength and damping. The bending model is a simple beam strip, not a finite-element plate.
 
 **The planner's strap check** (`strap_plan_checks`) now uses the pad positions of every clamp
@@ -142,7 +157,7 @@ That was silent before; now it is a warning.
 
 ## 5. Still open
 
-1. **Calibrate against measured cuts.** Fit kc1.1, mc and the radial and axial ratios to the NIST and Mendeley dynamometer data above.
+1. **Measured cuts in stainless steel and carbon steel.** Aluminium is compared above. No open set for SUS304 was used; the Mendeley Inconel set needs a download by hand.
 2. **Contact-point reactions with friction cones** (LP), as in the patent and in Wu 1995, for the minimum force of each single clamp.
 3. **Adding clamps to a finished program.** The planner tries more clamps, but `--fix` and the check after the compile only lower the feed and say how many clamps are needed.
 4. **Measured damping and stiffness** (a tap test) for the vibration check.
