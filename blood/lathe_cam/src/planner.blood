@@ -856,31 +856,45 @@ pub fn plan_lathe_from_model_with_crib(
                     raw_drill_st,
                     raw_drill_dia,
                 )
-                let vc_drill = d2cnc_milling_math.cutting_data.effective_tool_speed(cut_seed.vc_drill, true, .HssCo)
-                let drill_rpm = clamped_rpm(vc_drill, drill_dia, cfg.max_spindle_rpm)
-                let drill_feed = std.f64.clamp(cut_seed.fpr_ratio * drill_dia, 0.08, 0.25)
-                let drill_s = estimate_turn_seconds(bore_depth + 2.0, 1.0, drill_feed, drill_rpm)
-                op1_ops.push(d2cnc_lathe_cam.types.LatheOp {
-                    id: next_op_id,
-                    kind: .IdDrill,
-                    label: "Axial ID drill",
-                    tool_id: drill_tid,
-                    station: drill_st,
-                    vc_m_min: vc_drill,
-                    max_rpm: cfg.max_spindle_rpm,
-                    feed_mm_rev: drill_feed,
-                    doc_mm: drill_dia * 0.5,
-                    profile_zr: [
-                        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
-                        d2cnc_brep_core.geom.Pt2.new(-bore_depth, drill_dia * 0.5),
-                    ],
-                    start_z_mm: 0.0,
-                    end_z_mm: -bore_depth,
-                    start_dia_mm: drill_dia,
-                    end_dia_mm: drill_dia,
-                    estimated_seconds: drill_s,
-                })
-                next_op_id += 1u32
+                let is_blind_bore = bore_depth < meridian.part_length_mm - 0.5
+                let drill_tip_h = drill_dia * 0.3004
+                // On a shallow blind bore (e.g. 2.9 mm deep Ø46.4 face recess), a large twist drill's
+                // 118-degree conical tip alone exceeds the recess depth and would gouge through the floor.
+                // Skip pilot drilling when the bore is shallower than the drill cone; otherwise cap
+                // pilot depth cleanly inside the blind bore depth.
+                let skip_shallow_blind_drill = is_blind_bore && bore_depth <= drill_tip_h + 0.5
+                if !skip_shallow_blind_drill {
+                    let eff_drill_depth = if is_blind_bore {
+                        std.f64.max(bore_depth - drill_tip_h, 0.5)
+                    } else {
+                        bore_depth
+                    }
+                    let vc_drill = d2cnc_milling_math.cutting_data.effective_tool_speed(cut_seed.vc_drill, true, .HssCo)
+                    let drill_rpm = clamped_rpm(vc_drill, drill_dia, cfg.max_spindle_rpm)
+                    let drill_feed = std.f64.clamp(cut_seed.fpr_ratio * drill_dia, 0.08, 0.25)
+                    let drill_s = estimate_turn_seconds(eff_drill_depth + 2.0, 1.0, drill_feed, drill_rpm)
+                    op1_ops.push(d2cnc_lathe_cam.types.LatheOp {
+                        id: next_op_id,
+                        kind: .IdDrill,
+                        label: "Axial ID drill",
+                        tool_id: drill_tid,
+                        station: drill_st,
+                        vc_m_min: vc_drill,
+                        max_rpm: cfg.max_spindle_rpm,
+                        feed_mm_rev: drill_feed,
+                        doc_mm: drill_dia * 0.5,
+                        profile_zr: [
+                            d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+                            d2cnc_brep_core.geom.Pt2.new(-eff_drill_depth, drill_dia * 0.5),
+                        ],
+                        start_z_mm: 0.0,
+                        end_z_mm: -eff_drill_depth,
+                        start_dia_mm: drill_dia,
+                        end_dia_mm: drill_dia,
+                        estimated_seconds: drill_s,
+                    })
+                    next_op_id += 1u32
+                }
 
                 let max_id = min_id
                 for s in meridian.id_segments {
