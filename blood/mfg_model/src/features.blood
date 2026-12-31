@@ -1277,6 +1277,81 @@ priv fn sort_plane_pairs_desc(
 
 /// Extracts sheet-metal uniform thickness, parallel panel pairs, and concentric bends
 /// directly via `d2cnc_brep_core.face_pair`.
+/// Returns true when planar face `f` is a sheet-thickness cut wall whose minor in-plane extent
+/// matches the detected sheet thickness `thickness_mm` (within ±15% + 0.15 mm).
+/// Used to reject cut-edge faces from both sharp-bend panel pairing and blind-pocket classification.
+pub fn is_sheet_thickness_cut_wall(
+    t0: d2cnc_mfg_model.tier0.Tier0Model,
+    f: d2cnc_mfg_model.tier0.FaceSummary,
+    thickness_mm: f64,
+) -> bool {
+    if f.kind != .Plane || thickness_mm <= 0.0 {
+        return false
+    }
+    let n = f.outward_normal
+    if n.norm() < 0.9 {
+        return false
+    }
+    let snap = t0.brep.snap
+    let (w, _l) = match snap.get_face(f.face_id.idx.to_u64()) {
+        .Some(fr) => {
+            let oli = fr.outer_loop.to_u64()
+            if oli < snap.loops.len() {
+                loop_obb_spans_2d(snap, oli, n, f.bbox)
+            } else {
+                let (u, v) = orthonormal_basis(n)
+                let (u0, u1) = d2cnc_mfg_model.tier0.project_bbox(f.bbox, u)
+                let (v0, v1) = d2cnc_mfg_model.tier0.project_bbox(f.bbox, v)
+                let du = std.f64.max(u1 - u0, 0.0)
+                let dv = std.f64.max(v1 - v0, 0.0)
+                (std.f64.min(du, dv), std.f64.max(du, dv))
+            }
+        }
+        .None => {
+            let (u, v) = orthonormal_basis(n)
+            let (u0, u1) = d2cnc_mfg_model.tier0.project_bbox(f.bbox, u)
+            let (v0, v1) = d2cnc_mfg_model.tier0.project_bbox(f.bbox, v)
+            let du = std.f64.max(u1 - u0, 0.0)
+            let dv = std.f64.max(v1 - v0, 0.0)
+            (std.f64.min(du, dv), std.f64.max(du, dv))
+        }
+    }
+    w > 0.0 && w <= thickness_mm * 1.15 + 0.15
+}
+
+/// Filters out false-positive blind pockets whose floor is a sheet-thickness cut wall
+/// (e.g. a 2 mm rectangular cutout wall bounded by perpendicular 30 mm cutout walls).
+/// True through-cutouts (`is_through_cutout == true`) are always preserved.
+pub fn filter_sheet_cut_wall_pockets(
+    t0: d2cnc_mfg_model.tier0.Tier0Model,
+    pockets: [PocketFeature],
+    sheet: SheetModel,
+) -> Vec<PocketFeature> {
+    let out: Vec<PocketFeature> = Vec.with_capacity(pockets.len())
+    let sheet_t: Option<f64> = if sheet.is_sheet_candidate { sheet.thickness_mm } else { .None }
+    let faces = t0.faces.view_of()
+    let next_id: u32 = 0u32
+    for p in pockets {
+        if !p.is_through_cutout {
+            if sheet_t is .Some(t_mm) {
+                let fi = p.floor_face.idx.to_u64()
+                let floor_is_cut_wall = if fi < faces.len() {
+                    is_sheet_thickness_cut_wall(t0, faces[fi], t_mm)
+                } else {
+                    false
+                }
+                let narrow_cut_wall = p.width_mm > 0.0 && p.width_mm <= t_mm * 1.15 + 0.15
+                if floor_is_cut_wall || narrow_cut_wall {
+                    continue
+                }
+            }
+        }
+        out.push(clone_pocket_feature(p, next_id))
+        next_id += 1u32
+    }
+    out
+}
+
 pub fn extract_sheet_model(t0: d2cnc_mfg_model.tier0.Tier0Model) -> SheetModel {
     let faces = t0.faces.view_of()
     let raw_planes = d2cnc_brep_core.face_pair.extract_facing_plane_pairs(t0.brep)
@@ -1548,9 +1623,18 @@ pub fn extract_sheet_model(t0: d2cnc_mfg_model.tier0.Tier0Model) -> SheetModel {
         {
             continue
         }
+        let fa_s = faces[p.face_a.idx.to_u64()]
+        let fb_s = faces[p.face_b.idx.to_u64()]
+        // Reject planar sheet-thickness cut walls (minor in-plane extent ≈ best_t) so perpendicular
+        // cut edges / cutout walls can never enter panel pairing or spawn phantom 90-deg sharp bends.
+        if is_sheet_thickness_cut_wall(t0, fa_s, best_t)
+            || is_sheet_thickness_cut_wall(t0, fb_s, best_t)
+        {
+            continue
+        }
         used_faces.push(p.face_a.idx)
         used_faces.push(p.face_b.idx)
-        matched_area += faces[p.face_a.idx.to_u64()].area_mm2 + faces[p.face_b.idx.to_u64()].area_mm2
+        matched_area += fa_s.area_mm2 + fb_s.area_mm2
         panel_pairs.push(p)
     }
 
@@ -1594,47 +1678,71 @@ pub fn extract_sheet_model(t0: d2cnc_mfg_model.tier0.Tier0Model) -> SheetModel {
                 let nb = faces[pb.face_a.idx.to_u64()].outward_normal
                 let cos_ab = na.dot(nb).abs()
                 if cos_ab >= 0.985 { continue }
-                // Check whether any skin face of `pa` is topologically adjacent to any skin face of `pb`.
+                let axis_dir = match na.cross(nb).normalize() {
+                    .Ok(d) => d
+                    .Err(_) => continue
+                }
+                // Check whether any skin face of `pa` shares a crease edge parallel to `axis_dir`
+                // with any skin face of `pb`, aggregating collinear segments across cutouts.
                 let pa_faces: [u32; 2] = [pa.face_a.idx, pa.face_b.idx]
                 let pb_faces: [u32; 2] = [pb.face_a.idx, pb.face_b.idx]
-                let shared_edge: Option<(u32, u32, u32)> = .None
+                let best_pair: Option<(u32, u32)> = .None
+                let min_s = 1e30
+                let max_s = -1e30
+                let ref_p0 = d2cnc_brep_core.geom.Pt3.origin()
+                let ref_p1 = d2cnc_brep_core.geom.Pt3.origin()
+                let found_any = false
                 for fa_id in pa_faces {
                     let fa_s = faces[fa_id.to_u64()]
                     for fb_id in pb_faces {
                         let touches = for nf in fa_s.incident_face_ids {
                             if nf.idx == fb_id { break true }
                         } else { false }
-                        if touches {
-                            // Find shared edge index for length & axis origin
-                            let fa_edges = d2cnc_brep_core.adjacency.face_edges(t0.adj, fa_id)
-                            for ei in fa_edges {
-                                let efs = d2cnc_brep_core.adjacency.edge_faces(t0.adj, ei)
-                                let has_b = for ef in efs { if ef == fb_id { break true } } else { false }
-                                if has_b {
-                                    shared_edge = .Some((fa_id, fb_id, ei))
-                                    break
+                        if !touches { continue }
+                        let fa_edges = d2cnc_brep_core.adjacency.face_edges(t0.adj, fa_id)
+                        for ei in fa_edges {
+                            let efs = d2cnc_brep_core.adjacency.edge_faces(t0.adj, ei)
+                            let has_b = for ef in efs { if ef == fb_id { break true } } else { false }
+                            if !has_b { continue }
+                            if t0.brep.snap.get_edge(ei.to_u64()) is .Some(erow) {
+                                if t0.brep.snap.vertex_pt3(erow.v_start.to_u64()) is .Some(p0)
+                                    && t0.brep.snap.vertex_pt3(erow.v_end.to_u64()) is .Some(p1)
+                                {
+                                    let dv = p1.sub_pt(p0)
+                                    let elen = dv.norm()
+                                    if elen <= 1e-4 { continue }
+                                    let edir = dv.scale(1.0 / elen)
+                                    if edir.dot(axis_dir).abs() < 0.90 { continue }
+                                    let s0 = p0.to_vec().dot(axis_dir)
+                                    let s1 = p1.to_vec().dot(axis_dir)
+                                    let lo_s = std.f64.min(s0, s1)
+                                    let hi_s = std.f64.max(s0, s1)
+                                    if !found_any {
+                                        found_any = true
+                                        best_pair = .Some((fa_id, fb_id))
+                                        min_s = lo_s
+                                        max_s = hi_s
+                                        ref_p0 = p0
+                                        ref_p1 = p1
+                                    } else {
+                                        if lo_s < min_s {
+                                            min_s = lo_s
+                                            ref_p0 = if s0 <= s1 { p0 } else { p1 }
+                                        }
+                                        if hi_s > max_s {
+                                            max_s = hi_s
+                                            ref_p1 = if s1 >= s0 { p1 } else { p0 }
+                                        }
+                                    }
                                 }
                             }
                         }
-                        if shared_edge.is_some() { break }
                     }
-                    if shared_edge.is_some() { break }
                 }
-                if shared_edge is .Some((fa_id, fb_id, ei)) {
-                    let axis_dir = match na.cross(nb).normalize() {
-                        .Ok(d) => d
-                        .Err(_) => d2cnc_brep_core.geom.Vec3.unit_x()
-                    }
-                    let bend_len = 0.0
-                    let axis_origin = d2cnc_brep_core.geom.Pt3.origin()
-                    if t0.brep.snap.get_edge(ei.to_u64()) is .Some(erow) {
-                        if t0.brep.snap.vertex_pt3(erow.v_start.to_u64()) is .Some(p0)
-                            && t0.brep.snap.vertex_pt3(erow.v_end.to_u64()) is .Some(p1)
-                        {
-                            bend_len = p1.sub_pt(p0).norm()
-                            axis_origin = d2cnc_brep_core.geom.Pt3.lerp(p0, p1, 0.5)
-                        }
-                    }
+                if found_any && best_pair is .Some((fa_id, fb_id)) {
+                    let bend_len = max_s - min_s
+                    if bend_len <= best_t * 1.25 { continue }
+                    let axis_origin = d2cnc_brep_core.geom.Pt3.lerp(ref_p0, ref_p1, 0.5)
                     let angle_deg = std.f64.acos(std.f64.clamp(cos_ab, 0.0, 1.0)) * 57.29577951308232
                     let eff_angle = if angle_deg < 1.0 { 90.0 } else { angle_deg }
                     bends.push(SheetBend {
