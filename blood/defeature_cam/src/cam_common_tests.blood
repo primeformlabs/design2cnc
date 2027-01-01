@@ -274,3 +274,246 @@ test "cam_common closed pocket with huge spanning wall stays pinned and 2-open c
     assert !r_corner.extended_edge_flags[2]
     assert !r_corner.extended_edge_flags[3]
 }
+
+test "cam_common clean_contour_micro_zigzags removes radial sawtooth spikes while preserving 90deg corners" {
+    // 1. Clean 10x10 square with 90deg corners must remain untouched.
+    let sq: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 0.0),
+        d2cnc_brep_core.geom.Pt2.new(10.0, 10.0),
+        d2cnc_brep_core.geom.Pt2.new(0.0, 10.0),
+    ]
+    let sq_c = d2cnc_defeature_cam.cam_common.clean_contour_micro_zigzags(sq.view_of())
+    assert sq_c.len() == 4u64
+
+    // 2. Smooth R=27 arc entering an R=2 fillet with a 0.03-0.05mm radial micro-zigzag artifact.
+    let zig: Vec<d2cnc_brep_core.geom.Pt2> = [
+        d2cnc_brep_core.geom.Pt2.new(6.0568, 26.3119),
+        d2cnc_brep_core.geom.Pt2.new(5.6802, 26.3957),
+        d2cnc_brep_core.geom.Pt2.new(5.5538, 26.4226),
+        d2cnc_brep_core.geom.Pt2.new(5.4379, 26.4467),
+        d2cnc_brep_core.geom.Pt2.new(5.3224, 26.4702),
+        d2cnc_brep_core.geom.Pt2.new(5.3164, 26.4414), // radial inward spike
+        d2cnc_brep_core.geom.Pt2.new(5.2079, 26.4930), // radial outward spike
+        d2cnc_brep_core.geom.Pt2.new(5.1976, 26.4418),
+        d2cnc_brep_core.geom.Pt2.new(4.8000, 26.3900),
+        d2cnc_brep_core.geom.Pt2.new(4.2000, 26.1500),
+    ]
+    let zig_c = d2cnc_defeature_cam.cam_common.clean_contour_micro_zigzags(zig.view_of())
+    assert zig_c.len() == 8u64
+}
+
+test "cam_common wrap_merge_analytical_segs absorbs seam-split arc chords and merges wrap arcs" {
+    // Arc on R=27 centered at (0,0) split across loop seam: trailing arc ends at (10.4846, 24.8812),
+    // followed by 3 leading chord lines on the same R=27 circle, then an R=2 fillet arc.
+    let y_s: f64 = 24.8812
+    let a0 = y_s.atan2(10.4846)
+    let p0x = 27.0 * (a0 - 0.50).cos(); let p0y = 27.0 * (a0 - 0.50).sin()
+    let p1x = 27.0 * a0.cos(); let p1y = 27.0 * a0.sin()
+    let p2x = 27.0 * (a0 + 0.06).cos(); let p2y = 27.0 * (a0 + 0.06).sin()
+    let p3x = 27.0 * (a0 + 0.12).cos(); let p3y = 27.0 * (a0 + 0.12).sin()
+    let p4x = 27.0 * (a0 + 0.18).cos(); let p4y = 27.0 * (a0 + 0.18).sin()
+    let segs: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = [
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: p1x, y0: p1y, x1: p2x, y1: p2y, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: p2x, y0: p2y, x1: p3x, y1: p3y, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: p3x, y0: p3y, x1: p4x, y1: p4y, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: p4x, y0: p4y, x1: p0x, y1: p0y, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: p0x, y0: p0y, x1: p1x, y1: p1y, is_arc: true, rad: 27.0, cw: false, cx: 0.0, cy: 0.0 },
+    ]
+    let m = d2cnc_defeature_cam.cam_common.wrap_merge_analytical_segs(segs.view_of())
+    assert m.len() == 2u64
+    assert m[1u64].is_arc
+    assert (m[1u64].x1 - p4x).abs() < 1e-6
+    assert (m[1u64].y1 - p4y).abs() < 1e-6
+
+    // Negative check: two consecutive same-circle arcs summing to 168 deg (2.932 rad > 150 deg cap)
+    // MUST NOT merge into a near-180 deg arc (avoids ClearNC center-reconstruction instability).
+    let r_n: f64 = 2.7
+    let a_m: f64 = 1.466 // 84 deg each -> 168 deg total
+    let q0x = r_n; let q0y = 0.0
+    let q1x = r_n * a_m.cos(); let q1y = r_n * a_m.sin()
+    let q2x = r_n * (2.0 * a_m).cos(); let q2y = r_n * (2.0 * a_m).sin()
+    let near180: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = [
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: q0x, y0: q0y, x1: q1x, y1: q1y, is_arc: true, rad: r_n, cw: false, cx: 0.0, cy: 0.0 },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: q1x, y0: q1y, x1: q2x, y1: q2y, is_arc: true, rad: r_n, cw: false, cx: 0.0, cy: 0.0 },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: q2x, y0: q2y, x1: q0x, y1: q0y, is_arc: false },
+    ]
+    let m180 = d2cnc_defeature_cam.cam_common.wrap_merge_analytical_segs(near180.view_of())
+    assert m180.len() == 3u64
+}
+
+test "cam_common collapse_snapped_arc_micro_bridges snaps tangent R27-to-R2 bridge to exact tangency" {
+    // R=27 at (0,0) internally tangent to R=2 at (5.25, 24.4425346476) at exact T = (5.67, 26.3979374).
+    let tx_ex = (27.0 / 25.0) * 5.25
+    let ty_ex = (27.0 / 25.0) * 24.4425346476179
+    let segs: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = [
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 26.3979, y0: 5.6700, x1: 5.3224, y1: 26.4702, is_arc: true, rad: 27.0, cw: false, cx: 0.0, cy: 0.0 },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 5.3224, y0: 26.4702, x1: 5.3164, y1: 26.4414, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 5.3164, y0: 26.4414, x1: 5.2079, y1: 26.4930, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 5.2079, y0: 26.4930, x1: 5.1976, y1: 26.4418, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 5.1976, y0: 26.4418, x1: 3.2500, y1: 24.4425, is_arc: true, rad: 2.0, cw: false, cx: 5.25, cy: 24.4425346476179 },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 3.2500, y0: 24.4425, x1: 26.3979, y1: 5.6700, is_arc: false },
+    ]
+    let sn: Vec<bool> = [true, false, false, false, true, false]
+    let (cs, csn) = d2cnc_defeature_cam.cam_common.collapse_snapped_arc_micro_bridges(segs.view_of(), sn.view_of())
+    assert cs.len() == 3u64
+    assert cs[0u64].is_arc && cs[1u64].is_arc && csn[0u64] && csn[1u64]
+    assert (cs[0u64].x1 - tx_ex).abs() < 1e-4
+    assert (cs[0u64].y1 - ty_ex).abs() < 1e-4
+    assert (cs[1u64].x0 - tx_ex).abs() < 1e-4
+    assert (cs[1u64].y0 - ty_ex).abs() < 1e-4
+}
+
+test "cam_common collapse_snapped_arc_micro_bridges collapses short unsnapped seam bridge arc to exact tangency" {
+    // Unsnapped Kasa transition arc (`R=3.0712mm`, chord ~0.87mm) sitting right across the
+    // exact internal tangency `(-5.6700, -26.3979)` between snapped `R=27.0` and snapped `R=2.0`.
+    let tx_ex = -(27.0 / 25.0) * 5.25
+    let ty_ex = -(27.0 / 25.0) * 24.4425346476179
+    let segs: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = [
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: -5.1979, y0: -26.4419, x1: -3.2500, y1: -24.4425, is_arc: true, rad: 2.0, cw: false, cx: -5.25, cy: -24.4425346476179 },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: -3.2500, y0: -24.4425, x1: -26.3979, y1: -5.6700, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: -26.3979, y0: -5.6700, x1: -6.0600, y1: -26.3111, is_arc: true, rad: 27.0, cw: false, cx: 0.0, cy: 0.0 },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: -6.0600, y0: -26.3111, x1: -5.1979, y1: -26.4419, is_arc: true, rad: 3.0712, cw: false, cx: -5.1666, cy: -23.3709 },
+    ]
+    let sn: Vec<bool> = [true, false, true, false]
+    let (cs, csn) = d2cnc_defeature_cam.cam_common.collapse_snapped_arc_micro_bridges(segs.view_of(), sn.view_of())
+    assert cs.len() == 3u64
+    assert cs[0u64].is_arc && cs[2u64].is_arc && csn[0u64] && csn[2u64]
+    assert (cs[2u64].x1 - tx_ex).abs() < 1e-4
+    assert (cs[2u64].y1 - ty_ex).abs() < 1e-4
+    assert (cs[0u64].x0 - tx_ex).abs() < 1e-4
+    assert (cs[0u64].y0 - ty_ex).abs() < 1e-4
+
+    // Negative check: opposite-sense non-touching circles (`R=3.25 cw` at (0,-24) and `R=2.0 ccw`
+    // at (5.25,-24.4425), center dist 5.2686 > r1+r2=5.25) separated by a real 0.4425mm wall MUST NOT collapse.
+    let segs_sep: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = [
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: -3.25, y0: -24.0, x1: 3.25, y1: -24.0, is_arc: true, rad: 3.25, cw: true, cx: 0.0, cy: -24.0 },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 3.25, y0: -24.0, x1: 3.25, y1: -24.4425, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 3.25, y0: -24.4425, x1: 5.67, y1: -26.3979, is_arc: true, rad: 2.0, cw: false, cx: 5.25, cy: -24.4425 },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 5.67, y0: -26.3979, x1: -3.25, y1: -24.0, is_arc: false },
+    ]
+    let sn_sep: Vec<bool> = [true, false, true, false]
+    let (cs_sep, _) = d2cnc_defeature_cam.cam_common.collapse_snapped_arc_micro_bridges(segs_sep.view_of(), sn_sep.view_of())
+    assert cs_sep.len() == 4u64
+}
+
+test "cam_common PreparedLoop2 tris_block_prism exact parity on arced pocket with island" {
+    // Rounded-corner outer loop (4 lines + 4 arcs) with a circular island at (5, 5), R=1.5.
+    let segs: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = [
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 2.0, y0: 0.0, x1: 8.0, y1: 0.0, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 8.0, y0: 0.0, x1: 10.0, y1: 2.0, is_arc: true, rad: 2.0, cw: false, cx: 8.0, cy: 2.0 },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 10.0, y0: 2.0, x1: 10.0, y1: 8.0, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 10.0, y0: 8.0, x1: 8.0, y1: 10.0, is_arc: true, rad: 2.0, cw: false, cx: 8.0, cy: 8.0 },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 8.0, y0: 10.0, x1: 2.0, y1: 10.0, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 2.0, y0: 10.0, x1: 0.0, y1: 8.0, is_arc: true, rad: 2.0, cw: false, cx: 2.0, cy: 8.0 },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 0.0, y0: 8.0, x1: 0.0, y1: 2.0, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 0.0, y0: 2.0, x1: 2.0, y1: 0.0, is_arc: true, rad: 2.0, cw: false, cx: 2.0, cy: 2.0 },
+    ]
+    let outer = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam { segs })
+    let isl = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam {
+        is_full_circle: true, circ_cx: 5.0, circ_cy: 5.0, circ_rad: 1.5,
+    })
+    let isls: Vec<d2cnc_defeature_cam.cam_common.Loop2Cam> = [isl]
+    let u = d2cnc_brep_core.geom.Vec3.unit_x()
+    let v = d2cnc_brep_core.geom.Vec3.unit_y()
+    let w = d2cnc_brep_core.geom.Vec3.unit_z()
+    let pol = d2cnc_defeature_cam.cam_common.TolerancePolicy.default_cnc()
+
+    // Obstacle inside island (5, 5) MUST NOT block the cut prism (outer \ island)!
+    let isl_box = make_box_tris(4.5, 5.5, 4.5, 5.5, 0.0, 5.0)
+    assert !d2cnc_defeature_cam.cam_common.tris_block_prism(isl_box.view_of(), outer, isls.view_of(), u, v, w, 0.0, 5.0, pol)
+
+    // Obstacle outside rounded corner (0.2, 0.2) MUST NOT block!
+    let corner_box = make_box_tris(0.0, 0.3, 0.0, 0.3, 0.0, 5.0)
+    assert !d2cnc_defeature_cam.cam_common.tris_block_prism(corner_box.view_of(), outer, isls.view_of(), u, v, w, 0.0, 5.0, pol)
+
+    // Obstacle inside open pocket annulus (2.0, 5.0) MUST block!
+    let hit_box = make_box_tris(1.8, 2.2, 4.8, 5.2, 0.0, 5.0)
+    assert d2cnc_defeature_cam.cam_common.tris_block_prism(hit_box.view_of(), outer, isls.view_of(), u, v, w, 0.0, 5.0, pol)
+}
+
+test "cam_common PreparedLoop2 16-bin Y-band index matches direct loop2 containment on 32-seg arced loop" {
+    // 16-lobe alternating line+arc star ring (32 segments >= 24 triggers Y-band spatial index).
+    let segs: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = []
+    let n_lobes: u64 = 16u64
+    let r_out = 20.0
+    for k in 0..n_lobes {
+        let a0 = (k.to_f64() * 2.0) * std.f64.TAU / (n_lobes.to_f64() * 2.0)
+        let a1 = (k.to_f64() * 2.0 + 1.0) * std.f64.TAU / (n_lobes.to_f64() * 2.0)
+        let a2 = (k.to_f64() * 2.0 + 2.0) * std.f64.TAU / (n_lobes.to_f64() * 2.0)
+        let x0 = r_out * a0.cos(); let y0 = r_out * a0.sin()
+        let x1 = r_out * a1.cos(); let y1 = r_out * a1.sin()
+        let x2 = r_out * a2.cos(); let y2 = r_out * a2.sin()
+        segs.push(d2cnc_defeature_cam.cam_common.Seg2Cam {
+            x0, y0, x1, y1, is_arc: true, rad: r_out, cw: false, cx: 0.0, cy: 0.0,
+        })
+        segs.push(d2cnc_defeature_cam.cam_common.Seg2Cam {
+            x0: x1, y0: y1, x1: x2, y1: y2, is_arc: false,
+        })
+    }
+    let outer = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam { segs })
+    let u = d2cnc_brep_core.geom.Vec3.unit_x()
+    let v = d2cnc_brep_core.geom.Vec3.unit_y()
+    let w = d2cnc_brep_core.geom.Vec3.unit_z()
+    let pol = d2cnc_defeature_cam.cam_common.TolerancePolicy.default_cnc()
+
+    assert d2cnc_defeature_cam.cam_common.loop2_contains_pt(outer, 0.0, 0.0)
+    assert d2cnc_defeature_cam.cam_common.loop2_contains_pt(outer, 10.0, -5.0)
+    assert !d2cnc_defeature_cam.cam_common.loop2_contains_pt(outer, 21.0, 0.0)
+    assert (d2cnc_defeature_cam.cam_common.loop2_boundary_dist(outer, 0.0, 0.0) - r_out).abs() < 0.25
+
+    // Interior box MUST block; exterior box MUST NOT block.
+    let in_box = make_box_tris(-1.0, 1.0, -1.0, 1.0, 0.0, 4.0)
+    let out_box = make_box_tris(22.0, 24.0, -1.0, 1.0, 0.0, 4.0)
+    assert d2cnc_defeature_cam.cam_common.tris_block_prism(in_box.view_of(), outer, [], u, v, w, 0.0, 4.0, pol)
+    assert !d2cnc_defeature_cam.cam_common.tris_block_prism(out_box.view_of(), outer, [], u, v, w, 0.0, 4.0, pol)
+
+    // Watertight ray-cast parity check when an edge has a tiny `1e-4` endpoint gap (`s[i].y1 != s[i+1].y0`).
+    let gap_segs: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = [
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 0.0, y0: 0.0, x1: 10.0, y1: 0.0, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 10.0, y0: 0.0, x1: 10.0, y1: 9.9998, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 10.0, y0: 10.0, x1: 0.0, y1: 10.0, is_arc: false },
+        d2cnc_defeature_cam.cam_common.Seg2Cam { x0: 0.0, y0: 10.0, x1: 0.0, y1: 0.0, is_arc: false },
+    ]
+    let gap_lp = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam { segs: gap_segs })
+    // Ray at `y = 9.9999` (right inside the `1e-4` endpoint gap) MUST still classify `(5.0, 9.9999)` inside!
+    assert d2cnc_defeature_cam.cam_common.loop2_contains_pt(gap_lp, 5.0, 9.9999)
+}
+
+test "cam_common embedded 32-bin tight-arc-AABB spatial cache matches uncached queries on 64-arc loop" {
+    // 64-segment circular arc loop (triggers 32-bin embedded cache inside `loop2_finalize`)
+    let segs: Vec<d2cnc_defeature_cam.cam_common.Seg2Cam> = []
+    let n_segs: u64 = 64u64
+    let r = 30.0
+    for k in 0..n_segs {
+        let a0 = k.to_f64() * std.f64.TAU / n_segs.to_f64()
+        let a1 = (k + 1u64).to_f64() * std.f64.TAU / n_segs.to_f64()
+        segs.push(d2cnc_defeature_cam.cam_common.Seg2Cam {
+            x0: r * a0.cos(), y0: r * a0.sin(),
+            x1: r * a1.cos(), y1: r * a1.sin(),
+            is_arc: true, rad: r, cw: false, cx: 0.0, cy: 0.0,
+        })
+    }
+    let cached = d2cnc_defeature_cam.cam_common.loop2_finalize(d2cnc_defeature_cam.cam_common.Loop2Cam { segs })
+    assert cached.cache_n_segs == 64u64
+    assert cached.cache_use_bins
+    let uncached = cached.clone()
+    uncached.cache_n_segs = 0u64
+
+    // Compare containment, boundary_dist, and within_tol across a 9x9 grid spanning [-35, 35]^2
+    for ix in 0..9u64 {
+        for iy in 0..9u64 {
+            let px = -35.0 + ix.to_f64() * 8.75
+            let py = -35.0 + iy.to_f64() * 8.75
+            let c1 = d2cnc_defeature_cam.cam_common.loop2_contains_pt(cached, px, py)
+            let c0 = d2cnc_defeature_cam.cam_common.loop2_contains_pt(uncached, px, py)
+            assert c1 == c0
+            let d1 = d2cnc_defeature_cam.cam_common.loop2_boundary_dist(cached, px, py)
+            let d0 = d2cnc_defeature_cam.cam_common.loop2_boundary_dist(uncached, px, py)
+            assert (d1 - d0).abs() < 1e-6
+            let w1 = d2cnc_defeature_cam.cam_common.loop2_within_tol(cached, px, py, 2.0)
+            let w0 = d2cnc_defeature_cam.cam_common.loop2_within_tol(uncached, px, py, 2.0)
+            assert w1 == w0
+        }
+    }
+}

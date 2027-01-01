@@ -700,7 +700,88 @@ priv fn try_exact_planar_loop_crossings(
                     }
                 }
             }
-            _ => { return .None }
+            .Nurbs2 { degree, rational, knots, poles, .. } => {
+                let t_lo = std.f64.min(eu.p_t_min, eu.p_t_max)
+                let t_hi = std.f64.max(eu.p_t_min, eu.p_t_max)
+                if t_hi - t_lo <= 1e-12 { continue }
+                let seg_pts: Vec<d2cnc_brep_core.geom.Pt2> = []
+                if degree == 1u8 && !rational && poles.len() >= 2u64 && knots.len() == poles.len() + 2u64 {
+                    let .Ok(p_lo) = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2, t_lo) else { return .None }
+                    seg_pts.push(p_lo)
+                    for pi in 1..(poles.len() - 1u64) {
+                        let uk = knots[pi + 1u64]
+                        if uk > t_lo + 1e-9 && uk < t_hi - 1e-9 {
+                            seg_pts.push(poles[pi])
+                        }
+                    }
+                    let .Ok(p_hi) = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2, t_hi) else { return .None }
+                    seg_pts.push(p_hi)
+                } else {
+                    let raw_n = poles.len() * 8u64
+                    let n_s: u64 = if raw_n < 128u64 { 128u64 } else if raw_n > 256u64 { 256u64 } else { raw_n }
+                    for s in 0..=n_s {
+                        let tt = t_lo + (s.to_f64() / n_s.to_f64()) * (t_hi - t_lo)
+                        let .Ok(pt) = d2cnc_brep_core.curves_surfs.eval_curve2_point(c2, tt) else { return .None }
+                        seg_pts.push(pt)
+                    }
+                }
+                let m = seg_pts.len()
+                if m < 2u64 { continue }
+                let forward_order = (eu.p_t_max >= eu.p_t_min) == eu.forward
+                let cur_start = if forward_order { seg_pts[0] } else { seg_pts[m - 1u64] }
+                let cur_end = if forward_order { seg_pts[m - 1u64] } else { seg_pts[0] }
+                if !has_first {
+                    has_first = true
+                    first_near = (cur_start.y - py).abs() <= gap_band
+                    first_start = cur_start
+                } else if prev_near || (cur_start.y - py).abs() <= gap_band {
+                    if prev_end.y != cur_start.y {
+                        if prev_end.y <= py && py < cur_start.y {
+                            if d2cnc_brep_core.robust_pred.orient2d(prev_end, cur_start, p) > 0.0 { crossings += 1u64 }
+                        } else if cur_start.y <= py && py < prev_end.y {
+                            if d2cnc_brep_core.robust_pred.orient2d(cur_start, prev_end, p) > 0.0 { crossings += 1u64 }
+                        }
+                    }
+                }
+                has_prev = true
+                prev_near = (cur_end.y - py).abs() <= gap_band
+                prev_end = cur_end
+
+                for si in 0..(m - 1u64) {
+                    let a = seg_pts[si]
+                    let b = seg_pts[si + 1u64]
+                    let min_y = if a.y < b.y { a.y } else { b.y }
+                    let max_y = if a.y < b.y { b.y } else { a.y }
+                    if py < min_y - tol || py > max_y + tol { continue }
+                    let min_x = if a.x < b.x { a.x } else { b.x }
+                    let max_x = if a.x < b.x { b.x } else { a.x }
+                    if px >= min_x - tol && px <= max_x + tol {
+                        let dx = b.x - a.x
+                        let dy = b.y - a.y
+                        let len_sq = dx * dx + dy * dy
+                        let dist_sq = if len_sq <= 1e-30 {
+                            let ddx = px - a.x
+                            let ddy = py - a.y
+                            ddx * ddx + ddy * ddy
+                        } else {
+                            let t = std.f64.clamp(((px - a.x) * dx + (py - a.y) * dy) / len_sq, 0.0, 1.0)
+                            let ddx = px - (a.x + dx * t)
+                            let ddy = py - (a.y + dy * t)
+                            ddx * ddx + ddy * ddy
+                        }
+                        if dist_sq <= tol_sq {
+                            return .Some((true, 0u64))
+                        }
+                    }
+                    if px <= max_x {
+                        if a.y <= py && py < b.y {
+                            if d2cnc_brep_core.robust_pred.orient2d(a, b, p) > 0.0 { crossings += 1u64 }
+                        } else if b.y <= py && py < a.y {
+                            if d2cnc_brep_core.robust_pred.orient2d(b, a, p) > 0.0 { crossings += 1u64 }
+                        }
+                    }
+                }
+            }
         }
     }
     // Close final wrap-around micro-gap `(last_end -> first_start)`.

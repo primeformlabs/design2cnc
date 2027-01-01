@@ -16,6 +16,33 @@ priv const MAX_DIAG_PASSES_PER_FACE: u64 = 64
 priv const MAX_DIAG_SPLITS_PER_FACE: u64 = 512
 priv const MAX_CENTROID_SPLITS_PER_FACE: u64 = 32
 priv const MAX_CURVED_ANG_RAD: f64 = 0.35
+priv const DEAD_TRI: u64 = 18446744073709551615u64
+
+priv struct CachedEdgeEval {
+    mu: f64
+    mv: f64
+    needs: bool
+    pm: d2cnc_brep_core.geom.Pt3
+    score: f64
+}
+
+priv fn edge_map_lookup(m: Map<u64, u64>, key: u64) -> Option<u64> {
+    match m.lookup(key) {
+        .Some(v) => if v != DEAD_TRI { .Some(v) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn build_dir_edge_map(tris: [MeshTri]) -> Map<u64, u64> {
+    let m: Map<u64, u64> = Map.new()
+    for ti in 0..tris.len() {
+        let tt = tris[ti]
+        m.insert(directed_edge_key(tt.v0, tt.v1), ti)
+        m.insert(directed_edge_key(tt.v1, tt.v2), ti)
+        m.insert(directed_edge_key(tt.v2, tt.v0), ti)
+    }
+    m
+}
 
 /// Tessellation chordal and angular deflection tolerances.
 @derive(Copy, Default, Eq, Show, std.Json)
@@ -372,6 +399,7 @@ priv fn eval_edge_use_uv_at_t(
     surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
     t3: f64,
     pos3: d2cnc_brep_core.geom.Pt3,
+    seed: Option<d2cnc_brep_core.geom.Pt2>,
 ) -> Result<d2cnc_brep_core.geom.Pt2, d2cnc_brep_core.error.CadError> {
     // Prefer exact analytical inverse parameterization on analytic surfaces so UV samples match
     // the exact 3D vertex positions (avoiding chord drift from low-order reconstructed Nurbs2 pcurves).
@@ -385,7 +413,7 @@ priv fn eval_edge_use_uv_at_t(
         _ => false
     }
     if is_analytic {
-        if d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves(surf, snap.curves3.view_of(), pos3) is .Ok(uv) {
+        if d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves_seeded(surf, snap.curves3.view_of(), pos3, seed) is .Ok(uv) {
             return .Ok(uv)
         }
     }
@@ -404,7 +432,7 @@ priv fn eval_edge_use_uv_at_t(
             }
         }
     }
-    d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves(surf, snap.curves3.view_of(), pos3)
+    d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves_seeded(surf, snap.curves3.view_of(), pos3, seed)
 }
 
 /// Extracts an ordered loop of shared global vertex IDs and unwrapped 2D UV coordinates.
@@ -465,7 +493,14 @@ priv fn extract_loop_chain(
             let vid = poly.vertex_indices[src_idx]
             let t3 = poly.params_t[src_idx]
             let pos3 = positions[vid.to_u64()]
-            let uv = eval_edge_use_uv_at_t(snap, eu, edge, surf, t3, pos3)?
+            let uv_seed: Option<d2cnc_brep_core.geom.Pt2> = if s > 0 {
+                .Some(prev_in_edge)
+            } else if has_prev {
+                .Some(prev_uv)
+            } else {
+                .None
+            }
+            let uv = eval_edge_use_uv_at_t(snap, eu, edge, surf, t3, pos3, uv_seed)?
 
             if s > 0 {
                 if !is_line2 {
@@ -590,6 +625,30 @@ priv fn extract_loop_chain(
         }
     }
 
+    // Repair seam-ambiguous boundary runs on geometrically closed NurbsSurf patches
+    // (where `p(u_lo, v) == p(u_hi, v)` or `p(u, v_lo) == p(u, v_hi)`): `inverse_surface_uv`
+    // has no periodicity flag on `.NurbsSurf` and can land a seam vertex on `d_hi` when its
+    // adjacent interior edges lie near `d_lo` (or vice versa), stretching triangles across the
+    // full closed domain. Snap any contiguous seam run to the side agreed on by both flanking
+    // non-seam neighbors (strictly inside `[d_lo, d_hi]`).
+    if uvs.len() >= 3 {
+        if surf is .NurbsSurf { u_deg, v_deg, u_knots, v_knots, nu, nv, .. } {
+            let u_dom_opt = nurbs_domain_1d(u_knots.view_of(), u_deg, nu.to_u64())
+            let v_dom_opt = nurbs_domain_1d(v_knots.view_of(), v_deg, nv.to_u64())
+            if u_dom_opt is .Some((ud0, ud1)) && v_dom_opt is .Some((vd0, vd1)) {
+                let curves3 = snap.curves3.view_of()
+                let u_closed = is_nurbs_axis_closed(surf, curves3, true, ud0, ud1, vd0, vd1)
+                let v_closed = is_nurbs_axis_closed(surf, curves3, false, ud0, ud1, vd0, vd1)
+                if u_closed {
+                    snap_closed_nurbs_seam_axis(mut uvs, true, ud0, ud1)
+                }
+                if v_closed {
+                    snap_closed_nurbs_seam_axis(mut uvs, false, vd0, vd1)
+                }
+            }
+        }
+    }
+
     let u_min = uvs[0].x
     let u_max = uvs[0].x
     let v_min = uvs[0].y
@@ -620,6 +679,114 @@ priv fn extract_loop_chain(
         signed_area: area,
         wraps_u, wraps_v,
     })
+}
+
+/// Checks whether a NurbsSurf closes smoothly along `u` (`p(u0, v) ≈ p(u1, v)`) or
+/// along `v` (`p(u, v0) ≈ p(u, v1)`) at interior quarter-points of the cross axis.
+priv fn is_nurbs_axis_closed(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    curves3: [d2cnc_brep_core.curves_surfs.Curve3Geom],
+    check_u: bool,
+    u0: f64,
+    u1: f64,
+    v0: f64,
+    v1: f64,
+) -> bool {
+    let qs: [f64; 3] = [0.25, 0.50, 0.75]
+    for qi in 0..3u64 {
+        let f = qs[qi]
+        let (pa_r, pb_r) = if check_u {
+            let vq = v0 + f * (v1 - v0)
+            (
+                d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u0, vq, curves3),
+                d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u1, vq, curves3),
+            )
+        } else {
+            let uq = u0 + f * (u1 - u0)
+            (
+                d2cnc_brep_core.curves_surfs.eval_surface_point(surf, uq, v0, curves3),
+                d2cnc_brep_core.curves_surfs.eval_surface_point(surf, uq, v1, curves3),
+            )
+        }
+        let .Ok(pa) = pa_r else { return false }
+        let .Ok(pb) = pb_r else { return false }
+        if pa.distance(pb) > 1e-3 {
+            return false
+        }
+    }
+    true
+}
+
+/// Snaps contiguous runs of seam-boundary UV samples (`c ≈ d_lo` or `c ≈ d_hi`) on a closed
+/// NurbsSurf axis to the endpoint (`d_lo` or `d_hi`) agreed on by both flanking non-seam
+/// neighbors in the cyclic loop. Leaves genuine seam-crossing runs untouched.
+priv fn snap_closed_nurbs_seam_axis(
+    mut uvs: Vec<d2cnc_brep_core.geom.Pt2>,
+    is_u: bool,
+    d_lo: f64,
+    d_hi: f64,
+) {
+    let n = uvs.len()
+    let span = d_hi - d_lo
+    if n < 3 || span <= 1e-12 {
+        return
+    }
+    let tol = 1e-3 * span
+    let mid = 0.5 * (d_lo + d_hi)
+    let is_seam: Vec<bool> = Vec.with_capacity(n)
+    let first_non_seam: Option<u64> = .None
+    let any_seam = false
+    for i in 0..n {
+        let c = if is_u { uvs[i].x } else { uvs[i].y }
+        let on_s = (c - d_lo).abs() <= tol || (c - d_hi).abs() <= tol
+        is_seam.push(on_s)
+        if on_s {
+            any_seam = true
+        } else if first_non_seam is .None {
+            first_non_seam = .Some(i)
+        }
+    }
+    let .Some(anchor) = first_non_seam else {
+        return
+    }
+    if !any_seam {
+        return
+    }
+
+    let step: u64 = 0
+    while step < n {
+        let idx = (anchor + step) % n
+        if !is_seam[idx] {
+            step += 1
+            continue
+        }
+        let run_start = step
+        while step < n && is_seam[(anchor + step) % n] {
+            step += 1
+        }
+        let prev_i = (anchor + run_start + n - 1) % n
+        let next_i = (anchor + step) % n
+        let c_prev = if is_u { uvs[prev_i].x } else { uvs[prev_i].y }
+        let c_next = if is_u { uvs[next_i].x } else { uvs[next_i].y }
+        let target_opt: Option<f64> = if c_prev < mid && c_next < mid {
+            .Some(d_lo)
+        } else if c_prev > mid && c_next > mid {
+            .Some(d_hi)
+        } else {
+            .None
+        }
+        if target_opt is .Some(t_val) {
+            for r in run_start..step {
+                let ri = (anchor + r) % n
+                let p = uvs[ri]
+                uvs[ri] = if is_u {
+                    d2cnc_brep_core.geom.Pt2.new(t_val, p.y)
+                } else {
+                    d2cnc_brep_core.geom.Pt2.new(p.x, t_val)
+                }
+            }
+        }
+    }
 }
 
 /// Deduplicates ONLY consecutive identical global vertex IDs (`raw_vids[i] == last`), NEVER
@@ -752,9 +919,7 @@ priv fn stitch_two_rings(
         } else if j >= m {
             true
         } else {
-            let da = ua[i + 1] - target_u
-            let db = ub[j + 1] - b0_wrapped
-            da <= db
+            ua[i + 1] <= ub[j + 1]
         }
         if take_a {
             let v0 = va[i]
@@ -1174,6 +1339,261 @@ priv fn is_boundary_edge(boundary_keys: Map<u64, bool>, a: u32, b: u32) -> bool 
     boundary_keys.lookup(undirected_edge_key(a, b)) is .Some(_)
 }
 
+/// Piegl & Tiller Algorithm A2.1 knot span search (zero allocation).
+priv fn fast_find_knot_span(n_poles: u64, degree: u64, knots: [f64], u: f64) -> u64 {
+    let n = n_poles - 1
+    if u >= knots[n + 1] {
+        return n
+    }
+    if u <= knots[degree] {
+        return degree
+    }
+    let low = degree
+    let high = n + 1
+    let mid = (low + high) / 2
+    while u < knots[mid] || u >= knots[mid + 1] {
+        if u < knots[mid] {
+            high = mid
+        } else {
+            low = mid
+        }
+        let next_mid = (low + high) / 2
+        if next_mid == mid {
+            break
+        }
+        mid = next_mid
+    }
+    mid
+}
+
+/// Zero-allocation stack-array Cox-de Boor B-spline basis (Piegl & Tiller A2.2) for `degree <= 15`.
+priv fn fast_cox_de_boor_d0(span: u64, u: f64, degree: u64, knots: [f64]) -> [f64; 16] {
+    let n: [f64; 16] = [0.0; 16]
+    let left: [f64; 16] = [0.0; 16]
+    let right: [f64; 16] = [0.0; 16]
+    n[0] = 1.0
+    for j in 1..(degree + 1) {
+        left[j] = u - knots[span + 1 - j]
+        right[j] = knots[span + j] - u
+        let saved: f64 = 0.0
+        for r in 0..j {
+            let denom = right[r + 1] + left[j - r]
+            let temp = if denom.abs() > 0.0 { n[r] / denom } else { 0.0 }
+            n[r] = saved + right[r + 1] * temp
+            saved = left[j - r] * temp
+        }
+        n[j] = saved
+    }
+    n
+}
+
+/// Zero-allocation stack-array B-spline basis values + first derivatives (Piegl & Tiller Eq. 2.7)
+/// for `degree <= 15`. Eliminates heap `Vec` allocations and unnecessary D2 computation.
+priv fn fast_cox_de_boor_d01(span: u64, u: f64, degree: u64, knots: [f64]) -> ([f64; 16], [f64; 16]) {
+    let n: [f64; 16] = [0.0; 16]
+    let dn: [f64; 16] = [0.0; 16]
+    if degree == 0 {
+        n[0] = 1.0
+        return (n, dn)
+    }
+    let prev: [f64; 16] = [0.0; 16]
+    let left: [f64; 16] = [0.0; 16]
+    let right: [f64; 16] = [0.0; 16]
+    n[0] = 1.0
+    for j in 1..(degree + 1) {
+        if j == degree {
+            for k in 0..degree {
+                prev[k] = n[k]
+            }
+        }
+        left[j] = u - knots[span + 1 - j]
+        right[j] = knots[span + j] - u
+        let saved: f64 = 0.0
+        for r in 0..j {
+            let denom = right[r + 1] + left[j - r]
+            let temp = if denom.abs() > 0.0 { n[r] / denom } else { 0.0 }
+            n[r] = saved + right[r + 1] * temp
+            saved = left[j - r] * temp
+        }
+        n[j] = saved
+    }
+    let pf = degree.to_f64()
+    for k in 0..(degree + 1) {
+        let d_val: f64 = 0.0
+        if k > 0 {
+            let denom_l = knots[span + k] - knots[span - degree + k]
+            if denom_l.abs() > 0.0 {
+                d_val += pf * prev[k - 1] / denom_l
+            }
+        }
+        if k < degree {
+            let denom_r = knots[span + k + 1] - knots[span - degree + k + 1]
+            if denom_r.abs() > 0.0 {
+                d_val -= pf * prev[k] / denom_r
+            }
+        }
+        dn[k] = d_val
+    }
+    (n, dn)
+}
+
+/// Zero-allocation fast surface evaluator matching `eval_surface_point` bit-for-bit on `NurbsSurf`
+/// (`deg <= 15`) without per-point knot-vector re-validation or heap allocations.
+pub fn fast_eval_surface_point(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    u: f64,
+    v: f64,
+    curves3: [d2cnc_brep_core.curves_surfs.Curve3Geom],
+) -> Result<d2cnc_brep_core.geom.Pt3, d2cnc_brep_core.error.CadError> {
+    if !u.is_finite() || !v.is_finite() {
+        return .Err(.DegenerateGeometry("non-finite surface parameters"))
+    }
+    if surf is .NurbsSurf { u_deg, v_deg, u_rational, v_rational, u_knots, v_knots, weights, poles, nu, nv } {
+        let pu = u_deg.to_u64()
+        let pv = v_deg.to_u64()
+        let n_u = nu.to_u64()
+        let n_v = nv.to_u64()
+        let is_rat = u_rational || v_rational
+        if pu <= 15 && pv <= 15 && n_u >= pu + 1 && n_v >= pv + 1
+            && poles.len() == n_u * n_v
+            && u_knots.len() == n_u + pu + 1
+            && v_knots.len() == n_v + pv + 1
+            && (!is_rat || weights.len() == n_u * n_v)
+        {
+            let uk = u_knots.view_of()
+            let vk = v_knots.view_of()
+            let uc = std.f64.clamp(u, uk[pu], uk[n_u])
+            let vc = std.f64.clamp(v, vk[pv], vk[n_v])
+            let u_span = fast_find_knot_span(n_u, pu, uk, uc)
+            let v_span = fast_find_knot_span(n_v, pv, vk, vc)
+            let bu = fast_cox_de_boor_d0(u_span, uc, pu, uk)
+            let bv = fast_cox_de_boor_d0(v_span, vc, pv, vk)
+            let sx: f64 = 0.0
+            let sy: f64 = 0.0
+            let sz: f64 = 0.0
+            let sw: f64 = 0.0
+            for ku in 0..(pu + 1) {
+                let row = (u_span - pu + ku) * n_v + (v_span - pv)
+                let nu_val = bu[ku]
+                for kv in 0..(pv + 1) {
+                    let idx = row + kv
+                    let pole = poles[idx]
+                    let bw = if is_rat { nu_val * bv[kv] * weights[idx] } else { nu_val * bv[kv] }
+                    sx += bw * pole.x
+                    sy += bw * pole.y
+                    sz += bw * pole.z
+                    sw += bw
+                }
+            }
+            if sw.is_finite() && sw.abs() >= d2cnc_brep_core.geom.ZERO_TOL {
+                let inv = 1.0 / sw
+                return .Ok(d2cnc_brep_core.geom.Pt3.new(sx * inv, sy * inv, sz * inv))
+            }
+        }
+    }
+    d2cnc_brep_core.curves_surfs.eval_surface_point(surf, u, v, curves3)
+}
+
+/// Zero-allocation exact D1 outward unit normal on `NurbsSurf` (`deg <= 15`), matching
+/// `face_normal_at` without computing second derivatives or allocating heap vectors.
+pub fn fast_nurbs_normal_uv(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    face_fwd: bool,
+    u: f64,
+    v: f64,
+) -> Option<d2cnc_brep_core.geom.Vec3> {
+    if !u.is_finite() || !v.is_finite() {
+        return .None
+    }
+    let .NurbsSurf { u_deg, v_deg, u_rational, v_rational, u_knots, v_knots, weights, poles, nu, nv } = surf else {
+        return .None
+    }
+    let pu = u_deg.to_u64()
+    let pv = v_deg.to_u64()
+    let n_u = nu.to_u64()
+    let n_v = nv.to_u64()
+    let is_rat = u_rational || v_rational
+    if pu > 15 || pv > 15 || n_u < pu + 1 || n_v < pv + 1
+        || poles.len() != n_u * n_v
+        || u_knots.len() != n_u + pu + 1
+        || v_knots.len() != n_v + pv + 1
+        || (is_rat && weights.len() != n_u * n_v)
+    {
+        return .None
+    }
+    let uk = u_knots.view_of()
+    let vk = v_knots.view_of()
+    let uc = std.f64.clamp(u, uk[pu], uk[n_u])
+    let vc = std.f64.clamp(v, vk[pv], vk[n_v])
+    let u_span = fast_find_knot_span(n_u, pu, uk, uc)
+    let v_span = fast_find_knot_span(n_v, pv, vk, vc)
+    let (bu, dbu) = fast_cox_de_boor_d01(u_span, uc, pu, uk)
+    let (bv, dbv) = fast_cox_de_boor_d01(v_span, vc, pv, vk)
+
+    let ax: f64 = 0.0; let ay: f64 = 0.0; let az: f64 = 0.0; let sw: f64 = 0.0
+    let aux: f64 = 0.0; let auy: f64 = 0.0; let auz: f64 = 0.0; let swu: f64 = 0.0
+    let avx: f64 = 0.0; let avy: f64 = 0.0; let avz: f64 = 0.0; let swv: f64 = 0.0
+    for ku in 0..(pu + 1) {
+        let row = (u_span - pu + ku) * n_v + (v_span - pv)
+        let nu0 = bu[ku]
+        let nu1 = dbu[ku]
+        for kv in 0..(pv + 1) {
+            let idx = row + kv
+            let pole = poles[idx]
+            let w = if is_rat { weights[idx] } else { 1.0 }
+            let nv0 = bv[kv]
+            let nv1 = dbv[kv]
+            let b00 = nu0 * nv0 * w
+            let b10 = nu1 * nv0 * w
+            let b01 = nu0 * nv1 * w
+            ax += b00 * pole.x; ay += b00 * pole.y; az += b00 * pole.z; sw += b00
+            aux += b10 * pole.x; auy += b10 * pole.y; auz += b10 * pole.z; swu += b10
+            avx += b01 * pole.x; avy += b01 * pole.y; avz += b01 * pole.z; swv += b01
+        }
+    }
+    if !sw.is_finite() || sw.abs() < d2cnc_brep_core.geom.ZERO_TOL {
+        return .None
+    }
+    let inv_w = 1.0 / sw
+    let px = ax * inv_w; let py = ay * inv_w; let pz = az * inv_w
+    let du = d2cnc_brep_core.geom.Vec3.new((aux - swu * px) * inv_w, (auy - swu * py) * inv_w, (auz - swu * pz) * inv_w)
+    let dv = d2cnc_brep_core.geom.Vec3.new((avx - swv * px) * inv_w, (avy - swv * py) * inv_w, (avz - swv * pz) * inv_w)
+    let raw = du.cross(dv)
+    let rlen = raw.norm()
+    if !rlen.is_finite() || rlen <= 1e-12 {
+        return .None
+    }
+    let unit = raw.scale(1.0 / rlen)
+    .Some(if face_fwd { unit } else { unit.neg() })
+}
+
+/// Fast outward unit normal at `(u, v)` using closed-form analytic formulas or zero-alloc NURBS D1,
+/// falling back to `eval.face_normal_at` for procedural sweeps or singular points.
+priv fn fast_face_normal_uv(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    face_idx: u32,
+    face_fwd: bool,
+    u: f64,
+    v: f64,
+) -> Option<d2cnc_brep_core.geom.Vec3> {
+    if surf is .Plane { frame } {
+        return .Some(if face_fwd { frame.z_dir } else { frame.z_dir.neg() })
+    }
+    if analytic_outward_normal_uv(surf, face_fwd, u, v) is .Some(av) {
+        let alen = av.norm()
+        if alen > 1e-12 {
+            return .Some(av.scale(1.0 / alen))
+        }
+    }
+    if surf is .NurbsSurf { .. } {
+        if fast_nurbs_normal_uv(surf, face_fwd, u, v) is .Some(nv) {
+            return .Some(nv)
+        }
+    }
+    d2cnc_brep_core.eval.face_normal_at(snap, face_idx, u, v).ok()
+}
+
 /// Checks whether an interior edge `(a, b)` on a curved non-planar face should be split based
 /// on either midpoint 3D sagitta exceeding `eff_deflection` or periodic angular span exceeding
 /// `MAX_CURVED_ANG_RAD`.
@@ -1195,7 +1615,7 @@ priv fn edge_needs_curved_split(
     let du = (ub - ua).abs()
     let dv = (vb - va).abs()
     let ang_exceed = (u_per && du > MAX_CURVED_ANG_RAD) || (v_per && dv > MAX_CURVED_ANG_RAD)
-    let .Ok(pm) = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, mu, mv, curves3) else {
+    let .Ok(pm) = fast_eval_surface_point(surf, mu, mv, curves3) else {
         return (false, mu, mv, pa, 0.0)
     }
     let chord_mid = d2cnc_brep_core.geom.Pt3.lerp(pa, pb, 0.5)
@@ -1351,7 +1771,7 @@ priv fn tri_is_inverted_3d_uv(
     if analytic_outward_normal_uv(surf, face_fwd, um, vm) is .Some(fnv) {
         return gn.dot(fnv) < -1e-6 * gnorm * fnv.norm()
     }
-    if d2cnc_brep_core.eval.face_normal_at(snap, face_idx, um, vm) is .Ok(fnv) {
+    if fast_face_normal_uv(snap, surf, face_idx, face_fwd, um, vm) is .Some(fnv) {
         let dp = gn.dot(fnv)
         if dp < -1e-6 * gnorm {
             return true
@@ -1363,8 +1783,9 @@ priv fn tri_is_inverted_3d_uv(
                 (p0.y + p1.y + p2.y) / 3.0,
                 (p0.z + p1.z + p2.z) / 3.0,
             )
-            if d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves(surf, snap.curves3.view_of(), cent) is .Ok(cuv) {
-                if d2cnc_brep_core.eval.face_normal_at(snap, face_idx, cuv.x, cuv.y) is .Ok(fnv_c) {
+            let seed_uv = d2cnc_brep_core.geom.Pt2.new(um, vm)
+            if d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves_seeded(surf, snap.curves3.view_of(), cent, .Some(seed_uv)) is .Ok(cuv) {
+                if fast_face_normal_uv(snap, surf, face_idx, face_fwd, cuv.x, cuv.y) is .Some(fnv_c) {
                     return gn.dot(fnv_c) < -1e-6 * gnorm
                 }
             }
@@ -1423,15 +1844,22 @@ priv fn uv_tri_quality_scaled(
 /// Strictly watertight Lawson Constrained Delaunay Edge Flipping in isometric `(su, sv)` UV
 /// space for a curved B-Rep face. Never flips `boundary_keys` edges, strictly preserves
 /// `∂(tris) == ∂F`, unfolds inverted 3D triangles, and eliminates skinny ear-clipped chords.
+/// Reuses the caller's `dir_edge_to_tri`, persistent `dirty` frontier, and `(su, sv)` metric scale.
 priv fn delaunay_flip_curved_face_uv(
     snap: d2cnc_brep_core.topo.BrepSnapshot,
     face_idx: u32,
     surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
     curves3: [d2cnc_brep_core.curves_surfs.Curve3Geom],
     boundary_keys: Map<u64, bool>,
+    eff_deflection: f64,
+    su: f64,
+    sv: f64,
     positions: [d2cnc_brep_core.geom.Pt3],
     mut tris: Vec<MeshTri>,
     mut tri_uvs: Vec<TriUv>,
+    mut dir_edge_to_tri: Map<u64, u64>,
+    mut dirty: Vec<bool>,
+    mut tri_settled: Vec<bool>,
     max_sweeps: u64,
 ) -> bool {
     let nt = tris.len()
@@ -1443,32 +1871,25 @@ priv fn delaunay_flip_curved_face_uv(
         .None => true
     }
     let (u_per, v_per) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
-    let u_lo = std.f64.INFINITY; let u_hi = std.f64.NEG_INFINITY
-    let v_lo = std.f64.INFINITY; let v_hi = std.f64.NEG_INFINITY
-    for tu in tri_uvs {
-        if tu.u0 < u_lo { u_lo = tu.u0 }; if tu.u0 > u_hi { u_hi = tu.u0 }
-        if tu.u1 < u_lo { u_lo = tu.u1 }; if tu.u1 > u_hi { u_hi = tu.u1 }
-        if tu.u2 < u_lo { u_lo = tu.u2 }; if tu.u2 > u_hi { u_hi = tu.u2 }
-        if tu.v0 < v_lo { v_lo = tu.v0 }; if tu.v0 > v_hi { v_hi = tu.v0 }
-        if tu.v1 < v_lo { v_lo = tu.v1 }; if tu.v1 > v_hi { v_hi = tu.v1 }
-        if tu.v2 < v_lo { v_lo = tu.v2 }; if tu.v2 > v_hi { v_hi = tu.v2 }
-    }
-    let (su, sv) = surface_uv_metric_scale_for_bbox(surf, curves3, u_lo, u_hi, v_lo, v_hi)
+    let v_ang = v_per || (surf is .Sphere { .. })
+    let is_nurbs = surf is .NurbsSurf { .. }
+    let sag_min_len2 = 4.0 * eff_deflection * eff_deflection
 
     let any_flipped_all = false
+    while dirty.len() < nt { dirty.push(true) }
+    let used: Vec<bool> = Vec.with_capacity(nt)
+    let next_dirty: Vec<bool> = Vec.with_capacity(nt)
+    // Per-triangle inversion cache: 0 = unknown, 1 = non-inverted, 2 = inverted.
+    let inv_cache: Vec<u8> = Vec.with_capacity(nt)
+    for _i in 0..nt {
+        used.push(false)
+        next_dirty.push(false)
+        inv_cache.push(0u8)
+    }
     for _sweep in 0..max_sweeps {
-        let dir_edge_to_tri: Map<u64, u64> = Map.new()
-        let used: Vec<bool> = Vec.with_capacity(nt)
-        for ti0 in 0..nt {
-            used.push(false)
-            let tt = tris[ti0]
-            dir_edge_to_tri.insert(directed_edge_key(tt.v0, tt.v1), ti0)
-            dir_edge_to_tri.insert(directed_edge_key(tt.v1, tt.v2), ti0)
-            dir_edge_to_tri.insert(directed_edge_key(tt.v2, tt.v0), ti0)
-        }
         let flipped_this_sweep = false
         for ti in 0..nt {
-            if used[ti] { continue }
+            if used[ti] || !dirty[ti] { continue }
             let t = tris[ti]
             let tu = tri_uvs[ti]
             for j in 0..3u64 {
@@ -1476,8 +1897,8 @@ priv fn delaunay_flip_curved_face_uv(
                 let b = tri_corner_vid(t, (j + 1) % 3)
                 let c = tri_corner_vid(t, (j + 2) % 3)
                 if a == b || is_boundary_edge(boundary_keys, a, b) { continue }
-                let .Some(oi) = dir_edge_to_tri.lookup(directed_edge_key(b, a)) else { continue }
-                if oi <= ti || used[oi] { continue }
+                let .Some(oi) = edge_map_lookup(dir_edge_to_tri, directed_edge_key(b, a)) else { continue }
+                if oi == ti || used[oi] || (oi < ti && dirty[oi]) { continue }
                 let ot = tris[oi]
                 let otu = tri_uvs[oi]
                 let (ua, va) = tri_corner_uv(tu, j)
@@ -1508,8 +1929,8 @@ priv fn delaunay_flip_curved_face_uv(
                 if c == d || c == a || c == b || d == a || d == b { continue }
                 // Never introduce a duplicate edge that already exists in the face mesh or boundary.
                 if is_boundary_edge(boundary_keys, c, d)
-                    || (dir_edge_to_tri.lookup(directed_edge_key(c, d)) is .Some(_))
-                    || (dir_edge_to_tri.lookup(directed_edge_key(d, c)) is .Some(_))
+                    || (edge_map_lookup(dir_edge_to_tri, directed_edge_key(c, d)) is .Some(_))
+                    || (edge_map_lookup(dir_edge_to_tri, directed_edge_key(d, c)) is .Some(_))
                 {
                     continue
                 }
@@ -1547,36 +1968,122 @@ priv fn delaunay_flip_curved_face_uv(
                 }
                 if !new_convex { continue }
 
-                let old_inv: u32 = (if tri_is_inverted_3d_uv(snap, surf, face_idx, face_fwd, positions, a, b, c, ua, va, ub, vb, uc, vc) { 1u32 } else { 0u32 })
-                    + (if tri_is_inverted_3d_uv(snap, surf, face_idx, face_fwd, positions, b, a, d, ub, vb, ua, va, ud, vd) { 1u32 } else { 0u32 })
+                let inv_ti = if inv_cache[ti] != 0u8 {
+                    inv_cache[ti] == 2u8
+                } else {
+                    let res = tri_is_inverted_3d_uv(snap, surf, face_idx, face_fwd, positions, a, b, c, ua, va, ub, vb, uc, vc)
+                    inv_cache[ti] = if res { 2u8 } else { 1u8 }
+                    res
+                }
+                let inv_oi = if inv_cache[oi] != 0u8 {
+                    inv_cache[oi] == 2u8
+                } else {
+                    let res = tri_is_inverted_3d_uv(snap, surf, face_idx, face_fwd, positions, b, a, d, ub, vb, ua, va, ud, vd)
+                    inv_cache[oi] = if res { 2u8 } else { 1u8 }
+                    res
+                }
+                let old_inv: u32 = (if inv_ti { 1u32 } else { 0u32 }) + (if inv_oi { 1u32 } else { 0u32 })
+
+                let sgn = if want_pos { 1.0 } else { -1.0 }
+                let q_old = std.f64.min(
+                    sgn * uv_tri_quality_scaled(ax, ay, bx, by, cx, cy),
+                    sgn * uv_tri_quality_scaled(bx, by, ax, ay, dx, dy),
+                )
+                let q_new = std.f64.min(
+                    sgn * uv_tri_quality_scaled(ax, ay, dx, dy, cx, cy),
+                    sgn * uv_tri_quality_scaled(bx, by, cx, cy, dx, dy),
+                )
+
+                let pa3 = positions[a.to_u64()]
+                let pb3 = positions[b.to_u64()]
+                let pc3 = positions[c.to_u64()]
+                let pd3 = positions[d.to_u64()]
+                let old_len3_sq = pa3.distance_sq(pb3)
+                let new_len3_sq = pc3.distance_sq(pd3)
+                let eval_sag = old_len3_sq > sag_min_len2 || new_len3_sq > sag_min_len2
+                let old_sag3: f64 = 0.0
+                if eval_sag {
+                    if fast_eval_surface_point(surf, 0.5 * (ua + ub), 0.5 * (va + vb), curves3) is .Ok(pm_o) {
+                        // Perpendicular distance from surface midpoint to 3D chord `(pa3, pb3)`:
+                        // equals midpoint distance on symmetric analytic chords, while eliminating
+                        // false tangential knot-stretch sagitta on non-uniform B-spline surfaces!
+                        let ab_o = pb3.sub_pt(pa3)
+                        let to = if old_len3_sq > 1e-12 {
+                            std.f64.clamp(pm_o.sub_pt(pa3).dot(ab_o) / old_len3_sq, 0.0, 1.0)
+                        } else { 0.5 }
+                        old_sag3 = pm_o.distance(d2cnc_brep_core.geom.Pt3.lerp(pa3, pb3, to))
+                    }
+                }
+
+                // Exact short-circuit: when neither old triangle is inverted, quality does not
+                // improve, and neither angular nor sagitta override can fire, `do_flip` is
+                // guaranteed false — skip evaluating `new_inv` (2 normal evals) and `new_sag3`!
+                if old_inv == 0u32 && q_new <= q_old + 1e-3 {
+                    let ang_can_flip = (u_per && old_du > MAX_CURVED_ANG_RAD && new_du < old_du * 0.85)
+                        || (v_ang && old_dv > MAX_CURVED_ANG_RAD && new_dv < old_dv * 0.85)
+                    let sag_can_flip = old_sag3 > 0.30
+                        || (is_nurbs && (old_sag3 > 2.0 * eff_deflection
+                            || (old_sag3 > 0.08 && old_len3_sq < 25.0 && q_new >= 0.75 * q_old)))
+                    if !ang_can_flip && !sag_can_flip {
+                        continue
+                    }
+                }
+
                 let new_inv: u32 = (if tri_is_inverted_3d_uv(snap, surf, face_idx, face_fwd, positions, a, d, c, ua, va, ud, vd, uc, vc) { 1u32 } else { 0u32 })
                     + (if tri_is_inverted_3d_uv(snap, surf, face_idx, face_fwd, positions, b, c, d, ub, vb, uc, vc, ud, vd) { 1u32 } else { 0u32 })
+
+                let new_sag3: f64 = 0.0
+                if eval_sag && new_inv == old_inv {
+                    if fast_eval_surface_point(surf, 0.5 * (uc + ud), 0.5 * (vc + vd), curves3) is .Ok(pm_n) {
+                        let cd_n = pd3.sub_pt(pc3)
+                        let tn = if new_len3_sq > 1e-12 {
+                            std.f64.clamp(pm_n.sub_pt(pc3).dot(cd_n) / new_len3_sq, 0.0, 1.0)
+                        } else { 0.5 }
+                        new_sag3 = pm_n.distance(d2cnc_brep_core.geom.Pt3.lerp(pc3, pd3, tn))
+                    }
+                }
+
+                let delta_out_ok = false
+                if new_inv == old_inv && is_nurbs && old_sag3 > 2.0 * eff_deflection && new_sag3 < old_sag3 * 0.70 {
+                    // Perpendicular outward displacement of the candidate diagonal midpoint
+                    // relative to the old chord: never pull a gently curved interior surface
+                    // inward along the outward normal before 2-to-4 splitting can refine it.
+                    let um_n = 0.5 * (uc + ud)
+                    let vm_n = 0.5 * (vc + vd)
+                    let mcd = d2cnc_brep_core.geom.Pt3.lerp(pc3, pd3, 0.5)
+                    let ab_d = pb3.sub_pt(pa3)
+                    let tm_d = if old_len3_sq > 1e-12 {
+                        std.f64.clamp(mcd.sub_pt(pa3).dot(ab_d) / old_len3_sq, 0.0, 1.0)
+                    } else { 0.5 }
+                    let ab_proj = d2cnc_brep_core.geom.Pt3.lerp(pa3, pb3, tm_d)
+                    let dm = mcd.sub_pt(ab_proj)
+                    if fast_face_normal_uv(snap, surf, face_idx, face_fwd, um_n, vm_n) is .Some(n_out) {
+                        delta_out_ok = dm.dot(n_out) >= -0.005
+                    }
+                }
 
                 let do_flip = if new_inv < old_inv {
                     true
                 } else if new_inv > old_inv {
                     false
                 } else if (u_per && new_du > MAX_CURVED_ANG_RAD && new_du > old_du + 1e-6)
-                    || (v_per && new_dv > MAX_CURVED_ANG_RAD && new_dv > old_dv + 1e-6)
+                    || (v_ang && new_dv > MAX_CURVED_ANG_RAD && new_dv > old_dv + 1e-6)
+                    || (new_sag3 > eff_deflection && new_sag3 > old_sag3 * 1.05 + 0.1 * eff_deflection)
                 {
-                    // Never trade a short-angle axial edge for a wide circumferential chord!
+                    // Never trade a compliant/lower-sagitta surface edge for a chord violating eff_deflection!
                     false
                 } else if (u_per && old_du > MAX_CURVED_ANG_RAD && new_du < old_du * 0.85)
-                    || (v_per && old_dv > MAX_CURVED_ANG_RAD && new_dv < old_dv * 0.85)
+                    || (v_ang && old_dv > MAX_CURVED_ANG_RAD && new_dv < old_dv * 0.85)
+                    || (old_sag3 > 0.30 && new_sag3 < old_sag3 * 0.70)
+                    || (is_nurbs && old_sag3 > 0.08 && new_sag3 < old_sag3 * 0.70 && old_len3_sq < 25.0 && q_new >= 0.75 * q_old)
+                    || (is_nurbs && old_sag3 > 2.0 * eff_deflection && new_sag3 < old_sag3 * 0.70 && delta_out_ok)
                 {
-                    // Always prefer shortening a wide periodic chord (> MAX_CURVED_ANG_RAD) across
-                    // a curved ring/torus/cylinder over keeping a ring-spanning fan diagonal.
+                    // Always prefer shortening a wide angular, high-sagitta (`> 0.30mm`), tight
+                    // quality-preserving NURBS short-chord (`< 5mm`, `sag > 0.08mm`), or
+                    // outward-non-shrinking (`> 2*defl`) NURBS stray diagonal while leaving
+                    // analytic surfaces, extrusions, and long shallow arches to 2-to-4 splitting.
                     true
                 } else {
-                    let sgn = if want_pos { 1.0 } else { -1.0 }
-                    let q_old = std.f64.min(
-                        sgn * uv_tri_quality_scaled(ax, ay, bx, by, cx, cy),
-                        sgn * uv_tri_quality_scaled(bx, by, ax, ay, dx, dy),
-                    )
-                    let q_new = std.f64.min(
-                        sgn * uv_tri_quality_scaled(ax, ay, dx, dy, cx, cy),
-                        sgn * uv_tri_quality_scaled(bx, by, cx, cy, dx, dy),
-                    )
                     q_new > q_old + 1e-3
                 }
                 if !do_flip { continue }
@@ -1585,63 +2092,93 @@ priv fn delaunay_flip_curved_face_uv(
                 tri_uvs[ti] = TriUv { u0: ua, v0: va, u1: ud, v1: vd, u2: uc, v2: vc }
                 tris[oi] = MeshTri { v0: b, v1: c, v2: d }
                 tri_uvs[oi] = TriUv { u0: ub, v0: vb, u1: uc, v1: vc, u2: ud, v2: vd }
+                inv_cache[ti] = 0u8
+                inv_cache[oi] = 0u8
+                if ti < tri_settled.len() { tri_settled[ti] = false }
+                if oi < tri_settled.len() { tri_settled[oi] = false }
+                dir_edge_to_tri.insert(directed_edge_key(a, b), DEAD_TRI)
+                dir_edge_to_tri.insert(directed_edge_key(b, a), DEAD_TRI)
+                dir_edge_to_tri.insert(directed_edge_key(a, d), ti)
+                dir_edge_to_tri.insert(directed_edge_key(d, c), ti)
+                dir_edge_to_tri.insert(directed_edge_key(c, a), ti)
+                dir_edge_to_tri.insert(directed_edge_key(b, c), oi)
+                dir_edge_to_tri.insert(directed_edge_key(c, d), oi)
+                dir_edge_to_tri.insert(directed_edge_key(d, b), oi)
                 used[ti] = true
                 used[oi] = true
+                next_dirty[ti] = true
+                next_dirty[oi] = true
+                if edge_map_lookup(dir_edge_to_tri, directed_edge_key(d, a)) is .Some(nb) { next_dirty[nb] = true }
+                if edge_map_lookup(dir_edge_to_tri, directed_edge_key(b, d)) is .Some(nb) { next_dirty[nb] = true }
+                if edge_map_lookup(dir_edge_to_tri, directed_edge_key(c, b)) is .Some(nb) { next_dirty[nb] = true }
+                if edge_map_lookup(dir_edge_to_tri, directed_edge_key(a, c)) is .Some(nb) { next_dirty[nb] = true }
                 flipped_this_sweep = true
                 any_flipped_all = true
                 break
             }
         }
         if !flipped_this_sweep {
+            for i in 0..nt { dirty[i] = false }
             break
+        }
+        for i in 0..nt {
+            dirty[i] = next_dirty[i]
+            next_dirty[i] = false
+            used[i] = false
         }
     }
     any_flipped_all
 }
 
-priv fn child_tris_preserve_outward_normal(
+/// Checks whether the 4 child triangles of a 2-to-4 edge split preserve outward normals:
+/// uses closed-form 3D centroid normal on analytic surfaces (bit-exact with original) and
+/// fast parametric UV normal on NURBS/procedural surfaces (eliminating global inverse projections).
+priv fn child_tris_preserve_outward_normal_fast(
     snap: d2cnc_brep_core.topo.BrepSnapshot,
     surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
     face_idx: u32,
+    face_fwd: bool,
     positions: [d2cnc_brep_core.geom.Pt3],
-    a: u32,
-    b: u32,
-    c: u32,
-    d: u32,
-    m: u32,
+    a: u32, b: u32, c: u32, d: u32, m: u32,
+    ua: f64, va: f64, ub: f64, vb: f64, uc: f64, vc: f64,
+    mu: f64, mv: f64, oi_ua: f64, oi_va: f64, oi_ub: f64, oi_vb: f64,
+    oi_mu: f64, oi_mv: f64, ud: f64, vd: f64,
 ) -> bool {
-    let face_fwd = match snap.get_face(face_idx.to_u64()) {
-        .Some(f) => f.forward
-        .None => true
+    let is_analytic = match surf {
+        .Cylinder { .. } => true
+        .Cone { .. } => true
+        .Sphere { .. } => true
+        .Torus { .. } => true
+        _ => false
     }
-    let vs_a: [u32; 4] = [a, m, b, m]
-    let vs_b: [u32; 4] = [m, b, m, a]
-    let vs_c: [u32; 4] = [c, c, d, d]
-    for k in 0..4u64 {
-        let p0 = positions[vs_a[k].to_u64()]
-        let p1 = positions[vs_b[k].to_u64()]
-        let p2 = positions[vs_c[k].to_u64()]
-        let gn = p1.sub_pt(p0).cross(p2.sub_pt(p0))
-        let gnorm = gn.norm()
-        if gnorm <= 1e-18 { continue }
-        let cent = d2cnc_brep_core.geom.Pt3.new(
-            (p0.x + p1.x + p2.x) / 3.0,
-            (p0.y + p1.y + p2.y) / 3.0,
-            (p0.z + p1.z + p2.z) / 3.0,
-        )
-        if analytic_outward_normal(surf, face_fwd, cent) is .Some(fnv) {
-            if gn.dot(fnv) < -1e-6 * gnorm * fnv.norm() {
-                return false
-            }
-        } else if d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves(surf, snap.curves3.view_of(), cent) is .Ok(cuv) {
-            if d2cnc_brep_core.eval.face_normal_at(snap, face_idx, cuv.x, cuv.y) is .Ok(fnv) {
-                if gn.dot(fnv) < -1e-6 * gnorm {
+    if is_analytic {
+        let vs_a: [u32; 4] = [a, m, b, m]
+        let vs_b: [u32; 4] = [m, b, m, a]
+        let vs_c: [u32; 4] = [c, c, d, d]
+        for k in 0..4u64 {
+            let p0 = positions[vs_a[k].to_u64()]
+            let p1 = positions[vs_b[k].to_u64()]
+            let p2 = positions[vs_c[k].to_u64()]
+            let gn = p1.sub_pt(p0).cross(p2.sub_pt(p0))
+            let gnorm = gn.norm()
+            if gnorm <= 1e-18 { continue }
+            let cent = d2cnc_brep_core.geom.Pt3.new(
+                (p0.x + p1.x + p2.x) / 3.0,
+                (p0.y + p1.y + p2.y) / 3.0,
+                (p0.z + p1.z + p2.z) / 3.0,
+            )
+            if analytic_outward_normal(surf, face_fwd, cent) is .Some(fnv) {
+                if gn.dot(fnv) < -1e-6 * gnorm * fnv.norm() {
                     return false
                 }
             }
         }
+        return true
     }
-    true
+    !tri_is_inverted_3d_uv(snap, surf, face_idx, face_fwd, positions, a, m, c, ua, va, mu, mv, uc, vc)
+        && !tri_is_inverted_3d_uv(snap, surf, face_idx, face_fwd, positions, m, b, c, mu, mv, ub, vb, uc, vc)
+        && !tri_is_inverted_3d_uv(snap, surf, face_idx, face_fwd, positions, b, m, d, oi_ub, oi_vb, oi_mu, oi_mv, ud, vd)
+        && !tri_is_inverted_3d_uv(snap, surf, face_idx, face_fwd, positions, m, a, d, oi_mu, oi_mv, oi_ua, oi_va, ud, vd)
 }
 
 priv fn refine_curved_face_2to4(
@@ -1710,37 +2247,58 @@ priv fn refine_curved_face_2to4(
         std.f64.clamp((init_nt * 20).to_f64(), MAX_DIAG_SPLITS_PER_FACE.to_f64(), 32000.0).to_u64()
     }
     let pass_cap: u64 = MAX_DIAG_PASSES_PER_FACE
+    // Compute isometric `(su, sv)` UV metric scale ONCE (2-to-4 splitting never expands the UV bbox).
+    let u_lo_f = std.f64.INFINITY; let u_hi_f = std.f64.NEG_INFINITY
+    let v_lo_f = std.f64.INFINITY; let v_hi_f = std.f64.NEG_INFINITY
+    for tu in tri_uvs {
+        if tu.u0 < u_lo_f { u_lo_f = tu.u0 }; if tu.u0 > u_hi_f { u_hi_f = tu.u0 }
+        if tu.u1 < u_lo_f { u_lo_f = tu.u1 }; if tu.u1 > u_hi_f { u_hi_f = tu.u1 }
+        if tu.u2 < u_lo_f { u_lo_f = tu.u2 }; if tu.u2 > u_hi_f { u_hi_f = tu.u2 }
+        if tu.v0 < v_lo_f { v_lo_f = tu.v0 }; if tu.v0 > v_hi_f { v_hi_f = tu.v0 }
+        if tu.v1 < v_lo_f { v_lo_f = tu.v1 }; if tu.v1 > v_hi_f { v_hi_f = tu.v1 }
+        if tu.v2 < v_lo_f { v_lo_f = tu.v2 }; if tu.v2 > v_hi_f { v_hi_f = tu.v2 }
+    }
+    let (su_face, sv_face) = surface_uv_metric_scale_for_bbox(surf, curves3, u_lo_f, u_hi_f, v_lo_f, v_hi_f)
+    let dir_edge_to_tri = build_dir_edge_map(tris.view_of())
+    let del_dirty: Vec<bool> = Vec.with_capacity(init_nt)
+    let tri_settled: Vec<bool> = Vec.with_capacity(init_nt)
+    for _i in 0..init_nt {
+        del_dirty.push(true)
+        tri_settled.push(false)
+    }
     let modified = delaunay_flip_curved_face_uv(
-        snap, face_idx, surf, curves3, boundary_keys, positions.view_of(), mut tris, mut tri_uvs, 64u64,
+        snap, face_idx, surf, curves3, boundary_keys, eff_deflection, su_face, sv_face,
+        positions.view_of(), mut tris, mut tri_uvs, mut dir_edge_to_tri, mut del_dirty, mut tri_settled, 128u64,
     )
     let face_fwd_ref = match snap.get_face(face_idx.to_u64()) {
         .Some(f) => f.forward
         .None => true
     }
     let (u_per, v_per) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
-    let is_periodic = u_per || v_per
+    let v_ang = v_per || (surf is .Sphere { .. })
+    let is_ang_surf = u_per || v_ang
 
     // Phase 1: Multi-pass breadth-first interior 2-to-4 edge splitting with O(N) directed
-    // half-edge lookup. Prioritize wide periodic angular chords (`du/dv > MAX_CURVED_ANG_RAD`)
-    // strictly ahead of sagitta-only refinement so thin curved strips never starve wide chords!
+    // half-edge lookup. Prioritize wide angular chords (`du/dv > MAX_CURVED_ANG_RAD`, including
+    // spherical meridians) strictly ahead of sagitta-only refinement so thin curved strips never
+    // starve wide chords!
     let total_splits: u64 = 0
-    let wide_phase = is_periodic
-    let is_nurbs = surf is .NurbsSurf { .. }
+    let wide_phase = is_ang_surf
     let wide_tier: u64 = 0
     let tier_passes: u64 = 0
     let sag_passes: u64 = 0
+    let min_e2 = 4.0 * eff_deflection * eff_deflection
+    let edge_eval_cache: Map<u64, CachedEdgeEval> = Map.new()
+    let used: Vec<bool> = []
     for pass in 0..pass_cap {
         if !wide_phase {
-            let max_sag = if preview_mode {
-                if is_nurbs { 4u64 } else { 0u64 }
-            } else {
-                12u64
-            }
+            let max_sag = if preview_mode { 10u64 } else { 12u64 }
             if sag_passes >= max_sag { break }
             sag_passes += 1
         } else {
             if tier_passes >= 6 {
                 tier_passes = 0
+                for si0 in 0..tri_settled.len() { tri_settled[si0] = false }
                 if wide_tier < 2 {
                     wide_tier += 1
                 } else {
@@ -1763,19 +2321,14 @@ priv fn refine_curved_face_2to4(
         } else {
             MAX_CURVED_ANG_RAD
         }
-        let used: Vec<bool> = Vec.with_capacity(nt)
-        let dir_edge_to_tri: Map<u64, u64> = Map.new()
-        for ti0 in 0..nt {
-            used.push(false)
-            let tt = tris[ti0]
-            dir_edge_to_tri.insert(directed_edge_key(tt.v0, tt.v1), ti0)
-            dir_edge_to_tri.insert(directed_edge_key(tt.v1, tt.v2), ti0)
-            dir_edge_to_tri.insert(directed_edge_key(tt.v2, tt.v0), ti0)
-        }
+        while used.len() < nt { used.push(false) }
+        while tri_settled.len() < nt { tri_settled.push(false) }
+        while del_dirty.len() < nt { del_dirty.push(false) }
+        for ti0 in 0..nt { used[ti0] = false }
         let any_split = false
 
         for ti in 0..nt {
-            if used[ti] || total_splits >= max_splits {
+            if used[ti] || tri_settled[ti] || total_splits >= max_splits {
                 continue
             }
             let t = tris[ti]
@@ -1798,7 +2351,7 @@ priv fn refine_curved_face_2to4(
                 let (ub, vb) = tri_corner_uv(tu, (j + 1) % 3)
                 let du_abs = (ub - ua).abs()
                 let dv_abs = (vb - va).abs()
-                let ang_hot = (u_per && du_abs > ang_thresh) || (v_per && dv_abs > ang_thresh)
+                let ang_hot = (u_per && du_abs > ang_thresh) || (v_ang && dv_abs > ang_thresh)
                 if wide_phase && !ang_hot {
                     continue
                 }
@@ -1811,12 +2364,34 @@ priv fn refine_curved_face_2to4(
                 }
                 let pa = positions[a.to_u64()]
                 let pb = positions[b.to_u64()]
-                if !ang_hot && pa.distance(pb) <= eff_deflection * 2.0 {
+                if !ang_hot && pa.distance_sq(pb) <= min_e2 {
                     continue
                 }
-                let (needs, mu, mv, pm, score) = edge_needs_curved_split(
-                    surf, curves3, u_per, v_per, pa, pb, ua, va, ub, vb, eff_deflection,
-                )
+                let mu_k = 0.5 * (ua + ub)
+                let mv_k = 0.5 * (va + vb)
+                let ekey = undirected_edge_key(a, b)
+                let (needs, mu, mv, pm, score) = match edge_eval_cache.lookup(ekey) {
+                    .Some(ce) => if (ce.mu - mu_k).abs() <= 1e-12 && (ce.mv - mv_k).abs() <= 1e-12 {
+                        (ce.needs, ce.mu, ce.mv, ce.pm, ce.score)
+                    } else {
+                        let res = edge_needs_curved_split(
+                            surf, curves3, u_per, v_ang, pa, pb, ua, va, ub, vb, eff_deflection,
+                        )
+                        edge_eval_cache.insert(ekey, CachedEdgeEval {
+                            mu: res.1, mv: res.2, needs: res.0, pm: res.3, score: res.4,
+                        })
+                        res
+                    }
+                    .None => {
+                        let res = edge_needs_curved_split(
+                            surf, curves3, u_per, v_ang, pa, pb, ua, va, ub, vb, eff_deflection,
+                        )
+                        edge_eval_cache.insert(ekey, CachedEdgeEval {
+                            mu: res.1, mv: res.2, needs: res.0, pm: res.3, score: res.4,
+                        })
+                        res
+                    }
+                }
                 if needs && (!found_e || score > best_score) {
                     found_e = true
                     best_score = score
@@ -1827,6 +2402,7 @@ priv fn refine_curved_face_2to4(
                 }
             }
             if !found_e {
+                tri_settled[ti] = true
                 continue
             }
 
@@ -1838,8 +2414,8 @@ priv fn refine_curved_face_2to4(
             let (uc, vc) = tri_corner_uv(tu, (best_j + 2) % 3)
 
             // O(1) lookup for the unique unused opposite-wound triangle sharing (b -> a).
-            let .Some(oi) = dir_edge_to_tri.lookup(directed_edge_key(b, a)) else { continue }
-            if oi == ti || used[oi] { continue }
+            let .Some(oi) = edge_map_lookup(dir_edge_to_tri, directed_edge_key(b, a)) else { continue }
+            if oi == ti || oi >= nt || used[oi] { continue }
             let ot = tris[oi]
             let otu = tri_uvs[oi]
             let match_ek: u64 = 99
@@ -1880,11 +2456,14 @@ priv fn refine_curved_face_2to4(
             let oi_ua = ua + oi_shift_u
             let oi_va = va + oi_shift_v
 
-            // Strictly preserve outward normals on curved splits. Only allow temporary
-            // `wide_chord` splits during wide_phase when every inverted child has a free
-            // opposite edge that post-pass Lawson flip can unfold, OR when splitting strictly
-            // does not increase inversions (`new_inv <= old_inv`).
-            let preserves_n = child_tris_preserve_outward_normal(snap, surf, face_idx, positions.view_of(), a, b, c, d, mid_vid)
+            // Strictly preserve outward normals on curved splits. Uses fast 3D analytic normal
+            // on analytic surfaces and fast parametric UV normal on NURBS surfaces.
+            let preserves_n = child_tris_preserve_outward_normal_fast(
+                snap, surf, face_idx, face_fwd_ref, positions.view_of(),
+                a, b, c, d, mid_vid,
+                ua, va, ub, vb, uc, vc, best_mu, best_mv,
+                oi_ua, oi_va, oi_ub, oi_vb, oi_mu, oi_mv, ud, vd,
+            )
             if !preserves_n {
                 let old_inv_p: u32 = (if tri_is_inverted_3d_uv(snap, surf, face_idx, face_fwd_ref, positions.view_of(), a, b, c, ua, va, ub, vb, uc, vc) { 1u32 } else { 0u32 })
                     + (if tri_is_inverted_3d_uv(snap, surf, face_idx, face_fwd_ref, positions.view_of(), b, a, d, oi_ub, oi_vb, oi_ua, oi_va, ud, vd) { 1u32 } else { 0u32 })
@@ -1919,6 +2498,9 @@ priv fn refine_curved_face_2to4(
                 }
             }
 
+            let ni0 = tris.len()
+            let ni1 = ni0 + 1
+
             tris[ti] = MeshTri { v0: a, v1: mid_vid, v2: c }
             tri_uvs[ti] = TriUv { u0: ua, v0: va, u1: best_mu, v1: best_mv, u2: uc, v2: vc }
 
@@ -1931,6 +2513,34 @@ priv fn refine_curved_face_2to4(
             tris.push(MeshTri { v0: mid_vid, v1: a, v2: d })
             tri_uvs.push(TriUv { u0: oi_mu, v0: oi_mv, u1: oi_ua, v1: oi_va, u2: ud, v2: vd })
 
+            dir_edge_to_tri.insert(directed_edge_key(a, b), DEAD_TRI)
+            dir_edge_to_tri.insert(directed_edge_key(b, a), DEAD_TRI)
+            dir_edge_to_tri.insert(directed_edge_key(a, mid_vid), ti)
+            dir_edge_to_tri.insert(directed_edge_key(mid_vid, c), ti)
+            dir_edge_to_tri.insert(directed_edge_key(c, a), ti)
+            dir_edge_to_tri.insert(directed_edge_key(b, mid_vid), oi)
+            dir_edge_to_tri.insert(directed_edge_key(mid_vid, d), oi)
+            dir_edge_to_tri.insert(directed_edge_key(d, b), oi)
+            dir_edge_to_tri.insert(directed_edge_key(mid_vid, b), ni0)
+            dir_edge_to_tri.insert(directed_edge_key(b, c), ni0)
+            dir_edge_to_tri.insert(directed_edge_key(c, mid_vid), ni0)
+            dir_edge_to_tri.insert(directed_edge_key(mid_vid, a), ni1)
+            dir_edge_to_tri.insert(directed_edge_key(a, d), ni1)
+            dir_edge_to_tri.insert(directed_edge_key(d, mid_vid), ni1)
+
+            tri_settled[ti] = false
+            tri_settled[oi] = false
+            tri_settled.push(false)
+            tri_settled.push(false)
+            del_dirty[ti] = true
+            del_dirty[oi] = true
+            del_dirty.push(true)
+            del_dirty.push(true)
+            if edge_map_lookup(dir_edge_to_tri, directed_edge_key(a, c)) is .Some(nb) { if nb < del_dirty.len() { del_dirty[nb] = true } }
+            if edge_map_lookup(dir_edge_to_tri, directed_edge_key(c, b)) is .Some(nb) { if nb < del_dirty.len() { del_dirty[nb] = true } }
+            if edge_map_lookup(dir_edge_to_tri, directed_edge_key(b, d)) is .Some(nb) { if nb < del_dirty.len() { del_dirty[nb] = true } }
+            if edge_map_lookup(dir_edge_to_tri, directed_edge_key(d, a)) is .Some(nb) { if nb < del_dirty.len() { del_dirty[nb] = true } }
+
             used[ti] = true
             used[oi] = true
             total_splits += 1
@@ -1939,11 +2549,13 @@ priv fn refine_curved_face_2to4(
         }
         if any_split {
             let _ = delaunay_flip_curved_face_uv(
-                snap, face_idx, surf, curves3, boundary_keys, positions.view_of(), mut tris, mut tri_uvs, 3u64,
+                snap, face_idx, surf, curves3, boundary_keys, eff_deflection, su_face, sv_face,
+                positions.view_of(), mut tris, mut tri_uvs, mut dir_edge_to_tri, mut del_dirty, mut tri_settled, 3u64,
             )
         } else {
             if wide_phase {
                 tier_passes = 0
+                for si0 in 0..tri_settled.len() { tri_settled[si0] = false }
                 if wide_tier < 2 {
                     wide_tier += 1
                     continue
@@ -1952,9 +2564,7 @@ priv fn refine_curved_face_2to4(
                     continue
                 }
             }
-            if pass >= 4 {
-                break
-            }
+            break
         }
     }
 
@@ -1979,7 +2589,7 @@ priv fn refine_curved_face_2to4(
         let v2w = if v_per { wrap_to_ref(tu.v2, tu.v0) } else { tu.v2 }
         let uc = (tu.u0 + u1w + u2w) / 3.0
         let vc = (tu.v0 + v1w + v2w) / 3.0
-        let .Ok(pc_surf) = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, uc, vc, curves3) else {
+        let .Ok(pc_surf) = fast_eval_surface_point(surf, uc, vc, curves3) else {
             continue
         }
         let p0 = positions[t.v0.to_u64()]
@@ -2003,6 +2613,8 @@ priv fn refine_curved_face_2to4(
             continue
         }
 
+        let ni0 = tris.len()
+        let ni1 = ni0 + 1
         tris[ti] = MeshTri { v0: t.v0, v1: t.v1, v2: mid_vid }
         tri_uvs[ti] = TriUv { u0: tu.u0, v0: tu.v0, u1: u1w, v1: v1w, u2: uc, v2: vc }
 
@@ -2011,13 +2623,33 @@ priv fn refine_curved_face_2to4(
 
         tris.push(MeshTri { v0: t.v2, v1: t.v0, v2: mid_vid })
         tri_uvs.push(TriUv { u0: u2w, v0: v2w, u1: tu.u0, v1: tu.v0, u2: uc, v2: vc })
+
+        dir_edge_to_tri.insert(directed_edge_key(t.v0, t.v1), ti)
+        dir_edge_to_tri.insert(directed_edge_key(t.v1, mid_vid), ti)
+        dir_edge_to_tri.insert(directed_edge_key(mid_vid, t.v0), ti)
+        dir_edge_to_tri.insert(directed_edge_key(t.v1, t.v2), ni0)
+        dir_edge_to_tri.insert(directed_edge_key(t.v2, mid_vid), ni0)
+        dir_edge_to_tri.insert(directed_edge_key(mid_vid, t.v1), ni0)
+        dir_edge_to_tri.insert(directed_edge_key(t.v2, t.v0), ni1)
+        dir_edge_to_tri.insert(directed_edge_key(t.v0, mid_vid), ni1)
+        dir_edge_to_tri.insert(directed_edge_key(mid_vid, t.v2), ni1)
+        if ti < del_dirty.len() { del_dirty[ti] = true }
+        while del_dirty.len() < tris.len() { del_dirty.push(true) }
         c_splits += 1
         modified = true
     }
     if modified {
-        let _ = delaunay_flip_curved_face_uv(
-            snap, face_idx, surf, curves3, boundary_keys, positions.view_of(), mut tris, mut tri_uvs, 6u64,
-        )
+        // Sweep any remaining dirty triangles (plus Phase 2 splits) up to 6 sweeps.
+        let has_dirty = false
+        for d_flag in del_dirty {
+            if d_flag { has_dirty = true; break }
+        }
+        if has_dirty {
+            let _ = delaunay_flip_curved_face_uv(
+                snap, face_idx, surf, curves3, boundary_keys, eff_deflection, su_face, sv_face,
+                positions.view_of(), mut tris, mut tri_uvs, mut dir_edge_to_tri, mut del_dirty, mut tri_settled, 6u64,
+            )
+        }
     }
 
     // Phase 3: Monotone watertight inversion eliminator — lifts remaining inverted triangles
@@ -2029,18 +2661,12 @@ priv fn refine_curved_face_2to4(
             let p3_changed = false
             let nt3 = tris.len()
             if nt3 >= max_tris || p3_budget >= 1024 { break }
-            // Build directed edge map for 2-to-4 splits on inverted triangles.
-            let used3: Vec<bool> = Vec.with_capacity(nt3)
+            // Lazily allocate `used3` and `de3` ONLY if an inverted triangle is actually encountered.
+            let used3: Vec<bool> = []
             let de3: Map<u64, u64> = Map.new()
-            for ti0 in 0..nt3 {
-                used3.push(false)
-                let tt = tris[ti0]
-                de3.insert(directed_edge_key(tt.v0, tt.v1), ti0)
-                de3.insert(directed_edge_key(tt.v1, tt.v2), ti0)
-                de3.insert(directed_edge_key(tt.v2, tt.v0), ti0)
-            }
+            let de3_built = false
             for ti in 0..nt3 {
-                if used3[ti] || p3_budget >= 1024 || tris.len() >= max_tris { continue }
+                if (ti < used3.len() && used3[ti]) || p3_budget >= 1024 || tris.len() >= max_tris { continue }
                 let t = tris[ti]
                 let tu = tri_uvs[ti]
                 let u1w = if u_per { wrap_to_ref(tu.u1, tu.u0) } else { tu.u1 }
@@ -2050,11 +2676,14 @@ priv fn refine_curved_face_2to4(
                 if !tri_is_inverted_3d_uv(snap, surf, face_idx, face_fwd_ref, positions.view_of(), t.v0, t.v1, t.v2, tu.u0, tu.v0, u1w, v1w, u2w, v2w) {
                     continue
                 }
+                if used3.is_empty() {
+                    for _i in 0..nt3 { used3.push(false) }
+                }
                 // Strategy A: 1-to-3 centroid Steiner lift (zero inversions on all 3 children).
                 let uc = (tu.u0 + u1w + u2w) / 3.0
                 let vc = (tu.v0 + v1w + v2w) / 3.0
                 let did_cent = false
-                if d2cnc_brep_core.curves_surfs.eval_surface_point(surf, uc, vc, curves3) is .Ok(pc_surf) {
+                if fast_eval_surface_point(surf, uc, vc, curves3) is .Ok(pc_surf) {
                     let mid_vid = positions.len().to_u32()
                     positions.push(pc_surf)
                     let ok3 = !tri_is_inverted_3d_uv(snap, surf, face_idx, face_fwd_ref, positions.view_of(), t.v0, t.v1, mid_vid, tu.u0, tu.v0, u1w, v1w, uc, vc)
@@ -2077,6 +2706,16 @@ priv fn refine_curved_face_2to4(
                     }
                 }
                 if did_cent { continue }
+
+                if !de3_built {
+                    for ti0 in 0..nt3 {
+                        let tt = tris[ti0]
+                        de3.insert(directed_edge_key(tt.v0, tt.v1), ti0)
+                        de3.insert(directed_edge_key(tt.v1, tt.v2), ti0)
+                        de3.insert(directed_edge_key(tt.v2, tt.v0), ti0)
+                    }
+                    de3_built = true
+                }
 
                 // Strategy B: 2-to-4 edge split on longest non-boundary edge if strictly fewer inversions.
                 let best_j: u64 = 99
@@ -2121,7 +2760,7 @@ priv fn refine_curved_face_2to4(
                 let (ud, vd) = tri_corner_uv(otu, (match_ek + 2) % 3)
                 let mu = 0.5 * (ua + ub)
                 let mv = 0.5 * (va + vb)
-                let .Ok(pm) = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, mu, mv, curves3) else { continue }
+                let .Ok(pm) = fast_eval_surface_point(surf, mu, mv, curves3) else { continue }
                 let oi_mu = mu + osh_u; let oi_mv = mv + osh_v
                 let oi_ub = ub + osh_u; let oi_vb = vb + osh_v
                 let oi_ua = ua + osh_u; let oi_va = va + osh_v
@@ -2151,8 +2790,12 @@ priv fn refine_curved_face_2to4(
                 }
             }
             if p3_changed {
+                dir_edge_to_tri = build_dir_edge_map(tris.view_of())
+                let all_dirty: Vec<bool> = Vec.with_capacity(tris.len())
+                for _i in 0..tris.len() { all_dirty.push(true) }
                 let _ = delaunay_flip_curved_face_uv(
-                    snap, face_idx, surf, curves3, boundary_keys, positions.view_of(), mut tris, mut tri_uvs, 6u64,
+                    snap, face_idx, surf, curves3, boundary_keys, eff_deflection, su_face, sv_face,
+                    positions.view_of(), mut tris, mut tri_uvs, mut dir_edge_to_tri, mut all_dirty, mut tri_settled, 6u64,
                 )
             } else {
                 break
@@ -2163,75 +2806,52 @@ priv fn refine_curved_face_2to4(
 }
 
 /// Computes area-weighted expected outward normal alignment and flips the entire face
-/// consistently if inverted relative to `eval.face_normal_at`.
+/// consistently if inverted relative to the exact outward surface normal, counting any
+/// remaining inverted triangles in the same single pass.
 priv fn orient_face_tris_consistently(
     snap: d2cnc_brep_core.topo.BrepSnapshot,
     surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
     face_idx: u32,
     positions: [d2cnc_brep_core.geom.Pt3],
     uv_by_vid: Map<u64, d2cnc_brep_core.geom.Pt2>,
+    tri_uvs: [TriUv],
     mut tris: Vec<MeshTri>,
     audit_inversions: bool,
 ) -> u32 {
-    if tris.is_empty() {
+    let nt = tris.len()
+    if nt == 0 {
         return 0u32
+    }
+    let face_fwd = match snap.get_face(face_idx.to_u64()) {
+        .Some(f) => f.forward
+        .None => true
     }
     let score: f64 = 0.0
+    let pos_inv: u32 = 0u32
+    let neg_inv: u32 = 0u32
     let (u_per, v_per) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
-
-    for t in tris {
-        let p0 = positions[t.v0.to_u64()]
-        let p1 = positions[t.v1.to_u64()]
-        let p2 = positions[t.v2.to_u64()]
-        let gn = p1.sub_pt(p0).cross(p2.sub_pt(p0))
-        if gn.norm() <= 1e-18 {
-            continue
+    let has_tri_uvs = tri_uvs.len() == nt
+    let is_plane = surf is .Plane { .. }
+    let plane_n = match surf {
+        .Plane { frame } => {
+            let raw_pn = frame.x_dir.cross(frame.y_dir)
+            let plen = raw_pn.norm()
+            let unit_pn = if plen > 1e-12 { raw_pn.scale(1.0 / plen) } else { frame.z_dir }
+            if face_fwd { unit_pn } else { unit_pn.neg() }
         }
-        let centroid = d2cnc_brep_core.geom.Pt3.new(
-            (p0.x + p1.x + p2.x) / 3.0,
-            (p0.y + p1.y + p2.y) / 3.0,
-            (p0.z + p1.z + p2.z) / 3.0,
-        )
-        let fn_opt: Option<d2cnc_brep_core.geom.Vec3> = match d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves(surf, snap.curves3.view_of(), centroid) {
-            .Ok(uv) => d2cnc_brep_core.eval.face_normal_at(snap, face_idx, uv.x, uv.y).ok()
-            .Err(_) => {
-                if uv_by_vid.lookup(t.v0.to_u64()) is .Some(uv0) {
-                    if uv_by_vid.lookup(t.v1.to_u64()) is .Some(uv1) {
-                        if uv_by_vid.lookup(t.v2.to_u64()) is .Some(uv2) {
-                            let x1 = if u_per { wrap_to_ref(uv1.x, uv0.x) } else { uv1.x }
-                            let x2 = if u_per { wrap_to_ref(uv2.x, uv0.x) } else { uv2.x }
-                            let y1 = if v_per { wrap_to_ref(uv1.y, uv0.y) } else { uv1.y }
-                            let y2 = if v_per { wrap_to_ref(uv2.y, uv0.y) } else { uv2.y }
-                            d2cnc_brep_core.eval.face_normal_at(
-                                snap,
-                                face_idx,
-                                (uv0.x + x1 + x2) / 3.0,
-                                (uv0.y + y1 + y2) / 3.0,
-                            ).ok()
-                        } else { .None }
-                    } else { .None }
-                } else { .None }
-            }
-        }
-        if fn_opt is .Some(fn_vec) {
-            score += gn.dot(fn_vec)
-        }
+        _ => d2cnc_brep_core.geom.Vec3.unit_z()
     }
-
-    if score < 0.0 {
-        for elem in mut tris {
-            let t = elem
-            elem = MeshTri { v0: t.v0, v1: t.v2, v2: t.v1 }
-        }
+    let analytic_fwd = match surf {
+        .Cylinder { frame, .. } => if frame.x_dir.cross(frame.y_dir).dot(frame.z_dir) < 0.0 { !face_fwd } else { face_fwd }
+        .Cone { frame, .. } => if frame.x_dir.cross(frame.y_dir).dot(frame.z_dir) < 0.0 { !face_fwd } else { face_fwd }
+        .Sphere { frame, .. } => if frame.x_dir.cross(frame.y_dir).dot(frame.z_dir) < 0.0 { !face_fwd } else { face_fwd }
+        .Torus { frame, .. } => if frame.x_dir.cross(frame.y_dir).dot(frame.z_dir) < 0.0 { !face_fwd } else { face_fwd }
+        _ => face_fwd
     }
+    let is_nurbs = surf is .NurbsSurf { .. }
 
-    if !audit_inversions {
-        return 0u32
-    }
-
-    // Count any remaining inverted triangles after consistent face orientation.
-    let inv_count: u32 = 0u32
-    for t in tris {
+    for ti in 0..nt {
+        let t = tris[ti]
         let p0 = positions[t.v0.to_u64()]
         let p1 = positions[t.v1.to_u64()]
         let p2 = positions[t.v2.to_u64()]
@@ -2240,22 +2860,89 @@ priv fn orient_face_tris_consistently(
         if gnorm <= 1e-18 {
             continue
         }
-        let centroid = d2cnc_brep_core.geom.Pt3.new(
-            (p0.x + p1.x + p2.x) / 3.0,
-            (p0.y + p1.y + p2.y) / 3.0,
-            (p0.z + p1.z + p2.z) / 3.0,
-        )
-        let fn_opt: Option<d2cnc_brep_core.geom.Vec3> = match d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves(surf, snap.curves3.view_of(), centroid) {
-            .Ok(uv) => d2cnc_brep_core.eval.face_normal_at(snap, face_idx, uv.x, uv.y).ok()
-            .Err(_) => .None
+        let fn_opt: Option<d2cnc_brep_core.geom.Vec3> = if is_plane {
+            .Some(plane_n)
+        } else {
+            let centroid = d2cnc_brep_core.geom.Pt3.new(
+                (p0.x + p1.x + p2.x) / 3.0,
+                (p0.y + p1.y + p2.y) / 3.0,
+                (p0.z + p1.z + p2.z) / 3.0,
+            )
+            if analytic_outward_normal(surf, analytic_fwd, centroid) is .Some(av) {
+                let alen = av.norm()
+                if alen > 1e-12 { .Some(av.scale(1.0 / alen)) } else { .None }
+            } else if is_nurbs && has_tri_uvs {
+                let tu = tri_uvs[ti]
+                let um = (tu.u0 + tu.u1 + tu.u2) / 3.0
+                let vm = (tu.v0 + tu.v1 + tu.v2) / 3.0
+                let n0_opt = fast_nurbs_normal_uv(surf, face_fwd, um, vm)
+                match n0_opt {
+                    .Some(n0) => {
+                        if gn.dot(n0).abs() < 0.25 * gnorm {
+                            let seed_uv = d2cnc_brep_core.geom.Pt2.new(um, vm)
+                            if d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves_seeded(surf, snap.curves3.view_of(), centroid, .Some(seed_uv)) is .Ok(cuv) {
+                                if fast_nurbs_normal_uv(surf, face_fwd, cuv.x, cuv.y) is .Some(nc) {
+                                    .Some(nc)
+                                } else { .Some(n0) }
+                            } else { .Some(n0) }
+                        } else { .Some(n0) }
+                    }
+                    .None => {
+                        match d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves_seeded(surf, snap.curves3.view_of(), centroid, .Some(d2cnc_brep_core.geom.Pt2.new(um, vm))) {
+                            .Ok(uv) => fast_face_normal_uv(snap, surf, face_idx, face_fwd, uv.x, uv.y)
+                            .Err(_) => .None
+                        }
+                    }
+                }
+            } else {
+                match d2cnc_brep_core.curves_surfs.inverse_surface_uv_with_curves(surf, snap.curves3.view_of(), centroid) {
+                    .Ok(uv) => fast_face_normal_uv(snap, surf, face_idx, face_fwd, uv.x, uv.y)
+                    .Err(_) => {
+                        if uv_by_vid.lookup(t.v0.to_u64()) is .Some(uv0) {
+                            if uv_by_vid.lookup(t.v1.to_u64()) is .Some(uv1) {
+                                if uv_by_vid.lookup(t.v2.to_u64()) is .Some(uv2) {
+                                    let x1 = if u_per { wrap_to_ref(uv1.x, uv0.x) } else { uv1.x }
+                                    let x2 = if u_per { wrap_to_ref(uv2.x, uv0.x) } else { uv2.x }
+                                    let y1 = if v_per { wrap_to_ref(uv1.y, uv0.y) } else { uv1.y }
+                                    let y2 = if v_per { wrap_to_ref(uv2.y, uv0.y) } else { uv2.y }
+                                    fast_face_normal_uv(
+                                        snap,
+                                        surf,
+                                        face_idx,
+                                        face_fwd,
+                                        (uv0.x + x1 + x2) / 3.0,
+                                        (uv0.y + y1 + y2) / 3.0,
+                                    )
+                                } else { .None }
+                            } else { .None }
+                        } else { .None }
+                    }
+                }
+            }
         }
         if fn_opt is .Some(fn_vec) {
-            if gn.dot(fn_vec) < -1e-6 * gnorm {
-                inv_count += 1u32
+            let dp = gn.dot(fn_vec)
+            score += dp
+            if audit_inversions {
+                let thresh = 1e-6 * gnorm
+                if dp < -thresh {
+                    pos_inv += 1u32
+                } else if dp > thresh {
+                    neg_inv += 1u32
+                }
             }
         }
     }
-    inv_count
+
+    if score < 0.0 {
+        for elem in mut tris {
+            let t = elem
+            elem = MeshTri { v0: t.v0, v1: t.v2, v2: t.v1 }
+        }
+        if audit_inversions { neg_inv } else { 0u32 }
+    } else {
+        if audit_inversions { pos_inv } else { 0u32 }
+    }
 }
 
 /// Returns isometric `(su, sv)` scaling factors so UV ear clipping optimizes true 3D triangle
@@ -2558,70 +3245,108 @@ priv fn bboxes_overlap_2d(
     !(b_max_x < a_min_x - 1e-6 || b_min_x > a_max_x + 1e-6 || b_max_y < a_min_y - 1e-6 || b_min_y > a_max_y + 1e-6)
 }
 
-/// Returns `true` if `tri` on a periodic curved surface creates an interior triangle spanning
-/// an excessively wide angular chord (`> max(1.2 rad, 1.5 * max_boundary_edge_ang)`) — e.g.
-/// greedy ear-clipping shooting a 180° chord straight across the open center of a toroidal ring.
-priv fn tri_has_excessive_periodic_chord(
+/// Returns `true` if `tri` on a curved surface creates an interior triangle spanning an
+/// excessively wide angular chord (`> max(1.2 rad, 1.5 * max_boundary_edge_ang)`) OR an
+/// excessive 3D surface midpoint deviation (`dist(S(mid_uv), 0.5*(P0+P1)) > 0.45mm` on a long
+/// interior chord — e.g. ear-clipping shooting a chord straight across a wavy NURBS fillet
+/// ribbon, toroidal ring, or spherical cap).
+priv fn tri_has_excessive_curved_chord(
     outer: [d2cnc_brep_core.geom.Pt2],
     holes: [Vec<d2cnc_brep_core.geom.Pt2>],
     tri: d2cnc_brep_core.quadrature.UvTriangulation,
     surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    curves3: [d2cnc_brep_core.curves_surfs.Curve3Geom],
+    positions: [d2cnc_brep_core.geom.Pt3],
+    uv_to_vid: [u32],
     inv_su: f64,
     inv_sv: f64,
 ) -> bool {
-    let (u_per, v_per) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
-    if !u_per && !v_per {
+    if surf is .Plane { .. } {
         return false
     }
-    let max_bnd = 0.0
-    let n0 = outer.len()
-    for i in 0..n0 {
-        let a = outer[i]
-        let b = outer[(i + 1) % n0]
-        if u_per {
-            let du = (b.x - a.x).abs() * inv_su
-            if du > max_bnd { max_bnd = du }
-        }
-        if v_per {
-            let dv = (b.y - a.y).abs() * inv_sv
-            if dv > max_bnd { max_bnd = dv }
-        }
-    }
-    for hi in 0..holes.len() {
-        let h = holes[hi]
-        let hn = h.len()
-        for i in 0..hn {
-            let a = h[i]
-            let b = h[(i + 1) % hn]
+    let (u_per, v_per) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
+    let v_ang = v_per || (surf is .Sphere { .. })
+    if u_per || v_ang {
+        let max_bnd = 0.0
+        let n0 = outer.len()
+        for i in 0..n0 {
+            let a = outer[i]
+            let b = outer[(i + 1) % n0]
             if u_per {
                 let du = (b.x - a.x).abs() * inv_su
                 if du > max_bnd { max_bnd = du }
             }
-            if v_per {
+            if v_ang {
                 let dv = (b.y - a.y).abs() * inv_sv
                 if dv > max_bnd { max_bnd = dv }
             }
         }
-    }
-    let ang_limit = std.f64.max(1.2, max_bnd * 1.5)
-    for t in tri.triangles {
-        let p0 = tri.points[t.i0.to_u64()]
-        let p1 = tri.points[t.i1.to_u64()]
-        let p2 = tri.points[t.i2.to_u64()]
-        if u_per {
-            let du0 = (p1.x - p0.x).abs() * inv_su
-            let du1 = (p2.x - p1.x).abs() * inv_su
-            let du2 = (p0.x - p2.x).abs() * inv_su
-            if du0 > ang_limit || du1 > ang_limit || du2 > ang_limit {
-                return true
+        for hi in 0..holes.len() {
+            let h = holes[hi]
+            let hn = h.len()
+            for i in 0..hn {
+                let a = h[i]
+                let b = h[(i + 1) % hn]
+                if u_per {
+                    let du = (b.x - a.x).abs() * inv_su
+                    if du > max_bnd { max_bnd = du }
+                }
+                if v_ang {
+                    let dv = (b.y - a.y).abs() * inv_sv
+                    if dv > max_bnd { max_bnd = dv }
+                }
             }
         }
-        if v_per {
-            let dv0 = (p1.y - p0.y).abs() * inv_sv
-            let dv1 = (p2.y - p1.y).abs() * inv_sv
-            let dv2 = (p0.y - p2.y).abs() * inv_sv
-            if dv0 > ang_limit || dv1 > ang_limit || dv2 > ang_limit {
-                return true
+        let ang_limit = std.f64.max(1.2, max_bnd * 1.5)
+        for t in tri.triangles {
+            let p0 = tri.points[t.i0.to_u64()]
+            let p1 = tri.points[t.i1.to_u64()]
+            let p2 = tri.points[t.i2.to_u64()]
+            if u_per {
+                let du0 = (p1.x - p0.x).abs() * inv_su
+                let du1 = (p2.x - p1.x).abs() * inv_su
+                let du2 = (p0.x - p2.x).abs() * inv_su
+                if du0 > ang_limit || du1 > ang_limit || du2 > ang_limit {
+                    return true
+                }
+            }
+            if v_ang {
+                let dv0 = (p1.y - p0.y).abs() * inv_sv
+                let dv1 = (p2.y - p1.y).abs() * inv_sv
+                let dv2 = (p0.y - p2.y).abs() * inv_sv
+                if dv0 > ang_limit || dv1 > ang_limit || dv2 > ang_limit {
+                    return true
+                }
+            }
+        }
+    }
+    // Check 3D surface midpoint deviation on long interior chords (catches wavy NURBS ribbons
+    // and non-periodic curved patches where 2D UV ear-clipping bridges across lobes/teeth).
+    let is_freeform = (surf is .NurbsSurf { .. }) || (surf is .Extrusion { .. }) || (surf is .Revolution { .. })
+    if is_freeform && !uv_to_vid.is_empty() && !positions.is_empty() {
+        let nv_map = uv_to_vid.len()
+        let np_pos = positions.len()
+        for t in tri.triangles {
+            let ids: [u64; 3] = [t.i0.to_u64(), t.i1.to_u64(), t.i2.to_u64()]
+            for j in 0..3u64 {
+                let ia = ids[j]
+                let ib = ids[(j + 1) % 3]
+                if ia >= nv_map || ib >= nv_map { continue }
+                let va = uv_to_vid[ia].to_u64()
+                let vb = uv_to_vid[ib].to_u64()
+                if va >= np_pos || vb >= np_pos { continue }
+                let pa3 = positions[va]
+                let pb3 = positions[vb]
+                if pa3.distance(pb3) <= 2.0 { continue }
+                let pa2 = tri.points[ia]
+                let pb2 = tri.points[ib]
+                let mu = 0.5 * (pa2.x + pb2.x) * inv_su
+                let mv = 0.5 * (pa2.y + pb2.y) * inv_sv
+                if d2cnc_brep_core.curves_surfs.eval_surface_point(surf, mu, mv, curves3) is .Ok(pm) {
+                    if pm.distance(d2cnc_brep_core.geom.Pt3.lerp(pa3, pb3, 0.5)) > 0.45 {
+                        return true
+                    }
+                }
             }
         }
     }
@@ -2645,7 +3370,9 @@ priv fn triangulate_uv_with_holes_scaled(
     if holes.is_empty() {
         let empty_h: [Vec<d2cnc_brep_core.geom.Pt2>] = []
         if d2cnc_brep_core.quadrature.triangulate_uv_polygon(outer, []) is .Ok(tri) {
-            if verify_uv_tri_homology(outer, empty_h, tri, forbid_zero_area, use_3d, surf, curves3, positions, uv_to_vid, inv_su, inv_sv) {
+            if verify_uv_tri_homology(outer, empty_h, tri, forbid_zero_area, use_3d, surf, curves3, positions, uv_to_vid, inv_su, inv_sv)
+                && (!use_3d || !tri_has_excessive_curved_chord(outer, empty_h, tri, surf, curves3, positions, uv_to_vid, inv_su, inv_sv))
+            {
                 return .Ok(tri)
             }
         }
@@ -2684,7 +3411,7 @@ priv fn triangulate_uv_with_holes_scaled(
         let copy_holes_1 = clone_hole_vecs(holes.view_of())
         if d2cnc_brep_core.quadrature.triangulate_uv_polygon(outer, copy_holes_1) is .Ok(tri) {
             if verify_uv_tri_homology(outer, holes.view_of(), tri, forbid_zero_area, use_3d, surf, curves3, positions, uv_to_vid, inv_su, inv_sv)
-                && (!use_3d || !tri_has_excessive_periodic_chord(outer, holes.view_of(), tri, surf, inv_su, inv_sv))
+                && (!use_3d || !tri_has_excessive_curved_chord(outer, holes.view_of(), tri, surf, curves3, positions, uv_to_vid, inv_su, inv_sv))
             {
                 return .Ok(tri)
             }
@@ -2757,7 +3484,9 @@ priv fn triangulate_uv_with_holes_scaled(
     if kept_holes.is_empty() {
         let empty_h2: [Vec<d2cnc_brep_core.geom.Pt2>] = []
         if d2cnc_brep_core.quadrature.triangulate_uv_polygon(outer, []) is .Ok(tri) {
-            if verify_uv_tri_homology(outer, empty_h2, tri, forbid_zero_area, eff_use_3d, surf, curves3, positions, uv_to_vid, inv_su, inv_sv) {
+            if verify_uv_tri_homology(outer, empty_h2, tri, forbid_zero_area, eff_use_3d, surf, curves3, positions, uv_to_vid, inv_su, inv_sv)
+                && (!eff_use_3d || !tri_has_excessive_curved_chord(outer, empty_h2, tri, surf, curves3, positions, uv_to_vid, inv_su, inv_sv))
+            {
                 return .Ok(tri)
             }
         }
@@ -2770,7 +3499,7 @@ priv fn triangulate_uv_with_holes_scaled(
     let copy_holes_2 = clone_hole_vecs(kept_holes.view_of())
     if d2cnc_brep_core.quadrature.triangulate_uv_polygon(outer, copy_holes_2) is .Ok(tri) {
         if verify_uv_tri_homology(outer, kept_holes.view_of(), tri, forbid_zero_area, eff_use_3d, surf, curves3, positions, uv_to_vid, inv_su, inv_sv)
-            && (!eff_use_3d || !tri_has_excessive_periodic_chord(outer, kept_holes.view_of(), tri, surf, inv_su, inv_sv))
+            && (!eff_use_3d || !tri_has_excessive_curved_chord(outer, kept_holes.view_of(), tri, surf, curves3, positions, uv_to_vid, inv_su, inv_sv))
         {
             return .Ok(tri)
         }
@@ -2798,7 +3527,7 @@ priv fn triangulate_uv_with_holes_scaled(
                 triangles: tri.triangles,
             }
             if verify_uv_tri_homology(outer, kept_holes.view_of(), cand, forbid_zero_area, eff_use_3d, surf, curves3, positions, uv_to_vid, inv_su, inv_sv)
-                && (!eff_use_3d || !tri_has_excessive_periodic_chord(outer, kept_holes.view_of(), cand, surf, inv_su, inv_sv))
+                && (!eff_use_3d || !tri_has_excessive_curved_chord(outer, kept_holes.view_of(), cand, surf, curves3, positions, uv_to_vid, inv_su, inv_sv))
             {
                 return .Ok(cand)
             }
@@ -2879,7 +3608,10 @@ priv fn try_zip_strict_positive_strip_axis(
     if bot.len() < 2 || top.len() < 2 || bot.len() + top.len() != n + 2 {
         return .None
     }
-    let mono_eps = 1e-9
+    let p_lo_m = if major_is_x { points[ring[i_lo].to_u64()].x } else { points[ring[i_lo].to_u64()].y }
+    let p_hi_m = if major_is_x { points[ring[i_hi].to_u64()].x } else { points[ring[i_hi].to_u64()].y }
+    let m_span = (p_hi_m - p_lo_m).abs()
+    let mono_eps = std.f64.max(1e-7, 2e-4 * m_span)
     for i in 1..bot.len() {
         let p0 = points[bot[i - 1].to_u64()]; let p1 = points[bot[i].to_u64()]
         let m0 = if major_is_x { p0.x } else { p0.y }
@@ -2907,11 +3639,29 @@ priv fn try_zip_strict_positive_strip_axis(
         } else if !can_a {
             false
         } else {
+            let pa_c = points[bot[a].to_u64()]
+            let pb_c = points[top[b].to_u64()]
             let pa_n = points[bot[a + 1].to_u64()]
             let pb_n = points[top[b + 1].to_u64()]
+            let ma_c = if major_is_x { pa_c.x } else { pa_c.y }
+            let mb_c = if major_is_x { pb_c.x } else { pb_c.y }
             let ma_n = if major_is_x { pa_n.x } else { pa_n.y }
             let mb_n = if major_is_x { pb_n.x } else { pb_n.y }
-            ma_n <= mb_n
+            if ma_c >= p_hi_m - mono_eps && mb_c < p_hi_m - mono_eps {
+                // Drain vertical right end-cap on `bot` before `top` steps onto `p_hi_m`.
+                true
+            } else if mb_c >= p_hi_m - mono_eps && ma_c < p_hi_m - mono_eps {
+                // Drain vertical right end-cap on `top` before `bot` steps onto `p_hi_m`.
+                false
+            } else if ma_c <= p_lo_m + mono_eps && mb_n <= p_lo_m + mono_eps && ma_n > p_lo_m + mono_eps {
+                // Step `bot` off vertical left end-cap first so `top` fans with positive area.
+                true
+            } else if mb_c <= p_lo_m + mono_eps && ma_n <= p_lo_m + mono_eps && mb_n > p_lo_m + mono_eps {
+                // Step `top` off vertical left end-cap first so `bot` fans with positive area.
+                false
+            } else {
+                ma_n <= mb_n
+            }
         }
         let emitted = false
         for attempt in 0..2u64 {
@@ -2934,7 +3684,7 @@ priv fn try_zip_strict_positive_strip_axis(
                 + d2cnc_brep_core.geom.Pt2.distance_sq(p1, p2)
                 + d2cnc_brep_core.geom.Pt2.distance_sq(p2, p0)
             let ok_3d = if use_3d {
-                tri_param_normal_align_3d(surf, curves3, positions, uv_to_vid, inv_su, inv_sv, points, i0, i1, i2) > 0.05
+                tri_param_normal_align_3d(surf, curves3, positions, uv_to_vid, inv_su, inv_sv, points, i0, i1, i2) > -0.02
             } else { true }
             if o > 1e-10 * l2 && ok_3d {
                 tris.push(d2cnc_brep_core.quadrature.UvTri { i0, i1, i2 })
@@ -3123,8 +3873,9 @@ priv fn bridge_and_earclip_multi_dir(
         let fb0_align = -2.0
         let fb0_q = -1.0
         // Pass 0: best-conditioned strictly CCW empty ear (3D-aligned `align3d > 0.05` strictly
-        // preferred over flat rim ears!). Round-robin first-fit for `align3d > 0.2` when n > 256.
-        let use_rr = n > 256
+        // preferred over flat rim ears!). Round-robin first-fit only for very large loops (`n > 1024`)
+        // with strictly low diagonal sagitta (`diag_sag < 0.08`).
+        let use_rr = n > 1024
         let start_p = if use_rr { scan_cursor % n } else { 0u64 }
         for step in 0..n {
             let pos = if use_rr { (start_p + step) % n } else { step }
@@ -3170,6 +3921,7 @@ priv fn bridge_and_earclip_multi_dir(
                 } else { 1.0 }
                 let ear_ang = if use_3d {
                     let (u_per_e, v_per_e) = d2cnc_brep_core.curves_surfs.surface_periodic_uv(surf)
+                    let v_ang_e = v_per_e || (surf is .Sphere { .. })
                     let ma = 0.0
                     if u_per_e {
                         let du0 = (b.x - a.x).abs() * inv_su
@@ -3179,7 +3931,7 @@ priv fn bridge_and_earclip_multi_dir(
                         if du1 > ma { ma = du1 }
                         if du2 > ma { ma = du2 }
                     }
-                    if v_per_e {
+                    if v_ang_e {
                         let dv0 = (b.y - a.y).abs() * inv_sv
                         let dv1 = (c.y - b.y).abs() * inv_sv
                         let dv2 = (a.y - c.y).abs() * inv_sv
@@ -3189,12 +3941,32 @@ priv fn bridge_and_earclip_multi_dir(
                     }
                     ma
                 } else { 0.0 }
+                let diag_sag = if use_3d && !uv_to_vid.is_empty() && !positions.is_empty() {
+                    let ip = prev.to_u64()
+                    let inx = next.to_u64()
+                    if ip < uv_to_vid.len() && inx < uv_to_vid.len() {
+                        let vp = uv_to_vid[ip].to_u64()
+                        let vnx = uv_to_vid[inx].to_u64()
+                        if vp < positions.len() && vnx < positions.len() {
+                            let pa3 = positions[vp]
+                            let pc3 = positions[vnx]
+                            if pa3.distance(pc3) > 0.6 {
+                                let mu = 0.5 * (a.x + c.x) * inv_su
+                                let mv = 0.5 * (a.y + c.y) * inv_sv
+                                if d2cnc_brep_core.curves_surfs.eval_surface_point(surf, mu, mv, curves3) is .Ok(pm) {
+                                    pm.distance(d2cnc_brep_core.geom.Pt3.lerp(pa3, pc3, 0.5))
+                                } else { 0.0 }
+                            } else { 0.0 }
+                        } else { 0.0 }
+                    } else { 0.0 }
+                } else { 0.0 }
                 if !use_3d || align3d > 0.05 {
-                    if use_rr && q > 0.06 && (!use_3d || (align3d > 0.25 && ear_ang < 0.45)) {
+                    if use_rr && q > 0.06 && (!use_3d || (align3d > 0.25 && ear_ang < 0.45 && diag_sag < 0.08)) {
                         found = true; best_pos = pos; scan_cursor = pos; break
                     }
                     let score_q = if use_3d {
-                        (q * (0.25 + 0.75 * align3d)) / (1.0 + 8.0 * ear_ang * ear_ang)
+                        let sag_pen = 1.0 + 25.0 * diag_sag * diag_sag
+                        (q * (0.25 + 0.75 * align3d)) / ((1.0 + 8.0 * ear_ang * ear_ang) * sag_pen)
                     } else {
                         q
                     }
@@ -3600,6 +4372,19 @@ priv fn try_tessellate_nurbs_ruled_ribbon(
     stitch_open_chains(a_raw.view_of(), a_ts.view_of(), b_vids.view_of(), b_ts.view_of(), mut out_tris)
     if out_tris.is_empty() {
         return .None
+    }
+    // If either rail is curved (`u_deg > 1 || v_deg > 1`) and stitching produced long diagonals
+    // (`> 8.0mm`) across a wide curved ruled patch, fall through to explicit UV triangulation +
+    // curved 2-to-4 sagitta refinement so warped rulings never exceed chord deflection.
+    if u_deg > 1u8 || v_deg > 1u8 {
+        for t in out_tris {
+            let p0 = positions[t.v0.to_u64()]
+            let p1 = positions[t.v1.to_u64()]
+            let p2 = positions[t.v2.to_u64()]
+            if p0.distance(p1) > 8.0 || p1.distance(p2) > 8.0 || p2.distance(p0) > 8.0 {
+                return .None
+            }
+        }
     }
     .Some((out_tris, Map.new()))
 }
@@ -4373,190 +5158,6 @@ priv fn triangulate_explicit_uv_face(
 /// Opens a seam-less periodic band with interior hole loops along a seam connecting existing
 /// vertices `a_vids[a_seam]` and `b_vids[b_seam]` strictly avoiding all holes, keeping
 /// identical vertex IDs along both sides of the artificial seam so `open_boundary_edges == 0`.
-/// Tests if `(u, v)` on a periodic-U surface lies inside any hole loop, unwrapping modulo `2*PI`.
-priv fn pt_in_any_periodic_hole(
-    u: f64,
-    v: f64,
-    holes: [LoopChain],
-) -> bool {
-    for hi in 0..holes.len() {
-        let lp = holes[hi]
-        if lp.vids.len() < 3 { continue }
-        if v < lp.v_min - 1e-6 || v > lp.v_max + 1e-6 { continue }
-        // Guard against a closed hole whose seam crossing left a 2*PI jump in `uvs`:
-        // continuously unwrap relative to vertex 0 if bbox spans > PI.
-        let use_unwrap = (lp.u_max - lp.u_min) > std.f64.PI
-        if !use_unwrap {
-            let shifts: [f64; 3] = [u - std.f64.TAU, u, u + std.f64.TAU]
-            for s_i in 0..3u64 {
-                let us = shifts[s_i]
-                if us < lp.u_min - 1e-6 || us > lp.u_max + 1e-6 { continue }
-                if pt_in_poly_2d(d2cnc_brep_core.geom.Pt2.new(us, v), lp.uvs.view_of()) {
-                    return true
-                }
-            }
-        } else {
-            let uw: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(lp.uvs.len())
-            let u_lo = lp.uvs[0].x; let u_hi = lp.uvs[0].x
-            uw.push(lp.uvs[0])
-            for k in 1..lp.uvs.len() {
-                let ux = wrap_to_ref(lp.uvs[k].x, uw[k - 1].x)
-                if ux < u_lo { u_lo = ux }
-                if ux > u_hi { u_hi = ux }
-                uw.push(d2cnc_brep_core.geom.Pt2.new(ux, lp.uvs[k].y))
-            }
-            let shifts: [f64; 3] = [u - std.f64.TAU, u, u + std.f64.TAU]
-            for s_i in 0..3u64 {
-                let us = shifts[s_i]
-                if us < u_lo - 1e-6 || us > u_hi + 1e-6 { continue }
-                if pt_in_poly_2d(d2cnc_brep_core.geom.Pt2.new(us, v), uw.view_of()) {
-                    return true
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Tests if `(u, v)` lies inside a full-360° seam-slit outer loop using modulo-`2*PI` vertical
-/// scanline parity — automatically carves out seam-merged pockets (e.g. Bay 90° on `f6`/`f828`!)
-/// while keeping the surrounding cylinder/cone band solid.
-priv fn inside_spanning_outer_loop_v(
-    u: f64,
-    v: f64,
-    outer_lp: LoopChain,
-) -> bool {
-    let n = outer_lp.uvs.len()
-    if n < 3u64 { return true }
-    // Evaluate parity at the single periodic shift closest to `outer_lp`'s center so a
-    // spanning loop slightly wider than 2*PI never double-counts seam-overlap crossings!
-    let u_mid = 0.5 * (outer_lp.u_min + outer_lp.u_max)
-    let us = wrap_to_ref(u, u_mid)
-    let cross_cnt: u64 = 0u64
-    for i in 0..n {
-        let a = outer_lp.uvs[i]
-        let b = outer_lp.uvs[(i + 1u64) % n]
-        let bx = wrap_to_ref(b.x, a.x)
-        if (bx - a.x).abs() > std.f64.PI || (bx - a.x).abs() < 1e-10 { continue }
-        let crosses = (a.x <= us && us < bx) || (bx <= us && us < a.x)
-        if crosses {
-            let t = (us - a.x) / (bx - a.x)
-            let vy = a.y + t * (b.y - a.y)
-            if vy < v {
-                cross_cnt += 1u64
-            }
-        }
-    }
-    (cross_cnt % 2u64) == 1u64
-}
-
-/// Emits a clean modulo-`2*PI` UV scanline grid for a multi-hole periodic `Cylinder`/`Cone`
-/// band in preview mode — eliminates wide horizontal chord fans (e.g. `f828` `22,531 -> 1,724 mm2`)
-/// and cuts preview runtime by ~3-5x while keeping every hole crisp and open.
-priv fn emit_periodic_band_scanline_grid(
-    snap: d2cnc_brep_core.topo.BrepSnapshot,
-    face_idx: u32,
-    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
-    v_a: f64,
-    v_b: f64,
-    holes: [LoopChain],
-    outer_slp: Option<LoopChain>,
-    mut positions: Vec<d2cnc_brep_core.geom.Pt3>,
-) -> Result<Vec<MeshTri>, d2cnc_brep_core.error.CadError> {
-    let v_lo = if v_a <= v_b { v_a } else { v_b }
-    let v_hi = if v_a <= v_b { v_b } else { v_a }
-    if v_hi <= v_lo + 1e-9 {
-        return .Ok([])
-    }
-    let nh = holes.len()
-    let n_u: u64 = if nh == 0u64 { 48u64 } else if nh >= 16u64 { 112u64 } else if nh >= 4u64 { 80u64 } else { 48u64 }
-    let n_v: u64 = if nh == 0u64 { 10u64 } else if nh >= 16u64 { 40u64 } else if nh >= 4u64 { 28u64 } else { 16u64 }
-    let du = std.f64.TAU / n_u.to_f64()
-    let dv = (v_hi - v_lo) / n_v.to_f64()
-
-    // Lazy vertex grid (`u32.MAX` = unallocated) so interior hole cells emit zero stray vertices.
-    let stride = n_v + 1u64
-    let g_vids: Vec<u32> = Vec.with_capacity(n_u * stride)
-    for _ in 0..(n_u * stride) {
-        g_vids.push(0xFFFFFFFFu32)
-    }
-
-    let tris: Vec<MeshTri> = []
-    let need_flip = false
-    let orient_done = false
-    let use_outer_parity = match outer_slp {
-        .Some(olp) => {
-            // Only apply vertical scanline parity when the spanning outer loop actually has
-            // interior vertices (seam-merged pocket like Bay 90° on f6/f828), skipping simple
-            // two-ring frustum/cylinder outer bands (e.g. f42, f31) where all holes are separate!
-            let dv_tot = v_hi - v_lo
-            let margin = 0.05 * dv_tot
-            let has_int = false
-            for p in olp.uvs {
-                if p.y > v_lo + margin && p.y < v_hi - margin {
-                    has_int = true
-                    break
-                }
-            }
-            has_int && !holes.is_empty()
-        }
-        .None => false,
-    }
-    for iu in 0..n_u {
-        let iu_n = (iu + 1u64) % n_u
-        let u_c = (iu.to_f64() + 0.5) * du
-        for iv in 0..n_v {
-            let v_c = v_lo + (iv.to_f64() + 0.5) * dv
-            if use_outer_parity {
-                if outer_slp is .Some(olp) {
-                    if !inside_spanning_outer_loop_v(u_c, v_c, olp) {
-                        continue
-                    }
-                }
-            }
-            if pt_in_any_periodic_hole(u_c, v_c, holes) {
-                continue
-            }
-            let k00 = iu * stride + iv
-            let k10 = iu_n * stride + iv
-            let k11 = iu_n * stride + (iv + 1u64)
-            let k01 = iu * stride + (iv + 1u64)
-            let ks: [u64; 4] = [k00, k10, k11, k01]
-            let us: [f64; 4] = [iu.to_f64() * du, iu_n.to_f64() * du, iu_n.to_f64() * du, iu.to_f64() * du]
-            let vs: [f64; 4] = [v_lo + iv.to_f64() * dv, v_lo + iv.to_f64() * dv, v_lo + (iv + 1u64).to_f64() * dv, v_lo + (iv + 1u64).to_f64() * dv]
-            let vids: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
-            for c in 0..4u64 {
-                let cur = g_vids[ks[c]]
-                if cur == 0xFFFFFFFFu32 {
-                    let pt = d2cnc_brep_core.curves_surfs.eval_surface_point(surf, us[c], vs[c], snap.curves3.view_of())?
-                    cur = positions.len().to_u32()
-                    positions.push(pt)
-                    g_vids[ks[c]] = cur
-                }
-                vids[c] = cur
-            }
-            if !orient_done {
-                let p0 = positions[vids[0].to_u64()]
-                let p1 = positions[vids[1].to_u64()]
-                let p2 = positions[vids[2].to_u64()]
-                let gn = p1.sub_pt(p0).cross(p2.sub_pt(p0))
-                if d2cnc_brep_core.eval.face_normal_at(snap, face_idx, u_c, v_c) is .Ok(fn_v) {
-                    need_flip = gn.dot(fn_v) < 0.0
-                    orient_done = true
-                }
-            }
-            if need_flip {
-                tris.push(MeshTri { v0: vids[0], v1: vids[2], v2: vids[1] })
-                tris.push(MeshTri { v0: vids[0], v1: vids[3], v2: vids[2] })
-            } else {
-                tris.push(MeshTri { v0: vids[0], v1: vids[1], v2: vids[2] })
-                tris.push(MeshTri { v0: vids[0], v1: vids[2], v2: vids[3] })
-            }
-        }
-    }
-    .Ok(tris)
-}
-
 priv fn triangulate_periodic_band_with_holes(
     surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
     curves3: [d2cnc_brep_core.curves_surfs.Curve3Geom],
@@ -5535,6 +6136,322 @@ priv fn try_tessellate_polar_sphere_sector(
     .Some((out_tris, uv_map))
 }
 
+/// Conformal stereographic Delaunay tessellator for spherical patches lying strictly inside
+/// an open hemisphere (`dot(q, d_avg) > 0.05` for all boundary vertices). Eliminates ALL
+/// parametric `(u, v)` pole (`v = ±PI/2`) and `u = ±PI` seam singularities on pole-enclosing
+/// spherical corner fillets and caps while preserving exact shared boundary vertices.
+priv fn try_tessellate_sphere_stereographic(
+    surf: d2cnc_brep_core.curves_surfs.SurfaceGeom,
+    loops: [LoopChain],
+    eff_deflection: f64,
+    eff_angle: f64,
+    mut positions: Vec<d2cnc_brep_core.geom.Pt3>,
+    preview_mode: bool,
+) -> Option<(Vec<MeshTri>, Map<u64, d2cnc_brep_core.geom.Pt2>)> {
+    let (origin, radius): (d2cnc_brep_core.geom.Pt3, f64) = match surf {
+        .Sphere { frame, radius } => (frame.origin, radius)
+        _ => { return .None }
+    }
+    if radius <= 1e-6 || loops.is_empty() {
+        return .None
+    }
+
+    // 1. Compute average outward unit direction across all boundary loop vertices.
+    let dx_sum: f64 = 0.0
+    let dy_sum: f64 = 0.0
+    let dz_sum: f64 = 0.0
+    let v_cnt: u64 = 0u64
+    for lp in loops {
+        for vid in lp.vids {
+            let p = positions[vid.to_u64()]
+            let dv = p.sub_pt(origin)
+            let dn = dv.norm()
+            if dn <= 1e-9 { return .None }
+            dx_sum += dv.x / dn
+            dy_sum += dv.y / dn
+            dz_sum += dv.z / dn
+            v_cnt += 1u64
+        }
+    }
+    if v_cnt < 3u64 { return .None }
+    let avg_len = std.f64.sqrt(dx_sum * dx_sum + dy_sum * dy_sum + dz_sum * dz_sum)
+    if avg_len <= 1e-6 { return .None }
+    let d_avg = d2cnc_brep_core.geom.Vec3.new(dx_sum / avg_len, dy_sum / avg_len, dz_sum / avg_len)
+
+    // Verify all boundary vertices stay strictly away from the antipodal singularity `-d_avg`
+    // (`dot(q, d_avg) > -0.5` => within `< 120 deg` of `d_avg`, so `1 + z > 0.5`, smooth & conformal).
+    for lp in loops {
+        for vid in lp.vids {
+            let dv = positions[vid.to_u64()].sub_pt(origin)
+            let dn = dv.norm()
+            if dn <= 1e-9 { return .None }
+            let q = d2cnc_brep_core.geom.Vec3.new(dv.x / dn, dv.y / dn, dv.z / dn)
+            if q.dot(d_avg) <= -0.5 { return .None }
+        }
+    }
+
+    // Build right-handed orthonormal frame `(e1, e2, d_avg)` with `e1 x e2 = +d_avg`.
+    let ref_v = if d_avg.x.abs() < 0.9 {
+        d2cnc_brep_core.geom.Vec3.new(1.0, 0.0, 0.0)
+    } else {
+        d2cnc_brep_core.geom.Vec3.new(0.0, 1.0, 0.0)
+    }
+    let e1_raw = d_avg.cross(ref_v)
+    let e1_len = e1_raw.norm()
+    if e1_len <= 1e-9 { return .None }
+    let e1 = d2cnc_brep_core.geom.Vec3.new(e1_raw.x / e1_len, e1_raw.y / e1_len, e1_raw.z / e1_len)
+    let e2 = d_avg.cross(e1)
+
+    // 2. Project all loops via conformal stereographic map `s = (x/(1+z), y/(1+z))`.
+    let proj_vids: Vec<Vec<u32>> = Vec.with_capacity(loops.len())
+    let proj_pts: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = Vec.with_capacity(loops.len())
+    let proj_areas: Vec<f64> = Vec.with_capacity(loops.len())
+    let outer_idx: i64 = -1i64
+    let best_abs_area: f64 = -1.0
+
+    for li in 0..loops.len() {
+        let (dvids, _) = dedup_loop_pair(loops[li].vids.view_of(), loops[li].uvs.view_of())
+        if dvids.len() < 3u64 {
+            proj_vids.push([])
+            proj_pts.push([])
+            proj_areas.push(0.0)
+            continue
+        }
+        let spts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(dvids.len())
+        for vid in dvids {
+            let dv = positions[vid.to_u64()].sub_pt(origin)
+            let dn = dv.norm()
+            let q = d2cnc_brep_core.geom.Vec3.new(dv.x / dn, dv.y / dn, dv.z / dn)
+            let den = 1.0 + q.dot(d_avg)
+            spts.push(d2cnc_brep_core.geom.Pt2.new(q.dot(e1) / den, q.dot(e2) / den))
+        }
+        let sa = d2cnc_brep_core.quadrature.polygon_signed_area_2d(spts.view_of())
+        if sa.abs() > best_abs_area && sa.abs() > 1e-12 {
+            best_abs_area = sa.abs()
+            outer_idx = li.to_i64()
+        }
+        proj_vids.push(dvids)
+        proj_pts.push(spts)
+        proj_areas.push(sa)
+    }
+    if outer_idx < 0i64 { return .None }
+    let oi = outer_idx.to_u64()
+    // Orientation certificate: `Su x Sv = +R^2 cos(v) q` (outward), and loops in `d2cnc_brep_core`
+    // run CCW around `Su x Sv`. A `< hemisphere` patch around `+d_avg` ALWAYS has `outer_area > 0`;
+    // a complementary `> 270 deg` sphere with a small cutout has `outer_area < 0` and is rejected!
+    if proj_areas[oi] <= 1e-12 { return .None }
+
+    let outer_vids = proj_vids[oi]
+    let outer_pts = proj_pts[oi]
+    let uv_to_vid: Vec<u32> = Vec.with_capacity(outer_vids.len())
+    let st_by_vid: Map<u32, d2cnc_brep_core.geom.Pt2> = Map.new()
+    let bkeys: Map<u64, bool> = Map.new()
+    for i in 0..outer_vids.len() {
+        let vid = outer_vids[i]
+        uv_to_vid.push(vid)
+        st_by_vid.insert(vid, outer_pts[i])
+        let nxt = outer_vids[(i + 1u64) % outer_vids.len()]
+        bkeys.insert(undirected_edge_key(vid, nxt), true)
+    }
+
+    let hole_pts: Vec<Vec<d2cnc_brep_core.geom.Pt2>> = []
+    for li in 0..loops.len() {
+        if li == oi { continue }
+        if proj_vids[li].len() < 3u64 { continue }
+        if proj_areas[li] >= -1e-12 { return .None }
+        let hv = proj_vids[li]
+        let hp_own: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(hv.len())
+        for i in 0..hv.len() {
+            let vid = hv[i]
+            let pt_h = proj_pts[li][i]
+            uv_to_vid.push(vid)
+            st_by_vid.insert(vid, pt_h)
+            hp_own.push(pt_h)
+            let nxt = hv[(i + 1u64) % hv.len()]
+            bkeys.insert(undirected_edge_key(vid, nxt), true)
+        }
+        hole_pts.push(hp_own)
+    }
+
+    // 3. Triangulate in singularity-free stereographic `(sx, sy)` plane.
+    let .Ok(uv_tri) = triangulate_uv_with_holes_robust(outer_pts.view_of(), hole_pts, false, false) else {
+        return .None
+    }
+    if uv_tri.triangles.is_empty() { return .None }
+
+    let tris: Vec<MeshTri> = Vec.with_capacity(uv_tri.triangles.len())
+    for t in uv_tri.triangles {
+        let v0 = uv_to_vid[t.i0.to_u64()]
+        let v1 = uv_to_vid[t.i1.to_u64()]
+        let v2 = uv_to_vid[t.i2.to_u64()]
+        if v0 != v1 && v1 != v2 && v2 != v0 {
+            tris.push(MeshTri { v0, v1, v2 })
+        }
+    }
+    if tris.is_empty() { return .None }
+
+    // 4. Conformal stereographic 2D Delaunay flipping + longest-edge 2-to-4 spherical refinement.
+    // Because stereographic projection is conformal and circle-preserving, exact 2D Delaunay
+    // flipping in `(sx, sy)` yields the exact 3D spherical Delaunay triangulation even when
+    // boundary splines have sub-micron vertex clusters.
+    let max_tris: u64 = if preview_mode { 1024u64 } else { 4096u64 }
+    let max_ang = std.f64.min(eff_angle, MAX_CURVED_ANG_RAD)
+    let n_passes: u64 = if preview_mode { 4u64 } else { 8u64 }
+
+    for _pass in 0..(n_passes + 1u64) {
+        // 4a. Exact conformal Delaunay edge-flip sweep in `(sx, sy)` (incircle + quality).
+        let dmap = build_dir_edge_map(tris.view_of())
+        for _sw in 0..128u64 {
+            let any_f = false
+            let nt = tris.len()
+            for ti in 0..nt {
+                let t = tris[ti]
+                for j in 0..3u64 {
+                    let a = tri_corner_vid(t, j)
+                    let b = tri_corner_vid(t, (j + 1u64) % 3u64)
+                    let c = tri_corner_vid(t, (j + 2u64) % 3u64)
+                    if a == b || is_boundary_edge(bkeys, a, b) { continue }
+                    let .Some(oi_t) = edge_map_lookup(dmap, directed_edge_key(b, a)) else { continue }
+                    if oi_t <= ti { continue }
+                    let ot = tris[oi_t]
+                    let d: u32 = if ot.v0 == b && ot.v1 == a { ot.v2 }
+                        else if ot.v1 == b && ot.v2 == a { ot.v0 }
+                        else if ot.v2 == b && ot.v0 == a { ot.v1 }
+                        else { continue }
+                    if c == d || c == a || c == b || d == a || d == b { continue }
+                    if is_boundary_edge(bkeys, c, d)
+                        || (edge_map_lookup(dmap, directed_edge_key(c, d)) is .Some(_))
+                        || (edge_map_lookup(dmap, directed_edge_key(d, c)) is .Some(_))
+                    {
+                        continue
+                    }
+                    let .Some(sa) = st_by_vid.lookup(a) else { continue }
+                    let .Some(sb) = st_by_vid.lookup(b) else { continue }
+                    let .Some(sc) = st_by_vid.lookup(c) else { continue }
+                    let .Some(sd) = st_by_vid.lookup(d) else { continue }
+                    let o_abc = (sb.x - sa.x) * (sc.y - sa.y) - (sb.y - sa.y) * (sc.x - sa.x)
+                    let o_adc = (sd.x - sa.x) * (sc.y - sa.y) - (sd.y - sa.y) * (sc.x - sa.x)
+                    let o_bcd = (sc.x - sb.x) * (sd.y - sb.y) - (sc.y - sb.y) * (sd.x - sb.x)
+                    if o_adc <= 1e-12 || o_bcd <= 1e-12 { continue }
+                    let should_flip = if o_abc > 1e-12 {
+                        let adx = sa.x - sd.x; let ady = sa.y - sd.y
+                        let bdx = sb.x - sd.x; let bdy = sb.y - sd.y
+                        let cdx = sc.x - sd.x; let cdy = sc.y - sd.y
+                        let ad2 = adx * adx + ady * ady
+                        let bd2 = bdx * bdx + bdy * bdy
+                        let cd2 = cdx * cdx + cdy * cdy
+                        let inc = adx * (bdy * cd2 - bd2 * cdy)
+                            - ady * (bdx * cd2 - bd2 * cdx)
+                            + ad2 * (bdx * cdy - bdy * cdx)
+                        let sc_ref = (ad2 + bd2 + cd2) * (ad2 + bd2 + cd2)
+                        inc > 1e-12 * sc_ref
+                    } else {
+                        let q_old = std.f64.min(
+                            uv_tri_quality_scaled(sa.x, sa.y, sb.x, sb.y, sc.x, sc.y),
+                            uv_tri_quality_scaled(sb.x, sb.y, sa.x, sa.y, sd.x, sd.y),
+                        )
+                        let q_new = std.f64.min(
+                            uv_tri_quality_scaled(sa.x, sa.y, sd.x, sd.y, sc.x, sc.y),
+                            uv_tri_quality_scaled(sb.x, sb.y, sc.x, sc.y, sd.x, sd.y),
+                        )
+                        q_new > q_old + 1e-9
+                    }
+                    if should_flip {
+                        tris[ti] = MeshTri { v0: a, v1: d, v2: c }
+                        tris[oi_t] = MeshTri { v0: b, v1: c, v2: d }
+                        dmap.insert(directed_edge_key(a, b), DEAD_TRI)
+                        dmap.insert(directed_edge_key(b, a), DEAD_TRI)
+                        dmap.insert(directed_edge_key(a, d), ti)
+                        dmap.insert(directed_edge_key(d, c), ti)
+                        dmap.insert(directed_edge_key(c, a), ti)
+                        dmap.insert(directed_edge_key(b, c), oi_t)
+                        dmap.insert(directed_edge_key(c, d), oi_t)
+                        dmap.insert(directed_edge_key(d, b), oi_t)
+                        any_f = true
+                        break
+                    }
+                }
+            }
+            if !any_f { break }
+        }
+
+        if _pass >= n_passes || tris.len() >= max_tris { break }
+
+        // 4b. Longest-edge-first interior 2-to-4 split whenever spherical sagitta > eff_deflection
+        // or chord angle > max_ang.
+        let dmap2 = build_dir_edge_map(tris.view_of())
+        let nt_cur = tris.len()
+        let used_t: Vec<bool> = Vec.with_capacity(nt_cur)
+        for _ in 0..nt_cur { used_t.push(false) }
+        let split_any = false
+        for ti in 0..nt_cur {
+            if used_t[ti] || tris.len() >= max_tris { continue }
+            let t = tris[ti]
+            let best_j: u64 = 99u64
+            let best_ang: f64 = -1.0
+            let best_oi: u64 = 0u64
+            let best_d: u32 = 0u32
+            for j in 0..3u64 {
+                let a = tri_corner_vid(t, j)
+                let b = tri_corner_vid(t, (j + 1u64) % 3u64)
+                if a == b || is_boundary_edge(bkeys, a, b) { continue }
+                let .Some(oi_t) = edge_map_lookup(dmap2, directed_edge_key(b, a)) else { continue }
+                if oi_t == ti || oi_t >= nt_cur || used_t[oi_t] { continue }
+                let ot = tris[oi_t]
+                let d: u32 = if ot.v0 == b && ot.v1 == a { ot.v2 }
+                    else if ot.v1 == b && ot.v2 == a { ot.v0 }
+                    else if ot.v2 == b && ot.v0 == a { ot.v1 }
+                    else { continue }
+                let pa = positions[a.to_u64()].sub_pt(origin)
+                let pb = positions[b.to_u64()].sub_pt(origin)
+                let na = pa.norm(); let nb = pb.norm()
+                if na <= 1e-9 || nb <= 1e-9 { continue }
+                let ca = std.f64.clamp(pa.dot(pb) / (na * nb), -1.0, 1.0)
+                let ang = ca.acos()
+                let sag = radius * (1.0 - (0.5 * ang).cos())
+                if sag <= eff_deflection && ang <= max_ang { continue }
+                if ang > best_ang {
+                    best_ang = ang
+                    best_j = j
+                    best_oi = oi_t
+                    best_d = d
+                }
+            }
+            if best_j >= 3u64 { continue }
+            let a = tri_corner_vid(t, best_j)
+            let b = tri_corner_vid(t, (best_j + 1u64) % 3u64)
+            let c = tri_corner_vid(t, (best_j + 2u64) % 3u64)
+            let oi_t = best_oi
+            let d = best_d
+            let .Some(sa) = st_by_vid.lookup(a) else { continue }
+            let .Some(sb) = st_by_vid.lookup(b) else { continue }
+            let sm = d2cnc_brep_core.geom.Pt2.new(0.5 * (sa.x + sb.x), 0.5 * (sa.y + sb.y))
+            let den = 1.0 + sm.x * sm.x + sm.y * sm.y
+            let qx = 2.0 * sm.x / den
+            let qy = 2.0 * sm.y / den
+            let qz = (1.0 - sm.x * sm.x - sm.y * sm.y) / den
+            let pm = d2cnc_brep_core.geom.Pt3.new(
+                origin.x + radius * (qx * e1.x + qy * e2.x + qz * d_avg.x),
+                origin.y + radius * (qx * e1.y + qy * e2.y + qz * d_avg.y),
+                origin.z + radius * (qx * e1.z + qy * e2.z + qz * d_avg.z),
+            )
+            let mid_vid = positions.len().to_u32()
+            positions.push(pm)
+            st_by_vid.insert(mid_vid, sm)
+            tris[ti] = MeshTri { v0: a, v1: mid_vid, v2: c }
+            tris[oi_t] = MeshTri { v0: b, v1: mid_vid, v2: d }
+            tris.push(MeshTri { v0: mid_vid, v1: b, v2: c })
+            tris.push(MeshTri { v0: mid_vid, v1: a, v2: d })
+            used_t[ti] = true
+            used_t[oi_t] = true
+            split_any = true
+        }
+        if !split_any { break }
+    }
+
+    .Some((tris, Map.new()))
+}
+
 /// Exact structured tessellator for a single-loop conical sector meeting the cone apex
 /// (`|ref_radius + v * sin(semi)| < 1e-3`). Because a cone is a ruled surface, straight
 /// rulings from the apex to every base-arc vertex lie 100% identically on the cone surface
@@ -5930,7 +6847,13 @@ priv fn evaluate_tessellation_inner(
         let other_empty = other_loops.is_empty()
         let band_is_wavy = wrap_loops.len() == 2 && (wrap_loops[0].v_span >= WRAP_TOL || wrap_loops[1].v_span >= WRAP_TOL)
         let band_is_nonmono = wrap_loops.len() == 2 && (!is_ring_u_monotone(wrap_loops[0]) || !is_ring_u_monotone(wrap_loops[1]))
-        if band_is_nonmono || band_is_wavy {
+        // On hole-free ruled periodic surfaces (`Cylinder`/`Cone`), straight rulings between two
+        // strictly v-disjoint u-monotone wavy rings lie 100% exactly on the surface with zero axial
+        // sagitta — direct ring stitching avoids unrolled 2*PI ear-clipping diagonals & slits.
+        let ruled_wavy_disjoint = band_is_wavy && !band_is_nonmono && other_empty
+            && ((surf is .Cylinder { .. }) || (surf is .Cone { .. }))
+            && (wrap_loops[0].v_max < wrap_loops[1].v_min - 1e-4 || wrap_loops[1].v_max < wrap_loops[0].v_min - 1e-4)
+        if band_is_nonmono || (band_is_wavy && !ruled_wavy_disjoint) {
             if triangulate_nonmonotone_periodic_band(
                 surf,
                 snap.curves3.view_of(),
@@ -6013,41 +6936,6 @@ priv fn evaluate_tessellation_inner(
                     stitch_two_rings(prev_vids.view_of(), prev_us.view_of(), band_b_vids.view_of(), band_b_us.view_of(), mut face_tris)
                 }
                 did_periodic = true
-            } else if preview_mode && ((surf is .Cylinder { .. }) || (surf is .Cone { .. })) {
-                let gtris = emit_periodic_band_scanline_grid(
-                    snap,
-                    fi.to_u32(),
-                    surf,
-                    band_va,
-                    band_vb,
-                    band_holes.view_of(),
-                    .None,
-                    mut positions,
-                )?
-                if !gtris.is_empty() {
-                    let start_g = triangles.len().to_u32()
-                    let count_g = gtris.len().to_u32()
-                    for t in gtris {
-                        triangles.push(t)
-                        tri_face.push(face_id)
-                    }
-                    face_triangle_ranges.push(TriangleRange { face_id, start: start_g, count: count_g })
-                    continue
-                }
-                let (ptris, puvs, pmap, pbkeys) = triangulate_periodic_band_with_holes(
-                    surf,
-                    snap.curves3.view_of(),
-                    positions.view_of(),
-                    band_a_vids.view_of(), band_a_us.view_of(), band_va,
-                    band_b_vids.view_of(), band_b_us.view_of(), band_vb,
-                    band_holes.view_of(),
-                )?
-                face_tris = ptris
-                face_tri_uvs = puvs
-                uv_by_vid = pmap
-                boundary_keys = pbkeys
-                did_periodic = true
-                needs_curved_refine = true
             } else {
                 let (ptris, puvs, pmap, pbkeys) = triangulate_periodic_band_with_holes(
                     surf,
@@ -6163,129 +7051,12 @@ priv fn evaluate_tessellation_inner(
             }
         }
 
-        if !did_periodic && preview_mode && ((surf is .Cylinder { .. }) || (surf is .Cone { .. })) {
-            // Find any TRUE full-360° wrapping outer loop (`du_net` ~= +-2*PI, NOT a single
-            // seam-crossing pocket loop whose bbox touches 0..2*PI!).
-            let span_oi: Option<u64> = .None
-            let span_max_v = -1.0
-            let all_v_lo = std.f64.INFINITY
-            let all_v_hi = std.f64.NEG_INFINITY
-            for li in 0..loops.len() {
-                let lp = loops[li]
-                if lp.v_min < all_v_lo { all_v_lo = lp.v_min }
-                if lp.v_max > all_v_hi { all_v_hi = lp.v_max }
-                // Measure continuous unwrapped u-span so a narrow hole straddling 0/2*PI
-                // (e.g. Bay 90 deg, true span ~0.7 rad) is NEVER mistaken for a 360° outer loop!
-                let uw_span = 0.0
-                if lp.uvs.len() >= 3u64 {
-                    let prev_u = lp.uvs[0].x
-                    let ul = prev_u; let uh = prev_u
-                    for k in 1..lp.uvs.len() {
-                        let ux = wrap_to_ref(lp.uvs[k].x, prev_u)
-                        prev_u = ux
-                        if ux < ul { ul = ux }
-                        if ux > uh { uh = ux }
-                    }
-                    uw_span = uh - ul
-                }
-                let true_wrap = uw_span >= 1.90 * std.f64.PI || lp.du_net.abs() >= 1.5 * std.f64.PI
-                if true_wrap && (lp.v_max - lp.v_min) > span_max_v {
-                    span_max_v = lp.v_max - lp.v_min
-                    span_oi = .Some(li)
-                }
-            }
-            let r_approx = match surf {
-                .Cylinder { radius, .. } => radius,
-                .Cone { semi_angle_rad, ref_radius, .. } => {
-                    let v_mid = 0.5 * (all_v_lo + all_v_hi)
-                    (ref_radius + v_mid * semi_angle_rad.sin()).abs()
-                }
-                _ => 0.0,
-            }
-            let dv_all = std.f64.max(0.0, all_v_hi - all_v_lo)
-            let area_est = std.f64.TAU * r_approx * dv_all
-            if span_oi is .Some(soi) {
-                let slp = loops[soi]
-                let holes_g: Vec<LoopChain> = []
-                for li in 0..loops.len() {
-                    if li != soi && loops[li].vids.len() >= 3 {
-                        holes_g.push(clone_loop_chain(loops[li]))
-                    }
-                }
-                // Only use the scanline grid for multi-hole cylinders/cones or large frustums;
-                // tiny single-loop holes/fillets (e.g. D4mm eyelets) stay super lean!
-                let use_grid = (!holes_g.is_empty() || area_est >= 5000.0) && (slp.v_max - slp.v_min) > 1e-4
-                if use_grid {
-                    let gtris = emit_periodic_band_scanline_grid(
-                        snap,
-                        fi.to_u32(),
-                        surf,
-                        slp.v_min,
-                        slp.v_max,
-                        holes_g.view_of(),
-                        .Some(clone_loop_chain(slp)),
-                        mut positions,
-                    )?
-                    if !gtris.is_empty() {
-                        let start_g = triangles.len().to_u32()
-                        let count_g = gtris.len().to_u32()
-                        for t in gtris {
-                            triangles.push(t)
-                            tri_face.push(face_id)
-                        }
-                        face_triangle_ranges.push(TriangleRange { face_id, start: start_g, count: count_g })
-                        continue
-                    }
-                }
-            } else if loops.len() >= 4u64 && all_v_hi > all_v_lo + 1e-4 {
-                // Disjoint-pocket periodic band (e.g. 8x waist bay cylinder with no single spanning loop).
-                let all_disjoint = true
-                for li in 0..loops.len() {
-                    let lp = loops[li]
-                    let uw_sp = 0.0
-                    if lp.uvs.len() >= 3u64 {
-                        let prev_u = lp.uvs[0].x
-                        let ul = prev_u; let uh = prev_u
-                        for k in 1..lp.uvs.len() {
-                            let ux = wrap_to_ref(lp.uvs[k].x, prev_u)
-                            prev_u = ux
-                            if ux < ul { ul = ux }
-                            if ux > uh { uh = ux }
-                        }
-                        uw_sp = uh - ul
-                    }
-                    if uw_sp > std.f64.PI {
-                        all_disjoint = false
-                        break
-                    }
-                }
-                if all_disjoint {
-                    let gtris = emit_periodic_band_scanline_grid(
-                        snap,
-                        fi.to_u32(),
-                        surf,
-                        all_v_lo,
-                        all_v_hi,
-                        loops.view_of(),
-                        .None,
-                        mut positions,
-                    )?
-                    if !gtris.is_empty() {
-                        let start_g = triangles.len().to_u32()
-                        let count_g = gtris.len().to_u32()
-                        for t in gtris {
-                            triangles.push(t)
-                            tri_face.push(face_id)
-                        }
-                        face_triangle_ranges.push(TriangleRange { face_id, start: start_g, count: count_g })
-                        continue
-                    }
-                }
-            }
-        }
-
         if !did_periodic && (surf is .Sphere { .. }) {
             if try_tessellate_polar_sphere_sector(surf, snap.curves3.view_of(), loops.view_of(), eff_deflection_mm, eff_angle_rad, mut positions) is .Some((stris, smap)) {
+                face_tris = stris
+                uv_by_vid = smap
+                did_periodic = true
+            } else if try_tessellate_sphere_stereographic(surf, loops.view_of(), eff_deflection_mm, eff_angle_rad, mut positions, preview_mode) is .Some((stris, smap)) {
                 face_tris = stris
                 uv_by_vid = smap
                 did_periodic = true
@@ -6346,6 +7117,7 @@ priv fn evaluate_tessellation_inner(
                 fi.to_u32(),
                 positions.view_of(),
                 uv_by_vid,
+                face_tri_uvs.view_of(),
                 mut face_tris,
                 !preview_mode,
             )
@@ -6356,6 +7128,7 @@ priv fn evaluate_tessellation_inner(
                 fi.to_u32(),
                 positions.view_of(),
                 uv_by_vid,
+                face_tri_uvs.view_of(),
                 mut face_tris,
                 !preview_mode,
             )
@@ -6367,6 +7140,7 @@ priv fn evaluate_tessellation_inner(
                 fi.to_u32(),
                 positions.view_of(),
                 uv_by_vid,
+                face_tri_uvs.view_of(),
                 mut face_tris,
                 !preview_mode,
             )
@@ -6400,6 +7174,7 @@ priv fn evaluate_tessellation_inner(
                     fi.to_u32(),
                     positions.view_of(),
                     uv_by_vid,
+                    face_tri_uvs.view_of(),
                     mut face_tris,
                     !preview_mode,
                 )

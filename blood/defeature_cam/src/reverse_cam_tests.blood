@@ -1,0 +1,556 @@
+/// Unit tests for Wave 60 `polar_repeat` contour auto-folding in `reverse_cam`.
+namespace d2cnc_defeature_cam.reverse_cam_tests
+
+fn rot_xy(x: f64, y: f64, cx: f64, cy: f64, ang: f64) -> (f64, f64) {
+    let dx = x - cx
+    let dy = y - cy
+    let c = ang.cos()
+    let s = ang.sin()
+    (cx + dx * c - dy * s, cy + dx * s + dy * c)
+}
+
+test "polar_repeat folds 10-tooth arc contour around origin" {
+    let segs: Vec<d2cnc_defeature_cam.fill_engine.ContourSeg2> = []
+    let n: u64 = 10u64
+    let step = 2.0 * std.f64.PI / n.to_f64()
+    // Build a 10-tooth sector (6 segments/tooth: line, arc cw, line, arc cw, line, arc ccw)
+    let p0: (f64, f64) = (10.0, 0.0)
+    let p1: (f64, f64) = (11.5, 0.4)
+    let p2: (f64, f64) = (12.0, 0.9)
+    let p3: (f64, f64) = (12.0, 1.8)
+    let p4: (f64, f64) = (11.5, 2.3)
+    let p5: (f64, f64) = (10.0, 2.7)
+    let p6 = rot_xy(p0.0, p0.1, 0.0, 0.0, step)
+    segs.push(.Start { x: p0.0, y: p0.1 })
+    for k in 0..n {
+        let a = k.to_f64() * step
+        let q1 = rot_xy(p1.0, p1.1, 0.0, 0.0, a)
+        let q2 = rot_xy(p2.0, p2.1, 0.0, 0.0, a)
+        let q3 = rot_xy(p3.0, p3.1, 0.0, 0.0, a)
+        let q4 = rot_xy(p4.0, p4.1, 0.0, 0.0, a)
+        let q5 = rot_xy(p5.0, p5.1, 0.0, 0.0, a)
+        let q6 = rot_xy(p6.0, p6.1, 0.0, 0.0, a)
+        segs.push(.Line { x: q1.0, y: q1.1 })
+        segs.push(.Arc { x: q2.0, y: q2.1, radius_mm: 0.5, cw: true })
+        segs.push(.Line { x: q3.0, y: q3.1 })
+        segs.push(.Arc { x: q4.0, y: q4.1, radius_mm: 0.5, cw: true })
+        segs.push(.Line { x: q5.0, y: q5.1 })
+        segs.push(.Arc { x: q6.0, y: q6.1, radius_mm: 10.0, cw: false })
+    }
+    let out = d2cnc_defeature_cam.reverse_cam.try_render_polar_repeat_segs("pulley_od", segs.view_of())
+    match out {
+        .Some(txt) => {
+            assert txt.contains("contour pulley_od (polar_repeat: 10, center: (0mm, 0mm))")
+            assert txt.contains("start (10mm, 0mm);")
+            assert txt.contains("rad 0.5mm cw;")
+            assert txt.contains("rad 10mm ccw;")
+        }
+        .None => assert false,
+    }
+}
+
+test "polar_repeat folds offset-center 4-fold contour" {
+    let cx: f64 = 12.5
+    let cy: f64 = -7.25
+    let step = 2.0 * std.f64.PI / 4.0
+    let p0: (f64, f64) = (cx + 8.0, cy)
+    let p1: (f64, f64) = (cx + 10.0, cy + 2.0)
+    let p2: (f64, f64) = (cx + 10.0, cy + 4.0)
+    let segs: Vec<d2cnc_defeature_cam.fill_engine.ContourSeg2> = []
+    segs.push(.Start { x: p0.0, y: p0.1 })
+    for k in 0..4u64 {
+        let a = k.to_f64() * step
+        let q1 = rot_xy(p1.0, p1.1, cx, cy, a)
+        let q2 = rot_xy(p2.0, p2.1, cx, cy, a)
+        let q3 = rot_xy(p0.0, p0.1, cx, cy, (k + 1u64).to_f64() * step)
+        segs.push(.Line { x: q1.0, y: q1.1 })
+        segs.push(.Arc { x: q2.0, y: q2.1, radius_mm: 1.25, cw: false })
+        segs.push(.Line { x: q3.0, y: q3.1 })
+    }
+    let out = d2cnc_defeature_cam.reverse_cam.try_render_polar_repeat_segs("lobe4", segs.view_of())
+    match out {
+        .Some(txt) => {
+            assert txt.contains("contour lobe4 (polar_repeat: 4, center: (12.5mm, -7.25mm))")
+            assert txt.contains("rad 1.25mm ccw;")
+        }
+        .None => assert false,
+    }
+}
+
+test "polar_repeat rejects asymmetric and open contours" {
+    let segs: Vec<d2cnc_defeature_cam.fill_engine.ContourSeg2> = []
+    let step = 2.0 * std.f64.PI / 4.0
+    segs.push(.Start { x: 8.0, y: 0.0 })
+    for k in 0..4u64 {
+        let a = k.to_f64() * step
+        let r_off = if k == 2u64 { 0.4 } else { 0.0 }
+        let q1 = rot_xy(10.0 + r_off, 2.0, 0.0, 0.0, a)
+        let q2 = rot_xy(8.0, 0.0, 0.0, 0.0, (k + 1u64).to_f64() * step)
+        segs.push(.Line { x: q1.0, y: q1.1 })
+        segs.push(.Line { x: q2.0, y: q2.1 })
+    }
+    assert d2cnc_defeature_cam.reverse_cam.try_render_polar_repeat_segs("asym", segs.view_of()).is_none()
+
+    // Open contour
+    let open_segs: Vec<d2cnc_defeature_cam.fill_engine.ContourSeg2> = [
+        .Start { x: 10.0, y: 0.0 },
+        .Line { x: 10.0, y: 5.0 },
+        .Line { x: 5.0, y: 10.0 },
+        .Line { x: -5.0, y: 10.0 },
+        .Line { x: -10.0, y: 5.0 },
+        .Line { x: -10.0, y: 0.0 },
+        .Line { x: -5.0, y: -5.0 },
+    ]
+    assert d2cnc_defeature_cam.reverse_cam.try_render_polar_repeat_segs("open", open_segs.view_of()).is_none()
+}
+
+test "polar_repeat_poly folds 3-fold 12-vertex star and rejects irregular hex" {
+    let pts: Vec<(f64, f64)> = []
+    let step = 2.0 * std.f64.PI / 3.0
+    for k in 0..3u64 {
+        let a = k.to_f64() * step
+        pts.push(rot_xy(10.0, 0.0, 0.0, 0.0, a))
+        pts.push(rot_xy(6.0, 2.0, 0.0, 0.0, a))
+        pts.push(rot_xy(7.0, 4.0, 0.0, 0.0, a))
+        pts.push(rot_xy(4.0, 5.0, 0.0, 0.0, a))
+    }
+    let out = d2cnc_defeature_cam.reverse_cam.try_render_polar_repeat_poly("star3", pts.view_of())
+    match out {
+        .Some(txt) => {
+            assert txt.contains("contour star3 (polar_repeat: 3, center: (0mm, 0mm))")
+        }
+        .None => assert false,
+    }
+
+    let irreg: Vec<(f64, f64)> = [
+        (10.0, 0.0), (5.0, 8.0), (-5.0, 8.6), (-10.0, 0.0), (-5.0, -8.6), (5.0, -8.6),
+    ]
+    assert d2cnc_defeature_cam.reverse_cam.try_render_polar_repeat_poly("irreg", irreg.view_of()).is_none()
+}
+
+test "rect_poly folds axis-aligned 4-gon and rejects rotated quad" {
+    let rect_pts: Vec<(f64, f64)> = [
+        (-10.0, -4.0), (10.0, -4.0), (10.0, 6.0), (-10.0, 6.0),
+    ]
+    match d2cnc_defeature_cam.reverse_cam.try_render_rect_poly("r1", rect_pts.view_of()) {
+        .Some(txt) => {
+            assert txt.contains("rect center: (0mm, 1mm), size: (20mm, 10mm)")
+            assert !txt.contains("corner_rad")
+        }
+        .None => assert false,
+    }
+    let rot_pts: Vec<(f64, f64)> = [
+        (0.0, 10.0), (10.0, 0.0), (0.0, -10.0), (-10.0, 0.0),
+    ]
+    assert d2cnc_defeature_cam.reverse_cam.try_render_rect_poly("rot", rot_pts.view_of()).is_none()
+}
+
+test "rounded_rect_segs folds R>0.25mm and keeps R<=0.25mm as start/line/arc" {
+    // 20 x 10 rounded rect centered at (2, -1), corner_rad = 1.5mm
+    let rr: Vec<d2cnc_defeature_cam.fill_engine.ContourSeg2> = [
+        .Start { x: -6.5, y: -6.0 },
+        .Line { x: 10.5, y: -6.0 },
+        .Arc { x: 12.0, y: -4.5, radius_mm: 1.5, cw: false },
+        .Line { x: 12.0, y: 2.5 },
+        .Arc { x: 10.5, y: 4.0, radius_mm: 1.5, cw: false },
+        .Line { x: -6.5, y: 4.0 },
+        .Arc { x: -8.0, y: 2.5, radius_mm: 1.5, cw: false },
+        .Line { x: -8.0, y: -4.5 },
+        .Arc { x: -6.5, y: -6.0, radius_mm: 1.5, cw: false },
+    ]
+    match d2cnc_defeature_cam.reverse_cam.try_render_rounded_rect_segs("rr1", rr.view_of()) {
+        .Some(txt) => {
+            assert txt.contains("rect center: (2mm, -1mm), size: (20mm, 10mm), corner_rad: 1.5mm")
+        }
+        .None => assert false,
+    }
+    // Tiny R=0.2mm MUST NOT fold (ClearNC geom2d.blood:871 squares off <= 0.25mm)
+    let rr_tiny: Vec<d2cnc_defeature_cam.fill_engine.ContourSeg2> = [
+        .Start { x: -9.8, y: -5.0 },
+        .Line { x: 9.8, y: -5.0 },
+        .Arc { x: 10.0, y: -4.8, radius_mm: 0.2, cw: false },
+        .Line { x: 10.0, y: 4.8 },
+        .Arc { x: 9.8, y: 5.0, radius_mm: 0.2, cw: false },
+        .Line { x: -9.8, y: 5.0 },
+        .Arc { x: -10.0, y: 4.8, radius_mm: 0.2, cw: false },
+        .Line { x: -10.0, y: -4.8 },
+        .Arc { x: -9.8, y: -5.0, radius_mm: 0.2, cw: false },
+    ]
+    assert d2cnc_defeature_cam.reverse_cam.try_render_rounded_rect_segs("rr_tiny", rr_tiny.view_of()).is_none()
+}
+
+priv fn validate_level0_rc(
+    move raw: d2cnc_brep_core.validate.UncheckedBrep,
+) -> Result<d2cnc_brep_core.validate.ValidatedBrep, d2cnc_brep_core.error.CadError> {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    match d2cnc_brep_core.validate.validate_brep(move raw, .Level0, mut fuel) {
+        .Ok(v) => .Ok(v)
+        .Err((bad, failure)) => {
+            let _ = d2cnc_brep_core.validate.UncheckedBrep.into_snapshot(move bad)
+            .Err(.TopologyInvalid(failure))
+        }
+    }
+}
+
+test "concentric double-sided bearing ring emits pure circles for front and back face grooves (zero polygons)" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(f0) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    // Outer ring OD=60 (R=30), L=16 (z=0..16), through bore ID=24 (R=12)
+    let .Ok(od_raw) = d2cnc_brep_core.build.make_cylinder(f0, 30.0, 16.0, std.f64.TAU) else { assert false; return }
+    let .Ok(od) = validate_level0_rc(move od_raw) else { assert false; return }
+    let .Ok(fb) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -1.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    let .Ok(id_raw) = d2cnc_brep_core.build.make_cylinder(fb, 12.0, 18.0, std.f64.TAU) else { assert false; return }
+    let .Ok(id) = validate_level0_rc(move id_raw) else { assert false; return }
+    let .Ok(ring_raw) = d2cnc_brep_core.boolean3d.boolean_3d(od, id, .Cut, mut fuel) else { assert false; return }
+    let .Ok(ring) = validate_level0_rc(move ring_raw) else { assert false; return }
+    // Front face annular groove: R=[16, 24], z=[13, 16] (depth=3mm)
+    let .Ok(ff_o) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 13.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    let .Ok(fgo_r) = d2cnc_brep_core.build.make_cylinder(ff_o, 24.0, 4.0, std.f64.TAU) else { assert false; return }
+    let .Ok(fgi_r) = d2cnc_brep_core.build.make_cylinder(ff_o, 16.0, 4.0, std.f64.TAU) else { assert false; return }
+    let .Ok(fgo_v) = validate_level0_rc(move fgo_r) else { assert false; return }
+    let .Ok(fgi_v) = validate_level0_rc(move fgi_r) else { assert false; return }
+    let .Ok(fg_front_r) = d2cnc_brep_core.boolean3d.boolean_3d(fgo_v, fgi_v, .Cut, mut fuel) else { assert false; return }
+    let .Ok(fg_front_v) = validate_level0_rc(move fg_front_r) else { assert false; return }
+    let .Ok(r2_raw) = d2cnc_brep_core.boolean3d.boolean_3d(ring, fg_front_v, .Cut, mut fuel) else { assert false; return }
+    let .Ok(r2) = validate_level0_rc(move r2_raw) else { assert false; return }
+    // Rear face annular groove: R=[17, 25], z=[0, 2.5] (depth=2.5mm)
+    let .Ok(fr_o) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, -1.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    let .Ok(rgo_r) = d2cnc_brep_core.build.make_cylinder(fr_o, 25.0, 3.5, std.f64.TAU) else { assert false; return }
+    let .Ok(rgi_r) = d2cnc_brep_core.build.make_cylinder(fr_o, 17.0, 3.5, std.f64.TAU) else { assert false; return }
+    let .Ok(rgo_v) = validate_level0_rc(move rgo_r) else { assert false; return }
+    let .Ok(rgi_v) = validate_level0_rc(move rgi_r) else { assert false; return }
+    let .Ok(fg_rear_r) = d2cnc_brep_core.boolean3d.boolean_3d(rgo_v, rgi_v, .Cut, mut fuel) else { assert false; return }
+    let .Ok(fg_rear_v) = validate_level0_rc(move fg_rear_r) else { assert false; return }
+    let .Ok(r3_raw) = d2cnc_brep_core.boolean3d.boolean_3d(r2, fg_rear_v, .Cut, mut fuel) else { assert false; return }
+    let .Ok(snap) = validate_level0_rc(move r3_raw) else { assert false; return }
+
+    let .Ok(plan) = d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(snap, 2.0, 1.5, mut fuel) else { assert false; return }
+    assert plan.axial_face_grooves.len() == 2u64
+    let r_opts = d2cnc_defeature_cam.reverse_cam.ReverseCamOpts {
+        part_name: "bearing_ring",
+        machine_flavor: "mill_turn",
+        radial_allowance_mm: 2.0,
+        axial_allowance_mm: 1.5,
+    }
+    let .Ok(cam) = d2cnc_defeature_cam.reverse_cam.synthesize_reverse_cam(plan, r_opts) else { assert false; return }
+    assert cam.clearnc_source.contains("sub_spindle:    true")
+    assert cam.clearnc_source.contains("B0 Concentric Face Groove")
+    assert cam.clearnc_source.contains("Op 2 Rear Concentric Face Groove")
+    assert cam.clearnc_source.contains("circle center: (0mm, 0mm), dia:")
+    assert !cam.clearnc_source.contains("polygon points:")
+    assert !cam.clearnc_source.contains("speed:")
+    assert !cam.clearnc_source.contains("feed:")
+    assert !cam.clearnc_source.contains("coolant:")
+    assert !cam.clearnc_source.contains("step_down:")
+    assert !cam.clearnc_source.contains("step_over:")
+}
+
+test "try_build_internal_gear_polar_ring converts valid tooth gullet to polar_repeat ring and rejects touching teeth" {
+    let pts: Vec<(f64, f64)> = [
+        (21.30625, 0.55535),
+        (21.30625, -0.55535),
+        (21.99299, -0.55535),
+        (22.50000, -0.35000),
+        (23.12500, 0.00000),
+        (22.50000, 0.35000),
+        (21.99299, 0.55535),
+    ]
+    match d2cnc_defeature_cam.reverse_cam.try_build_internal_gear_polar_ring("cav_1_ax", pts.view_of(), 90u32, 22.0) {
+        .Some(txt) => {
+            assert txt.contains("contour cav_1_ax (polar_repeat: 90, center: (0mm, 0mm))")
+            assert txt.contains("start (21.99299mm, -0.55535mm);")
+            assert txt.contains("arc to (")
+            assert txt.contains("rad 22mm ccw;")
+        }
+        .None => assert false,
+    }
+    // Negative: angular span >= 360/cnt (no bridge gap) must fall back to `.None`.
+    assert d2cnc_defeature_cam.reverse_cam.try_build_internal_gear_polar_ring("cav_wide", pts.view_of(), 130u32, 22.0) is .None
+}
+
+test "snap_profile_to_chamfer_ramps replaces binned staircases on both part_od and rear_od" {
+    // part_od (descending Z) with 3-point binned chamfer 97@-11.2 -> 97.75@-11.45 -> 98@-11.77
+    let od: Vec<d2cnc_defeature_cam.reverse_cam.ProfilePt> = [
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 71.0, z_mm: 0.0, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 71.0, z_mm: -11.2, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 97.0, z_mm: -11.2, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 97.75, z_mm: -11.45, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 98.0, z_mm: -11.77, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 98.0, z_mm: -61.9, chamfer_mm: 0.0, fillet_mm: 0.0 },
+    ]
+    let ramps: Vec<(f64, f64, f64, f64)> = [
+        (34.0, 35.0, -61.9, -61.4),
+        (72.0, 80.0, -60.9, -56.9),
+        (97.0, 98.0, -53.9, -53.4),
+        (97.0, 98.0, -11.7, -11.2),
+    ]
+    let od_out = d2cnc_defeature_cam.reverse_cam.snap_profile_to_chamfer_ramps(od.view_of(), ramps.view_of(), false, 98.0, -61.9)
+    assert od_out.len() == 5u64
+    assert (od_out[2u64].dia_mm - 97.0).abs() < 1e-6 && (od_out[2u64].z_mm - (-11.2)).abs() < 1e-6
+    assert (od_out[3u64].dia_mm - 98.0).abs() < 1e-6 && (od_out[3u64].z_mm - (-11.7)).abs() < 1e-6
+
+    // rear_od (ascending Z): start, interior multi-point ramp, and end-truncated ramp.
+    let rod: Vec<d2cnc_defeature_cam.reverse_cam.ProfilePt> = [
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 34.5, z_mm: -61.9, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 34.5, z_mm: -61.74, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 35.0, z_mm: -61.42, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 35.0, z_mm: -60.9, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 72.53, z_mm: -60.9, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 75.73, z_mm: -59.16, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 80.0, z_mm: -56.9, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 80.0, z_mm: -53.9, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 97.0, z_mm: -53.9, chamfer_mm: 0.0, fillet_mm: 0.0 },
+        d2cnc_defeature_cam.reverse_cam.ProfilePt { dia_mm: 97.75, z_mm: -53.68, chamfer_mm: 0.0, fillet_mm: 0.0 },
+    ]
+    let rod_out = d2cnc_defeature_cam.reverse_cam.snap_profile_to_chamfer_ramps(rod.view_of(), ramps.view_of(), true, 98.0, -20.5)
+    assert rod_out.len() == 8u64
+    assert (rod_out[0u64].dia_mm - 34.0).abs() < 1e-6 && (rod_out[0u64].z_mm - (-61.9)).abs() < 1e-6
+    assert (rod_out[3u64].dia_mm - 72.0).abs() < 1e-6 && (rod_out[3u64].z_mm - (-60.9)).abs() < 1e-6
+    assert (rod_out[4u64].dia_mm - 80.0).abs() < 1e-6 && (rod_out[4u64].z_mm - (-56.9)).abs() < 1e-6
+    assert (rod_out[7u64].dia_mm - 98.0).abs() < 1e-6 && (rod_out[7u64].z_mm - (-53.4)).abs() < 1e-6
+}
+
+test "turned cylinder with axial OD D-flat emits pure rect live-tooling pocket (zero polygons)" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(f0) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    let .Ok(od_raw) = d2cnc_brep_core.build.make_cylinder(f0, 25.0, 24.0, std.f64.TAU) else { assert false; return }
+    let .Ok(od) = validate_level0_rc(move od_raw) else { assert false; return }
+    // Cut D-flat: x in [20, 30], y in [-25, 25], z in [16, 25] (depth = 8mm from z=24)
+    let .Ok(fb) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(20.0, -25.0, 16.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    let .Ok(box_raw) = d2cnc_brep_core.build.make_box(fb, 10.0, 50.0, 9.0) else { assert false; return }
+    let .Ok(bx) = validate_level0_rc(move box_raw) else { assert false; return }
+    let .Ok(res_raw) = d2cnc_brep_core.boolean3d.boolean_3d(od, bx, .Cut, mut fuel) else { assert false; return }
+    let .Ok(snap) = validate_level0_rc(move res_raw) else { assert false; return }
+
+    let .Ok(plan) = d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(snap, 2.0, 1.5, mut fuel) else { assert false; return }
+    assert plan.axial_od_flats.len() == 1u64
+    let r_opts = d2cnc_defeature_cam.reverse_cam.ReverseCamOpts {
+        part_name: "dflat_shaft",
+        machine_flavor: "mill_turn",
+        radial_allowance_mm: 2.0,
+        axial_allowance_mm: 1.5,
+    }
+    let .Ok(cam) = d2cnc_defeature_cam.reverse_cam.synthesize_reverse_cam(plan, r_opts) else { assert false; return }
+    assert cam.clearnc_source.contains("contour od_flat_1 {")
+    assert cam.clearnc_source.contains("rect center:")
+    assert cam.clearnc_source.contains("B0 Axial OD D-Flat 1")
+    assert !cam.clearnc_source.contains("polygon points:")
+}
+
+test "turned cylinder with 4x blind flat-bottom axial circular pockets emits pure circle pockets" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(f0) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    let .Ok(od_raw) = d2cnc_brep_core.build.make_cylinder(f0, 12.0, 10.0, std.f64.TAU) else { assert false; return }
+    let .Ok(cur) = validate_level0_rc(move od_raw) else { assert false; return }
+    let angs: [f64; 4] = [0.0, 90.0, 180.0, 270.0]
+    for a_deg in angs {
+        let ar = a_deg * (std.f64.PI / 180.0)
+        let .Ok(fh) = d2cnc_brep_core.geom.Frame3.from_origin_z(
+            d2cnc_brep_core.geom.Pt3.new(7.5 * ar.cos(), 7.5 * ar.sin(), 6.5),
+            d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0),
+        ) else { assert false; return }
+        let .Ok(h_raw) = d2cnc_brep_core.build.make_cylinder(fh, 1.6, 4.5, std.f64.TAU) else { assert false; return }
+        let .Ok(h_snap) = validate_level0_rc(move h_raw) else { assert false; return }
+        let .Ok(res_raw) = d2cnc_brep_core.boolean3d.boolean_3d(cur, h_snap, .Cut, mut fuel) else { assert false; return }
+        let .Ok(next_s) = validate_level0_rc(move res_raw) else { assert false; return }
+        cur = next_s
+    }
+    let .Ok(plan) = d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(cur, 2.0, 1.5, mut fuel) else { assert false; return }
+    assert plan.axial_bolt_counterbores.len() == 1u64
+    assert plan.axial_bolt_counterbores[0u64].repeat_count == 4u32
+    let r_opts = d2cnc_defeature_cam.reverse_cam.ReverseCamOpts {
+        part_name: "blind_pkt_flange",
+        machine_flavor: "mill_turn",
+        radial_allowance_mm: 2.0,
+        axial_allowance_mm: 1.5,
+    }
+    let .Ok(cam) = d2cnc_defeature_cam.reverse_cam.synthesize_reverse_cam(plan, r_opts) else { assert false; return }
+    assert cam.clearnc_source.contains("acb_circ_1") || cam.clearnc_source.contains("bolt_circle")
+    assert cam.clearnc_source.contains("repeat 4 as i") || cam.clearnc_source.contains("count: 4")
+    assert !cam.clearnc_source.contains("polygon points:")
+}
+
+test "extract_axial_poly_pockets detects arc-ended slot pockets on cylinder end face" {
+    let fuel = d2cnc_brep_core.error.CancelToken.default_budget()
+    let .Ok(f0) = d2cnc_brep_core.geom.Frame3.from_origin_z(d2cnc_brep_core.geom.Pt3.new(0.0, 0.0, 0.0), d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)) else { assert false; return }
+    let .Ok(od_raw) = d2cnc_brep_core.build.make_cylinder(f0, 20.0, 12.0, std.f64.TAU) else { assert false; return }
+    let .Ok(cur) = validate_level0_rc(move od_raw) else { assert false; return }
+    // Cut 2 mirrored-pair / 4 uniform obround axial pockets (box + 2 end cylinders) at r=12, z=8..13.
+    let angs: [f64; 4] = [0.0, 90.0, 180.0, 270.0]
+    for a_deg in angs {
+        let ar = a_deg * (std.f64.PI / 180.0)
+        let ca = ar.cos(); let sa = ar.sin()
+        let xdir = d2cnc_brep_core.geom.Vec3.new(ca, sa, 0.0)
+        let zdir = d2cnc_brep_core.geom.Vec3.new(0.0, 0.0, 1.0)
+        // Center rectangle in local (u in [10, 14], v in [-1.5, 1.5]) -> corner at (10, -1.5)
+        let px = 10.0 * ca - (-1.5) * sa
+        let py = 10.0 * sa + (-1.5) * ca
+        let fb = d2cnc_brep_core.geom.Frame3 { origin: d2cnc_brep_core.geom.Pt3.new(px, py, 8.0), x_dir: xdir, y_dir: d2cnc_brep_core.geom.Vec3.new(-sa, ca, 0.0), z_dir: zdir }
+        let .Ok(b_raw) = d2cnc_brep_core.build.make_box(fb, 4.0, 3.0, 5.0) else { assert false; return }
+        let .Ok(b_snap) = validate_level0_rc(move b_raw) else { assert false; return }
+        let .Ok(c1_raw) = d2cnc_brep_core.boolean3d.boolean_3d(cur, b_snap, .Cut, mut fuel) else { assert false; return }
+        let .Ok(c1) = validate_level0_rc(move c1_raw) else { assert false; return }
+        cur = c1
+        let rs: [f64; 2] = [10.0, 14.0]
+        for rr in rs {
+            let fc = d2cnc_brep_core.geom.Frame3 { origin: d2cnc_brep_core.geom.Pt3.new(rr * ca, rr * sa, 8.0), x_dir: xdir, y_dir: d2cnc_brep_core.geom.Vec3.new(-sa, ca, 0.0), z_dir: zdir }
+            let .Ok(cyl_raw) = d2cnc_brep_core.build.make_cylinder(fc, 1.5, 5.0, std.f64.TAU) else { assert false; return }
+            let .Ok(cyl_s) = validate_level0_rc(move cyl_raw) else { assert false; return }
+            let .Ok(c2_raw) = d2cnc_brep_core.boolean3d.boolean_3d(cur, cyl_s, .Cut, mut fuel) else { assert false; return }
+            let .Ok(c2) = validate_level0_rc(move c2_raw) else { assert false; return }
+            cur = c2
+        }
+    }
+    let .Ok(plan) = d2cnc_defeature_cam.fill_engine.plan_defeature_to_stock(cur, 2.0, 1.5, mut fuel) else { assert false; return }
+    assert !plan.axial_poly_pockets.is_empty()
+    assert plan.axial_poly_pockets[0u64].repeat_count == 4u32
+    assert plan.axial_poly_pockets[0u64].poly_xy.len() > 6u64
+}
+
+test "rc_calc_sub_grip_len preserves long-part grip and scales short flanged parts" {
+    assert (d2cnc_defeature_cam.reverse_cam.rc_calc_sub_grip_len(80.0) - 20.0).abs() < 1e-6
+    assert (d2cnc_defeature_cam.reverse_cam.rc_calc_sub_grip_len(40.0) - 15.0).abs() < 1e-6
+    assert (d2cnc_defeature_cam.reverse_cam.rc_calc_sub_grip_len(120.0) - 25.0).abs() < 1e-6
+    let g_short = d2cnc_defeature_cam.reverse_cam.rc_calc_sub_grip_len(15.0)
+    assert g_short >= 5.0 && g_short <= 8.0
+}
+
+test "rc_pick_rigid_axial_gear_dia upsizes to Law-3 rigid cutter when slot fits" {
+    // 31mm deep internal spline with 4.0mm slot width and 5.7mm contour span: 3mm reaches 24mm (<31mm),
+    // so Law-3 upsizes to 4mm (reach 32mm >= 31mm) while respecting slot clearance.
+    assert (d2cnc_defeature_cam.reverse_cam.rc_pick_rigid_axial_gear_dia(3.0, 31.0, 5.7, 4.0) - 4.0).abs() < 1e-6
+    // Shallow 12mm depth stays at base 3.0mm cutter (no unnecessary upsize).
+    assert (d2cnc_defeature_cam.reverse_cam.rc_pick_rigid_axial_gear_dia(3.0, 12.0, 5.7, 4.0) - 3.0).abs() < 1e-6
+    // Narrow 3.2mm slot cannot fit 4.0mm cutter -> stays at base 3.0mm.
+    assert (d2cnc_defeature_cam.reverse_cam.rc_pick_rigid_axial_gear_dia(3.0, 31.0, 3.2, 3.2) - 3.0).abs() < 1e-6
+}
+
+test "rc_pick_radial_corner_finish_dia enforces Law-3 depth bound" {
+    assert (d2cnc_defeature_cam.reverse_cam.rc_pick_radial_corner_finish_dia(2.0, 3.5) - 0.5).abs() < 1e-6
+    assert d2cnc_defeature_cam.reverse_cam.rc_pick_radial_corner_finish_dia(2.0, 5.0) == 0.0
+    assert d2cnc_defeature_cam.reverse_cam.rc_pick_radial_corner_finish_dia(1.0, 2.0) == 0.0
+}
+
+test "rc_prune_unused_contours drops unreferenced declarations and preserves used ones" {
+    let sample = "contour cav_1 {\n  rect center: (0mm, 0mm), size: (10mm, 4mm)\n}\n\ncontour cav_2 {\n  polygon points: [\n    (-3mm, -181.3mm),\n    (-3mm, 181.3mm)\n  ]\n}\n\ncontour cav_10 {\n  circle center: (0mm, 0mm), dia: 5mm\n}\n\nsetup \"Op 1\" {\n  step \"P\" {\n    pocket {\n      boundary:  cav_10\n    }\n  }\n}\n"
+    let pruned = d2cnc_defeature_cam.reverse_cam.rc_prune_unused_contours(sample)
+    assert !pruned.contains("contour cav_1 {")
+    assert !pruned.contains("contour cav_2 {")
+    assert pruned.contains("contour cav_10 {")
+    assert pruned.contains("boundary:  cav_10")
+}
+
+test "rc_match_rcb_step_edge_break detects coaxial floor-step convex fillets" {
+    let rcb = d2cnc_defeature_cam.fill_engine.AxialRimCounterboreSpec {
+        r_bcd_mm: 40.0,
+        cb_rad_mm: 4.0,
+        local_od_r_mm: 44.0,
+        z_open_mm: 0.0,
+        z_scallop_floor_mm: 6.0,
+        repeat_count: 3u32,
+    }
+    let eb = d2cnc_defeature_cam.fill_engine.EdgeBreakSpec {
+        kind: "fillet_convex",
+        size_mm: 1.0,
+        z_face_mm: 7.0,
+        floor_z_mm: 6.0,
+        is_coaxial: true,
+        dia_mm: 86.0,
+    }
+    let ebs: Vec<d2cnc_defeature_cam.fill_engine.EdgeBreakSpec> = [eb.clone(), eb.clone(), eb.clone()]
+    assert (d2cnc_defeature_cam.reverse_cam.rc_match_rcb_step_edge_break(rcb, ebs.view_of()) - 1.0).abs() < 1e-6
+    let ebs_short: Vec<d2cnc_defeature_cam.fill_engine.EdgeBreakSpec> = [eb.clone(), eb.clone()]
+    assert d2cnc_defeature_cam.reverse_cam.rc_match_rcb_step_edge_break(rcb, ebs_short.view_of()) == 0.0
+    // Also matches top-opening (`opens_at_z_max: true`) floor-step coaxial fillets via `z_face_mm`.
+    let rcb_top = d2cnc_defeature_cam.fill_engine.AxialRimCounterboreSpec {
+        r_bcd_mm: 40.0,
+        cb_rad_mm: 4.0,
+        local_od_r_mm: 44.0,
+        z_open_mm: 39.0,
+        z_scallop_floor_mm: 35.0,
+        opens_at_z_max: true,
+        repeat_count: 3u32,
+    }
+    let eb_top = d2cnc_defeature_cam.fill_engine.EdgeBreakSpec {
+        kind: "fillet_convex",
+        size_mm: 2.0,
+        z_face_mm: 35.0,
+        floor_z_mm: 33.0,
+        is_coaxial: true,
+        dia_mm: 84.0,
+    }
+    let ebs_top: Vec<d2cnc_defeature_cam.fill_engine.EdgeBreakSpec> = [eb_top.clone(), eb_top.clone(), eb_top.clone()]
+    assert (d2cnc_defeature_cam.reverse_cam.rc_match_rcb_step_edge_break(rcb_top, ebs_top.view_of()) - 2.0).abs() < 1e-6
+}
+
+test "rc_match_rslot_rim_flat_eb detects tangential lug flats and rim edge breaks" {
+    let rs = d2cnc_defeature_cam.fill_engine.RadialObroundSlotSpec {
+        r_floor_mm: 36.6,
+        r_outer_mm: 39.0,
+        half_w_mm: 2.1,
+        z_lo_mm: 3.4,
+        z_hi_mm: 26.6,
+        corner_r_xy_mm: 1.0,
+        bottom_fillet_r_mm: 0.5,
+        start_angle_deg: 90.0,
+        repeat_count: 3u32,
+    }
+    let ebs: Vec<d2cnc_defeature_cam.fill_engine.EdgeBreakSpec> = []
+    for k in 0..3u64 {
+        let ang = (90.0 + k.to_f64() * 120.0) * (std.f64.PI / 180.0)
+        let ux = ang.cos()
+        let uy = ang.sin()
+        let tx = -uy
+        let ty = ux
+        let segs: Vec<d2cnc_defeature_cam.fill_engine.ContourSeg2> = [
+            .Start { x: 38.6 * ux - 2.1 * tx, y: 38.6 * uy - 2.1 * ty },
+            .Line { x: 38.6 * ux, y: 38.6 * uy },
+            .Line { x: 38.6 * ux + 2.1 * tx, y: 38.6 * uy + 2.1 * ty },
+        ]
+        ebs.push(d2cnc_defeature_cam.fill_engine.EdgeBreakSpec {
+            kind: "fillet_convex",
+            size_mm: 0.5,
+            z_face_mm: 27.1,
+            floor_z_mm: 2.9,
+            is_coaxial: false,
+            spine_segments: segs,
+        })
+    }
+    let (sz, r_rim, has_flat, is_fil) = d2cnc_defeature_cam.reverse_cam.rc_match_rslot_rim_flat_eb(rs, ebs.view_of())
+    assert (sz - 0.5).abs() < 1e-6
+    assert (r_rim - 38.6).abs() < 1e-3
+    assert has_flat
+    assert is_fil
+    // Partial coverage (only 2 of 3 bins) must reject cleanly.
+    let ebs_partial: Vec<d2cnc_defeature_cam.fill_engine.EdgeBreakSpec> = [ebs[0].clone(), ebs[1].clone()]
+    let (sz_p, _, has_flat_p, _) = d2cnc_defeature_cam.reverse_cam.rc_match_rslot_rim_flat_eb(rs, ebs_partial.view_of())
+    assert sz_p == 0.0
+    assert !has_flat_p
+    // OD Z-span clamps cleanly against a taller rear flange while extending open front end.
+    let od_bins: Vec<f64> = []
+    for bi in 0..30u64 {
+        od_bins.push(if bi >= 27u64 { 84.0 } else { 78.0 })
+    }
+    let (z_lo_f, z_hi_f) = d2cnc_defeature_cam.reverse_cam.rc_rslot_flat_z_span(-26.6, -3.4, 39.0, 30.0, od_bins.view_of(), -40.0, 3.0)
+    assert z_hi_f > 0.5 && z_hi_f <= 1.51
+    assert z_lo_f >= -27.01 && z_lo_f <= -26.6
+}
+
+test "rc_cavities_phase_compatible separates distinct single radial pockets across C angles" {
+    // Distinct single (rep=1) radial pockets 92 deg apart must NOT merge.
+    assert !d2cnc_defeature_cam.reverse_cam.rc_cavities_phase_compatible(false, true, 1u32, 1u32, 0u32, false, 226.2, 133.8)
+    // Nearby fragments across 0/360 wrap (355 deg vs 5 deg = 10 deg apart) still merge cleanly.
+    assert d2cnc_defeature_cam.reverse_cam.rc_cavities_phase_compatible(false, true, 1u32, 1u32, 0u32, false, 5.0, 355.0)
+    // Prismatic (is_cyl=false) keeps existing merge behavior.
+    assert d2cnc_defeature_cam.reverse_cam.rc_cavities_phase_compatible(false, false, 1u32, 1u32, 0u32, false, 226.2, 133.8)
+}
+
+test "rc_is_rear_bore_45_mouth_chamfer detects 45deg rear bore entry chamfers and rejects steps" {
+    // 0.5mm x 45deg mouth chamfer (D77 -> D76 over z=-15.5..-15.0) feeding D76 bore at z=-15.0.
+    assert d2cnc_defeature_cam.reverse_cam.rc_is_rear_bore_45_mouth_chamfer(0u64, 0.0, 2u64, 76.0, 77.0, -15.5, -15.0, 76.0, -15.0)
+    // Non-45deg counterbore step (dr=3.0 vs dz=0.5) must reject.
+    assert !d2cnc_defeature_cam.reverse_cam.rc_is_rear_bore_45_mouth_chamfer(0u64, 0.0, 2u64, 70.0, 76.0, -15.5, -15.0, 70.0, -15.0)
+    // Tooth-capped bore (max_dia_cap_mm > 4.0) must reject.
+    assert !d2cnc_defeature_cam.reverse_cam.rc_is_rear_bore_45_mouth_chamfer(0u64, 60.0, 2u64, 76.0, 77.0, -15.5, -15.0, 76.0, -15.0)
+}
+

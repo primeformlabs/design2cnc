@@ -87,7 +87,23 @@ test "pattern_fold preserves contours referenced by contour: or edge_break field
     let src = "clearnc v1\ncontour c1 {\n  circle center: (20mm, 0mm), dia: 8mm\n}\ncontour c2 {\n  circle center: (0mm, 20mm), dia: 8mm\n}\ncontour c3 {\n  circle center: (-20mm, 0mm), dia: 8mm\n}\ncontour c4 {\n  circle center: (0mm, -20mm), dia: 8mm\n}\nsetup \"Op1\" {\n  step \"E1\" {\n    edge_break {\n      tool: ch1\n      contour: c1\n    }\n  }\n  step \"P1\" {\n    work_plane \"WP\" (tilt_b: 0deg, rotate_c: 0deg, origin: (0mm, 0mm, 0mm)) {\n      pocket {\n        tool: em4\n        boundary: c1\n        z_top: 0mm\n        z_bottom: -5mm\n      }\n    }\n  }\n  step \"P2\" {\n    work_plane \"WP\" (tilt_b: 0deg, rotate_c: 0deg, origin: (0mm, 0mm, 0mm)) {\n      pocket {\n        tool: em4\n        boundary: c2\n        z_top: 0mm\n        z_bottom: -5mm\n      }\n    }\n  }\n  step \"P3\" {\n    work_plane \"WP\" (tilt_b: 0deg, rotate_c: 0deg, origin: (0mm, 0mm, 0mm)) {\n      pocket {\n        tool: em4\n        boundary: c3\n        z_top: 0mm\n        z_bottom: -5mm\n      }\n    }\n  }\n  step \"P4\" {\n    work_plane \"WP\" (tilt_b: 0deg, rotate_c: 0deg, origin: (0mm, 0mm, 0mm)) {\n      pocket {\n        tool: em4\n        boundary: c4\n        z_top: 0mm\n        z_bottom: -5mm\n      }\n    }\n  }\n}\n"
     let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
     assert out.contains("contour c1 {")
-    assert st.contour_patterns_folded == 0u32
+    assert !out.contains("contour c2 {")
+    assert st.contour_patterns_folded == 1u32
+    assert out.len() < src.len()
+}
+
+test "pattern_fold folds multi-slab shared contours reusing one canonical contour" {
+    let src = "clearnc v1\ncontour h1 {\n  circle center: (20mm, 0mm), dia: 6mm\n}\ncontour h2 {\n  circle center: (0mm, 20mm), dia: 6mm\n}\ncontour h3 {\n  circle center: (-20mm, 0mm), dia: 6mm\n}\ncontour h4 {\n  circle center: (0mm, -20mm), dia: 6mm\n}\nsetup \"Op1\" {\n  step \"Slab1\" {\n    pocket {\n      tool: em4\n      boundary: h1\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n    pocket {\n      tool: em4\n      boundary: h2\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n    pocket {\n      tool: em4\n      boundary: h3\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n    pocket {\n      tool: em4\n      boundary: h4\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n  }\n  step \"Slab2\" {\n    pocket {\n      tool: em4\n      boundary: h1\n      z_top: -5mm\n      z_bottom: -10mm\n    }\n    pocket {\n      tool: em4\n      boundary: h2\n      z_top: -5mm\n      z_bottom: -10mm\n    }\n    pocket {\n      tool: em4\n      boundary: h3\n      z_top: -5mm\n      z_bottom: -10mm\n    }\n    pocket {\n      tool: em4\n      boundary: h4\n      z_top: -5mm\n      z_bottom: -10mm\n    }\n  }\n}\n"
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert st.contour_patterns_folded == 2u32
+    assert st.bolt_circles_folded == 2u32
+    assert out.contains("contour pf_wp_canon_1 {")
+    assert !out.contains("contour pf_wp_canon_2 {")
+    assert !out.contains("contour h1 {")
+    assert !out.contains("contour h2 {")
+    assert !out.contains("contour h3 {")
+    assert !out.contains("contour h4 {")
+    assert out.len() < src.len()
 }
 
 test "pattern_fold preserves work_plane parameters following rotate_c:" {
@@ -175,4 +191,1067 @@ test "pattern_fold stays collision-free across repeated passes on appended patte
     assert folded2.contains("dia: 2.2mm")
     assert folded2.contains("boundary: pf_canon_1")
     assert folded2.contains("boundary: pf_canon_2")
+}
+
+test "pattern_fold Pass 2D folds 6x rotated start/line/arc notches into repeat 6 as i work_plane rotate_c" {
+    let src = "clearnc v1\ncontour pa_pkt_1 {\n  start (-2.5000mm, -25.3000mm);\n  line to (-2.5000mm, -27.3359mm);\n  arc to (2.5000mm, -27.3359mm) rad 27.4500mm ccw;\n  line to (2.5000mm, -25.3000mm);\n  arc to (0.0000mm, -22.6500mm) rad 2.5000mm ccw;\n  arc to (-2.5000mm, -25.3000mm) rad 2.5000mm ccw;\n}\ncontour pa_pkt_2 {\n  start (20.6604mm, -14.8151mm);\n  line to (22.4236mm, -15.8330mm);\n  arc to (24.9236mm, -11.5029mm) rad 27.4500mm ccw;\n  line to (23.1604mm, -10.4849mm);\n  arc to (19.6155mm, -11.3250mm) rad 2.5000mm ccw;\n  arc to (20.6604mm, -14.8151mm) rad 2.5000mm ccw;\n}\ncontour pa_pkt_3 {\n  start (-23.1604mm, -10.4849mm);\n  line to (-24.9236mm, -11.5029mm);\n  arc to (-22.4236mm, -15.8330mm) rad 27.4500mm ccw;\n  line to (-20.6604mm, -14.8151mm);\n  arc to (-19.6155mm, -11.3250mm) rad 2.5000mm ccw;\n  arc to (-23.1604mm, -10.4849mm) rad 2.5000mm ccw;\n}\ncontour pa_pkt_4 {\n  start (23.1604mm, 10.4849mm);\n  line to (24.9236mm, 11.5029mm);\n  arc to (22.4236mm, 15.8330mm) rad 27.4500mm ccw;\n  line to (20.6604mm, 14.8151mm);\n  arc to (19.6155mm, 11.3250mm) rad 2.5000mm ccw;\n  arc to (23.1604mm, 10.4849mm) rad 2.5000mm ccw;\n}\ncontour pa_pkt_5 {\n  start (2.5000mm, 25.3000mm);\n  line to (2.5000mm, 27.3359mm);\n  arc to (-2.5000mm, 27.3359mm) rad 27.4500mm ccw;\n  line to (-2.5000mm, 25.3000mm);\n  arc to (0.0000mm, 22.6500mm) rad 2.5000mm ccw;\n  arc to (2.5000mm, 25.3000mm) rad 2.5000mm ccw;\n}\ncontour pa_pkt_6 {\n  start (-20.6604mm, 14.8151mm);\n  line to (-22.4236mm, 15.8330mm);\n  arc to (-24.9236mm, 11.5029mm) rad 27.4500mm ccw;\n  line to (-23.1604mm, 10.4849mm);\n  arc to (-19.6155mm, 11.3250mm) rad 2.5000mm ccw;\n  arc to (-20.6604mm, 14.8151mm) rad 2.5000mm ccw;\n}\nsetup \"Op 2\" (axis: +Z) {\n  step \"N1\" {\n    pocket {\n      tool: em_4\n      boundary: pa_pkt_1\n      z_top: -1mm\n      z_bottom: -4.7mm\n    }\n  }\n  step \"N2\" {\n    pocket {\n      tool: em_4\n      boundary: pa_pkt_2\n      z_top: -1mm\n      z_bottom: -4.7mm\n    }\n  }\n  step \"N3\" {\n    pocket {\n      tool: em_4\n      boundary: pa_pkt_3\n      z_top: -1mm\n      z_bottom: -4.7mm\n    }\n  }\n  step \"N4\" {\n    pocket {\n      tool: em_4\n      boundary: pa_pkt_4\n      z_top: -1mm\n      z_bottom: -4.7mm\n    }\n  }\n  step \"N5\" {\n    pocket {\n      tool: em_4\n      boundary: pa_pkt_5\n      z_top: -1mm\n      z_bottom: -4.7mm\n    }\n  }\n  step \"N6\" {\n    pocket {\n      tool: em_4\n      boundary: pa_pkt_6\n      z_top: -1mm\n      z_bottom: -4.7mm\n    }\n  }\n}\n"
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert st.polar_repeats_folded == 1u32
+    assert st.ops_collapsed == 5u32
+    assert out.contains("contour pf_rot_1 {")
+    assert out.contains("repeat 6 as i {")
+    assert out.contains("work_plane (rotate_c: i * (360deg / 6), origin: (0mm, 0mm, 0mm))")
+    assert out.contains("boundary: pf_rot_1")
+    assert !out.contains("contour pa_pkt_2 {")
+    assert !out.contains("contour pa_pkt_6 {")
+    assert out.len() < src.len()
+}
+
+test "pattern_fold Pass 2D folds 4x rotated polygon pockets around offset center and rejects asymmetric notch" {
+    // 4 rotated 4-point trapezoids around (10, -5) at 0, 90, 180, 270 deg
+    let src = "clearnc v1\ncontour q1 {\n  polygon points: [(18mm, -7mm), (22mm, -6mm), (22mm, -4mm), (18mm, -3mm)]\n}\ncontour q2 {\n  polygon points: [(12mm, 3mm), (11mm, 7mm), (9mm, 7mm), (8mm, 3mm)]\n}\ncontour q3 {\n  polygon points: [(2mm, -3mm), (-2mm, -4mm), (-2mm, -6mm), (2mm, -7mm)]\n}\ncontour q4 {\n  polygon points: [(8mm, -13mm), (9mm, -17mm), (11mm, -17mm), (12mm, -13mm)]\n}\nsetup \"Op1\" {\n  step \"Q1\" {\n    pocket {\n      tool: em3\n      boundary: q1\n      z_top: 0mm\n      z_bottom: -3mm\n    }\n  }\n  step \"Q2\" {\n    pocket {\n      tool: em3\n      boundary: q2\n      z_top: 0mm\n      z_bottom: -3mm\n    }\n  }\n  step \"Q3\" {\n    pocket {\n      tool: em3\n      boundary: q3\n      z_top: 0mm\n      z_bottom: -3mm\n    }\n  }\n  step \"Q4\" {\n    pocket {\n      tool: em3\n      boundary: q4\n      z_top: 0mm\n      z_bottom: -3mm\n    }\n  }\n}\n"
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert st.polar_repeats_folded == 1u32
+    assert st.ops_collapsed == 3u32
+    assert out.contains("contour pf_rot_1 {")
+    assert out.contains("repeat 4 as i {")
+    assert out.contains("origin: (10mm, -5mm, 0mm)")
+    assert !out.contains("contour q2 {")
+
+    // Asymmetric 4th notch (shifted radially +1mm) MUST NOT fold.
+    let bad = "clearnc v1\ncontour q1 {\n  polygon points: [(18mm, -7mm), (22mm, -6mm), (22mm, -4mm), (18mm, -3mm)]\n}\ncontour q2 {\n  polygon points: [(12mm, 3mm), (11mm, 7mm), (9mm, 7mm), (8mm, 3mm)]\n}\ncontour q3 {\n  polygon points: [(2mm, -3mm), (-2mm, -4mm), (-2mm, -6mm), (2mm, -7mm)]\n}\ncontour q4 {\n  polygon points: [(8mm, -14mm), (9mm, -18mm), (11mm, -18mm), (12mm, -14mm)]\n}\nsetup \"Op1\" {\n  step \"Q1\" {\n    pocket {\n      tool: em3\n      boundary: q1\n      z_top: 0mm\n      z_bottom: -3mm\n    }\n  }\n  step \"Q2\" {\n    pocket {\n      tool: em3\n      boundary: q2\n      z_top: 0mm\n      z_bottom: -3mm\n    }\n  }\n  step \"Q3\" {\n    pocket {\n      tool: em3\n      boundary: q3\n      z_top: 0mm\n      z_bottom: -3mm\n    }\n  }\n  step \"Q4\" {\n    pocket {\n      tool: em3\n      boundary: q4\n      z_top: 0mm\n      z_bottom: -3mm\n    }\n  }\n}\n"
+    let (bad_out, bad_st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(bad)
+    assert bad_st.polar_repeats_folded == 0u32
+    assert bad_out == bad
+}
+
+test "fold_derived_offsets folds concentric circles and rects honoring declaration order and corner_rad guard" {
+    let src = "clearnc v1\ncontour pa_outer_1 {\n  circle center: (0.0000mm, 0.0000mm), dia: 54.9000mm\n}\ncontour pa_hole_1 {\n  circle center: (0.0000mm, 0.0000mm), dia: 34.0000mm\n}\ncontour pa_pkt_7 {\n  circle center: (0.0000mm, 0.0000mm), dia: 59.9000mm\n}\ncontour r_out {\n  rect center: (5mm, -2mm), size: (40mm, 20mm)\n}\ncontour r_in {\n  rect center: (5mm, -2mm), size: (34mm, 14mm)\n}\ncontour rr_out {\n  rect center: (0mm, 0mm), size: (30mm, 20mm), corner_rad: 3mm\n}\ncontour rr_in {\n  rect center: (0mm, 0mm), size: (26mm, 16mm), corner_rad: 1mm\n}\ncontour rr_collapse {\n  rect center: (0mm, 0mm), size: (20mm, 10mm)\n}\ncontour c_tiny {\n  circle center: (0.0000mm, 0.0000mm), dia: 54.6000mm\n}\ncontour c_mod (mirror: x) {\n  circle center: (0.0000mm, 0.0000mm), dia: 20.0000mm\n}\ncontour r_nonunif {\n  rect center: (5mm, -2mm), size: (30mm, 16mm)\n}\ncontour rr_from_sharp {\n  rect center: (5mm, -2mm), size: (44mm, 24mm), corner_rad: 2mm\n}\n"
+    let (out, cnt) = d2cnc_defeature_cam.pattern_fold.fold_derived_offsets(src)
+    assert cnt == 5u32
+    assert out.contains("contour pa_hole_1 {\n  offset pa_outer_1, -10.45mm\n}")
+    assert out.contains("contour pa_pkt_7 {\n  offset pa_outer_1, 2.5mm\n}")
+    assert out.contains("contour r_in {\n  offset r_out, -3mm\n}")
+    assert out.contains("contour rr_in {\n  offset rr_out, -2mm\n}")
+    assert out.contains("contour rr_collapse {\n  offset rr_out, -5mm\n}")
+    // Rejected cases stay untouched: |delta|=0.15 < 0.25 (1-level root match only), modifier header, non-uniform rect, sharp->rounded.
+    assert out.contains("dia: 54.6000mm")
+    assert out.contains("contour c_mod (mirror: x)")
+    assert out.contains("size: (30mm, 16mm)")
+    assert out.contains("corner_rad: 2mm")
+    assert out.len() < src.len()
+
+    // Wired into fold_clearnc_patterns_with_stats end-to-end.
+    let (e2e, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert st.offsets_folded == 5u32
+    assert st.bytes_after == e2e.len()
+    assert e2e.contains("offset pa_outer_1, 2.5mm")
+}
+
+test "pattern_fold P1D folds mirrored asymmetric start/line/arc pockets and edge_breaks via mirror_x" {
+    let src = "clearnc v1\ncontour lobe_pos {\n  start (15mm, -10mm);\n  line to (35mm, -10mm);\n  arc to (40mm, -5mm) rad 5mm ccw;\n  line to (40mm, 15mm);\n  line to (20mm, 15mm);\n  arc to (15mm, 10mm) rad 5mm ccw;\n  line to (15mm, -10mm);\n}\ncontour lobe_neg {\n  start (-15mm, -10mm);\n  line to (-15mm, 10mm);\n  arc to (-20mm, 15mm) rad 5mm ccw;\n  line to (-40mm, 15mm);\n  line to (-40mm, -5mm);\n  arc to (-35mm, -10mm) rad 5mm ccw;\n  line to (-15mm, -10mm);\n}\nsetup \"Op1\" {\n  step \"P1\" {\n    pocket {\n      tool: em6\n      boundary: lobe_pos\n      z_top: 0mm\n      z_bottom: -8mm\n    }\n  }\n  step \"P2\" {\n    pocket {\n      tool: em6\n      boundary: lobe_neg\n      z_top: 0mm\n      z_bottom: -8mm\n    }\n  }\n  step \"E1\" {\n    edge_break {\n      tool: cr2\n      contour: lobe_pos\n      z_face: 0mm\n      size: 2mm\n      side: inside\n      kind: fillet\n    }\n  }\n  step \"E2\" {\n    edge_break {\n      tool: cr2\n      contour: lobe_neg\n      z_face: 0mm\n      size: 2mm\n      side: inside\n      kind: fillet\n    }\n  }\n}\n"
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert st.mirrors_folded == 2u32
+    assert st.ops_collapsed == 2u32
+    assert out.contains("apply mirror_x {")
+    assert out.contains("contour lobe_pos {")
+    assert !out.contains("contour lobe_neg {")
+    assert out.contains("contour: lobe_pos")
+    assert out.len() < src.len()
+}
+
+test "pattern_fold P1D folds single-point drill steps into 2D grid plus mirrored singles and preserves op ordering" {
+    // 2x3 grid at x in {-20, 0, 20}, y in {-15, 15} PLUS 2 mirrored singles at (-45, 0) and (45, 0)!
+    let src = "clearnc v1\nsetup \"Op1\" {\n  step \"D1\" {\n    drill {\n      tool: td5\n      at: (-20mm, -15mm)\n      z_top: 0mm\n      depth: 10mm\n      depth_ref: full_dia\n    }\n  }\n  step \"D2\" {\n    drill {\n      tool: td5\n      at: (0mm, -15mm)\n      z_top: 0mm\n      depth: 10mm\n      depth_ref: full_dia\n    }\n  }\n  step \"D3\" {\n    drill {\n      tool: td5\n      at: (20mm, -15mm)\n      z_top: 0mm\n      depth: 10mm\n      depth_ref: full_dia\n    }\n  }\n  step \"D4\" {\n    drill {\n      tool: td5\n      at: (-20mm, 15mm)\n      z_top: 0mm\n      depth: 10mm\n      depth_ref: full_dia\n    }\n  }\n  step \"D5\" {\n    drill {\n      tool: td5\n      at: (0mm, 15mm)\n      z_top: 0mm\n      depth: 10mm\n      depth_ref: full_dia\n    }\n  }\n  step \"D6\" {\n    drill {\n      tool: td5\n      at: (20mm, 15mm)\n      z_top: 0mm\n      depth: 10mm\n      depth_ref: full_dia\n    }\n  }\n  step \"D7\" {\n    drill {\n      tool: td5\n      at: (-45mm, 0mm)\n      z_top: 0mm\n      depth: 10mm\n      depth_ref: full_dia\n    }\n  }\n  step \"D8\" {\n    drill {\n      tool: td5\n      at: (45mm, 0mm)\n      z_top: 0mm\n      depth: 10mm\n      depth_ref: full_dia\n    }\n  }\n}\n"
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert st.grids_folded == 1u32
+    assert st.mirrors_folded == 1u32
+    assert st.ops_collapsed == 6u32
+    assert out.contains("apply grid(origin: (-20mm, -15mm), nx: 3, ny: 2, dx: 20mm, dy: 30mm)")
+    assert out.contains("at: (0mm, 0mm)")
+    assert out.contains("apply mirror_x {")
+    assert out.contains("at: (45mm, 0mm)")
+    assert out.len() < src.len()
+
+    // Ordering safety check: pocket(A) -> edge_break(A) -> pocket(B) -> edge_break(B) MUST NOT
+    // reorder edge_break(B) ahead of pocket(B)!
+    let ord = "clearnc v1\ncontour r1 {\n  rect center: (20mm, 0mm), size: (10mm, 8mm)\n}\ncontour r2 {\n  rect center: (-20mm, 0mm), size: (10mm, 8mm)\n}\nsetup \"Op1\" {\n  step \"P1\" {\n    pocket {\n      tool: em6\n      boundary: r1\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n  }\n  step \"E1\" {\n    edge_break {\n      tool: cr2\n      contour: r1\n      z_face: 0mm\n      size: 1mm\n      side: inside\n    }\n  }\n  step \"P2\" {\n    pocket {\n      tool: em6\n      boundary: r2\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n  }\n  step \"E2\" {\n    edge_break {\n      tool: cr2\n      contour: r2\n      z_face: 0mm\n      size: 1mm\n      side: inside\n    }\n  }\n}\n"
+    let (ord_out, ord_st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(ord)
+    assert ord_st.mirrors_folded == 0u32
+    assert ord_out == ord
+}
+
+test "pattern_fold P1D folds linear row of rect pockets and 3+2 work_plane oblique drill bank" {
+    let src = "clearnc v1\ncontour r1 {\n  rect center: (-30mm, 10mm), size: (12mm, 8mm), corner_rad: 2mm\n}\ncontour r2 {\n  rect center: (0mm, 10mm), size: (12mm, 8mm), corner_rad: 2mm\n}\ncontour r3 {\n  rect center: (30mm, 10mm), size: (12mm, 8mm), corner_rad: 2mm\n}\nsetup \"Op1\" {\n  step \"R1\" {\n    pocket {\n      tool: em4\n      boundary: r1\n      z_top: 0mm\n      z_bottom: -4mm\n    }\n  }\n  step \"R2\" {\n    pocket {\n      tool: em4\n      boundary: r2\n      z_top: 0mm\n      z_bottom: -4mm\n    }\n  }\n  step \"R3\" {\n    pocket {\n      tool: em4\n      boundary: r3\n      z_top: 0mm\n      z_bottom: -4mm\n    }\n  }\n  step \"Oblique Bank\" {\n    work_plane \"OBL1\" (tilt_a: 30deg, rotate_c: 0deg, origin: (0mm, 0mm, 0mm)) {\n      drill {\n        tool: td6\n        at: (-15mm, 0mm)\n        z_top: 0mm\n        depth: 12mm\n        depth_ref: full_dia\n      }\n      drill {\n        tool: td6\n        at: (0mm, 0mm)\n        z_top: 0mm\n        depth: 12mm\n        depth_ref: full_dia\n      }\n      drill {\n        tool: td6\n        at: (15mm, 0mm)\n        z_top: 0mm\n        depth: 12mm\n        depth_ref: full_dia\n      }\n    }\n  }\n}\n"
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert st.linear_rows_folded == 2u32
+    assert out.contains("rect center: (0mm, 0mm), size: (12mm, 8mm), corner_rad: 2mm")
+    assert out.contains("apply grid(origin: (-30mm, 10mm), nx: 3, ny: 1, dx: 30mm, dy: 0mm)")
+    assert out.contains("apply grid(origin: (-15mm, 0mm), nx: 3, ny: 1, dx: 15mm, dy: 0mm)")
+    assert out.len() < src.len()
+}
+
+test "pattern_fold W64 extracts multi-subset grids past stray pitch points, deduplicates canons, and nests mirror_x over grid" {
+    // Two disjoint 2x3 drill grids (x=+-26.25, y=-235/-190/-145 AND y=-35/10/55) -> 2 grids, 0 mirrors!
+    let src_d = "clearnc v1\nsetup \"Op1\" {\n  step \"D1\" {\n    drill {\n      tool: td6\n      at: (-26.25mm, -235mm)\n      z_top: -11mm\n      depth: 25mm\n    }\n  }\n  step \"D2\" {\n    drill {\n      tool: td6\n      at: (26.25mm, -235mm)\n      z_top: -11mm\n      depth: 25mm\n    }\n  }\n  step \"D3\" {\n    drill {\n      tool: td6\n      at: (-26.25mm, -190mm)\n      z_top: -11mm\n      depth: 25mm\n    }\n  }\n  step \"D4\" {\n    drill {\n      tool: td6\n      at: (26.25mm, -190mm)\n      z_top: -11mm\n      depth: 25mm\n    }\n  }\n  step \"D5\" {\n    drill {\n      tool: td6\n      at: (-26.25mm, -145mm)\n      z_top: -11mm\n      depth: 25mm\n    }\n  }\n  step \"D6\" {\n    drill {\n      tool: td6\n      at: (26.25mm, -145mm)\n      z_top: -11mm\n      depth: 25mm\n    }\n  }\n  step \"D7\" {\n    drill {\n      tool: td6\n      at: (-26.25mm, -35mm)\n      z_top: -11mm\n      depth: 25mm\n    }\n  }\n  step \"D8\" {\n    drill {\n      tool: td6\n      at: (26.25mm, -35mm)\n      z_top: -11mm\n      depth: 25mm\n    }\n  }\n  step \"D9\" {\n    drill {\n      tool: td6\n      at: (-26.25mm, 10mm)\n      z_top: -11mm\n      depth: 25mm\n    }\n  }\n  step \"D10\" {\n    drill {\n      tool: td6\n      at: (26.25mm, 10mm)\n      z_top: -11mm\n      depth: 25mm\n    }\n  }\n  step \"D11\" {\n    drill {\n      tool: td6\n      at: (-26.25mm, 55mm)\n      z_top: -11mm\n      depth: 25mm\n    }\n  }\n  step \"D12\" {\n    drill {\n      tool: td6\n      at: (26.25mm, 55mm)\n      z_top: -11mm\n      depth: 25mm\n    }\n  }\n}\n"
+    let (out_d, st_d) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src_d)
+    assert st_d.grids_folded == 2u32
+    assert st_d.mirrors_folded == 0u32
+    assert out_d.contains("grid(origin: (-26.25mm, -235mm), nx: 2, ny: 3, dx: 52.5mm, dy: 45mm)")
+    assert out_d.contains("grid(origin: (-26.25mm, -35mm), nx: 2, ny: 3, dx: 52.5mm, dy: 45mm)")
+
+    // Mirrored pair of 2x2 grids (x in {-149,-84} and {84,149}, y in {52,112}) -> nested mirror_x { grid } + 1 shared pf_canon_1!
+    let src_mg = "clearnc v1\ncontour c1 {\n  circle center: (-149mm, 52mm), dia: 10mm\n}\ncontour c2 {\n  circle center: (-84mm, 52mm), dia: 10mm\n}\ncontour c3 {\n  circle center: (-149mm, 112mm), dia: 10mm\n}\ncontour c4 {\n  circle center: (-84mm, 112mm), dia: 10mm\n}\ncontour c5 {\n  circle center: (84mm, 52mm), dia: 10mm\n}\ncontour c6 {\n  circle center: (149mm, 52mm), dia: 10mm\n}\ncontour c7 {\n  circle center: (84mm, 112mm), dia: 10mm\n}\ncontour c8 {\n  circle center: (149mm, 112mm), dia: 10mm\n}\nsetup \"Op1\" {\n  step \"E1\" {\n    edge_break {\n      tool: ch1\n      contour: c1\n      z_face: -60mm\n      size: 5mm\n    }\n  }\n  step \"E2\" {\n    edge_break {\n      tool: ch1\n      contour: c2\n      z_face: -60mm\n      size: 5mm\n    }\n  }\n  step \"E3\" {\n    edge_break {\n      tool: ch1\n      contour: c3\n      z_face: -60mm\n      size: 5mm\n    }\n  }\n  step \"E4\" {\n    edge_break {\n      tool: ch1\n      contour: c4\n      z_face: -60mm\n      size: 5mm\n    }\n  }\n  step \"E5\" {\n    edge_break {\n      tool: ch1\n      contour: c5\n      z_face: -60mm\n      size: 5mm\n    }\n  }\n  step \"E6\" {\n    edge_break {\n      tool: ch1\n      contour: c6\n      z_face: -60mm\n      size: 5mm\n    }\n  }\n  step \"E7\" {\n    edge_break {\n      tool: ch1\n      contour: c7\n      z_face: -60mm\n      size: 5mm\n    }\n  }\n  step \"E8\" {\n    edge_break {\n      tool: ch1\n      contour: c8\n      z_face: -60mm\n      size: 5mm\n    }\n  }\n}\n"
+    let (out_mg, st_mg) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src_mg)
+    assert out_mg.contains("contour pf_canon_1 {")
+    assert !out_mg.contains("contour pf_canon_2 {")
+    assert out_mg.contains("apply mirror_x {")
+    assert out_mg.contains("apply grid(origin: (84mm, 52mm), nx: 2, ny: 2, dx: 65mm, dy: 60mm)")
+    assert st_mg.mirrors_folded >= 1u32
+    assert !out_mg.contains("\n\n\n")
+}
+
+test "pattern_fold W64 folds label-distinct identically oriented work_planes and merges adjacent mirror_x steps" {
+    let src = "clearnc v1\ncontour b1 {\n  rect center: (-116.5mm, 39mm), size: (65mm, 60mm)\n}\ncontour b2 {\n  rect center: (116.5mm, 39mm), size: (65mm, 60mm)\n}\ncontour p1 {\n  circle center: (-20mm, 10mm), dia: 8mm\n}\ncontour p2 {\n  circle center: (20mm, 10mm), dia: 8mm\n}\ncontour p3 {\n  circle center: (-30mm, -10mm), dia: 8mm\n}\ncontour p4 {\n  circle center: (30mm, -10mm), dia: 8mm\n}\nsetup \"Op1\" {\n  step \"P1\" {\n    pocket {\n      tool: em6\n      boundary: p1\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n  }\n  step \"P2\" {\n    pocket {\n      tool: em6\n      boundary: p2\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n  }\n  step \"P3\" {\n    pocket {\n      tool: em6\n      boundary: p3\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n  }\n  step \"P4\" {\n    pocket {\n      tool: em6\n      boundary: p4\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n  }\n  step \"Bev 1\" {\n    work_plane \"PA_BEV_1\" (tilt_a: 45deg, rotate_c: 0deg, origin: (0mm, 0mm, 0mm)) {\n      pocket {\n        tool: em20\n        boundary: b1\n        z_top: 100mm\n        z_bottom: -50mm\n      }\n    }\n  }\n  step \"Bev 2\" {\n    work_plane \"PA_BEV_6\" (tilt_a: 45deg, rotate_c: 0deg, origin: (0mm, 0mm, 0mm)) {\n      pocket {\n        tool: em20\n        boundary: b2\n        z_top: 100mm\n        z_bottom: -50mm\n      }\n    }\n  }\n}\n"
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert st.mirrors_folded == 3u32
+    assert out.contains("step \"Mirrored pockets (2x mirror_x)\" {")
+    assert out.contains("boundary: b2")
+    assert !out.contains("contour b1 {")
+    assert !out.contains("contour p1 {")
+    assert !out.contains("contour p3 {")
+    assert out.len() < src.len()
+}
+
+
+test "pattern_fold 65F folds P2B surface_finish grid, bolt_circle, polar repeat, and mirror_x/y" {
+    // 1. 2x2 grid of vertical P2B cones -> apply grid with origin canonicalized to (0, 0, oz)
+    let src_grid = "clearnc v1\nsetup \"Op1\" {\n  step \"S1\" {\n    surface_finish {\n      tool:    bm_sf_8_28\n      surface: cone(origin: (-20mm, -15mm, -5mm), axis: (0, 0, 1), ref_x: (1, 0, 0), r0: 5mm, r1: 8mm, convex: false, u: 0deg..360deg, v: 0mm..5mm, nu: 16, nv: 3, clearance: 5mm, off_bot: 0.015mm)\n      scallop: 0.2mm\n    }\n  }\n  step \"S2\" {\n    surface_finish {\n      tool:    bm_sf_8_28\n      surface: cone(origin: (20mm, -15mm, -5mm), axis: (0, 0, 1), ref_x: (1, 0, 0), r0: 5mm, r1: 8mm, convex: false, u: 0deg..360deg, v: 0mm..5mm, nu: 16, nv: 3, clearance: 5mm, off_bot: 0.015mm)\n      scallop: 0.2mm\n    }\n  }\n  step \"S3\" {\n    surface_finish {\n      tool:    bm_sf_8_28\n      surface: cone(origin: (-20mm, 15mm, -5mm), axis: (0, 0, 1), ref_x: (1, 0, 0), r0: 5mm, r1: 8mm, convex: false, u: 0deg..360deg, v: 0mm..5mm, nu: 16, nv: 3, clearance: 5mm, off_bot: 0.015mm)\n      scallop: 0.2mm\n    }\n  }\n  step \"S4\" {\n    surface_finish {\n      tool:    bm_sf_8_28\n      surface: cone(origin: (20mm, 15mm, -5mm), axis: (0, 0, 1), ref_x: (1, 0, 0), r0: 5mm, r1: 8mm, convex: false, u: 0deg..360deg, v: 0mm..5mm, nu: 16, nv: 3, clearance: 5mm, off_bot: 0.015mm)\n      scallop: 0.2mm\n    }\n  }\n}\n"
+    let (out_g, st_g) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src_grid)
+    assert st_g.p2b_surfaces_folded == 1u32
+    assert st_g.grids_folded == 1u32
+    assert st_g.ops_collapsed == 3u32
+    assert out_g.contains("apply grid(origin: (-20mm, -15mm), nx: 2, ny: 2, dx: 40mm, dy: 30mm)")
+    assert out_g.contains("origin: (0mm, 0mm, -5mm)")
+    assert out_g.len() < src_grid.len()
+
+    // 2. 4x rotated P2B cylinder blades around (0, 0) -> repeat 4 as i work_plane(rotate_c: ...)
+    let src_rot = "clearnc v1\nsetup \"Op1\" {\n  step \"B1\" {\n    surface_finish {\n      tool:    bm_sf_6_24\n      surface: cylinder(origin: (25mm, 0mm, -10mm), axis: (0, 0, 1), ref_x: (1, 0, 0), rad: 6mm, convex: true, u: 0deg..60deg, v: 0mm..8mm, nu: 12, nv: 4, clearance: 6mm, off_bot: 0.02mm)\n      scallop: 0.18mm\n    }\n  }\n  step \"B2\" {\n    surface_finish {\n      tool:    bm_sf_6_24\n      surface: cylinder(origin: (0mm, 25mm, -10mm), axis: (0, 0, 1), ref_x: (0, 1, 0), rad: 6mm, convex: true, u: 0deg..60deg, v: 0mm..8mm, nu: 12, nv: 4, clearance: 6mm, off_bot: 0.02mm)\n      scallop: 0.18mm\n    }\n  }\n  step \"B3\" {\n    surface_finish {\n      tool:    bm_sf_6_24\n      surface: cylinder(origin: (-25mm, 0mm, -10mm), axis: (0, 0, 1), ref_x: (-1, 0, 0), rad: 6mm, convex: true, u: 0deg..60deg, v: 0mm..8mm, nu: 12, nv: 4, clearance: 6mm, off_bot: 0.02mm)\n      scallop: 0.18mm\n    }\n  }\n  step \"B4\" {\n    surface_finish {\n      tool:    bm_sf_6_24\n      surface: cylinder(origin: (0mm, -25mm, -10mm), axis: (0, 0, 1), ref_x: (0, -1, 0), rad: 6mm, convex: true, u: 0deg..60deg, v: 0mm..8mm, nu: 12, nv: 4, clearance: 6mm, off_bot: 0.02mm)\n      scallop: 0.18mm\n    }\n  }\n}\n"
+    let (out_r, st_r) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src_rot)
+    assert st_r.p2b_surfaces_folded == 1u32
+    assert st_r.polar_repeats_folded == 1u32
+    assert st_r.ops_collapsed == 3u32
+    assert out_r.contains("repeat 4 as i {")
+    assert out_r.contains("work_plane (rotate_c: i * (360deg / 4), origin: (0mm, 0mm, 0mm))")
+    assert out_r.len() < src_rot.len()
+
+    // 3. Mirror-X pair with reversed u-range (real-world CYL5X/CONE5X reflection) + asymmetric negative test
+    let src_mx = "clearnc v1\nsetup \"Op1\" {\n  step \"M1\" {\n    surface_finish {\n      tool:    bm_sf_8_28\n      surface: cone(origin: (227mm, -245mm, 0mm), axis: (0, 0, 1), ref_x: (0, -1, 0), r0: 30mm, r1: 29mm, convex: false, u: 120deg..210deg, v: -20mm..-10mm, nu: 16, nv: 3, clearance: 8mm, off_bot: 0.012mm)\n      scallop: 0.25mm\n    }\n  }\n  step \"M2\" {\n    surface_finish {\n      tool:    bm_sf_8_28\n      surface: cone(origin: (-227mm, -245mm, 0mm), axis: (0, 0, 1), ref_x: (0, -1, 0), r0: 30mm, r1: 29mm, convex: false, u: 150deg..240deg, v: -20mm..-10mm, nu: 16, nv: 3, clearance: 8mm, off_bot: 0.012mm)\n      scallop: 0.25mm\n    }\n  }\n}\n"
+    let (out_m, st_m) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src_mx)
+    assert st_m.p2b_surfaces_folded == 1u32
+    assert st_m.mirrors_folded == 1u32
+    assert out_m.contains("apply mirror_x {")
+    assert out_m.contains("origin: (227mm, -245mm, 0mm)")
+    assert out_m.len() < src_mx.len()
+
+    // Asymmetric u-range MUST NOT mirror-fold (Pass 2S may still consolidate adjacent steps without mirror_x)!
+    let src_bad = "clearnc v1\nsetup \"Op1\" {\n  step \"M1\" {\n    surface_finish {\n      tool:    bm_sf_8_28\n      surface: cone(origin: (227mm, -245mm, 0mm), axis: (0, 0, 1), ref_x: (0, -1, 0), r0: 30mm, r1: 29mm, convex: false, u: 120deg..210deg, v: -20mm..-10mm, nu: 16, nv: 3, clearance: 8mm, off_bot: 0.012mm)\n      scallop: 0.25mm\n    }\n  }\n  step \"M2\" {\n    surface_finish {\n      tool:    bm_sf_8_28\n      surface: cone(origin: (-227mm, -245mm, 0mm), axis: (0, 0, 1), ref_x: (0, -1, 0), r0: 30mm, r1: 29mm, convex: false, u: 100deg..190deg, v: -20mm..-10mm, nu: 16, nv: 3, clearance: 8mm, off_bot: 0.012mm)\n      scallop: 0.25mm\n    }\n  }\n}\n"
+    let (out_b, st_b) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src_bad)
+    assert st_b.p2b_surfaces_folded == 0u32
+    assert !out_b.contains("apply mirror_x")
+    assert out_b.contains("u: 120deg..210deg")
+    assert out_b.contains("u: 100deg..190deg")
+}
+
+test "pattern_fold 65F preserves 65E vector off_bot and groups adjacent mirrored P2B ops" {
+    let src = "clearnc v1\nsetup \"Op1\" {\n  step \"T1\" {\n    surface_finish {\n      tool:    bm_sf_6_24\n      surface: torus(origin: (30mm, 10mm, -5mm), axis: (0, 0, 1), ref_x: (1, 0, 0), major_r: 12mm, minor_r: 3mm, convex: false, u: 0deg..90deg, v: 0deg..60deg, nu: 10, nv: 3, clearance: 6mm, off_bot: [0.01mm, 0.02mm, 0.03mm])\n      scallop: 0.15mm\n    }\n  }\n  step \"T2\" {\n    surface_finish {\n      tool:    bm_sf_6_24\n      surface: torus(origin: (-30mm, 10mm, -5mm), axis: (0, 0, 1), ref_x: (1, 0, 0), major_r: 12mm, minor_r: 3mm, convex: false, u: 90deg..180deg, v: 0deg..60deg, nu: 10, nv: 3, clearance: 6mm, off_bot: [0.01mm, 0.02mm, 0.03mm])\n      scallop: 0.15mm\n    }\n  }\n  step \"T3\" {\n    surface_finish {\n      tool:    bm_sf_6_24\n      surface: torus(origin: (45mm, -12mm, -5mm), axis: (0, 0, 1), ref_x: (1, 0, 0), major_r: 10mm, minor_r: 2.5mm, convex: false, u: 0deg..90deg, v: 0deg..60deg, nu: 10, nv: 3, clearance: 6mm, off_bot: [0.01mm, 0.02mm, 0.03mm])\n      scallop: 0.15mm\n    }\n  }\n  step \"T4\" {\n    surface_finish {\n      tool:    bm_sf_6_24\n      surface: torus(origin: (-45mm, -12mm, -5mm), axis: (0, 0, 1), ref_x: (1, 0, 0), major_r: 10mm, minor_r: 2.5mm, convex: false, u: 90deg..180deg, v: 0deg..60deg, nu: 10, nv: 3, clearance: 6mm, off_bot: [0.01mm, 0.02mm, 0.03mm])\n      scallop: 0.15mm\n    }\n  }\n}\n"
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert st.p2b_surfaces_folded == 2u32
+    assert st.mirrors_folded == 2u32
+    assert out.contains("step \"Mirrored surface_finishs (2x mirror_x)\" {")
+    assert out.contains("off_bot: [0.01mm, 0.02mm, 0.03mm]")
+    assert out.len() < src.len()
+}
+
+
+test "pattern_fold 65F groups adjacent identical P2B grids and adjacent polar repeat blade strips" {
+    let src = "clearnc v1\nsetup \"Op1\" {\n  step \"R1a\" {\n    surface_finish {\n      tool:    bm_sf_8_28\n      surface: cone(origin: (30mm, -10mm, 0mm), axis: (0, 0, 1), ref_x: (1, 0, 0), r0: 40mm, r1: 40mm, convex: true, u: 0deg..20deg, v: -20mm..-10mm, nu: 5, nv: 3, clearance: 8mm, off_bot: 0.02mm)\n      scallop: 0.4mm\n    }\n  }\n  step \"R2a\" {\n    surface_finish {\n      tool:    bm_sf_8_28\n      surface: cone(origin: (10mm, 30mm, 0mm), axis: (0, 0, 1), ref_x: (0, 1, 0), r0: 40mm, r1: 40mm, convex: true, u: 0deg..20deg, v: -20mm..-10mm, nu: 5, nv: 3, clearance: 8mm, off_bot: 0.02mm)\n      scallop: 0.4mm\n    }\n  }\n  step \"R3a\" {\n    surface_finish {\n      tool:    bm_sf_8_28\n      surface: cone(origin: (-30mm, 10mm, 0mm), axis: (0, 0, 1), ref_x: (-1, 0, 0), r0: 40mm, r1: 40mm, convex: true, u: 0deg..20deg, v: -20mm..-10mm, nu: 5, nv: 3, clearance: 8mm, off_bot: 0.02mm)\n      scallop: 0.4mm\n    }\n  }\n  step \"R4a\" {\n    surface_finish {\n      tool:    bm_sf_8_28\n      surface: cone(origin: (-10mm, -30mm, 0mm), axis: (0, 0, 1), ref_x: (0, -1, 0), r0: 40mm, r1: 40mm, convex: true, u: 0deg..20deg, v: -20mm..-10mm, nu: 5, nv: 3, clearance: 8mm, off_bot: 0.02mm)\n      scallop: 0.4mm\n    }\n  }\n  step \"R1b\" {\n    surface_finish {\n      tool:    bm_sf_8_28\n      surface: cone(origin: (30mm, -10mm, 0mm), axis: (0, 0, 1), ref_x: (1, 0, 0), r0: 40mm, r1: 40mm, convex: true, u: 20deg..40deg, v: -20mm..-10mm, nu: 5, nv: 3, clearance: 4mm, off_bot: 0.02mm)\n      scallop: 0.4mm\n    }\n  }\n  step \"R2b\" {\n    surface_finish {\n      tool:    bm_sf_8_28\n      surface: cone(origin: (10mm, 30mm, 0mm), axis: (0, 0, 1), ref_x: (0, 1, 0), r0: 40mm, r1: 40mm, convex: true, u: 20deg..40deg, v: -20mm..-10mm, nu: 5, nv: 3, clearance: 4mm, off_bot: 0.02mm)\n      scallop: 0.4mm\n    }\n  }\n  step \"R3b\" {\n    surface_finish {\n      tool:    bm_sf_8_28\n      surface: cone(origin: (-30mm, 10mm, 0mm), axis: (0, 0, 1), ref_x: (-1, 0, 0), r0: 40mm, r1: 40mm, convex: true, u: 20deg..40deg, v: -20mm..-10mm, nu: 5, nv: 3, clearance: 4mm, off_bot: 0.02mm)\n      scallop: 0.4mm\n    }\n  }\n  step \"R4b\" {\n    surface_finish {\n      tool:    bm_sf_8_28\n      surface: cone(origin: (-10mm, -30mm, 0mm), axis: (0, 0, 1), ref_x: (0, -1, 0), r0: 40mm, r1: 40mm, convex: true, u: 20deg..40deg, v: -20mm..-10mm, nu: 5, nv: 3, clearance: 4mm, off_bot: 0.02mm)\n      scallop: 0.4mm\n    }\n  }\n}\n"
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert st.polar_repeats_folded == 2u32
+    assert out.contains("step \"Polar surface_finishs (2x grouped)\" {")
+    assert out.contains("u: 0deg..20deg")
+    assert out.contains("u: 20deg..40deg")
+    assert out.len() < src.len()
+}
+
+
+test "pattern_fold W66 folds draft_angle pockets/rest_pockets, nests mirror over bolt_circle, and groups adjacent bolt_circles" {
+    // 1. Drafted rest_pocket 2x2 grid + mirrored pair of 4-hole bolt circles -> mirror_x { bolt_circle }
+    let src = "clearnc v1\ncontour d1 {\n  rect center: (-20mm, -10mm), size: (12mm, 8mm)\n}\ncontour d2 {\n  rect center: (20mm, -10mm), size: (12mm, 8mm)\n}\ncontour d3 {\n  rect center: (-20mm, 10mm), size: (12mm, 8mm)\n}\ncontour d4 {\n  rect center: (20mm, 10mm), size: (12mm, 8mm)\n}\ncontour b_hole {\n  circle center: (0mm, 0mm), dia: 6mm\n}\nsetup \"Op1\" {\n  step \"DR1\" {\n    rest_pocket {\n      tool: em4\n      boundary: d1\n      z_top: 0mm\n      z_bottom: -8mm\n      draft_angle: 10deg\n    }\n  }\n  step \"DR2\" {\n    rest_pocket {\n      tool: em4\n      boundary: d2\n      z_top: 0mm\n      z_bottom: -8mm\n      draft_angle: 10deg\n    }\n  }\n  step \"DR3\" {\n    rest_pocket {\n      tool: em4\n      boundary: d3\n      z_top: 0mm\n      z_bottom: -8mm\n      draft_angle: 10deg\n    }\n  }\n  step \"DR4\" {\n    rest_pocket {\n      tool: em4\n      boundary: d4\n      z_top: 0mm\n      z_bottom: -8mm\n      draft_angle: 10deg\n    }\n  }\n  step \"BC_L\" {\n    apply bolt_circle(center: (-50mm, 0mm), dia: 30mm, count: 4, start_angle: 45deg) {\n      pocket {\n        tool: em4\n        boundary: b_hole\n        z_top: 0mm\n        z_bottom: -6mm\n      }\n    }\n  }\n  step \"BC_R\" {\n    apply bolt_circle(center: (50mm, 0mm), dia: 30mm, count: 4, start_angle: 45deg) {\n      pocket {\n        tool: em4\n        boundary: b_hole\n        z_top: 0mm\n        z_bottom: -6mm\n      }\n    }\n  }\n  step \"BC_G1\" {\n    apply bolt_circle(center: (0mm, 0mm), dia: 80mm, count: 4, start_angle: 45deg) {\n      edge_break {\n        tool: ch6\n        contour: b_hole\n        side: inside\n        z_face: 0mm\n        size: 1mm\n      }\n    }\n  }\n  step \"BC_G2\" {\n    apply bolt_circle(center: (0mm, 0mm), dia: 80mm, count: 4, start_angle: 45deg) {\n      edge_break {\n        tool: ch6\n        contour: b_hole\n        side: inside\n        z_face: -5mm\n        size: 1mm\n      }\n    }\n  }\n}\n"
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert st.grids_folded == 1u32
+    assert st.mirrors_folded == 1u32
+    assert out.contains("rest_pocket {")
+    assert out.contains("draft_angle: 10deg")
+    assert out.contains("step \"Mirrored pocket bolt_circle (8x, mirror_x)\" {")
+    assert out.contains("apply bolt_circle(center: (50mm, 0mm), dia: 30mm, count: 4, start_angle: 45deg)")
+    assert out.contains("step \"Patterned edge_breaks (2x bolt_circle)\" {")
+    assert out.len() < src.len()
+}
+
+test "pattern_fold W66 folds open line-path and closed:false edge_breaks via grid and polar repeat while guarding open mirrors" {
+    // 1. 4x rotated inline `path: line from ... to ...` + 3x linear-row inline `path: line from ... to ...`
+    let src = "clearnc v1\nsetup \"Op1\" {\n  step \"L1\" {\n    edge_break {\n      tool: ch6\n      path: line from (20mm, -5mm) to (20mm, 5mm)\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n  step \"L2\" {\n    edge_break {\n      tool: ch6\n      path: line from (5mm, 20mm) to (-5mm, 20mm)\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n  step \"L3\" {\n    edge_break {\n      tool: ch6\n      path: line from (-20mm, 5mm) to (-20mm, -5mm)\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n  step \"L4\" {\n    edge_break {\n      tool: ch6\n      path: line from (-5mm, -20mm) to (5mm, -20mm)\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n  step \"T1\" {\n    edge_break {\n      tool: ch6\n      path: line from (-25mm, 40mm) to (-15mm, 40mm)\n      side: outside\n      z_face: -2mm\n      size: 1mm\n    }\n  }\n  step \"T2\" {\n    edge_break {\n      tool: ch6\n      path: line from (-5mm, 40mm) to (5mm, 40mm)\n      side: outside\n      z_face: -2mm\n      size: 1mm\n    }\n  }\n  step \"T3\" {\n    edge_break {\n      tool: ch6\n      path: line from (15mm, 40mm) to (25mm, 40mm)\n      side: outside\n      z_face: -2mm\n      size: 1mm\n    }\n  }\n}\n"
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert st.polar_repeats_folded == 1u32
+    assert st.linear_rows_folded == 1u32
+    assert out.contains("repeat 4 as i {")
+    assert out.contains("apply grid(origin: (-20mm, 40mm), nx: 3, ny: 1, dx: 20mm, dy: 0mm)")
+    assert out.contains("path:     line from (-5mm, 0mm) to (5mm, 0mm)")
+    assert out.len() < src.len()
+
+    // 2. 4x rotated open `closed: false` `start/line/arc` contour chains -> repeat 4 as i!
+    let src_open = "clearnc v1\ncontour oc1 {\n  start (20mm, -4mm);\n  line to (24mm, -4mm);\n  line to (24mm, 4mm);\n}\ncontour oc2 {\n  start (4mm, 20mm);\n  line to (4mm, 24mm);\n  line to (-4mm, 24mm);\n}\ncontour oc3 {\n  start (-20mm, 4mm);\n  line to (-24mm, 4mm);\n  line to (-24mm, -4mm);\n}\ncontour oc4 {\n  start (-4mm, -20mm);\n  line to (-4mm, -24mm);\n  line to (4mm, -24mm);\n}\nsetup \"Op1\" {\n  step \"O1\" {\n    edge_break {\n      tool: ch6\n      contour: oc1\n      closed: false\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n  step \"O2\" {\n    edge_break {\n      tool: ch6\n      contour: oc2\n      closed: false\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n  step \"O3\" {\n    edge_break {\n      tool: ch6\n      contour: oc3\n      closed: false\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n  step \"O4\" {\n    edge_break {\n      tool: ch6\n      contour: oc4\n      closed: false\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n}\n"
+    let (out_o, st_o) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src_open)
+    assert st_o.polar_repeats_folded == 1u32
+    assert out_o.contains("repeat 4 as i {")
+    assert out_o.contains("closed: false")
+    assert !out_o.contains("contour oc2 {")
+    assert out_o.len() < src_open.len()
+
+    // 3. Reversed-order open `closed: false` polygon pair folds into `apply mirror_x` (ClearNC 4d53ac4 reverses open reflected paths),
+    //    while forward-oriented (wrong-side!) open pair MUST NOT fold!
+    let src_rev_ok = "clearnc v1\ncontour op_a {\n  polygon points: [(20mm, 10mm), (35mm, 10mm), (35mm, 25mm)]\n}\ncontour op_b {\n  polygon points: [(-35mm, 25mm), (-35mm, 10mm), (-20mm, 10mm)]\n}\nsetup \"Op1\" {\n  step \"G1\" {\n    edge_break {\n      tool: ch6\n      contour: op_a\n      closed: false\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n  step \"G2\" {\n    edge_break {\n      tool: ch6\n      contour: op_b\n      closed: false\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n}\n"
+    let (out_rok, st_rok) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src_rev_ok)
+    assert st_rok.mirrors_folded == 1u32
+    assert out_rok.contains("apply mirror_x {")
+    assert out_rok.contains("contour: op_a")
+    assert !out_rok.contains("contour op_b {")
+
+    let src_fwd_bad = "clearnc v1\ncontour op_a {\n  polygon points: [(20mm, 10mm), (35mm, 10mm), (35mm, 25mm)]\n}\ncontour op_b {\n  polygon points: [(-20mm, 10mm), (-35mm, 10mm), (-35mm, 25mm)]\n}\nsetup \"Op1\" {\n  step \"G1\" {\n    edge_break {\n      tool: ch6\n      contour: op_a\n      closed: false\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n  step \"G2\" {\n    edge_break {\n      tool: ch6\n      contour: op_b\n      closed: false\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n}\n"
+    let (out_fb, st_fb) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src_fwd_bad)
+    assert st_fb.mirrors_folded == 0u32
+    assert out_fb == src_fwd_bad
+}
+
+test "pattern_fold W68 folds reversed open path:line and open arc/line chains via mirror_x/y and groups adjacent pairs" {
+    // Two adjacent reversed-mirror open `path: line` pairs -> folded by Pass 2L-C + grouped by Pass 2F-2!
+    let src = "clearnc v1\nsetup \"Op1\" {\n  step \"E1\" {\n    edge_break {\n      tool: ch6\n      path: line from (15mm, 0mm) to (15mm, 20mm)\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n  step \"E2\" {\n    edge_break {\n      tool: ch6\n      path: line from (-15mm, 20mm) to (-15mm, 0mm)\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n  step \"E3\" {\n    edge_break {\n      tool: ch6\n      path: line from (25mm, -5mm) to (25mm, 10mm)\n      side: outside\n      z_face: -3mm\n      size: 1mm\n    }\n  }\n  step \"E4\" {\n    edge_break {\n      tool: ch6\n      path: line from (-25mm, 10mm) to (-25mm, -5mm)\n      side: outside\n      z_face: -3mm\n      size: 1mm\n    }\n  }\n}\n"
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert st.mirrors_folded == 2u32
+    assert out.contains("step \"Mirrored edge_breaks (2x mirror_x)\" {")
+    assert out.contains("path:     line from (15mm, 0mm) to (15mm, 20mm)")
+    assert out.contains("path:     line from (25mm, -5mm) to (25mm, 10mm)")
+    assert out.len() < src.len()
+    // Re-running fold preserves the grouped Stage A title verbatim (--resume-from safe!).
+    let (out2, _st2) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+
+    // Open `start/line/arc` chain mirrored across Y=0 (same `cw` flag preserved after reflect + reverse!)
+    let src_arc = "clearnc v1\ncontour oa1 {\n  start (5mm, 10mm);\n  line to (15mm, 10mm);\n  arc to (15mm, 20mm) rad 5mm cw;\n}\ncontour oa2 {\n  start (15mm, -20mm);\n  arc to (15mm, -10mm) rad 5mm cw;\n  line to (5mm, -10mm);\n}\nsetup \"Op1\" {\n  step \"A1\" {\n    edge_break {\n      tool: ch6\n      contour: oa1\n      closed: false\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n  step \"A2\" {\n    edge_break {\n      tool: ch6\n      contour: oa2\n      closed: false\n      side: outside\n      z_face: 0mm\n      size: 1mm\n    }\n  }\n}\n"
+    let (out_a, st_a) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src_arc)
+    assert st_a.mirrors_folded == 1u32
+    assert out_a.contains("apply mirror_y {")
+    assert out_a.contains("contour: oa1")
+    assert !out_a.contains("contour oa2 {")
+}
+
+
+test "pattern_fold W66 consolidates adjacent identical work_plane steps and deduplicates identical contours" {
+    let src = "clearnc v1\ncontour c_a {\n  rect center: (0mm, 0mm), size: (40mm, 20mm)\n}\ncontour c_b {\n  rect center: (0mm, 0mm), size: (40mm, 20mm)\n}\ncontour c_i1 {\n  circle center: (5mm, 0mm), dia: 8mm\n}\nsetup \"Op 1 — Residual Slicer\" {\n  step \"RS PX Slab 1\" {\n    work_plane \"RS_PX_1\" (tilt_a: 90deg, rotate_c: 90deg, origin: (0mm, 0mm, -20mm)) {\n      pocket {\n        tool: em_12\n        boundary: c_a\n        z_top: 50mm\n        z_bottom: 45mm\n      }\n    }\n  }\n  step \"RS PX Slab 2\" {\n    work_plane \"RS_PX_2\" (tilt_a: 90deg, rotate_c: 90deg, origin: (0mm, 0mm, -20mm)) {\n      pocket {\n        tool: em_12\n        boundary: c_b\n        islands: [c_i1]\n        z_top: 45mm\n        z_bottom: 40mm\n      }\n    }\n  }\n  step \"RS PX Slab 3\" {\n    work_plane \"RS_PX_3\" (tilt_a: 90deg, rotate_c: 90deg, origin: (0mm, 0mm, -20mm)) {\n      pocket {\n        tool: em_12\n        boundary: c_b\n        z_top: 40mm\n        z_bottom: 35mm\n      }\n    }\n  }\n}\n"
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert out.contains("step \"3+2 Indexed pockets (3x)\" {")
+    assert out.contains("contour c_a {")
+    assert !out.contains("contour c_b {")
+    assert !out.contains("boundary: c_b")
+    assert out.contains("boundary: c_a")
+    assert out.len() < src.len()
+    // Idempotency & --resume-from safety: running a second pass with an appended step preserves the Stage A title verbatim!
+    let appended = out.clone()
+    let (out2, _st2) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(appended)
+    assert out2 == out
+}
+
+test "pattern_fold Pass 3P folds N-fold periodic line/arc and polygon contours into polar_repeat and guards asymmetric contours" {
+    // 1. 6-lobe periodic arc+line contour centered at (0, 0), with intentionally unequal segment counts
+    //    between lobes (lobe 0 splits one line into 2 colinear segments) -> folds to `polar_repeat: 6`!
+    let src = "clearnc v1\ncontour lobed_outer {\n  start (20.0000mm, 0.0000mm);\n"
+    let step_rad = std.f64.TAU / 6.0
+    for k in 0..6u64 {
+        let a0 = k.to_f64() * step_rad
+        let am = a0 + 0.5 * step_rad
+        let a1 = a0 + step_rad
+        let mx = 22.0 * am.cos()
+        let my = 22.0 * am.sin()
+        let ex = 20.0 * a1.cos()
+        let ey = 20.0 * a1.sin()
+        if k == 0u64 {
+            let hx = 0.5 * (20.0 * a0.cos() + mx)
+            let hy = 0.5 * (20.0 * a0.sin() + my)
+            src.push("  line to (${d2cnc_defeature_cam.cam_common.fmt_4(hx)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(hy)}mm);\n")
+        }
+        src.push("  line to (${d2cnc_defeature_cam.cam_common.fmt_4(mx)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(my)}mm);\n")
+        src.push("  arc to (${d2cnc_defeature_cam.cam_common.fmt_4(ex)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(ey)}mm) rad 14.0000mm cw;\n")
+    }
+    src.push("}\nsetup \"Op1\" {\n  step \"Cut\" {\n    profile_outside {\n      tool: em6\n      contour: lobed_outer\n      z_top: 0mm\n      z_bottom: -8mm\n    }\n  }\n}\n")
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert out.contains("contour lobed_outer (polar_repeat: 6, center: (0mm, 0mm)) {")
+    assert out.contains("line to (")
+    // Verify sector prefers ending on a `line to` segment (not `arc to`) when lines are present!
+    assert out.contains(";\n}\n") && !out.contains("cw;\n}\n") && !out.contains("ccw;\n}\n")
+    assert out.len() < src.len()
+    // Idempotency: re-running on already-folded polar_repeat contour leaves it verbatim!
+    let (out2, _st2) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+
+    // 2. Asymmetric contour (one lobe bumped by +1.0mm) MUST NOT fold!
+    let src_bad = "clearnc v1\ncontour asym_outer {\n  start (20.0000mm, 0.0000mm);\n"
+    for k in 0..6u64 {
+        let a0 = k.to_f64() * step_rad
+        let am = a0 + 0.5 * step_rad
+        let a1 = a0 + step_rad
+        let r_pk = if k == 2u64 { 23.0 } else { 22.0 }
+        let mx = r_pk * am.cos()
+        let my = r_pk * am.sin()
+        let ex = 20.0 * a1.cos()
+        let ey = 20.0 * a1.sin()
+        src_bad.push("  line to (${d2cnc_defeature_cam.cam_common.fmt_4(mx)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(my)}mm);\n")
+        src_bad.push("  line to (${d2cnc_defeature_cam.cam_common.fmt_4(ex)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(ey)}mm);\n")
+    }
+    src_bad.push("}\nsetup \"Op1\" {\n  step \"Cut\" {\n    profile_outside {\n      tool: em6\n      contour: asym_outer\n      z_top: 0mm\n      z_bottom: -8mm\n    }\n  }\n}\n")
+    let (out_b, _st_b) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src_bad)
+    assert !out_b.contains("polar_repeat")
+    assert out_b == src_bad
+
+    // 3. Co-located pre-existing `polar_repeat` guard: a second contour at the exact same
+    //    `(N=6, center=(16, 27.5), r=[20, 22])` MUST NOT fold (prevents coplanar CSG wall clashes),
+    //    while a concentric contour at a different radius `r=[10, 12]` STILL folds cleanly!
+    let src_col = "clearnc v1\ncontour pre_pr (polar_repeat: 6, center: (16.0000mm, 27.5000mm)) {\n  start (36.0000mm, 27.5000mm);\n  line to (35.0526mm, 38.5000mm);\n  line to (26.0000mm, 44.8205mm);\n}\ncontour dup_same_band {\n  start (36.0000mm, 27.5000mm);\n"
+    for k in 0..6u64 {
+        let a0 = k.to_f64() * step_rad
+        let am = a0 + 0.5 * step_rad
+        let a1 = a0 + step_rad
+        src_col.push("  line to (${d2cnc_defeature_cam.cam_common.fmt_4(16.0 + 22.0 * am.cos())}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(27.5 + 22.0 * am.sin())}mm);\n")
+        src_col.push("  line to (${d2cnc_defeature_cam.cam_common.fmt_4(16.0 + 20.0 * a1.cos())}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(27.5 + 20.0 * a1.sin())}mm);\n")
+    }
+    src_col.push("}\ncontour inner_step {\n  start (26.0000mm, 27.5000mm);\n")
+    for k in 0..6u64 {
+        let a0 = k.to_f64() * step_rad
+        let am = a0 + 0.5 * step_rad
+        let a1 = a0 + step_rad
+        src_col.push("  line to (${d2cnc_defeature_cam.cam_common.fmt_4(16.0 + 12.0 * am.cos())}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(27.5 + 12.0 * am.sin())}mm);\n")
+        src_col.push("  line to (${d2cnc_defeature_cam.cam_common.fmt_4(16.0 + 10.0 * a1.cos())}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(27.5 + 10.0 * a1.sin())}mm);\n")
+    }
+    src_col.push("}\nsetup \"Op1\" {\n  step \"S1\" {\n    pocket { tool: em6  boundary: pre_pr  z_top: 0mm  z_bottom: -10mm }\n  }\n  step \"S2\" {\n    pocket { tool: em6  boundary: dup_same_band  z_top: -2mm  z_bottom: -8mm }\n  }\n  step \"S3\" {\n    pocket { tool: em6  boundary: inner_step  z_top: 0mm  z_bottom: -4mm }\n  }\n}\n")
+    let (out_c, _st_c) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src_col)
+    assert out_c.contains("contour dup_same_band {")
+    assert !out_c.contains("contour dup_same_band (polar_repeat:")
+    assert out_c.contains("contour inner_step (polar_repeat: 6, center: (16mm, 27.5mm)) {")
+}
+
+test "pattern_fold Pass 2B folds Z-rotated bspline surface_finish steps and Pass 2M merges same-boundary multi-pass pockets" {
+    // 1. Pass 2B: 4-fold Z-rotated bspline surface_finish steps (with 0.00001 u-domain drift) fold into
+    //    `repeat 4 as i { work_plane (rotate_c: i * (360deg / 4), origin: (0mm, 0mm, 0mm)) }`.
+    let bs_src = "clearnc v1\nsetup \"Op1\" {\n"
+    for k in 0..4u64 {
+        let ang = k.to_f64() * (std.f64.TAU / 4.0)
+        let ca = ang.cos()
+        let sa = ang.sin()
+        let p00x = 5.0 * ca - 5.0 * sa; let p00y = 5.0 * sa + 5.0 * ca
+        let p01x = 15.0 * ca - 5.0 * sa; let p01y = 15.0 * sa + 5.0 * ca
+        let p10x = 5.0 * ca - 15.0 * sa; let p10y = 5.0 * sa + 15.0 * ca
+        let p11x = 15.0 * ca - 15.0 * sa; let p11y = 15.0 * sa + 15.0 * ca
+        let u1 = if k == 1u64 { "0.99999" } else { "1.00000" }
+        bs_src.push("  step \"Pillar B Residual Surface ${k + 1u64} (NURBS5X)\" {\n")
+        bs_src.push("    surface_finish {\n")
+        bs_src.push("      tool:    bm_sf_4\n")
+        bs_src.push("      surface: bspline(u_deg: 1, v_deg: 1, u_knots: [0.00000, 0.00000, 1.00000, 1.00000], v_knots: [0.00000, 0.00000, 1.00000, 1.00000], poles: [[(${d2cnc_defeature_cam.cam_common.fmt_4(p00x)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(p00y)}mm, -2.0000mm), (${d2cnc_defeature_cam.cam_common.fmt_4(p01x)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(p01y)}mm, -5.0000mm)], [(${d2cnc_defeature_cam.cam_common.fmt_4(p10x)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(p10y)}mm, -2.0000mm), (${d2cnc_defeature_cam.cam_common.fmt_4(p11x)}mm, ${d2cnc_defeature_cam.cam_common.fmt_4(p11y)}mm, -5.0000mm)]], u: [0.00000, ${u1}], v: [0.00000, 1.00000], nu: 6, nv: 6, convex: true, clearance: 1.00000mm, off_bot: 0.02000mm)\n")
+        bs_src.push("      scallop: 0.050mm\n")
+        bs_src.push("    }\n")
+        bs_src.push("  }\n")
+        if k == 1u64 {
+            // Interleaved pure `surface_finish` step between rotated bspline copies must NOT block folding!
+            bs_src.push("  step \"Pillar B Residual Surface 99 (CONE5X)\" {\n    surface_finish {\n      tool:    bm_sf_4\n      surface: cone(origin: (0mm, 0mm, 0mm), axis: (0, 0, 1), r0: 10mm, r1: 8mm, v: [0mm, 5mm], u: [0deg, 360deg], nu: 12, nv: 4, convex: true, clearance: 1mm, off_bot: 0.02mm)\n      scallop: 0.050mm\n    }\n  }\n")
+        }
+    }
+    // 2. Pass 2M: 3 consecutive multi-pass pockets on the same boundary merge into the first step (keeping title verbatim!).
+    bs_src.push("  step \"Residual Op1 Hole 8 (D6.00mm)\" {\n    pocket {\n      tool:      em_rs_6\n      boundary:  rs_h8\n      z_top:     -11.000mm\n      z_bottom:  -18.980mm\n    }\n  }\n")
+    bs_src.push("  step \"Residual Op1 Hole 8 Corner Finish (D1.50mm)\" {\n    pocket {\n      tool:      em_rs_1p5\n      boundary:  rs_h8\n      z_top:     -11.000mm\n      z_bottom:  -18.980mm\n    }\n  }\n")
+    bs_src.push("  step \"Residual Op1 Hole 8 Corner Finish (D0.80mm)\" {\n    pocket {\n      tool:      em_rs_0p8\n      boundary:  rs_h8\n      z_top:     -11.000mm\n      z_bottom:  -17.280mm\n    }\n  }\n}\n")
+
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(bs_src)
+    assert st.polar_repeats_folded == 1u32
+    assert out.contains("step \"Polar P2B bspline (4x)\" {")
+    assert out.contains("repeat 4 as i {")
+    assert out.contains("work_plane (rotate_c: i * (360deg / 4), origin: (0mm, 0mm, 0mm)) {")
+    assert out.contains("step \"Residual Op1 Hole 8 (D6.00mm)\" {")
+    assert !out.contains("step \"Residual Op1 Hole 8 Corner Finish (D1.50mm)\" {")
+    assert !out.contains("step \"Residual Op1 Hole 8 Corner Finish (D0.80mm)\" {")
+    assert out.contains("tool:      em_rs_1p5")
+    assert out.contains("tool:      em_rs_0p8")
+    assert out.len() < bs_src.len()
+    // Idempotency & --resume-from safety: re-running returns verbatim identical output!
+    let (out2, _st2) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+}
+
+test "pattern_fold Pass 2H folds tilted rotational heightfields conservatively and Pass 2S consolidates adjacent surface_finish steps" {
+    // 1. Pass 2H: 4-fold tilted work_plane heightfield ring (22.5 + i*90deg) with 0.008mm z-jitter
+    //    folds into `repeat 4 as i { work_plane(...) }` using conservative elementwise max(z)!
+    let hf_src = "clearnc v1\nsetup \"Op1\" {\n"
+    let c_angs: [f64; 4] = [22.5, 112.5, 202.5, -67.5]
+    let z_offs: [f64; 4] = [0.000, -0.004, 0.004, -0.002]
+    for k in 0..4u64 {
+        let z0 = -10.000 + z_offs[k]
+        let z1 = -10.200 + z_offs[k]
+        hf_src.push("  step \"Pillar B Residual Surface ${k + 1u64} (BN)\" {\n")
+        hf_src.push("    work_plane \"ResSF_${k + 1u64}\" (tilt_a: 45.000deg, rotate_c: ${d2cnc_defeature_cam.cam_common.fmt_3(c_angs[k])}deg, origin: (0.000mm, 0.000mm, 0.000mm)) {\n")
+        hf_src.push("      surface_finish {\n")
+        hf_src.push("        tool:       bm_sf_2\n")
+        hf_src.push("        surface:    heightfield(x: [-5.000mm, 5.000mm], y: [10.000mm, 15.000mm], nu: 2, nv: 2, z: [\n")
+        hf_src.push("          ${d2cnc_defeature_cam.cam_common.fmt_3(z0)}, ${d2cnc_defeature_cam.cam_common.fmt_3(z1)},\n")
+        hf_src.push("          ${d2cnc_defeature_cam.cam_common.fmt_3(z1)}, ${d2cnc_defeature_cam.cam_common.fmt_3(z0)}\n")
+        hf_src.push("        ])\n")
+        hf_src.push("        scallop:    0.050mm\n")
+        hf_src.push("      }\n")
+        hf_src.push("    }\n")
+        hf_src.push("  }\n")
+    }
+    // 2. Pass 2S: 3 directly adjacent unwrapped surface_finish steps merge into the first step verbatim.
+    hf_src.push("  step \"Pillar B Residual Surface 10 (CONE5X, F1)\" {\n    surface_finish {\n      tool:    bm_sf_4\n      surface: cone(origin: (10mm, 0mm, 0mm), axis: (0, 0, 1), r0: 4mm, r1: 3mm, v: [0mm, 5mm], u: [0deg, 180deg], nu: 10, nv: 4, convex: true, clearance: 1mm, off_bot: 0.02mm)\n      scallop: 0.050mm\n    }\n  }\n")
+    hf_src.push("  step \"Pillar B Residual Surface 11 (CONE5X, F2)\" {\n    surface_finish {\n      tool:    bm_sf_5\n      surface: cone(origin: (-15mm, 20mm, 0mm), axis: (0, 0, 1), r0: 6mm, r1: 5mm, v: [0mm, 4mm], u: [0deg, 180deg], nu: 10, nv: 4, convex: true, clearance: 1mm, off_bot: 0.02mm)\n      scallop: 0.050mm\n    }\n  }\n")
+    hf_src.push("  step \"Pillar B Residual Surface 12 (CYL5X, F3)\" {\n    surface_finish {\n      tool:    bm_sf_4\n      surface: cylinder(origin: (5mm, -12mm, 0mm), axis: (0, 0, 1), r: 3mm, v: [0mm, 6mm], u: [0deg, 180deg], nu: 10, nv: 4, convex: true, clearance: 1mm, off_bot: 0.02mm)\n      scallop: 0.050mm\n    }\n  }\n}\n")
+
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(hf_src)
+    assert st.polar_repeats_folded == 1u32
+    assert out.contains("repeat 4 as i {")
+    assert out.contains("tilt_a: 45deg, rotate_c: 22.5deg + i * 90deg")
+    // Conservative max(z) = -10.000 + 0.004 = -9.996 and -10.200 + 0.004 = -10.196!
+    assert out.contains("-9.996, -10.196, -10.196, -9.996")
+    assert out.contains("step \"Pillar B Residual Surface 10 (CONE5X, F1)\" {")
+    assert !out.contains("step \"Pillar B Residual Surface 11 (CONE5X, F2)\" {")
+    assert !out.contains("step \"Pillar B Residual Surface 12 (CYL5X, F3)\" {")
+    assert out.contains("tool:    bm_sf_5")
+    assert out.len() < hf_src.len()
+    // Idempotency check
+    let (out2, _st2) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+
+    // 3. Pass 2H MUST reject heightfield rings whose z-spread exceeds 0.015mm (strict 0-gouge safety).
+    let hf_bad = "clearnc v1\nsetup \"Op1\" {\n  step \"HF1\" {\n    work_plane \"W1\" (tilt_a: 45.000deg, rotate_c: 0.000deg, origin: (0.000mm, 0.000mm, 0.000mm)) {\n      surface_finish {\n        tool: bm_sf_2\n        surface: heightfield(x: [-5mm, 5mm], y: [10mm, 15mm], nu: 2, nv: 2, z: [\n          -10.000, -10.200, -10.200, -10.000\n        ])\n        scallop: 0.050mm\n      }\n    }\n  }\n  step \"HF2\" {\n    work_plane \"W2\" (tilt_a: 45.000deg, rotate_c: 180.000deg, origin: (0.000mm, 0.000mm, 0.000mm)) {\n      surface_finish {\n        tool: bm_sf_2\n        surface: heightfield(x: [-5mm, 5mm], y: [10mm, 15mm], nu: 2, nv: 2, z: [\n          -10.000, -10.250, -10.200, -10.000\n        ])\n        scallop: 0.050mm\n      }\n    }\n  }\n}\n"
+    let (out_bad, _st_bad) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(hf_bad)
+    assert !out_bad.contains("repeat 2 as i")
+}
+
+test "pattern_fold folds cyclic-rotated multi-op same-boundary polygon steps and Pass 2P preserves stage boundaries" {
+    // 1. 4 cyclically rotated identical diamond polygon contours on a 2x2 grid (dx=10, dy=8),
+    //    each machined by a 3-op rough+finish+corner step sharing the same boundary!
+    let src = "clearnc v1\n"
+    src.push("contour h1 {\n  polygon points: [\n    (0.000mm, 2.000mm),\n    (2.000mm, 0.000mm),\n    (0.000mm, -2.000mm),\n    (-2.000mm, 0.000mm)\n  ]\n}\n")
+    src.push("contour h2 {\n  polygon points: [\n    (12.000mm, 0.000mm),\n    (10.000mm, -2.000mm),\n    (8.000mm, 0.000mm),\n    (10.000mm, 2.000mm)\n  ]\n}\n")
+    src.push("contour h3 {\n  polygon points: [\n    (0.000mm, 6.000mm),\n    (-2.000mm, 8.000mm),\n    (0.000mm, 10.000mm),\n    (2.000mm, 8.000mm)\n  ]\n}\n")
+    src.push("contour h4 {\n  polygon points: [\n    (8.000mm, 8.000mm),\n    (10.000mm, 10.000mm),\n    (12.000mm, 8.000mm),\n    (10.000mm, 6.000mm)\n  ]\n}\n")
+    // Exact cyclic duplicate of `dup_a` at identical coordinates (`Pass 3D`).
+    src.push("contour dup_a {\n  polygon points: [\n    (30.000mm, 0.000mm),\n    (35.000mm, 0.000mm),\n    (35.000mm, 4.000mm),\n    (30.000mm, 4.000mm)\n  ]\n}\n")
+    src.push("contour dup_b {\n  polygon points: [\n    (35.000mm, 4.000mm),\n    (30.000mm, 4.000mm),\n    (30.000mm, 0.000mm),\n    (35.000mm, 0.000mm)\n  ]\n}\n")
+    src.push("setup \"Op1\" {\n")
+    let hnames: [str; 4] = ["h1", "h2", "h3", "h4"]
+    for hi in 0..4u64 {
+        let hn = hnames[hi]
+        src.push("  step \"Residual Op1 Hole ${hi + 1u64}\" {\n")
+        src.push("    pocket {\n      tool:      em_rs_2p5\n      boundary:  ${hn}\n      z_top:     -1.000mm\n      z_bottom:  -5.000mm\n    }\n")
+        src.push("    pocket {\n      tool:      em_rs_0p4\n      boundary:  ${hn}\n      z_top:     -1.000mm\n      z_bottom:  -5.000mm\n    }\n")
+        src.push("  }\n")
+    }
+    // 2. Pass 2P: 2 adjacent "Residual Op1" bare pocket steps followed by 2 adjacent "Compound Op1" steps:
+    //    must merge within each stage prefix, NEVER across the Stage A / Stage 2B boundary!
+    src.push("  step \"Residual Op1 Slab 1\" {\n    pocket {\n      tool:      em_rs_6\n      boundary:  dup_a\n      z_top:     0.000mm\n      z_bottom:  -2.000mm\n    }\n  }\n")
+    src.push("  step \"Residual Op1 Slab 2\" {\n    pocket {\n      tool:      em_rs_6\n      boundary:  dup_b\n      z_top:     -2.000mm\n      z_bottom:  -4.000mm\n    }\n  }\n")
+    src.push("  step \"Compound Op1 Pocket 1\" {\n    pocket {\n      tool:      em_cb_6\n      boundary:  dup_a\n      z_top:     -4.000mm\n      z_bottom:  -6.000mm\n    }\n  }\n")
+    src.push("  step \"Compound Op1 Pocket 2\" {\n    pocket {\n      tool:      em_cb_6\n      boundary:  dup_b\n      z_top:     -6.000mm\n      z_bottom:  -8.000mm\n    }\n  }\n")
+    src.push("}\n")
+
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert st.grids_folded == 1u32
+    assert out.contains("apply grid(")
+    assert out.contains("tool:      em_rs_2p5")
+    assert out.contains("tool:      em_rs_0p4")
+    assert !out.contains("contour h1 {")
+    assert !out.contains("contour h4 {")
+    // Exact cyclic duplicate `dup_b` deduplicated to `dup_a`!
+    assert out.contains("contour dup_a {")
+    assert !out.contains("contour dup_b {")
+    // Pass 2P merged Residual Op1 Slab 1+2 and Compound Op1 Pocket 1+2 separately!
+    assert out.contains("step \"Residual Op1 Slab 1\" {")
+    assert !out.contains("step \"Residual Op1 Slab 2\" {")
+    assert out.contains("step \"Compound Op1 Pocket 1\" {")
+    assert !out.contains("step \"Compound Op1 Pocket 2\" {")
+    assert out.len() < src.len()
+    // Strict idempotency
+    let (out2, _st2) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+}
+
+test "pattern_fold Pass 2R folds rotational multi-op work_plane steps with islands and Pass 2F folds 2x axis-aligned contour pairs" {
+    // 1. 4x rotational 3+2 work_plane steps (C=0,90,180,270) referencing cyclically-rotated
+    //    identical closed start/line/arc island contours: early Pass 3D deduplicates the islands,
+    //    then Pass 2R folds all 4 multi-op work_planes into `repeat 4 as i`!
+    let src = "clearnc v1\n"
+    src.push("contour bnd_side {\n  rect center: (0.000mm, 0.000mm), size: (60.000mm, 20.000mm)\n}\n")
+    src.push("contour isl_0 {\n  start (0.0000mm, 0.0000mm);\n  line to (10.0000mm, 0.0000mm);\n  line to (10.0000mm, 5.0000mm);\n  line to (0.0000mm, 0.0000mm);\n}\n")
+    src.push("contour isl_90 {\n  start (10.0000mm, 0.0000mm);\n  line to (10.0000mm, 5.0000mm);\n  line to (0.0000mm, 0.0000mm);\n  line to (10.0000mm, 0.0000mm);\n}\n")
+    // 2. 2x axis-aligned translated non-mirrored polygon contour pair (>= 6 lines each) -> Pass 2F `apply grid(nx: 2, ny: 1)`!
+    src.push("contour p_left {\n  polygon points: [\n    (10.000mm, 5.000mm),\n    (14.000mm, 5.000mm),\n    (14.000mm, 9.000mm),\n    (10.000mm, 8.000mm)\n  ]\n}\n")
+    src.push("contour p_right {\n  polygon points: [\n    (25.000mm, 5.000mm),\n    (29.000mm, 5.000mm),\n    (29.000mm, 9.000mm),\n    (25.000mm, 8.000mm)\n  ]\n}\n")
+    src.push("setup \"Op1\" {\n")
+    let cs: [str; 4] = ["0.000", "90.000", "180.000", "270.000"]
+    let isls: [str; 4] = ["isl_0", "isl_90", "isl_0", "isl_90"]
+    for k in 0..4u64 {
+        src.push("  step \"3+2 Side ${k + 1u64}\" {\n")
+        src.push("    work_plane \"S_${k + 1u64}\" (tilt_a: 90.000deg, rotate_c: ${cs[k]}deg, origin: (0.000mm, 0.000mm, -5.000mm)) {\n")
+        src.push("      pocket {\n        tool:      em_rs_12\n        boundary:  bnd_side\n        islands:   [${isls[k]}]\n        z_top:     20.000mm\n        z_bottom:  15.000mm\n      }\n")
+        src.push("      pocket {\n        tool:      em_rs_4\n        boundary:  bnd_side\n        islands:   [${isls[k]}]\n        z_top:     15.000mm\n        z_bottom:  10.000mm\n      }\n")
+        src.push("    }\n")
+        src.push("  }\n")
+    }
+    src.push("  step \"Residual Op1 Pocket A\" {\n    pocket {\n      tool:      em_rs_3\n      boundary:  p_left\n      z_top:     0.000mm\n      z_bottom:  -4.000mm\n    }\n  }\n")
+    src.push("  step \"Residual Op1 Pocket B\" {\n    pocket {\n      tool:      em_rs_3\n      boundary:  p_right\n      z_top:     0.000mm\n      z_bottom:  -4.000mm\n    }\n  }\n")
+    src.push("}\n")
+
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert st.polar_repeats_folded >= 1u32
+    assert st.grids_folded >= 1u32
+    assert out.contains("repeat 4 as i {")
+    assert out.contains("tilt_a: 90.000deg, rotate_c: i * 90deg")
+    assert out.contains("islands:   [isl_0]")
+    assert !out.contains("contour isl_90 {")
+    assert out.contains("apply grid(origin: (12mm, 6.75mm), nx: 2, ny: 1, dx: 15mm, dy: 0mm)")
+    assert !out.contains("contour p_left {")
+    assert !out.contains("contour p_right {")
+    assert out.len() < src.len()
+    // Strict idempotency
+    let (out2, _st2) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+}
+
+test "pattern_fold Pass 2W2 consolidates adjacent same-stage work_plane steps without crossing Stage A/B boundary" {
+    let stage_a = "clearnc v1\n"
+    stage_a.push("contour c1 { rect center: (0.000mm, 0.000mm), size: (10.000mm, 8.000mm) }\n")
+    stage_a.push("contour c2 { rect center: (0.000mm, 0.000mm), size: (12.000mm, 6.000mm) }\n")
+    stage_a.push("contour c3 { rect center: (0.000mm, 0.000mm), size: (14.000mm, 7.000mm) }\n")
+    stage_a.push("setup \"Op1\" {\n")
+    stage_a.push("  step \"3+2 Indexed Face 1\" {\n    work_plane (tilt_a: 45.000deg, rotate_c: 0.000deg, origin: (0.000mm, 0.000mm, -2.000mm)) {\n      pocket {\n        tool:      em_rs_6\n        boundary:  c1\n        z_top:     5.000mm\n        z_bottom:  0.000mm\n      }\n    }\n  }\n")
+    stage_a.push("  step \"3+2 Indexed Face 2\" {\n    work_plane (tilt_a: 60.000deg, rotate_c: 120.000deg, origin: (0.000mm, 0.000mm, -3.000mm)) {\n      pocket {\n        tool:      em_rs_6\n        boundary:  c2\n        z_top:     6.000mm\n        z_bottom:  0.000mm\n      }\n    }\n  }\n")
+    let combined = stage_a.clone()
+    stage_a.push("}\n")
+    combined.push("  step \"Pillar B Residual Surface 1\" {\n    work_plane (tilt_a: 35.000deg, rotate_c: 45.000deg, origin: (0.000mm, 0.000mm, -1.000mm)) {\n      pocket {\n        tool:      em_sf_4\n        boundary:  c3\n        z_top:     4.000mm\n        z_bottom:  0.000mm\n      }\n    }\n  }\n")
+    combined.push("  step \"Pillar B Residual Surface 2\" {\n    work_plane (tilt_a: 50.000deg, rotate_c: 210.000deg, origin: (0.000mm, 0.000mm, -1.000mm)) {\n      pocket {\n        tool:      em_sf_4\n        boundary:  c1\n        z_top:     4.000mm\n        z_bottom:  0.000mm\n      }\n    }\n  }\n")
+    combined.push("}\n")
+
+    let (fa, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(stage_a)
+    let (fc, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(combined)
+    // Stage A merged its 2 "3+2 Indexed" work_plane steps into 1 step
+    assert fa.contains("step \"3+2 Indexed Face 1\" {")
+    assert !fa.contains("step \"3+2 Indexed Face 2\" {")
+    assert fa.contains("tilt_a: 45.000deg")
+    assert fa.contains("tilt_a: 60.000deg")
+    // Combined kept Stage A's merged step SEPARATE from Pillar B's merged step (`--resume-from` safe!)
+    assert fc.contains("step \"3+2 Indexed Face 1\" {")
+    assert !fc.contains("step \"3+2 Indexed Face 2\" {")
+    assert fc.contains("step \"Pillar B Residual Surface 1\" {")
+    assert !fc.contains("step \"Pillar B Residual Surface 2\" {")
+    assert fc.contains("tilt_a: 35.000deg")
+    assert fc.contains("tilt_a: 50.000deg")
+    // Strict idempotency
+    let (fc2, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(fc.clone())
+    assert fc2 == fc
+}
+
+test "pattern_fold Pass 3 folds intra-step bare sibling pockets into grid and mirror patterns" {
+    let src = "clearnc v1\n"
+    src.push("contour a1 {\n  polygon points: [\n    (10.000mm, 5.000mm),\n    (14.000mm, 5.000mm),\n    (14.000mm, 9.000mm),\n    (10.000mm, 8.000mm)\n  ]\n}\n")
+    src.push("contour a2 {\n  polygon points: [\n    (25.000mm, 5.000mm),\n    (29.000mm, 5.000mm),\n    (29.000mm, 9.000mm),\n    (25.000mm, 8.000mm)\n  ]\n}\n")
+    src.push("contour m_pos {\n  polygon points: [\n    (30.000mm, 1.000mm),\n    (35.000mm, 1.000mm),\n    (35.000mm, 4.000mm),\n    (31.000mm, 4.000mm)\n  ]\n}\n")
+    src.push("contour m_neg {\n  polygon points: [\n    (-30.000mm, 1.000mm),\n    (-35.000mm, 1.000mm),\n    (-35.000mm, 4.000mm),\n    (-31.000mm, 4.000mm)\n  ]\n}\n")
+    src.push("setup \"Op1\" {\n")
+    src.push("  step \"Residual Op1 Slab 1\" {\n")
+    src.push("    pocket {\n      tool:      em_rs_4\n      boundary:  a1\n      z_top:     0.000mm\n      z_bottom:  -3.000mm\n    }\n")
+    src.push("    pocket {\n      tool:      em_rs_4\n      boundary:  a2\n      z_top:     0.000mm\n      z_bottom:  -3.000mm\n    }\n")
+    src.push("    pocket {\n      tool:      em_rs_3\n      boundary:  m_pos\n      z_top:     0.000mm\n      z_bottom:  -2.000mm\n    }\n")
+    src.push("    pocket {\n      tool:      em_rs_3\n      boundary:  m_neg\n      z_top:     0.000mm\n      z_bottom:  -2.000mm\n    }\n")
+    src.push("  }\n")
+    src.push("}\n")
+
+    let (out, st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert st.grids_folded >= 1u32
+    assert st.mirrors_folded >= 1u32
+    assert out.contains("apply grid(origin: (12mm, 6.75mm), nx: 2, ny: 1, dx: 15mm, dy: 0mm)")
+    assert out.contains("apply mirror_x {")
+    assert !out.contains("contour a1 {")
+    assert !out.contains("contour a2 {")
+    assert !out.contains("contour m_neg {")
+    assert out.len() < src.len()
+    // Strict idempotency
+    let (out2, _st2) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+}
+
+test "pattern_fold Pass 4C merges coaxial split arcs and collinear segments" {
+    let src = "clearnc v1\n"
+    src.push("contour c_fillet {\n")
+    src.push("  start (0.0000mm, 0.0000mm);\n")
+    src.push("  line to (10.0000mm, 0.0000mm);\n")
+    src.push("  line to (20.0000mm, 0.0000mm);\n")
+    src.push("  arc to (25.0000mm, 1.3397mm) rad 10.0000mm ccw;\n")
+    src.push("  line to (25.2992mm, 1.5195mm);\n")
+    src.push("  arc to (28.6603mm, 5.0000mm) rad 10.0000mm ccw;\n")
+    src.push("  arc to (30.0000mm, 10.0000mm) rad 10.0000mm ccw;\n")
+    src.push("  line to (30.0000mm, 20.0000mm);\n")
+    src.push("  line to (0.0000mm, 20.0000mm);\n")
+    src.push("  line to (0.0000mm, 0.0000mm);\n")
+    src.push("}\n")
+    src.push("setup \"Op1\" {\n  step \"S1\" {\n    pocket {\n      tool: em4\n      boundary: c_fillet\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n  }\n}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert out.len() < src.len()
+    assert out.contains("arc to (30mm, 10mm) rad ")
+    assert out.contains(" ccw;")
+    assert !out.contains("25.2992mm")
+    assert !out.contains("25mm, 1.3397mm")
+    assert !out.contains("10mm, 0mm")
+    // Strict idempotency
+    let (out2, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+}
+
+test "pattern_fold Pass 4C enforces strict one-sided gouge safety on boundary contours" {
+    // CCW boundary contour:
+    // - Bottom edge dips INWARD (+Y = +0.006mm): collapsing would cut OUTWARD (GOUGE!) -> MUST PRESERVE!
+    // - Top edge bulges OUTWARD (+Y = +20.006mm): collapsing shifts INWARD (SAFE stock!) -> MAY COLLAPSE!
+    let src = "clearnc v1\n"
+    src.push("contour c_one_sided {\n")
+    src.push("  start (0.0000mm, 0.0000mm);\n")
+    src.push("  line to (10.0000mm, 0.0060mm);\n")
+    src.push("  line to (20.0000mm, 0.0000mm);\n")
+    src.push("  line to (20.0000mm, 20.0000mm);\n")
+    src.push("  line to (10.0000mm, 20.0060mm);\n")
+    src.push("  line to (0.0000mm, 20.0000mm);\n")
+    src.push("  line to (0.0000mm, 0.0000mm);\n")
+    src.push("}\n")
+    src.push("setup \"Op1\" {\n  step \"S1\" {\n    pocket {\n      tool: em4\n      boundary: c_one_sided\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n  }\n}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert out.contains("0.006mm")
+    assert !out.contains("20.006mm")
+    assert out.len() < src.len()
+}
+
+test "pattern_fold Pass 4C collapses multi-arc full circle into circle primitive" {
+    let src = "clearnc v1\n"
+    src.push("contour c_circ {\n")
+    src.push("  start (15.0000mm, -3.0000mm);\n")
+    src.push("  arc to (5.0000mm, 7.0000mm) rad 10.0000mm ccw;\n")
+    src.push("  arc to (-5.0000mm, -3.0000mm) rad 10.0000mm ccw;\n")
+    src.push("  arc to (5.0000mm, -13.0000mm) rad 10.0000mm ccw;\n")
+    src.push("  arc to (15.0000mm, -3.0000mm) rad 10.0000mm ccw;\n")
+    src.push("}\n")
+    src.push("setup \"Op1\" {\n  step \"S1\" {\n    pocket {\n      tool: em4\n      boundary: c_circ\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n  }\n}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert out.contains("circle center: (5mm, -3mm), dia: 20mm")
+    assert out.len() < src.len()
+}
+
+test "pattern_fold Pass 4C rejects compaction that would create a hairpin reversal" {
+    // Thin needle polygon whose tip has a tiny 0.01mm flat cap (preventing a hairpin);
+    // collapsing the tip cap would produce a `dot < -0.998` hairpin reversal -> MUST REJECT!
+    let src = "clearnc v1\n"
+    src.push("contour c_needle {\n")
+    src.push("  polygon points: [\n")
+    src.push("    (0.0000mm, 0.0000mm),\n")
+    src.push("    (20.0000mm, 0.0000mm),\n")
+    src.push("    (20.0000mm, 0.0040mm),\n")
+    src.push("    (10.0000mm, 0.0040mm),\n")
+    src.push("    (0.0000mm, 0.5000mm)\n")
+    src.push("  ]\n")
+    src.push("}\n")
+    src.push("setup \"Op1\" {\n  step \"S1\" {\n    pocket {\n      tool: em4\n      boundary: c_needle\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n  }\n}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert out.contains("(20.0000mm, 0.0040mm)")
+}
+
+test "pattern_fold Pass 4C preserves exact axis-aligned walls against micro-bevel tilting" {
+    // A 0.0006mm corner bevel `(60.5034, 24.5511) -> (60.5040, 24.4933)` adjoining an exact
+    // vertical CAD wall `x = 60.5040` MUST NOT merge into a tilted `(60.5034 -> 60.5040)` wall!
+    let src = "clearnc v1\n"
+    src.push("contour c_axis_wall {\n")
+    src.push("  start (58.2540mm, 24.5511mm);\n")
+    src.push("  line to (60.5034mm, 24.5511mm);\n")
+    src.push("  line to (60.5040mm, 24.4933mm);\n")
+    src.push("  line to (60.5040mm, 20.0000mm);\n")
+    src.push("  line to (60.5040mm, 17.2511mm);\n")
+    src.push("  line to (58.2540mm, 17.2511mm);\n")
+    src.push("  line to (58.2540mm, 24.5511mm);\n")
+    src.push("}\n")
+    src.push("setup \"Op1\" {\n  step \"S1\" {\n    pocket {\n      tool: em4\n      boundary: c_axis_wall\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n  }\n}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    // Exact collinear midpoint `(60.5040, 20.0000)` on `x = 60.5040` IS dropped,
+    // while the exact vertical corner `(60.504, 24.4933)` IS preserved!
+    assert !out.contains("20mm")
+    assert out.contains("60.504mm, 24.4933mm")
+}
+
+test "pattern_fold Pass 4C collapses exact axis-aligned 4-edge loops into rect primitive" {
+    let src = "clearnc v1\n"
+    src.push("contour c_rect_poly {\n")
+    src.push("  polygon points: [\n")
+    src.push("    (10.0000mm, -5.0000mm),\n")
+    src.push("    (30.0000mm, -5.0000mm),\n")
+    src.push("    (30.0000mm, 15.0000mm),\n")
+    src.push("    (10.0000mm, 15.0000mm)\n")
+    src.push("  ]\n")
+    src.push("}\n")
+    src.push("contour c_slant {\n")
+    src.push("  polygon points: [\n")
+    src.push("    (0.0000mm, 0.0000mm),\n")
+    src.push("    (10.0000mm, 0.0000mm),\n")
+    src.push("    (10.0000mm, 8.0000mm),\n")
+    src.push("    (0.0500mm, 8.0000mm)\n")
+    src.push("  ]\n")
+    src.push("}\n")
+    src.push("setup \"Op1\" {\n  step \"S1\" {\n    pocket {\n      tool: em4\n      boundary: c_rect_poly\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n    pocket {\n      tool: em4\n      boundary: c_slant\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n  }\n}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert out.contains("rect center: (20mm, 5mm), size: (20mm, 20mm)")
+    assert out.contains("0.0500mm")
+    let (out2, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+}
+
+test "pattern_fold Pass 4C compacts open polar_repeat sector chains preserving exact endpoints" {
+    let src = "clearnc v1\n"
+    src.push("contour c_pr (polar_repeat: 4, center: (0mm, 0mm)) {\n")
+    src.push("  start (10.0000mm, 0.0000mm);\n")
+    src.push("  line to (10.0000mm, 3.0000mm);\n")
+    src.push("  line to (10.0000mm, 6.0000mm);\n")
+    src.push("  line to (10.0000mm, 10.0000mm);\n")
+    src.push("  line to (5.0000mm, 10.0000mm);\n")
+    src.push("  line to (0.0000mm, 10.0000mm);\n")
+    src.push("}\n")
+    src.push("setup \"Op1\" {\n  step \"S1\" {\n    pocket {\n      tool: em4\n      boundary: c_pr\n      z_top: 0mm\n      z_bottom: -4mm\n    }\n  }\n}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert out.contains("contour c_pr (polar_repeat: 4, center: (0mm, 0mm)) {")
+    assert out.contains("start (10mm, 0mm);")
+    assert out.contains("line to (10mm, 10mm);")
+    assert out.contains("line to (0mm, 10mm);")
+    assert !out.contains("3mm")
+    assert !out.contains("6mm")
+    assert !out.contains("5mm")
+    assert out.len() < src.len()
+}
+
+test "pattern_fold Pass 2Z merges contiguous Z-slab pockets honoring Law-3 flute_len and draft_angle guards" {
+    let src = "clearnc v1\n"
+    src.push("tools {\n")
+    src.push("  tool em4 { type: flat_end_mill, dia: 4mm, flute_len: 12mm, reach: 20mm, holder_dia: 10mm }\n")
+    src.push("}\n")
+    src.push("contour p1 { rect center: (0mm, 0mm), size: (20mm, 20mm) }\n")
+    src.push("contour p2 { rect center: (40mm, 0mm), size: (20mm, 20mm) }\n")
+    src.push("contour p3 { rect center: (80mm, 0mm), size: (20mm, 20mm) }\n")
+    src.push("setup \"Op1\" {\n  step \"S1\" {\n")
+    // Contiguous within flute_len (10mm <= 12mm) -> MUST MERGE!
+    src.push("    pocket {\n      tool:      em4\n      boundary:  p1\n      z_top:     0.000mm\n      z_bottom:  -4.000mm\n    }\n")
+    src.push("    pocket {\n      tool:      em4\n      boundary:  p1\n      z_top:     -4.000mm\n      z_bottom:  -10.000mm\n    }\n")
+    // Contiguous EXCEEDING flute_len (15mm > 12mm) -> MUST NOT MERGE!
+    src.push("    pocket {\n      tool:      em4\n      boundary:  p2\n      z_top:     0.000mm\n      z_bottom:  -8.000mm\n    }\n")
+    src.push("    pocket {\n      tool:      em4\n      boundary:  p2\n      z_top:     -8.000mm\n      z_bottom:  -15.000mm\n    }\n")
+    // Contiguous with draft_angle -> MUST NOT MERGE!
+    src.push("    pocket {\n      tool:      em4\n      boundary:  p3\n      z_top:     0.000mm\n      z_bottom:  -3.000mm\n      draft_angle: 5deg\n    }\n")
+    src.push("    pocket {\n      tool:      em4\n      boundary:  p3\n      z_top:     -3.000mm\n      z_bottom:  -6.000mm\n      draft_angle: 5deg\n    }\n")
+    src.push("  }\n}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    // p1 merged into single 0 -> -10mm pocket (no -4mm split)
+    assert !out.contains("-4.000mm")
+    assert out.contains("-10.000mm")
+    // p2 preserved both slabs because 15mm > flute_len=12mm
+    assert out.contains("-8.000mm")
+    assert out.contains("-15.000mm")
+    // p3 preserved both slabs because draft_angle is present
+    assert out.contains("-3.000mm")
+    assert out.contains("-6.000mm")
+    let (out2, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+}
+
+test "pattern_fold Pass 3M consolidates consecutive identical apply transform blocks" {
+    let src = "clearnc v1\n"
+    src.push("contour c1 { rect center: (15mm, 0mm), size: (8mm, 8mm) }\n")
+    src.push("setup \"Op1\" {\n  step \"S1\" {\n")
+    src.push("    apply mirror_x {\n      pocket {\n        tool: em4\n        boundary: c1\n        z_top: 0mm\n        z_bottom: -4mm\n      }\n    }\n")
+    src.push("    apply mirror_x {\n      pocket {\n        tool: em2\n        boundary: c1\n        z_top: 0mm\n        z_bottom: -6mm\n      }\n    }\n")
+    src.push("  }\n}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    let first_idx = out.find("apply mirror_x {")?
+    let rest = out[first_idx + 16u64..out.len()]
+    assert !rest.contains("apply mirror_x {")
+    assert out.contains("tool: em4")
+    assert out.contains("tool: em2")
+    assert out.len() < src.len()
+    let (out2, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+}
+
+test "pattern_fold Pass 4C 1D sagitta-optimal arc fit handles noisy midpoints within strict one-sided tol" {
+    // Island contour with a 60deg CCW circular arc (R=20) split into 4 sub-arcs whose middle
+    // vertex dips inward by -0.005mm (safe stock-leaving side on CCW island, within 0.008mm tol):
+    // a raw 3-pt circle through the dipped midpoint fails the 0.002mm gouge bound on neighbors,
+    // while 1D sagitta shift recovers a single clean arc!
+    let src = "clearnc v1\n"
+    src.push("contour c_outer { rect center: (0mm, 0mm), size: (80mm, 80mm) }\n")
+    src.push("contour c_isl_arc {\n")
+    src.push("  start (20.0000mm, 0.0000mm);\n")
+    src.push("  arc to (19.3185mm, 5.1764mm) rad 20.0000mm ccw;\n")
+    src.push("  arc to (17.3162mm, 9.9975mm) rad 20.0000mm ccw;\n")
+    src.push("  arc to (14.1421mm, 14.1421mm) rad 20.0000mm ccw;\n")
+    src.push("  arc to (10.0000mm, 17.3205mm) rad 20.0000mm ccw;\n")
+    src.push("  line to (0.0000mm, 17.3205mm);\n")
+    src.push("  line to (0.0000mm, 0.0000mm);\n")
+    src.push("  line to (20.0000mm, 0.0000mm);\n")
+    src.push("}\n")
+    src.push("setup \"Op1\" {\n  step \"S1\" {\n    pocket {\n      tool: em4\n      boundary: c_outer\n      islands: [c_isl_arc]\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n  }\n}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert out.contains("arc to (10mm, 17.3205mm) rad ")
+    assert !out.contains("17.3162mm")
+    assert out.len() < src.len()
+}
+
+test "pattern_fold Pass 3W-Merge consolidates adjacent same-pose work_planes and Pass 5T prunes unused tools" {
+    let src = "clearnc v1\n"
+    src.push("tools {\n")
+    src.push("  tool em4 { type: flat_end_mill, dia: 4mm, flute_len: 16mm, reach: 24mm, holder_dia: 10mm }\n")
+    src.push("  tool em_unused { type: flat_end_mill, dia: 8mm, flute_len: 20mm, reach: 30mm, holder_dia: 12mm }\n")
+    src.push("}\n")
+    src.push("contour c1 { rect center: (0mm, 0mm), size: (10mm, 10mm) }\n")
+    src.push("contour c2 { rect center: (20mm, 0mm), size: (10mm, 10mm) }\n")
+    src.push("setup \"Op1\" {\n")
+    src.push("  step \"3+2 Indexed Face 1\" {\n")
+    src.push("    work_plane \"RS_PX_1\" (tilt_a: 90.000deg, rotate_c: 90.000deg, origin: (0.000mm, 0.000mm, -10.000mm)) {\n")
+    src.push("      pocket {\n        tool: em4\n        boundary: c1\n        z_top: 5mm\n        z_bottom: 0mm\n      }\n")
+    src.push("    }\n")
+    src.push("    work_plane \"RS_PX_2\" (tilt_a: 90.000deg, rotate_c: 90.000deg, origin: (0mm, 0mm, -10mm)) {\n")
+    src.push("      pocket {\n        tool: em4\n        boundary: c2\n        z_top: 5mm\n        z_bottom: 0mm\n      }\n")
+    src.push("    }\n")
+    src.push("  }\n")
+    src.push("}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert !out.contains("em_unused")
+    assert !out.contains("RS_PX_2")
+    assert out.contains("RS_PX_1")
+    assert out.len() < src.len()
+    let (out2, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+}
+
+test "pattern_fold Pass 4C uses 0.015mm safe-side tolerance on islands-only while keeping boundary at 0.008mm and gouge at 0.002mm" {
+    // Two identical contours with a 0.012mm safe-side deviation (between 0.008mm and 0.015mm):
+    // - When used as `islands:` only (`c_isl`): safe inward dip (-0.012mm) collapses cleanly;
+    //   outward gouge bump (+0.005mm) MUST be preserved!
+    // - When used as `boundary:` only (`c_bnd`): safe outward bulge (+0.012mm > 0.008mm) MUST be preserved!
+    let src = "clearnc v1\n"
+    src.push("contour c_bnd {\n")
+    src.push("  start (0.0000mm, 0.0000mm);\n")
+    src.push("  line to (20.0000mm, 0.0000mm);\n")
+    src.push("  line to (20.0000mm, 20.0000mm);\n")
+    src.push("  line to (10.0000mm, 20.0120mm);\n")
+    src.push("  line to (0.0000mm, 20.0000mm);\n")
+    src.push("  line to (0.0000mm, 0.0000mm);\n")
+    src.push("}\n")
+    src.push("contour c_isl {\n")
+    src.push("  start (5.0000mm, 5.0000mm);\n")
+    src.push("  line to (10.0000mm, 5.0120mm);\n") // inward safe notch on CCW island -> collapses!
+    src.push("  line to (15.0000mm, 5.0000mm);\n")
+    src.push("  line to (15.0000mm, 15.0000mm);\n")
+    src.push("  line to (10.0000mm, 15.0050mm);\n") // outward gouge bump on CCW island -> MUST PRESERVE!
+    src.push("  line to (5.0000mm, 15.0000mm);\n")
+    src.push("  line to (5.0000mm, 5.0000mm);\n")
+    src.push("}\n")
+    src.push("setup \"Op1\" {\n  step \"S1\" {\n    pocket {\n      tool: em4\n      boundary: c_bnd\n      islands: [c_isl]\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n  }\n}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    // Boundary keeps +0.012mm (> 0.008mm)
+    assert out.contains("20.012")
+    // Island drops safe inward 5.012mm (<= 0.015mm) but preserves gouge outward 15.005mm (> 0.002mm)
+    assert !out.contains("5.012")
+    assert out.contains("15.005")
+}
+
+test "pattern_fold Pass 2H-Intra folds mirrored and grid sibling heightfields with conservative max(z) and u*nv+v indexing" {
+    let src = "clearnc v1\n"
+    src.push("tools {\n  tool bm2 { type: ball_end_mill, dia: 2mm, flute_len: 10mm, reach: 15mm, holder_dia: 4mm }\n}\n")
+    src.push("setup \"Op1\" {\n  step \"ResSF\" {\n    work_plane (tilt_a: 0deg, rotate_c: 0deg, origin: (0mm, 0mm, 0mm)) {\n")
+    // Pair 1: mirror_x with nu=3, nv=2 in ClearNC z[iu*nv+iv] order (with +0.010mm diff on one cell -> conservative max!)
+    src.push("      surface_finish {\n")
+    src.push("        tool: bm2\n")
+    src.push("        surface: heightfield(x: [2.00000mm, 12.00000mm], y: [2.00000mm, 10.00000mm], nu: 3, nv: 2, z: [\n")
+    src.push("          -1.000, -2.500, -3.200, -5.800, -6.100, -9.400\n")
+    src.push("        ])\n")
+    src.push("        scallop: 0.05mm\n")
+    src.push("      }\n")
+    src.push("      surface_finish {\n")
+    src.push("        tool: bm2\n")
+    src.push("        surface: heightfield(x: [-12.00000mm, -2.00000mm], y: [2.00000mm, 10.00000mm], nu: 3, nv: 2, z: [\n")
+    src.push("          -6.090, -9.400, -3.200, -5.800, -1.000, -2.500\n")
+    src.push("        ])\n")
+    src.push("        scallop: 0.05mm\n")
+    src.push("      }\n")
+    // Pair 2: translated grid pair along X
+    src.push("      surface_finish {\n")
+    src.push("        tool: bm2\n")
+    src.push("        surface: heightfield(x: [5.00000mm, 15.00000mm], y: [-15.00000mm, -10.00000mm], nu: 2, nv: 2, z: [\n")
+    src.push("          -2.000, -2.100, -2.200, -2.300\n")
+    src.push("        ])\n")
+    src.push("        scallop: 0.05mm\n")
+    src.push("      }\n")
+    src.push("      surface_finish {\n")
+    src.push("        tool: bm2\n")
+    src.push("        surface: heightfield(x: [25.00000mm, 35.00000mm], y: [-15.00000mm, -10.00000mm], nu: 2, nv: 2, z: [\n")
+    src.push("          -1.995, -2.100, -2.200, -2.300\n")
+    src.push("        ])\n")
+    src.push("        scallop: 0.05mm\n")
+    src.push("      }\n")
+    src.push("    }\n  }\n}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert out.contains("apply mirror_x {")
+    assert out.contains("-6.090")
+    assert !out.contains("-6.100")
+    assert out.contains("apply grid(origin: (5mm, -15mm), nx: 2, ny: 1, dx: 20mm, dy: 0mm) {")
+    assert out.contains("x: [0mm, 10mm], y: [0mm, 5mm]")
+    assert out.contains("-1.995")
+    assert out.len() < src.len()
+    let (out2, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+}
+
+test "pattern_fold Pass 2H-Rot-Intra folds sibling rotational heightfield work_planes inside one step" {
+    let src = "clearnc v1\n"
+    src.push("tools {\n  tool bm2 { type: ball_end_mill, dia: 2mm, flute_len: 10mm, reach: 15mm, holder_dia: 4mm }\n}\n")
+    src.push("setup \"Op1\" {\n  step \"ResSF Multi\" {\n")
+    for k in 0..4u64 {
+        let ang = k.to_f64() * 90.0
+        src.push("    work_plane (tilt_a: 45.000deg, rotate_c: ${ang}deg, origin: (0.000mm, 0.000mm, 0.000mm)) {\n")
+        src.push("      surface_finish {\n")
+        src.push("        tool: bm2\n")
+        src.push("        surface: heightfield(x: [2.0mm, 6.0mm], y: [-2.0mm, 2.0mm], nu: 2, nv: 2, z: [\n")
+        src.push("          -1.000, -1.500, -2.000, -2.500\n")
+        src.push("        ])\n")
+        src.push("        scallop: 0.05mm\n")
+        src.push("      }\n")
+        src.push("    }\n")
+    }
+    src.push("  }\n}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert out.contains("repeat 4 as i {")
+    assert out.contains("rotate_c: i * (360deg / 4)")
+    assert out.len() < src.len()
+    let (out2, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+}
+
+test "pattern_fold Pass 5D consolidates exact and strictly dominated tools without dropping incompatible envelopes" {
+    let src = "clearnc v1\n"
+    src.push("tools {\n")
+    src.push("  tool em4_short { type: flat_end_mill, dia: 4.000mm, flute_len: 10.0mm, reach: 16.0mm, holder_dia: 10.0mm }\n")
+    src.push("  tool em4_long  { type: flat_end_mill, dia: 4mm, flute_len: 16mm, reach: 24mm, holder_dia: 8mm }\n")
+    src.push("  tool em4_fat   { type: flat_end_mill, dia: 4mm, flute_len: 20mm, reach: 30mm, holder_dia: 12mm }\n")
+    src.push("}\n")
+    src.push("contour c1 { rect center: (0mm, 0mm), size: (10mm, 10mm) }\n")
+    src.push("contour c2 { rect center: (20mm, 0mm), size: (10mm, 10mm) }\n")
+    src.push("contour c3 { rect center: (40mm, 0mm), size: (10mm, 10mm) }\n")
+    src.push("setup \"Op1\" {\n  step \"S1\" {\n")
+    src.push("    pocket {\n      tool: em4_short\n      boundary: c1\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n")
+    src.push("    pocket {\n      tool: em4_long\n      boundary: c2\n      z_top: 0mm\n      z_bottom: -12mm\n    }\n")
+    src.push("    pocket {\n      tool: em4_fat\n      boundary: c3\n      z_top: 0mm\n      z_bottom: -18mm\n    }\n")
+    src.push("  }\n}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    // em4_long strictly dominates em4_short (16>=10, 24>=16, 8<=10) -> em4_short consolidated & pruned!
+    assert !out.contains("em4_short")
+    assert out.contains("tool em4_long")
+    // em4_fat has bigger holder_dia (12 > 8) AND deeper flute_len (20 > 16) -> incomparable, MUST KEEP BOTH!
+    assert out.contains("tool em4_fat")
+    assert out.len() < src.len()
+    let (out2, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+}
+
+test "pattern_fold Pass 4C collapses exact 8-segment rounded rectangle to rect corner_rad and Pass 3W-Group merges non-adjacent same-pose pure-SF work_planes" {
+    let src = "clearnc v1\n"
+    src.push("tools {\n  tool em4 { type: flat_end_mill, dia: 4mm, flute_len: 12mm, reach: 20mm, holder_dia: 10mm }\n")
+    src.push("  tool bm2 { type: ball_end_mill, dia: 2mm, flute_len: 10mm, reach: 15mm, holder_dia: 4mm }\n}\n")
+    src.push("contour c_rrect {\n")
+    src.push("  start (-12.0000mm, -10.0000mm);\n")
+    src.push("  line to (12.0000mm, -10.0000mm);\n")
+    src.push("  arc to (15.0000mm, -7.0000mm) rad 3.0000mm ccw;\n")
+    src.push("  line to (15.0000mm, 7.0000mm);\n")
+    src.push("  arc to (12.0000mm, 10.0000mm) rad 3.0000mm ccw;\n")
+    src.push("  line to (-12.0000mm, 10.0000mm);\n")
+    src.push("  arc to (-15.0000mm, 7.0000mm) rad 3.0000mm ccw;\n")
+    src.push("  line to (-15.0000mm, -7.0000mm);\n")
+    src.push("  arc to (-12.0000mm, -10.0000mm) rad 3.0000mm ccw;\n")
+    src.push("}\n")
+    src.push("setup \"Op1\" {\n")
+    src.push("  step \"S1\" {\n    pocket {\n      tool: em4\n      boundary: c_rrect\n      z_top: 0mm\n      z_bottom: -5mm\n    }\n  }\n")
+    src.push("  step \"ResSF Grouped\" {\n")
+    src.push("    work_plane \"A1\" (tilt_a: 45deg, rotate_c: 0deg, origin: (0mm, 0mm, 0mm)) {\n")
+    src.push("      surface_finish {\n        tool: bm2\n        surface: heightfield(x: [2mm, 6mm], y: [2mm, 6mm], nu: 2, nv: 2, z: [\n          -1.000, -1.500, -2.000, -2.500\n        ])\n        scallop: 0.05mm\n      }\n")
+    src.push("    }\n")
+    src.push("    work_plane \"B1\" (tilt_a: 45deg, rotate_c: 180deg, origin: (0mm, 0mm, 0mm)) {\n")
+    src.push("      surface_finish {\n        tool: bm2\n        surface: heightfield(x: [10mm, 14mm], y: [10mm, 14mm], nu: 2, nv: 2, z: [\n          -3.000, -3.500, -4.000, -4.500\n        ])\n        scallop: 0.05mm\n      }\n")
+    src.push("    }\n")
+    src.push("    work_plane \"A2\" (tilt_a: 45.000deg, rotate_c: 0.000deg, origin: (0.000mm, 0.000mm, 0.000mm)) {\n")
+    src.push("      surface_finish {\n        tool: bm2\n        surface: heightfield(x: [-6mm, -2mm], y: [2mm, 6mm], nu: 2, nv: 2, z: [\n          -2.000, -2.500, -1.000, -1.500\n        ])\n        scallop: 0.05mm\n      }\n")
+    src.push("    }\n")
+    src.push("  }\n")
+    src.push("}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert out.contains("rect center: (0mm, 0mm), size: (30mm, 20mm), corner_rad: 3mm")
+    // Pass 3W-Group merges A1 & A2 into one work_plane, AND Pass 2H-Intra immediately folds the mirrored heightfields!
+    assert !out.contains("work_plane \"A2\"")
+    assert out.contains("apply mirror_x {")
+    assert out.len() < src.len()
+    let (out2, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
+}
+
+test "pattern_fold Pass 2P-Intra folds 2x axis-aligned and mirrored sibling P2B surfaces inside a bare step" {
+    let src = "clearnc v1\n"
+    src.push("tools {\n  tool bm3 { type: ball_end_mill, dia: 3mm, flute_len: 12mm, reach: 20mm, holder_dia: 8mm }\n}\n")
+    src.push("setup \"Op1\" {\n  step \"P2B Multi\" {\n")
+    src.push("    surface_finish {\n")
+    src.push("      tool:    bm3\n")
+    src.push("      surface: cylinder(origin: (5.00000mm, 10.00000mm, -8.00000mm), axis: (0.00000, 1.00000, 0.00000), ref_x: (1.00000, 0.00000, 0.00000), rad: 5.00000mm, convex: true, u: 20deg..160deg, v: -6mm..6mm, nu: 10, nv: 6)\n")
+    src.push("      scallop: 0.1mm\n")
+    src.push("    }\n")
+    src.push("    surface_finish {\n")
+    src.push("      tool:    bm3\n")
+    src.push("      surface: cylinder(origin: (25.00000mm, 10.00000mm, -8.00000mm), axis: (0.00000, 1.00000, 0.00000), ref_x: (1.00000, 0.00000, 0.00000), rad: 5.00000mm, convex: true, u: 20deg..160deg, v: -6mm..6mm, nu: 10, nv: 6)\n")
+    src.push("      scallop: 0.1mm\n")
+    src.push("    }\n")
+    src.push("  }\n}\n")
+
+    let (out, _st) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(src)
+    assert out.contains("apply grid(origin: (5mm, 10mm), nx: 2, ny: 1, dx: 20mm, dy: 0mm) {")
+    assert out.len() < src.len()
+    let (out2, _) = d2cnc_defeature_cam.pattern_fold.fold_clearnc_patterns_with_stats(out.clone())
+    assert out2 == out
 }

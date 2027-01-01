@@ -287,10 +287,17 @@ pub fn bvh_raycast(
     }
     let best_t = std.f64.INFINITY
     let best_hit: Option<BvhHit> = .None
-    let stack: Vec<u32> = [0u32]
+    let stack: [u32; 64] = [0u32; 64]
+    let sp: u64 = 1u64
+    let overflow: Vec<u32> = []
 
-    while !stack.is_empty() {
-        let ni = (stack.pop() ?? 0u32).to_u64()
+    while sp > 0u64 || !overflow.is_empty() {
+        let ni = if !overflow.is_empty() {
+            (overflow.pop() ?? 0u32).to_u64()
+        } else {
+            sp -= 1u64
+            stack[sp].to_u64()
+        }
         let node = bvh.nodes[ni]
         if ray_bbox_hit(node.bbox, origin, dir, best_t) is .None {
             continue
@@ -325,16 +332,13 @@ pub fn bvh_raycast(
             match (dl, dr) {
                 (.Some(tl), .Some(tr)) => {
                     // Push farther child first so nearer child is popped first.
-                    if tl <= tr {
-                        stack.push(ri)
-                        stack.push(li)
-                    } else {
-                        stack.push(li)
-                        stack.push(ri)
-                    }
+                    let first_p = if tl <= tr { ri } else { li }
+                    let second_p = if tl <= tr { li } else { ri }
+                    if sp < 64u64 { stack[sp] = first_p; sp += 1u64 } else { overflow.push(first_p) }
+                    if sp < 64u64 { stack[sp] = second_p; sp += 1u64 } else { overflow.push(second_p) }
                 }
-                (.Some(_), .None) => stack.push(li)
-                (.None, .Some(_)) => stack.push(ri)
+                (.Some(_), .None) => { if sp < 64u64 { stack[sp] = li; sp += 1u64 } else { overflow.push(li) } }
+                (.None, .Some(_)) => { if sp < 64u64 { stack[sp] = ri; sp += 1u64 } else { overflow.push(ri) } }
                 (.None, .None) => {}
             }
         }
@@ -414,10 +418,17 @@ pub fn bvh_closest_point(
     }
     let best_d2 = std.f64.INFINITY
     let best_res: Option<ProximityQueryResult> = .None
-    let stack: Vec<u32> = [0u32]
+    let stack: [u32; 64] = [0u32; 64]
+    let sp: u64 = 1u64
+    let overflow: Vec<u32> = []
 
-    while !stack.is_empty() {
-        let ni = (stack.pop() ?? 0u32).to_u64()
+    while sp > 0u64 || !overflow.is_empty() {
+        let ni = if !overflow.is_empty() {
+            (overflow.pop() ?? 0u32).to_u64()
+        } else {
+            sp -= 1u64
+            stack[sp].to_u64()
+        }
         let node = bvh.nodes[ni]
         if bbox_dist_sq(node.bbox, p) > best_d2 {
             continue
@@ -449,11 +460,11 @@ pub fn bvh_closest_point(
             let dl = bbox_dist_sq(bvh.nodes[li.to_u64()].bbox, p)
             let dr = bbox_dist_sq(bvh.nodes[ri.to_u64()].bbox, p)
             if dl <= dr {
-                if dr <= best_d2 { stack.push(ri) }
-                if dl <= best_d2 { stack.push(li) }
+                if dr <= best_d2 { if sp < 64u64 { stack[sp] = ri; sp += 1u64 } else { overflow.push(ri) } }
+                if dl <= best_d2 { if sp < 64u64 { stack[sp] = li; sp += 1u64 } else { overflow.push(li) } }
             } else {
-                if dl <= best_d2 { stack.push(li) }
-                if dr <= best_d2 { stack.push(ri) }
+                if dl <= best_d2 { if sp < 64u64 { stack[sp] = li; sp += 1u64 } else { overflow.push(li) } }
+                if dr <= best_d2 { if sp < 64u64 { stack[sp] = ri; sp += 1u64 } else { overflow.push(ri) } }
             }
         }
     }
@@ -577,10 +588,17 @@ pub fn bvh_drop_cutter_flat(
     let r2 = radius * radius
     let best_z = std.f64.NEG_INFINITY
     let found = false
-    let stack: Vec<u32> = [0u32]
+    let stack: [u32; 64] = [0u32; 64]
+    let sp: u64 = 1u64
+    let overflow: Vec<u32> = []
 
-    while !stack.is_empty() {
-        let ni = (stack.pop() ?? 0u32).to_u64()
+    while sp > 0u64 || !overflow.is_empty() {
+        let ni = if !overflow.is_empty() {
+            (overflow.pop() ?? 0u32).to_u64()
+        } else {
+            sp -= 1u64
+            stack[sp].to_u64()
+        }
         let node = bvh.nodes[ni]
         let bb = node.bbox
         if bb.max.x < cx - radius || bb.min.x > cx + radius
@@ -608,13 +626,10 @@ pub fn bvh_drop_cutter_flat(
         } else {
             let li = node.left_or_first
             let ri = li + 1u32
-            if bvh.nodes[li.to_u64()].bbox.max.z >= bvh.nodes[ri.to_u64()].bbox.max.z {
-                stack.push(ri)
-                stack.push(li)
-            } else {
-                stack.push(li)
-                stack.push(ri)
-            }
+            let first_p = if bvh.nodes[li.to_u64()].bbox.max.z >= bvh.nodes[ri.to_u64()].bbox.max.z { ri } else { li }
+            let second_p = if first_p == ri { li } else { ri }
+            if sp < 64u64 { stack[sp] = first_p; sp += 1u64 } else { overflow.push(first_p) }
+            if sp < 64u64 { stack[sp] = second_p; sp += 1u64 } else { overflow.push(second_p) }
         }
     }
     if found { .Some(best_z) } else { .None }
@@ -729,10 +744,17 @@ pub fn bvh_drop_cutter_ball(
     let r2 = radius * radius
     let best_z = std.f64.NEG_INFINITY
     let found = false
-    let stack: Vec<u32> = [0u32]
+    let stack: [u32; 64] = [0u32; 64]
+    let sp: u64 = 1u64
+    let overflow: Vec<u32> = []
 
-    while !stack.is_empty() {
-        let ni = (stack.pop() ?? 0u32).to_u64()
+    while sp > 0u64 || !overflow.is_empty() {
+        let ni = if !overflow.is_empty() {
+            (overflow.pop() ?? 0u32).to_u64()
+        } else {
+            sp -= 1u64
+            stack[sp].to_u64()
+        }
         let node = bvh.nodes[ni]
         let bb = node.bbox
         if bb.max.x < cx - radius || bb.min.x > cx + radius
@@ -760,13 +782,10 @@ pub fn bvh_drop_cutter_ball(
         } else {
             let li = node.left_or_first
             let ri = li + 1u32
-            if bvh.nodes[li.to_u64()].bbox.max.z >= bvh.nodes[ri.to_u64()].bbox.max.z {
-                stack.push(ri)
-                stack.push(li)
-            } else {
-                stack.push(li)
-                stack.push(ri)
-            }
+            let first_p = if bvh.nodes[li.to_u64()].bbox.max.z >= bvh.nodes[ri.to_u64()].bbox.max.z { ri } else { li }
+            let second_p = if first_p == ri { li } else { ri }
+            if sp < 64u64 { stack[sp] = first_p; sp += 1u64 } else { overflow.push(first_p) }
+            if sp < 64u64 { stack[sp] = second_p; sp += 1u64 } else { overflow.push(second_p) }
         }
     }
     if found { .Some(best_z) } else { .None }
