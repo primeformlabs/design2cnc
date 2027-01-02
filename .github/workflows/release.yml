@@ -7,150 +7,87 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional version tag to publish to CDN (e.g. v0.6.0). Leave empty for build-only dry run."
+        description: "Optional version tag to publish to CDN (e.g. v0.8.0). Leave empty for build-only dry run."
         required: false
         type: string
-      wasm_engine:
-        description: "Browser WebAssembly provider engine to build and publish"
-        required: false
-        default: "blood"
-        type: choice
-        options:
-          - blood
-          - rust
 
 permissions:
   contents: read
 
 jobs:
   build-cli:
-    name: Build CLI (${{ matrix.target }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            asset: design2cnc-linux-x86_64.tar.gz
-            bin: design2cnc
-            ext: tar.gz
-            cross_windows: false
-          - target: x86_64-pc-windows-gnu
-            asset: design2cnc-windows-x86_64.zip
-            bin: design2cnc.exe
-            ext: zip
-            cross_windows: true
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-${{ matrix.target }}
-
-      - name: Install MinGW cross-compiler for Windows target
-        if: matrix.cross_windows
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-mingw-w64-x86-64 zip
-
-      - name: Build release CLI binary
-        env:
-          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
-          CC_x86_64_pc_windows_gnu: x86_64-w64-mingw32-gcc
-          AR_x86_64_pc_windows_gnu: x86_64-w64-mingw32-ar
-        run: cargo build --release --target ${{ matrix.target }} -p design2cnc --bin design2cnc --features cli
-
-      - name: Verify cross-compiled Windows binary
-        if: matrix.cross_windows
-        run: |
-          file "target/${{ matrix.target }}/release/${{ matrix.bin }}"
-          x86_64-w64-mingw32-objdump -p "target/${{ matrix.target }}/release/${{ matrix.bin }}" | grep "DLL Name:"
-
-      - name: Package Unix archive
-        if: matrix.ext == 'tar.gz'
-        run: |
-          mkdir -p dist/stage
-          cp target/${{ matrix.target }}/release/${{ matrix.bin }} dist/stage/
-          cp LICENSE README.md dist/stage/
-          tar -C dist/stage -czf dist/${{ matrix.asset }} .
-
-      - name: Package Windows archive
-        if: matrix.ext == 'zip'
-        run: |
-          mkdir -p dist/stage
-          cp target/${{ matrix.target }}/release/${{ matrix.bin }} dist/stage/
-          cp LICENSE README.md dist/stage/
-          (cd dist/stage && zip -r "../${{ matrix.asset }}" .)
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.asset }}
-          path: dist/${{ matrix.asset }}
-
-  build-wasm:
-    name: Build Browser WASM (${{ inputs.wasm_engine || 'blood' }})
+    name: Build Pure-Blood CLI (linux-x86_64)
     runs-on: ubuntu-24.04
     env:
-      WASM_ENGINE: ${{ inputs.wasm_engine || 'blood' }}
       BLOOD_CC: clang-19
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Clang 19 & LLD 19 (Blood WASM)
-        if: env.WASM_ENGINE != 'rust'
+      - name: Install Clang 19 & LLD 19
         run: |
           sudo apt-get update
           sudo apt-get install -y clang-19 lld-19
 
       - name: Install Blood toolchain
-        if: env.WASM_ENGINE != 'rust'
         run: |
           curl -fsSL https://blood-lang.org/install.sh | sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.blood/bin:$PATH"
           blood --version
 
-      - name: Run pure-Blood release gate tests
-        if: env.WASM_ENGINE != 'rust'
+      - name: Build Pure-Blood release CLI binary
+        working-directory: blood
+        run: |
+          mkdir -p ../dist/stage
+          blood build d2cnc_cli.main.main --release -o ../dist/stage/design2cnc
+          ls -lh ../dist/stage/design2cnc
+
+      - name: Smoke test CLI binary
+        run: |
+          ./dist/stage/design2cnc help
+          ./dist/stage/design2cnc classify examples/step/hard_jaw_pocket_plate.step > /tmp/classify.json
+          ./dist/stage/design2cnc compile examples/step/stepped_shaft_20_14.step --material steel --cnc-only > /tmp/shaft.cnc
+
+      - name: Package Linux archive
+        run: |
+          cp LICENSE README.md dist/stage/
+          tar -C dist/stage -czf dist/design2cnc-linux-x86_64.tar.gz .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: design2cnc-linux-x86_64.tar.gz
+          path: dist/design2cnc-linux-x86_64.tar.gz
+
+  build-wasm:
+    name: Build Pure-Blood Browser WASM
+    runs-on: ubuntu-24.04
+    env:
+      BLOOD_CC: clang-19
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang 19 & LLD 19
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19
+
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood --version
+
+      - name: Run full pure-Blood release gate tests
         working-directory: blood
         run: blood test --engine native
 
       - name: Build pure-Blood zero-import WebAssembly provider (-Oz)
-        if: env.WASM_ENGINE != 'rust'
         working-directory: blood
         run: |
           mkdir -p ../dist
           blood build d2cnc_wasm --release --opt z --emit cdylib --target wasm32-unknown-unknown -o ../dist/design2cnc.wasm
           ls -lh ../dist/design2cnc.wasm
-
-      - uses: dtolnay/rust-toolchain@stable
-        if: env.WASM_ENGINE == 'rust'
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-        if: env.WASM_ENGINE == 'rust'
-        with:
-          key: release-wasm32
-
-      - name: Build Rust WebAssembly provider (fallback)
-        if: env.WASM_ENGINE == 'rust'
-        env:
-          CARGO_BUILD_JOBS: "1"
-          CARGO_PROFILE_RELEASE_WASM_LTO: "thin"
-          CARGO_PROFILE_RELEASE_WASM_CODEGEN_UNITS: "8"
-        run: >
-          cargo build --profile release-wasm
-          --target wasm32-unknown-unknown
-          -p design2cnc --no-default-features --features wasm
-
-      - name: Prepare Rust WASM artifact
-        if: env.WASM_ENGINE == 'rust'
-        run: |
-          mkdir -p dist
-          cp target/wasm32-unknown-unknown/release-wasm/design2cnc.wasm dist/design2cnc.wasm
-          ls -lh dist/design2cnc.wasm
 
       - name: Verify ClearNC Studio zero-import C-ABI & real STEP fixtures
         run: |
