@@ -554,6 +554,24 @@ pub fn plan_lathe_from_model_with_crib(
             }
             .TurnMillHandoff
         }
+        .CncMilling3Axis | .CncMilling5Axis => {
+            if rep.turning.coaxial_area_fraction >= 0.25 && meridian.part_length_mm > 0.05 && meridian.max_od_mm > 0.05 {
+                handoff_reasons.push("alternate turn-mill route: outer rotational envelope turned on lathe, secondary features milled on VMC")
+                if !rep.turning.eccentric_setups.is_empty() {
+                    handoff_reasons.push("eccentric parallel-axis turning lobe(s) require indexed/offset setup")
+                }
+                if rep.turning.has_non_turning_features {
+                    handoff_reasons.push("non-turning features (cross-holes, flats, keyways, or pockets) require live tooling or VMC op")
+                }
+                .TurnMillHandoff
+            } else {
+                return .Ok(build_blocked_plan(
+                    part_name,
+                    move meridian,
+                    "process family is not CncTurning or TurnMill",
+                ))
+            }
+        }
         _ => {
             return .Ok(build_blocked_plan(
                 part_name,
@@ -657,8 +675,10 @@ pub fn plan_lathe_from_model_with_crib(
     }
 
     let od_profile = meridian_to_profile_zr(meridian.od_segments.view_of())
-    let has_back_steps = meridian.has_back_steps
-    let op1_back_z = if has_back_steps { find_back_step_split_z(meridian) } else { -meridian.part_length_mm }
+    let has_od_back_steps = meridian.has_back_steps
+    let has_id_back_steps = meridian.has_id_back_steps
+    let has_back_steps = has_od_back_steps || has_id_back_steps
+    let op1_back_z = if has_od_back_steps { find_back_step_split_z(meridian) } else { -meridian.part_length_mm }
     let op1_len = std.f64.max(-op1_back_z, 1.0)
     let min_od = meridian.max_od_mm
     for s in meridian.od_segments {
@@ -836,31 +856,45 @@ pub fn plan_lathe_from_model_with_crib(
                     raw_drill_st,
                     raw_drill_dia,
                 )
-                let vc_drill = d2cnc_milling_math.cutting_data.effective_tool_speed(cut_seed.vc_drill, true, .HssCo)
-                let drill_rpm = clamped_rpm(vc_drill, drill_dia, cfg.max_spindle_rpm)
-                let drill_feed = std.f64.clamp(cut_seed.fpr_ratio * drill_dia, 0.08, 0.25)
-                let drill_s = estimate_turn_seconds(bore_depth + 2.0, 1.0, drill_feed, drill_rpm)
-                op1_ops.push(d2cnc_lathe_cam.types.LatheOp {
-                    id: next_op_id,
-                    kind: .IdDrill,
-                    label: "Axial ID drill",
-                    tool_id: drill_tid,
-                    station: drill_st,
-                    vc_m_min: vc_drill,
-                    max_rpm: cfg.max_spindle_rpm,
-                    feed_mm_rev: drill_feed,
-                    doc_mm: drill_dia * 0.5,
-                    profile_zr: [
-                        d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
-                        d2cnc_brep_core.geom.Pt2.new(-bore_depth, drill_dia * 0.5),
-                    ],
-                    start_z_mm: 0.0,
-                    end_z_mm: -bore_depth,
-                    start_dia_mm: drill_dia,
-                    end_dia_mm: drill_dia,
-                    estimated_seconds: drill_s,
-                })
-                next_op_id += 1u32
+                let is_blind_bore = bore_depth < meridian.part_length_mm - 0.5
+                let drill_tip_h = drill_dia * 0.3004
+                // On a shallow blind bore (e.g. 2.9 mm deep Ø46.4 face recess), a large twist drill's
+                // 118-degree conical tip alone exceeds the recess depth and would gouge through the floor.
+                // Skip pilot drilling when the bore is shallower than the drill cone; otherwise cap
+                // pilot depth cleanly inside the blind bore depth.
+                let skip_shallow_blind_drill = is_blind_bore && bore_depth <= drill_tip_h + 0.5
+                if !skip_shallow_blind_drill {
+                    let eff_drill_depth = if is_blind_bore {
+                        std.f64.max(bore_depth - drill_tip_h, 0.5)
+                    } else {
+                        bore_depth
+                    }
+                    let vc_drill = d2cnc_milling_math.cutting_data.effective_tool_speed(cut_seed.vc_drill, true, .HssCo)
+                    let drill_rpm = clamped_rpm(vc_drill, drill_dia, cfg.max_spindle_rpm)
+                    let drill_feed = std.f64.clamp(cut_seed.fpr_ratio * drill_dia, 0.08, 0.25)
+                    let drill_s = estimate_turn_seconds(eff_drill_depth + 2.0, 1.0, drill_feed, drill_rpm)
+                    op1_ops.push(d2cnc_lathe_cam.types.LatheOp {
+                        id: next_op_id,
+                        kind: .IdDrill,
+                        label: "Axial ID drill",
+                        tool_id: drill_tid,
+                        station: drill_st,
+                        vc_m_min: vc_drill,
+                        max_rpm: cfg.max_spindle_rpm,
+                        feed_mm_rev: drill_feed,
+                        doc_mm: drill_dia * 0.5,
+                        profile_zr: [
+                            d2cnc_brep_core.geom.Pt2.new(0.0, 0.0),
+                            d2cnc_brep_core.geom.Pt2.new(-eff_drill_depth, drill_dia * 0.5),
+                        ],
+                        start_z_mm: 0.0,
+                        end_z_mm: -eff_drill_depth,
+                        start_dia_mm: drill_dia,
+                        end_dia_mm: drill_dia,
+                        estimated_seconds: drill_s,
+                    })
+                    next_op_id += 1u32
+                }
 
                 let max_id = min_id
                 for s in meridian.id_segments {
@@ -952,7 +986,7 @@ pub fn plan_lathe_from_model_with_crib(
     // Op 1.6: External OD grooves reachable in Op 1
     for g in meridian.od_grooves {
         let g_mid_z = 0.5 * (g.z0_mm + g.z1_mm)
-        if has_back_steps && g_mid_z < op1_back_z - 0.1 {
+        if has_od_back_steps && g_mid_z < op1_back_z - 0.1 {
             continue
         }
         let g_w = (g.z0_mm - g.z1_mm).abs()
@@ -1028,14 +1062,22 @@ pub fn plan_lathe_from_model_with_crib(
         },
     ]
 
-    // 4. Optional Op 2 (G55 Soft-Jaw Flip) for parts with back-steps blocking Op 1 access
+    // 4. Optional Op 2 (G55 Soft-Jaw Flip) for parts with OD or ID back-steps blocking Op 1 access
     if has_back_steps {
-        let op2_len = std.f64.max(meridian.part_length_mm + op1_back_z, 2.0)
+        let op2_len = if has_od_back_steps {
+            std.f64.max(meridian.part_length_mm + op1_back_z, 2.0)
+        } else {
+            std.f64.max(meridian.part_length_mm * 0.5, 4.0)
+        }
         let op2_stickout = op2_len + JAW_CLEARANCE_MM
-        let op2_grip = std.f64.clamp(meridian.part_length_mm - op2_len, 10.0, 35.0)
+        let op2_grip = if has_od_back_steps {
+            std.f64.clamp(meridian.part_length_mm - op2_len, 10.0, 35.0)
+        } else {
+            std.f64.clamp(meridian.part_length_mm * 0.45, 10.0, 25.0)
+        }
         let op2_ld = op2_stickout / std.f64.max(meridian.max_od_mm, 2.0)
         let op2_has_bore = meridian.min_id_mm.is_some() && meridian.axial_bore_depth_mm > 0.5
-        let op2_use_tailstock = op2_ld > 2.5 && !op2_has_bore
+        let op2_use_tailstock = has_od_back_steps && op2_ld > 2.5 && !op2_has_bore
         let wh_op2 = d2cnc_lathe_cam.types.LatheWorkholding {
             chuck_grip_diameter_mm: meridian.max_od_mm,
             chuck_grip_length_mm: op2_grip,
@@ -1098,81 +1140,141 @@ pub fn plan_lathe_from_model_with_crib(
             next_op_id += 1u32
         }
 
-        // Rough & finish back-step OD
-        let r2_passes = std.f64.max(((meridian.max_od_mm - min_od) * 0.5 / rough_doc).ceil(), 1.0)
-        let r2_rpm = clamped_rpm(vc_rough, od_avg_d, cfg.max_spindle_rpm)
-        let r2_s = estimate_turn_seconds(op2_len, r2_passes, rough_feed, r2_rpm)
-        op2_ops.push(d2cnc_lathe_cam.types.LatheOp {
-            id: next_op_id,
-            kind: .OdRough,
-            label: "Op 2 OD rough back steps",
-            tool_id: rough_tid,
-            station: rough_st,
-            vc_m_min: vc_rough,
-            max_rpm: cfg.max_spindle_rpm,
-            feed_mm_rev: rough_feed,
-            doc_mm: rough_doc,
-            profile_zr: clone_pt2_vec(od_profile.view_of()),
-            start_z_mm: 0.0,
-            end_z_mm: -op2_len,
-            start_dia_mm: meridian.max_od_mm,
-            end_dia_mm: min_od,
-            estimated_seconds: r2_s,
-        })
-        next_op_id += 1u32
-
-        let fin2_s = estimate_turn_seconds(op2_len, 1.0, 0.12, fin_rpm)
-        op2_ops.push(d2cnc_lathe_cam.types.LatheOp {
-            id: next_op_id,
-            kind: .OdFinish,
-            label: "Op 2 OD finish back steps",
-            tool_id: finish_tid,
-            station: finish_st,
-            vc_m_min: vc_finish,
-            max_rpm: cfg.max_spindle_rpm,
-            feed_mm_rev: 0.12,
-            doc_mm: 0.3,
-            profile_zr: od_profile,
-            start_z_mm: 0.0,
-            end_z_mm: -op2_len,
-            start_dia_mm: min_od,
-            end_dia_mm: meridian.max_od_mm,
-            estimated_seconds: fin2_s,
-        })
-        next_op_id += 1u32
-
-        for g in meridian.od_grooves {
-            let g_mid_z = 0.5 * (g.z0_mm + g.z1_mm)
-            if g_mid_z >= op1_back_z - 0.1 {
-                continue
-            }
-            let g_w = (g.z0_mm - g.z1_mm).abs()
-            let (sel_g2_tid, sel_g2_st) = select_groove_tool_for_width(crib, false, g_w, 0.0, iso)
-            let g_dia = std.f64.min(g.r0_mm, g.r1_mm) * 2.0
-            let g_depth = std.f64.max((meridian.max_od_mm - g_dia) * 0.5, 0.5)
-            let g_rpm = clamped_rpm(vc_groove, g_dia, cfg.max_spindle_rpm)
-            let g_s = estimate_turn_seconds(g_depth, 1.0, 0.08, g_rpm)
+        // Rough & finish back-step OD (only when OD has back steps)
+        if has_od_back_steps {
+            let r2_passes = std.f64.max(((meridian.max_od_mm - min_od) * 0.5 / rough_doc).ceil(), 1.0)
+            let r2_rpm = clamped_rpm(vc_rough, od_avg_d, cfg.max_spindle_rpm)
+            let r2_s = estimate_turn_seconds(op2_len, r2_passes, rough_feed, r2_rpm)
             op2_ops.push(d2cnc_lathe_cam.types.LatheOp {
                 id: next_op_id,
-                kind: .OdGroove,
-                label: "Op 2 back OD groove",
-                tool_id: sel_g2_tid,
-                station: sel_g2_st,
-                vc_m_min: vc_groove,
+                kind: .OdRough,
+                label: "Op 2 OD rough back steps",
+                tool_id: rough_tid,
+                station: rough_st,
+                vc_m_min: vc_rough,
                 max_rpm: cfg.max_spindle_rpm,
-                feed_mm_rev: 0.08,
-                doc_mm: g_depth,
-                profile_zr: [
-                    d2cnc_brep_core.geom.Pt2.new(g.z0_mm, g.r0_mm),
-                    d2cnc_brep_core.geom.Pt2.new(g.z1_mm, g.r1_mm),
-                ],
-                start_z_mm: g.z0_mm,
-                end_z_mm: g.z1_mm,
+                feed_mm_rev: rough_feed,
+                doc_mm: rough_doc,
+                profile_zr: clone_pt2_vec(od_profile.view_of()),
+                start_z_mm: 0.0,
+                end_z_mm: -op2_len,
                 start_dia_mm: meridian.max_od_mm,
-                end_dia_mm: g_dia,
-                estimated_seconds: g_s,
+                end_dia_mm: min_od,
+                estimated_seconds: r2_s,
             })
             next_op_id += 1u32
+
+            let fin2_s = estimate_turn_seconds(op2_len, 1.0, 0.12, fin_rpm)
+            op2_ops.push(d2cnc_lathe_cam.types.LatheOp {
+                id: next_op_id,
+                kind: .OdFinish,
+                label: "Op 2 OD finish back steps",
+                tool_id: finish_tid,
+                station: finish_st,
+                vc_m_min: vc_finish,
+                max_rpm: cfg.max_spindle_rpm,
+                feed_mm_rev: 0.12,
+                doc_mm: 0.3,
+                profile_zr: od_profile,
+                start_z_mm: 0.0,
+                end_z_mm: -op2_len,
+                start_dia_mm: min_od,
+                end_dia_mm: meridian.max_od_mm,
+                estimated_seconds: fin2_s,
+            })
+            next_op_id += 1u32
+
+            for g in meridian.od_grooves {
+                let g_mid_z = 0.5 * (g.z0_mm + g.z1_mm)
+                if g_mid_z >= op1_back_z - 0.1 {
+                    continue
+                }
+                let g_w = (g.z0_mm - g.z1_mm).abs()
+                let (sel_g2_tid, sel_g2_st) = select_groove_tool_for_width(crib, false, g_w, 0.0, iso)
+                let g_dia = std.f64.min(g.r0_mm, g.r1_mm) * 2.0
+                let g_depth = std.f64.max((meridian.max_od_mm - g_dia) * 0.5, 0.5)
+                let g_rpm = clamped_rpm(vc_groove, g_dia, cfg.max_spindle_rpm)
+                let g_s = estimate_turn_seconds(g_depth, 1.0, 0.08, g_rpm)
+                op2_ops.push(d2cnc_lathe_cam.types.LatheOp {
+                    id: next_op_id,
+                    kind: .OdGroove,
+                    label: "Op 2 back OD groove",
+                    tool_id: sel_g2_tid,
+                    station: sel_g2_st,
+                    vc_m_min: vc_groove,
+                    max_rpm: cfg.max_spindle_rpm,
+                    feed_mm_rev: 0.08,
+                    doc_mm: g_depth,
+                    profile_zr: [
+                        d2cnc_brep_core.geom.Pt2.new(g.z0_mm, g.r0_mm),
+                        d2cnc_brep_core.geom.Pt2.new(g.z1_mm, g.r1_mm),
+                    ],
+                    start_z_mm: g.z0_mm,
+                    end_z_mm: g.z1_mm,
+                    start_dia_mm: meridian.max_od_mm,
+                    end_dia_mm: g_dia,
+                    estimated_seconds: g_s,
+                })
+                next_op_id += 1u32
+            }
+        }
+
+        // Op 2 ID boring for back-facing internal cones, steps, and counterbores
+        if has_id_back_steps {
+            if meridian.min_id_mm is .Some(min_id2) {
+                let bore2_depth = std.f64.max(meridian.axial_bore_depth_mm, 2.0)
+                let max_id2 = min_id2
+                for s in meridian.id_segments {
+                    let d = std.f64.max(s.r0_mm, s.r1_mm) * 2.0
+                    if d > max_id2 { max_id2 = d }
+                }
+                let (_, _, raw_drill2_dia) = select_bore_drill_tool(crib, min_id2)
+                let (bar2_tid, bar2_st, _) = select_boring_bar_tool(crib, raw_drill2_dia, bore2_depth, iso, mut warnings)
+                let id2_profile = meridian_to_profile_zr(meridian.id_segments.view_of())
+                let radial_stock2 = std.f64.max((max_id2 - min_id2) * 0.5, 0.5)
+                let passes2 = std.f64.max((radial_stock2 / 1.0).ceil(), 1.0)
+                let bore2_rpm = clamped_rpm(vc_bore, 0.5 * (min_id2 + max_id2), cfg.max_spindle_rpm)
+
+                let id2_rough_s = estimate_turn_seconds(bore2_depth, passes2, 0.18, bore2_rpm)
+                op2_ops.push(d2cnc_lathe_cam.types.LatheOp {
+                    id: next_op_id,
+                    kind: .IdRough,
+                    label: "Op 2 ID rough back bore",
+                    tool_id: bar2_tid.clone(),
+                    station: bar2_st,
+                    vc_m_min: vc_bore,
+                    max_rpm: cfg.max_spindle_rpm,
+                    feed_mm_rev: 0.18,
+                    doc_mm: 1.0,
+                    profile_zr: clone_pt2_vec(id2_profile.view_of()),
+                    start_z_mm: 0.0,
+                    end_z_mm: -bore2_depth,
+                    start_dia_mm: min_id2,
+                    end_dia_mm: max_id2,
+                    estimated_seconds: id2_rough_s,
+                })
+                next_op_id += 1u32
+
+                let id2_fin_s = estimate_turn_seconds(bore2_depth, 1.0, 0.10, bore2_rpm)
+                op2_ops.push(d2cnc_lathe_cam.types.LatheOp {
+                    id: next_op_id,
+                    kind: .IdFinish,
+                    label: "Op 2 ID finish back bore",
+                    tool_id: bar2_tid,
+                    station: bar2_st,
+                    vc_m_min: vc_bore,
+                    max_rpm: cfg.max_spindle_rpm,
+                    feed_mm_rev: 0.10,
+                    doc_mm: 0.25,
+                    profile_zr: id2_profile,
+                    start_z_mm: 0.0,
+                    end_z_mm: -bore2_depth,
+                    start_dia_mm: min_id2,
+                    end_dia_mm: max_id2,
+                    estimated_seconds: id2_fin_s,
+                })
+                next_op_id += 1u32
+            }
         }
 
         let op2_sec = 0.0

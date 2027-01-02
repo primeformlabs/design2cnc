@@ -7,8 +7,9 @@
 /// stock deviation statistics and axial Z-band breakdowns.
 namespace d2cnc_defeature_cam.step_compare
 
-priv const DEFAULT_DEFLECTION_MM: f64 = 0.25
+priv const DEFAULT_DEFLECTION_MM: f64 = 0.04
 priv const MAX_EVAL_SAMPLES: u64 = 4000u64
+priv const MIN_FACE_SAMPLES: u64 = 12u64
 priv const ALIGN_SAMPLES: u64 = 800u64
 priv const EPS_RAY: f64 = 1e-12
 priv const DEG_TO_RAD: f64 = 0.017453292519943295
@@ -315,6 +316,15 @@ priv fn apply_xform_pt(xf: LocalRigidXform, p: d2cnc_brep_core.geom.Pt3) -> d2cn
         xf.r0.dot(d) + xf.orig_pivot.x,
         xf.r1.dot(d) + xf.orig_pivot.y,
         xf.r2.dot(d) + xf.orig_pivot.z,
+    )
+}
+
+priv fn apply_xform_inv_pt(xf: LocalRigidXform, q: d2cnc_brep_core.geom.Pt3) -> d2cnc_brep_core.geom.Pt3 {
+    let d = q.sub_pt(xf.orig_pivot)
+    d2cnc_brep_core.geom.Pt3.new(
+        xf.r0.x * d.x + xf.r1.x * d.y + xf.r2.x * d.z + xf.mach_pivot.x,
+        xf.r0.y * d.x + xf.r1.y * d.y + xf.r2.y * d.z + xf.mach_pivot.y,
+        xf.r0.z * d.x + xf.r1.z * d.y + xf.r2.z * d.z + xf.mach_pivot.z,
     )
 }
 
@@ -717,27 +727,101 @@ priv fn score_alignment_rms(
     (sum_sq / mach_samples.len().to_f64()).sqrt()
 }
 
-priv fn score_alignment_bidir(
+/// Robust truncated-L1 alignment score (`mean(min(dist, cap_mm))`) so large uncut
+/// leftover features (e.g. >1mm tooth valleys or un-faced stock) never pull rigid alignment
+/// off perfectly machined datum planes and cylinders.
+priv fn score_alignment_robust(
     bvh_orig: d2cnc_tess_core.bvh.Bvh3D,
     orig_local: d2cnc_tess_core.mesh.MeshOutput,
-    orig_samples: [SurfaceSample],
-    mach_local: d2cnc_tess_core.mesh.MeshOutput,
     mach_samples: [SurfaceSample],
     xf: LocalRigidXform,
+    cap_mm: f64,
 ) -> f64 {
-    let forward = score_alignment_rms(bvh_orig, orig_local, mach_samples, xf)
-    let mach_x = apply_local_xform_to_mesh(mach_local, xf)
-    let bvh_m = d2cnc_tess_core.bvh.build_bvh3d_from_mesh(mach_x)
-    let sum_sq: f64 = 0.0
-    for s in orig_samples {
-        if d2cnc_tess_core.bvh.bvh_closest_point(bvh_m, mach_x, s.pt) is .Some(res) {
-            sum_sq += res.distance_mm * res.distance_mm
+    if mach_samples.is_empty() { return std.f64.INFINITY }
+    let sum_e: f64 = 0.0
+    for s in mach_samples {
+        let q = apply_xform_pt(xf, s.pt)
+        if d2cnc_tess_core.bvh.bvh_closest_point(bvh_orig, orig_local, q) is .Some(res) {
+            sum_e += if res.distance_mm < cap_mm { res.distance_mm } else { cap_mm }
         } else {
             return std.f64.INFINITY
         }
     }
-    let reverse = if orig_samples.is_empty() { 0.0 } else { (sum_sq / orig_samples.len().to_f64()).sqrt() }
-    0.5 * (forward + reverse)
+    sum_e / mach_samples.len().to_f64()
+}
+
+priv fn score_alignment_bidir_robust(
+    bvh_orig: d2cnc_tess_core.bvh.Bvh3D,
+    orig_local: d2cnc_tess_core.mesh.MeshOutput,
+    orig_samples: [SurfaceSample],
+    bvh_mach: d2cnc_tess_core.bvh.Bvh3D,
+    mach_local: d2cnc_tess_core.mesh.MeshOutput,
+    mach_samples: [SurfaceSample],
+    xf: LocalRigidXform,
+    cap_mm: f64,
+) -> f64 {
+    if mach_samples.is_empty() || orig_samples.is_empty() { return std.f64.INFINITY }
+    let fwd_e: f64 = 0.0
+    for s in mach_samples {
+        let q = apply_xform_pt(xf, s.pt)
+        if d2cnc_tess_core.bvh.bvh_closest_point(bvh_orig, orig_local, q) is .Some(res) {
+            fwd_e += if res.distance_mm < cap_mm { res.distance_mm } else { cap_mm }
+        } else {
+            return std.f64.INFINITY
+        }
+    }
+    let rev_e: f64 = 0.0
+    for s in orig_samples {
+        let q = apply_xform_inv_pt(xf, s.pt)
+        if d2cnc_tess_core.bvh.bvh_closest_point(bvh_mach, mach_local, q) is .Some(res) {
+            rev_e += if res.distance_mm < cap_mm { res.distance_mm } else { cap_mm }
+        } else {
+            return std.f64.INFINITY
+        }
+    }
+    0.5 * (fwd_e / mach_samples.len().to_f64() + rev_e / orig_samples.len().to_f64())
+}
+
+priv fn score_alignment_bidir(
+    bvh_orig: d2cnc_tess_core.bvh.Bvh3D,
+    orig_local: d2cnc_tess_core.mesh.MeshOutput,
+    orig_samples: [SurfaceSample],
+    bvh_mach: d2cnc_tess_core.bvh.Bvh3D,
+    mach_local: d2cnc_tess_core.mesh.MeshOutput,
+    mach_samples: [SurfaceSample],
+    xf: LocalRigidXform,
+) -> f64 {
+    if mach_samples.is_empty() || orig_samples.is_empty() { return std.f64.INFINITY }
+    let cap_mm = 0.25
+    let fwd_e: f64 = 0.0
+    let fwd_sq: f64 = 0.0
+    for s in mach_samples {
+        let q = apply_xform_pt(xf, s.pt)
+        if d2cnc_tess_core.bvh.bvh_closest_point(bvh_orig, orig_local, q) is .Some(res) {
+            let d = res.distance_mm
+            fwd_e += if d < cap_mm { d } else { cap_mm }
+            fwd_sq += d * d
+        } else {
+            return std.f64.INFINITY
+        }
+    }
+    let rev_e: f64 = 0.0
+    let rev_sq: f64 = 0.0
+    for s in orig_samples {
+        let q = apply_xform_inv_pt(xf, s.pt)
+        if d2cnc_tess_core.bvh.bvh_closest_point(bvh_mach, mach_local, q) is .Some(res) {
+            let d = res.distance_mm
+            rev_e += if d < cap_mm { d } else { cap_mm }
+            rev_sq += d * d
+        } else {
+            return std.f64.INFINITY
+        }
+    }
+    let nm = mach_samples.len().to_f64()
+    let no = orig_samples.len().to_f64()
+    let rob = 0.5 * (fwd_e / nm + rev_e / no)
+    let rms = 0.5 * ((fwd_sq / nm).sqrt() + (rev_sq / no).sqrt())
+    rob + 0.02 * rms
 }
 
 priv fn align_machined_to_original(
@@ -756,6 +840,7 @@ priv fn align_machined_to_original(
 
     let orig_align_samples = sample_mesh_surface(orig_local, ALIGN_SAMPLES)
     let mach_align_samples = sample_mesh_surface(mach_local, ALIGN_SAMPLES)
+    let bvh_mach_local = d2cnc_tess_core.bvh.build_bvh3d_from_mesh(mach_local)
 
     let is_cyl = orig_env.kind == "cylinder" || mach_env.kind == "cylinder"
     let best_xf = LocalRigidXform { mach_pivot: c_mach, orig_pivot: c_orig }
@@ -816,24 +901,54 @@ priv fn align_machined_to_original(
                         seeds.push(best_yd)
                     }
                 }
-                // 0.5° fine refinement (±3° around each seed candidate, including 0°).
+                // 0.5° fine refinement (±3° around each seed candidate, including 0°),
+                // followed by 0.05° sub-degree refinement (±0.5°) using bidirectional robust loss
+                // so asymmetric uncut leftover never drifts rotational alignment off exact datums.
                 for seed_yaw in seeds {
                     let fine_yaw = seed_yaw
-                    let fine_best = std.f64.INFINITY
+                    let fine_best = score_alignment_bidir_robust(
+                        bvh_orig, orig_local, orig_align_samples.view_of(),
+                        bvh_mach_local, mach_local, mach_align_samples.view_of(),
+                        make_cyl_rot_xform(seed_yaw * DEG_TO_RAD, flip, c_mach, op), 0.10,
+                    )
                     for d_step in 0..13u64 {
                         let yd = seed_yaw - 3.0 + d_step.to_f64() * 0.5
                         let xf = make_cyl_rot_xform(yd * DEG_TO_RAD, flip, c_mach, op)
-                        let sc = score_alignment_rms(bvh_orig, orig_local, mach_align_samples.view_of(), xf)
-                        if sc < fine_best {
+                        let sc = score_alignment_bidir_robust(
+                            bvh_orig, orig_local, orig_align_samples.view_of(),
+                            bvh_mach_local, mach_local, mach_align_samples.view_of(),
+                            xf, 0.10,
+                        )
+                        if sc + 2e-4 < fine_best {
                             fine_best = sc
                             fine_yaw = yd
                         }
                     }
-                    let final_xf = make_cyl_rot_xform(fine_yaw * DEG_TO_RAD, flip, c_mach, op)
+                    let micro_yaw = fine_yaw
+                    let micro_best = score_alignment_bidir_robust(
+                        bvh_orig, orig_local, orig_align_samples.view_of(),
+                        bvh_mach_local, mach_local, mach_align_samples.view_of(),
+                        make_cyl_rot_xform(fine_yaw * DEG_TO_RAD, flip, c_mach, op), 0.05,
+                    )
+                    for m_step in 0..21u64 {
+                        let yd = fine_yaw - 0.5 + m_step.to_f64() * 0.05
+                        let xf = make_cyl_rot_xform(yd * DEG_TO_RAD, flip, c_mach, op)
+                        let sc = score_alignment_bidir_robust(
+                            bvh_orig, orig_local, orig_align_samples.view_of(),
+                            bvh_mach_local, mach_local, mach_align_samples.view_of(),
+                            xf, 0.05,
+                        )
+                        if sc + 2e-4 < micro_best {
+                            micro_best = sc
+                            micro_yaw = yd
+                        }
+                    }
+                    let final_xf = make_cyl_rot_xform(micro_yaw * DEG_TO_RAD, flip, c_mach, op)
                     let sym_sc = score_alignment_bidir(
                         bvh_orig,
                         orig_local,
                         orig_align_samples.view_of(),
+                        bvh_mach_local,
                         mach_local,
                         mach_align_samples.view_of(),
                         final_xf,
@@ -842,7 +957,7 @@ priv fn align_machined_to_original(
                         best_score = sym_sc
                         best_xf = final_xf
                         best_flip = flip
-                        best_yaw_deg = std.f64.rem_euclid(fine_yaw, 360.0)
+                        best_yaw_deg = std.f64.rem_euclid(micro_yaw, 360.0)
                         best_dz = dz_val
                     }
                 }
@@ -868,22 +983,19 @@ priv fn align_machined_to_original(
                 mach_pivot: c_mach,
                 orig_pivot: c_orig,
             }
-            // Fast pre-score with one-way RMS; only run symmetric score if close or best.
-            let sc = score_alignment_rms(bvh_orig, orig_local, mach_align_samples.view_of(), xf)
-            if sc < best_score + 0.05 {
-                let sym_sc = score_alignment_bidir(
-                    bvh_orig,
-                    orig_local,
-                    orig_align_samples.view_of(),
-                    mach_local,
-                    mach_align_samples.view_of(),
-                    xf,
-                )
-                if sym_sc < best_score {
-                    best_score = sym_sc
-                    best_xf = xf
-                    best_r_idx = ri
-                }
+            let sym_sc = score_alignment_bidir(
+                bvh_orig,
+                orig_local,
+                orig_align_samples.view_of(),
+                bvh_mach_local,
+                mach_local,
+                mach_align_samples.view_of(),
+                xf,
+            )
+            if sym_sc < best_score {
+                best_score = sym_sc
+                best_xf = xf
+                best_r_idx = ri
             }
         }
         let dz_best = best_xf.orig_pivot.z - best_xf.mach_pivot.z
@@ -904,6 +1016,7 @@ priv fn align_machined_to_original(
                     bvh_orig,
                     orig_local,
                     orig_align_samples.view_of(),
+                    bvh_mach_local,
                     mach_local,
                     mach_align_samples.view_of(),
                     xf_d,
@@ -917,6 +1030,43 @@ priv fn align_machined_to_original(
         }
         let mapped_z = apply_xform_vec(best_xf, d2cnc_brep_core.geom.Vec3.unit_z())
         best_desc = "prismatic axis ${fmt_axis_dir(f_orig.z_dir)} <- ${fmt_axis_dir(f_mach.z_dir)} (rot#${best_r_idx}, mapped_Z=${fmt_axis_dir(mapped_z)}), dz=${fmt_2(dz_best)}mm"
+    }
+    // Fine sub-millimeter (dx, dy, dz) translation polish using bidirectional truncated-L1 loss
+    // (`cap = 0.05 mm`) with a noise deadband (`2e-4`) so already-centered symmetric datums
+    // never jitter off zero on uncut staircase bias, while genuine sub-mm AABB center biases still snap.
+    let trans_rob = score_alignment_bidir_robust(
+        bvh_orig, orig_local, orig_align_samples.view_of(),
+        bvh_mach_local, mach_local, mach_align_samples.view_of(),
+        best_xf, 0.05,
+    )
+    let t_steps: [f64; 4] = [0.25, 0.08, 0.025, 0.008]
+    for st in t_steps {
+        for axis in 0..3u64 {
+            for sgn in 0..2u64 {
+                let d_val = if sgn == 0u64 { st } else { -st }
+                let cand_p = d2cnc_brep_core.geom.Pt3.new(
+                    best_xf.orig_pivot.x + (if axis == 0u64 { d_val } else { 0.0 }),
+                    best_xf.orig_pivot.y + (if axis == 1u64 { d_val } else { 0.0 }),
+                    best_xf.orig_pivot.z + (if axis == 2u64 { d_val } else { 0.0 }),
+                )
+                let cand_xf = LocalRigidXform {
+                    r0: best_xf.r0,
+                    r1: best_xf.r1,
+                    r2: best_xf.r2,
+                    mach_pivot: best_xf.mach_pivot,
+                    orig_pivot: cand_p,
+                }
+                let sc = score_alignment_bidir_robust(
+                    bvh_orig, orig_local, orig_align_samples.view_of(),
+                    bvh_mach_local, mach_local, mach_align_samples.view_of(),
+                    cand_xf, 0.05,
+                )
+                if sc + 2e-4 < trans_rob {
+                    trans_rob = sc
+                    best_xf = cand_xf
+                }
+            }
+        }
     }
     (best_xf, best_desc)
 }
@@ -950,10 +1100,11 @@ pub fn compare_breps_with_labels(
     mut fuel: d2cnc_brep_core.error.CancelToken,
 ) -> Result<StepCompareReport, d2cnc_brep_core.error.CadError> {
     let eff_tol = if tol_mm > 0.0 && tol_mm.is_finite() { tol_mm } else { 0.5 }
-    let eff_defl = if deflection_mm > 0.0 && deflection_mm.is_finite() { deflection_mm } else { DEFAULT_DEFLECTION_MM }
+    let raw_defl = if deflection_mm > 0.0 && deflection_mm.is_finite() { deflection_mm } else { DEFAULT_DEFLECTION_MM }
+    let eff_defl = std.f64.min(raw_defl, std.f64.max(0.03, eff_tol * 0.4))
     let mesh_tol = d2cnc_tess_core.mesh.MeshTolerance {
         linear_deflection_mm: eff_defl,
-        angular_deflection_rad: 0.35,
+        angular_deflection_rad: 0.15,
         relative: false,
     }
 
@@ -1090,9 +1241,26 @@ pub fn compare_breps_with_labels(
     }
     let cnt_uncovered: u64 = 0u64
 
+    // Per-face sample accumulators so a single stray edge/seam sample never turns an entire matched face red.
+    let n_orig_faces: u64 = orig.snap.face_count()
+    let f_tot: Vec<u64> = []
+    let f_bad: Vec<u64> = []
+    let f_max_e: Vec<f64> = []
+    let f_best_ub: Vec<u64> = []
+    for _ in 0..n_orig_faces {
+        f_tot.push(0u64)
+        f_bad.push(0u64)
+        f_max_e.push(0.0)
+        f_best_ub.push(0u64)
+    }
+
     // Pass 1: original -> machined (detects GOUGES: material missing on machined part).
     for s in orig_samples {
         let p = s.pt
+        let fidx = s.face_id.to_u64()
+        if fidx < n_orig_faces {
+            f_tot[fidx] += 1u64
+        }
         let (dist, near_tri): (f64, u32) = match d2cnc_tess_core.bvh.bvh_closest_point(bvh_mach, mach_local, p) {
             .Some(res) => (res.distance_mm, res.tri_idx),
             .None => (0.0, 0u32),
@@ -1115,7 +1283,7 @@ pub fn compare_breps_with_labels(
         if g > zone_max_g[bi] { zone_max_g[bi] = g }
         zone_cnt_g[bi] += 1u64
 
-        if dist > 2.0 {
+        if dist > eff_tol {
             cnt_uncovered += 1u64
             let rr = std.f64.hypot(p.x, p.y)
             let zbi = (frac * n_uz.to_f64()).floor().to_u64()
@@ -1129,12 +1297,12 @@ pub fn compare_breps_with_labels(
             if p.z > unc_z1[ub] { unc_z1[ub] = p.z }
             if rr < unc_r0[ub] { unc_r0[ub] = rr }
             if rr > unc_r1[ub] { unc_r1[ub] = rr }
-            if unc_fids[ub].len() < 16u64 {
-                let dup_f = false
-                for ex_f in unc_fids[ub] {
-                    if ex_f == s.face_id { dup_f = true; break }
+            if fidx < n_orig_faces {
+                f_bad[fidx] += 1u64
+                if dist > f_max_e[fidx] {
+                    f_max_e[fidx] = dist
+                    f_best_ub[fidx] = ub
                 }
-                if !dup_f { unc_fids[ub].push(s.face_id) }
             }
         }
 
@@ -1306,9 +1474,121 @@ pub fn compare_breps_with_labels(
         }
     }
 
+    // Deterministic per-face stratified sampling for every small/repeated B-Rep face that received
+    // fewer than MIN_FACE_SAMPLES from the global area-weighted pool (e.g. 36 identical Hirth teeth),
+    // so identical symmetric faces ALWAYS produce identical red/green classification (zero lottery).
+    for ri in 0..orig_local.face_triangle_ranges.len() {
+        let fr = orig_local.face_triangle_ranges[ri]
+        let fidx = fr.face_id.idx.to_u64()
+        if fidx >= n_orig_faces || fr.count == 0u32 { continue }
+        if f_tot[fidx] >= MIN_FACE_SAMPLES { continue }
+        // Reset this face's sparse global counts and evaluate MIN_FACE_SAMPLES clean stratified interior points.
+        f_tot[fidx] = 0u64
+        f_bad[fidx] = 0u64
+        f_max_e[fidx] = 0.0
+        let t_start = fr.start.to_u64()
+        let t_end = t_start + fr.count.to_u64()
+        let face_area: f64 = 0.0
+        for ti in t_start..t_end {
+            let tri = orig_local.triangles[ti]
+            let p0 = orig_local.positions[tri.v0.to_u64()]
+            let p1 = orig_local.positions[tri.v1.to_u64()]
+            let p2 = orig_local.positions[tri.v2.to_u64()]
+            let a = 0.5 * p1.sub_pt(p0).cross(p2.sub_pt(p0)).norm()
+            if a > 1e-12 && a.is_finite() { face_area += a }
+        }
+        if face_area <= 1e-12 { continue }
+        let f_stride = face_area / MIN_FACE_SAMPLES.to_f64()
+        let cum_a: f64 = 0.0
+        let next_a = 0.5 * f_stride
+        let k_s: u64 = 0u64
+        for ti in t_start..t_end {
+            let tri = orig_local.triangles[ti]
+            let p0 = orig_local.positions[tri.v0.to_u64()]
+            let p1 = orig_local.positions[tri.v1.to_u64()]
+            let p2 = orig_local.positions[tri.v2.to_u64()]
+            let e1 = p1.sub_pt(p0)
+            let e2 = p2.sub_pt(p0)
+            let a = 0.5 * e1.cross(e2).norm()
+            if a <= 1e-12 || !a.is_finite() { continue }
+            cum_a += a
+            let loc_k: u64 = 0u64
+            while next_a <= cum_a && k_s < MIN_FACE_SAMPLES {
+                let pt = if loc_k == 0u64 && a <= f_stride * 1.5 {
+                    d2cnc_brep_core.geom.Pt3.new(
+                        (p0.x + p1.x + p2.x) / 3.0,
+                        (p0.y + p1.y + p2.y) / 3.0,
+                        (p0.z + p1.z + p2.z) / 3.0,
+                    )
+                } else {
+                    let u = std.f64.rem_euclid((k_s + 1u64).to_f64() * 0.7548776662466927, 1.0)
+                    let v = std.f64.rem_euclid((k_s + 1u64).to_f64() * 0.5698402909980532, 1.0)
+                    if u + v > 1.0 {
+                        u = 1.0 - u
+                        v = 1.0 - v
+                    }
+                    p0.add_vec(e1.scale(u)).add_vec(e2.scale(v))
+                }
+                let dist = match d2cnc_tess_core.bvh.bvh_closest_point(bvh_mach, mach_local, pt) {
+                    .Some(res) => res.distance_mm,
+                    .None => 0.0,
+                }
+                f_tot[fidx] += 1u64
+                if dist > eff_tol {
+                    f_bad[fidx] += 1u64
+                    if dist > f_max_e[fidx] {
+                        f_max_e[fidx] = dist
+                        let frac_z = std.f64.clamp((pt.z - z_lo_all) / z_span, 0.0, 0.999999)
+                        let zbi = (frac_z * n_uz.to_f64()).floor().to_u64()
+                        let rr = std.f64.hypot(pt.x, pt.y)
+                        let r_frac = std.f64.clamp(rr / r_hi_all, 0.0, 0.999999)
+                        let rbi = (r_frac * n_ur.to_f64()).floor().to_u64()
+                        let ub = zbi * n_ur + rbi
+                        f_best_ub[fidx] = ub
+                        if ub < n_ub {
+                            unc_cnt[ub] += 1u64
+                            unc_sum_e[ub] += dist
+                            if dist > unc_max_e[ub] { unc_max_e[ub] = dist }
+                            if pt.z < unc_z0[ub] { unc_z0[ub] = pt.z }
+                            if pt.z > unc_z1[ub] { unc_z1[ub] = pt.z }
+                            if rr < unc_r0[ub] { unc_r0[ub] = rr }
+                            if rr > unc_r1[ub] { unc_r1[ub] = rr }
+                        }
+                    }
+                }
+                k_s += 1u64
+                loc_k += 1u64
+                next_a += f_stride
+            }
+            if k_s >= MIN_FACE_SAMPLES { break }
+        }
+    }
+
+    // Populate uncovered zone face IDs ONLY for genuinely deviated faces:
+    // require meaningful per-face coverage (>= 20% of the face's samples > eff_tol, or >= 5% with max error > 5x eff_tol)
+    // AND max face error above tessellation chord noise (>= max(eff_tol, 0.08 mm)).
+    let min_highlight_err = std.f64.max(eff_tol, 0.08)
+    for fidx in 0..n_orig_faces {
+        let tot = f_tot[fidx]
+        let bad = f_bad[fidx]
+        if tot == 0u64 || bad == 0u64 { continue }
+        let max_e = f_max_e[fidx]
+        if max_e <= min_highlight_err { continue }
+        let ratio = bad.to_f64() / tot.to_f64()
+        let is_deviated = (bad >= 2u64 && ratio >= 0.20)
+            || (tot == 1u64 && bad == 1u64 && max_e > std.f64.max(eff_tol * 2.0, 0.30))
+            || (bad >= 2u64 && ratio >= 0.05 && max_e > std.f64.max(eff_tol * 5.0, 0.50))
+        if is_deviated {
+            let ub = f_best_ub[fidx]
+            if ub < n_ub && unc_fids[ub].len() < 512u64 {
+                unc_fids[ub].push(fidx.to_u32())
+            }
+        }
+    }
+
     let unc_order: Vec<u64> = []
     for ub in 0..n_ub {
-        if unc_cnt[ub] > 0u64 { unc_order.push(ub) }
+        if !unc_fids[ub].is_empty() { unc_order.push(ub) }
     }
     for i in 1..unc_order.len() {
         let j = i
@@ -1321,7 +1601,7 @@ pub fn compare_breps_with_labels(
         }
     }
     let uncovered_target_zones: Vec<UncoveredTargetZone> = []
-    let max_uz: u64 = if unc_order.len() < 12u64 { unc_order.len() } else { 12u64 }
+    let max_uz: u64 = if unc_order.len() < 64u64 { unc_order.len() } else { 64u64 }
     for ui in 0..max_uz {
         let ub = unc_order[ui]
         let fids_c: Vec<u32> = []

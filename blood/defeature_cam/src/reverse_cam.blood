@@ -13604,6 +13604,26 @@ pub fn synthesize_reverse_cam(
         if bf_chk.z_front_mach >= -2.0 { has_front_touching_bore = true; break }
     }
     for b in bores {
+        // Never emit a solid coaxial front/rear bore that punches through the central hub island
+        // of a valid concentric axial face groove (`D_in..D_out`) already machined with an island.
+        let blocked_by_face_groove = false
+        for fg_b in plan.axial_face_grooves {
+            let fg_d_b = (fg_b.z_open_mm - fg_b.z_floor_mm).abs()
+            let fg_w_b = fg_b.r_out_mm - fg_b.r_in_mm
+            if fg_b.r_in_mm < 1.5 || fg_d_b < 0.25 || fg_w_b < 0.55 { continue }
+            if pick_axial_poly_tool_dia(fg_w_b, fg_d_b) <= 0.0 { continue }
+            if b.dia_mm <= 2.0 * fg_b.r_in_mm + 0.5 { continue }
+            let is_front_fg_b = (fg_b.opens_at_z_max && !flip_z) || (!fg_b.opens_at_z_max && flip_z)
+            let fg_z_hi = if is_front_fg_b { 0.0 } else { -part_len + fg_d_b }
+            let fg_z_lo = if is_front_fg_b { -fg_d_b } else { -part_len }
+            let ov_lo = std.f64.max(b.z_back_mach, fg_z_lo)
+            let ov_hi = std.f64.min(b.z_front_mach, fg_z_hi)
+            if ov_hi - ov_lo > 0.5 {
+                blocked_by_face_groove = true
+                break
+            }
+        }
+        if blocked_by_face_groove { continue }
         let od_front_b = od_at_z_mach(target_od_bins.view_of(), part_len, -0.5, part_dia)
         let od_rear_b = od_at_z_mach(target_od_bins.view_of(), part_len, -part_len + 0.5, part_dia)
         let blocked_at_front = is_cyl && b.dia_mm >= od_front_b - 0.5 && b.dia_mm < od_rear_b - 2.0

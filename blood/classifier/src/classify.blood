@@ -630,8 +630,16 @@ priv fn estimate_pocket_min_width(
     pocket: d2cnc_mfg_model.features.PocketFeature,
     faces: [d2cnc_mfg_model.tier0.FaceSummary],
 ) -> f64 {
-    if pocket.width_mm > 1e-4 {
-        return pocket.width_mm
+    let base_w = if pocket.width_mm > 1e-4 {
+        pocket.width_mm
+    } else {
+        0.0
+    }
+    if base_w > 1e-4 {
+        if pocket.min_channel_width_mm > 1e-4 && pocket.min_channel_width_mm < base_w {
+            return pocket.min_channel_width_mm
+        }
+        return base_w
     }
     let fi = pocket.floor_face.idx.to_u64()
     if fi < faces.len() && !pocket.is_through_cutout && pocket.floor_area_mm2 > 1e-6 {
@@ -977,7 +985,13 @@ pub fn analyze_features_and_edm(
     let sharp_corner_count: u32 = 0u32
     let seen_corner_edges: Vec<u32> = []
 
+    let sheet_t_opt: Option<f64> = if m.sheet.is_sheet_candidate { m.sheet.thickness_mm } else { .None }
     for p in m.pockets {
+        // Reject thin sheet-thickness cut walls (e.g. 1.999 mm cutout walls on bent sheet brackets)
+        // from pocket feature registration (#2366).
+        if sheet_t_opt is .Some(st) && !p.is_through_cutout && p.width_mm > 0.0 && p.width_mm <= st * 1.4 {
+            continue
+        }
         let fids: Vec<d2cnc_brep_core.topo.FaceId> = [p.floor_face]
         for wf in p.wall_faces {
             fids.push(wf)

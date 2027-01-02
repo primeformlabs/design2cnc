@@ -375,6 +375,8 @@ priv fn emit_monotonic_id_profile(
     name: str,
     segs: [d2cnc_lathe_cam.types.MeridianSegment],
     od_segs: [d2cnc_lathe_cam.types.MeridianSegment],
+    part_len: f64,
+    is_op2: bool,
     fallback_dia: f64,
     fallback_len: f64,
     max_safe_id_dia: f64,
@@ -382,19 +384,23 @@ priv fn emit_monotonic_id_profile(
     let raw_z: Vec<f64> = []
     let raw_d: Vec<f64> = []
     let min_d: f64 = std.f64.INFINITY
+    let n = segs.len()
 
-    for s in segs {
+    for idx in 0..n {
+        let s = if is_op2 { segs[n - 1 - idx] } else { segs[idx] }
         if s.is_groove {
             continue
         }
-        let z0 = s.z0_mm
-        let d0 = std.f64.max(s.r0_mm * 2.0, 0.0)
-        let z1 = s.z1_mm
-        let d1 = std.f64.max(s.r1_mm * 2.0, 0.0)
+        let orig_z0 = if is_op2 { s.z1_mm } else { s.z0_mm }
+        let orig_z1 = if is_op2 { s.z0_mm } else { s.z1_mm }
+        let z0 = if is_op2 { -(part_len + orig_z0) } else { orig_z0 }
+        let d0 = std.f64.max((if is_op2 { s.r1_mm } else { s.r0_mm }) * 2.0, 0.0)
+        let z1 = if is_op2 { -(part_len + orig_z1) } else { orig_z1 }
+        let d1 = std.f64.max((if is_op2 { s.r0_mm } else { s.r1_mm }) * 2.0, 0.0)
 
-        let cap0 = std.f64.min(max_safe_id_dia, od_dia_at_z(od_segs, z0, max_safe_id_dia) - 1.0)
-        let cap1 = std.f64.min(max_safe_id_dia, od_dia_at_z(od_segs, z1, max_safe_id_dia) - 1.0)
-        if d0 >= cap0 || d1 >= cap1 || cap0 <= 1.0 || cap1 <= 1.0 {
+        let cap0 = std.f64.min(max_safe_id_dia, od_dia_at_z(od_segs, orig_z0, max_safe_id_dia) - 0.5)
+        let cap1 = std.f64.min(max_safe_id_dia, od_dia_at_z(od_segs, orig_z1, max_safe_id_dia) - 0.5)
+        if d0 > cap0 + 0.05 || d1 > cap1 + 0.05 || cap0 <= 1.0 || cap1 <= 1.0 {
             if raw_z.is_empty() {
                 continue
             } else {
@@ -497,9 +503,21 @@ pub fn render_lathe_clearnc_with_crib(
     )
 
     let has_op2 = plan.setups.len() > 1
+    let op2_has_od_ops = false
+    let op2_has_id_ops = false
+    if has_op2 {
+        for op in plan.setups[1].ops {
+            if op.kind == .OdRough || op.kind == .OdFinish {
+                op2_has_od_ops = true
+            }
+            if op.kind == .IdRough || op.kind == .IdFinish {
+                op2_has_id_ops = true
+            }
+        }
+    }
     let op2_block = ""
     let op2_min_cut_z: f64 = -4.0
-    if has_op2 {
+    if has_op2 && op2_has_od_ops {
         let (od_op2_block, end2_z, _op2_max_dia) = emit_monotonic_od_profile(
             "od_op2",
             plan.meridian.od_segments.view_of(),
@@ -522,19 +540,37 @@ pub fn render_lathe_clearnc_with_crib(
     }
     let id_bore_block = ""
     let has_valid_id = false
+    let id_bore_op2_block = ""
+    let has_valid_id_op2 = false
     if !plan.meridian.id_segments.is_empty() || has_id_ops {
         let bore_len = std.f64.max(plan.meridian.axial_bore_depth_mm, 5.0)
-        let max_safe_id_dia = std.f64.min(bar_dia - 1.0, std.f64.max(od_max_dia - 1.0, 2.0))
+        let max_safe_id_dia = std.f64.min(bar_dia - 0.5, std.f64.max(od_max_dia - 0.5, 2.0))
         let (ib_block, ib_valid) = emit_monotonic_id_profile(
             "id_bore",
             plan.meridian.id_segments.view_of(),
             plan.meridian.od_segments.view_of(),
+            part_len,
+            false,
             min_id_val,
             bore_len,
             max_safe_id_dia,
         )
         id_bore_block = ib_block
         has_valid_id = ib_valid
+        if has_op2 && op2_has_id_ops {
+            let (ib2_block, ib2_valid) = emit_monotonic_id_profile(
+                "id_bore_op2",
+                plan.meridian.id_segments.view_of(),
+                plan.meridian.od_segments.view_of(),
+                part_len,
+                true,
+                min_id_val,
+                bore_len,
+                max_safe_id_dia,
+            )
+            id_bore_op2_block = ib2_block
+            has_valid_id_op2 = ib2_valid
+        }
     }
 
     // Compute deepest ID bore axial extent so pilot drill reaches the bottom of id_bore (CNC-L04 / CNC-SIM03)
@@ -562,8 +598,10 @@ pub fn render_lathe_clearnc_with_crib(
     let pilot_drill_dia: f64 = 0.0
 
     for st in plan.setups {
+        let st_is_flip = st.flipped || st.setup_index > 1u32
+        let st_id_ok = if st_is_flip { has_valid_id_op2 } else { has_valid_id }
         for op in st.ops {
-            if !has_valid_id && (op.kind == .IdRough || op.kind == .IdFinish) {
+            if !st_id_ok && (op.kind == .IdRough || op.kind == .IdFinish) {
                 continue
             }
             if op.kind == .IdDrill {
@@ -660,7 +698,7 @@ pub fn render_lathe_clearnc_with_crib(
     out.push("\n")
     out.push(od_main_block)
 
-    if has_op2 {
+    if has_op2 && !op2_block.is_empty() {
         out.push("\n")
         out.push(op2_block)
     }
@@ -668,6 +706,11 @@ pub fn render_lathe_clearnc_with_crib(
     if has_valid_id {
         out.push("\n")
         out.push(id_bore_block)
+    }
+
+    if has_valid_id_op2 {
+        out.push("\n")
+        out.push(id_bore_op2_block)
     }
 
     // 4. Emit ordered chucking setups (G54, optional G55 soft-jaw flip)
@@ -681,13 +724,21 @@ pub fn render_lathe_clearnc_with_crib(
             "Op ${si + 1} - Main Turning (${st.datum_code})"
         }
         let grip_len = if is_flip {
-            let max_grip = std.f64.max(part_len - (-op2_min_cut_z) - 3.5, 6.0)
-            std.f64.clamp(wh.chuck_grip_length_mm, 6.0, max_grip)
+            if op2_has_od_ops {
+                let max_grip = std.f64.max(part_len - (-op2_min_cut_z) - 3.5, 6.0)
+                std.f64.clamp(wh.chuck_grip_length_mm, 6.0, max_grip)
+            } else {
+                std.f64.clamp(wh.chuck_grip_length_mm, 8.0, std.f64.max(part_len * 0.5, 8.0))
+            }
         } else {
             std.f64.max(wh.chuck_grip_length_mm, 10.0)
         }
         let jaw_face_z = if is_flip {
-            -(std.f64.max(part_len - grip_len, (-op2_min_cut_z) + 3.5))
+            if op2_has_od_ops {
+                -(std.f64.max(part_len - grip_len, (-op2_min_cut_z) + 3.5))
+            } else {
+                -(std.f64.max(part_len - grip_len, 4.0))
+            }
         } else {
             -(std.f64.max(wh.stickout_mm, part_len + po_w + 4.0))
         }
@@ -704,6 +755,8 @@ pub fn render_lathe_clearnc_with_crib(
         }
         max_rpm_val = std.f64.min(max_rpm_val, ctrl_max_rpm)
         let active_od_prof = if is_flip { "od_op2" } else { "od_main" }
+        let active_id_prof = if is_flip && has_valid_id_op2 { "id_bore_op2" } else { "id_bore" }
+        let st_id_ok = if is_flip { has_valid_id_op2 } else { has_valid_id }
         let has_part_off = false
         for op in st.ops {
             if op.kind == .PartOff {
@@ -752,7 +805,7 @@ pub fn render_lathe_clearnc_with_crib(
 
         for oi in 0..st.ops.len() {
             let op = st.ops[oi]
-            if !has_valid_id && (op.kind == .IdRough || op.kind == .IdFinish) {
+            if !st_id_ok && (op.kind == .IdRough || op.kind == .IdFinish) {
                 continue
             }
             let t_name = match find_str_index(tool_keys.view_of(), op.tool_id) {
@@ -818,10 +871,15 @@ pub fn render_lathe_clearnc_with_crib(
                     out.push("    }\n")
                 }
                 .IdDrill => {
-                    let raw_depth = std.f64.max((op.start_z_mm - op.end_z_mm).abs(), 2.0)
+                    let raw_depth = std.f64.max((op.start_z_mm - op.end_z_mm).abs(), 1.0)
+                    let is_through_bore = raw_depth >= part_len - 0.5
                     let tip_allow = std.f64.min(std.f64.max(std.f64.max(op.start_dia_mm, op.end_dia_mm) * 0.32, 2.0), 4.5)
-                    let drill_depth = if raw_depth >= part_len - 0.5 { raw_depth + 3.0 } else { raw_depth }
-                    drill_depth = std.f64.max(drill_depth, max_id_end_z + tip_allow)
+                    let drill_depth = if is_through_bore {
+                        std.f64.max(raw_depth + 3.0, max_id_end_z + tip_allow)
+                    } else {
+                        // Blind bore: NEVER add breakthrough tip over-travel that would punch through the floor!
+                        raw_depth
+                    }
                     let max_jaw_safe = std.f64.max(jaw_face_z.abs() - 2.5, 2.0)
                     if drill_depth > max_jaw_safe {
                         drill_depth = max_jaw_safe
@@ -844,7 +902,7 @@ pub fn render_lathe_clearnc_with_crib(
                     let bore_doc = std.f64.min(doc, 0.8)
                     out.push("    bore_rough {\n")
                     out.push("      tool:      ${t_name}\n")
-                    out.push("      profile:   id_bore\n")
+                    out.push("      profile:   ${active_id_prof}\n")
                     out.push("      doc:       ${fmt_num(bore_doc)}mm\n")
                     out.push("      leave_dia: 0.3mm\n")
                     out.push("      speed:     ${fmt_int_num(vc)} m/min\n")
@@ -855,7 +913,7 @@ pub fn render_lathe_clearnc_with_crib(
                 .IdFinish => {
                     out.push("    bore_finish {\n")
                     out.push("      tool:    ${t_name}\n")
-                    out.push("      profile: id_bore\n")
+                    out.push("      profile: ${active_id_prof}\n")
                     out.push("      speed:   ${fmt_int_num(vc)} m/min\n")
                     out.push("      feed:    ${fmt_num(feed)} mm/rev\n")
                     out.push("      coolant: flood\n")
@@ -863,7 +921,17 @@ pub fn render_lathe_clearnc_with_crib(
                 }
                 .OdGroove => {
                     let z_hi = std.f64.max(op.start_z_mm, op.end_z_mm)
-                    let g_width = std.f64.max((op.start_z_mm - op.end_z_mm).abs(), 3.0)
+                    let slot_w = match custom_crib {
+                        .Some(cc) => match lookup_turret_tool(cc, op.tool_id) {
+                            .Some(sl) if sl.spec.turning.groove_width_mm > 0.2 => sl.spec.turning.groove_width_mm
+                            _ => 2.0
+                        }
+                        .None => match lookup_turret_tool(default_crib, op.tool_id) {
+                            .Some(sl) if sl.spec.turning.groove_width_mm > 0.2 => sl.spec.turning.groove_width_mm
+                            _ => 2.0
+                        }
+                    }
+                    let g_width = std.f64.max((op.start_z_mm - op.end_z_mm).abs(), slot_w)
                     let root_d = std.f64.max(std.f64.min(op.start_dia_mm, op.end_dia_mm), 1.0)
                     out.push("    groove {\n")
                     out.push("      tool:    ${t_name}\n")
@@ -879,7 +947,17 @@ pub fn render_lathe_clearnc_with_crib(
                 }
                 .IdGroove => {
                     let z_hi = std.f64.max(op.start_z_mm, op.end_z_mm)
-                    let g_width = std.f64.max((op.start_z_mm - op.end_z_mm).abs(), 3.0)
+                    let slot_w = match custom_crib {
+                        .Some(cc) => match lookup_turret_tool(cc, op.tool_id) {
+                            .Some(sl) if sl.spec.turning.groove_width_mm > 0.2 => sl.spec.turning.groove_width_mm
+                            _ => 2.0
+                        }
+                        .None => match lookup_turret_tool(default_crib, op.tool_id) {
+                            .Some(sl) if sl.spec.turning.groove_width_mm > 0.2 => sl.spec.turning.groove_width_mm
+                            _ => 2.0
+                        }
+                    }
+                    let g_width = std.f64.max((op.start_z_mm - op.end_z_mm).abs(), slot_w)
                     let root_d = std.f64.max(std.f64.max(op.start_dia_mm, op.end_dia_mm), 2.0)
                     out.push("    groove {\n")
                     out.push("      tool:    ${t_name}\n")
