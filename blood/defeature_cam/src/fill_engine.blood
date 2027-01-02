@@ -12660,6 +12660,144 @@ pub fn plan_defeature_to_stock(
     // overhang plus freeform/NURBS surfaces from `mill_3axis` to `mill_5axis`.
     let rec_proc = ""
     if stock.kind == "cylinder" {
+        // Upgrade non-circular axial inner-loop bores containing planar walls (e.g. Double-D,
+        // D-flat, keyway, or polygon through-bores) from round `drill` into contoured `B=0°`
+        // axial `pocket_mill` cavities so reverse CAM never drills through flat bore walls!
+        for si in 0..steps.len() {
+            if steps[si].operator_kind != "inner_loop_delete" || steps[si].repeat_count != 1u32 { continue }
+            if steps[si].source_face_ids.len() < 2u64 { continue }
+            if steps[si].geom.approach_dir.len() < 3u64 || steps[si].geom.entry_pt.len() < 3u64 { continue }
+            let dot_ax = steps[si].geom.approach_dir[0] * frame.z_dir.x
+                + steps[si].geom.approach_dir[1] * frame.z_dir.y
+                + steps[si].geom.approach_dir[2] * frame.z_dir.z
+            if dot_ax.abs() < 0.90 { continue }
+            let has_axial_plane_wall = false
+            for fid in steps[si].source_face_ids {
+                let .Some(fr_w) = init_snap.get_face(fid.to_u64()) else { continue }
+                let sid_w = fr_w.surf_id.to_u64()
+                if sid_w >= init_snap.surfaces.len() { continue }
+                if init_snap.surfaces[sid_w] is .Plane { frame: pf_w } {
+                    if pf_w.z_dir.dot(frame.z_dir).abs() < 0.15 {
+                        has_axial_plane_wall = true
+                        break
+                    }
+                }
+            }
+            if !has_axial_plane_wall { continue }
+            // Extract the exact closed 2D XY contour directly from the B-Rep inner loop on any
+            // Z-normal planar face bounding `steps[si].source_face_ids` (exact topology, handles
+            // Double-D, D-flat, keyway, and polygon bores with zero sectioning gaps!).
+            let best_xy: Vec<Vec<f64>> = []
+            for fi_p in 0..init_faces {
+                let .Some(fr_p) = init_snap.get_face(fi_p) else { continue }
+                let sid_p = fr_p.surf_id.to_u64()
+                if sid_p >= init_snap.surfaces.len() { continue }
+                let is_z_plane = match init_snap.surfaces[sid_p] {
+                    .Plane { frame: pf_p } => pf_p.z_dir.dot(frame.z_dir).abs() >= 0.98
+                    _ => false
+                }
+                if !is_z_plane { continue }
+                let l0_p = fr_p.loop_start.to_u64()
+                let lc_p = fr_p.loop_count.to_u64()
+                for li_p in l0_p..(l0_p + lc_p) {
+                    if li_p == fr_p.outer_loop.to_u64() || li_p >= init_snap.loops.len() { continue }
+                    let lp_p = init_snap.loops[li_p]
+                    let u0_p = lp_p.use_start.to_u64()
+                    let uc_p = lp_p.use_count.to_u64()
+                    if uc_p < 2u64 || u0_p + uc_p > init_snap.edge_uses.len() { continue }
+                    let matched_edges: u64 = 0u64
+                    for k_p in 0..uc_p {
+                        let eid_p = init_snap.edge_uses[u0_p + k_p].edge_id
+                        let ef_p = d2cnc_brep_core.adjacency.edge_faces(init_adj, eid_p)
+                        let hits_src = false
+                        for af in ef_p {
+                            for sf in steps[si].source_face_ids {
+                                if af == sf { hits_src = true; break }
+                            }
+                            if hits_src { break }
+                        }
+                        if hits_src { matched_edges += 1u64 }
+                    }
+                    if matched_edges * 2u64 < uc_p { continue }
+                    let raw_xy: Vec<Vec<f64>> = []
+                    for k_p in 0..uc_p {
+                        let eu_p = init_snap.edge_uses[u0_p + k_p]
+                        let .Some(ed_p) = init_snap.get_edge(eu_p.edge_id.to_u64()) else { continue }
+                        let ci_p = ed_p.curve3_id.to_u64()
+                        if ci_p >= init_snap.curves3.len() { continue }
+                        let cv_p = init_snap.curves3[ci_p]
+                        let is_ln = cv_p is .Line { .. }
+                        let (t0_p, t1_p) = if eu_p.forward { (ed_p.t_min, ed_p.t_max) } else { (ed_p.t_max, ed_p.t_min) }
+                        if is_ln {
+                            if d2cnc_brep_core.curves_surfs.eval_curve3_point(cv_p, t0_p) is .Ok(q0) {
+                                let (qx, qy) = world_to_frame_xy(frame, q0)
+                                raw_xy.push([qx, qy])
+                            }
+                            if d2cnc_brep_core.curves_surfs.eval_curve3_point(cv_p, t1_p) is .Ok(q1) {
+                                let (qx, qy) = world_to_frame_xy(frame, q1)
+                                raw_xy.push([qx, qy])
+                            }
+                        } else {
+                            let (da_p, db_p) = if ed_p.t_min <= ed_p.t_max { (ed_p.t_min, ed_p.t_max) } else { (ed_p.t_max, ed_p.t_min) }
+                            if d2cnc_brep_core.eval.discretize_curve_deflection(cv_p, da_p, db_p, 0.05, 0.25) is .Ok(samps) {
+                                let ns_p = samps.len()
+                                for idx_s in 0..ns_p {
+                                    let si_p = if eu_p.forward { idx_s } else { ns_p - 1u64 - idx_s }
+                                    let (qx, qy) = world_to_frame_xy(frame, samps[si_p].point)
+                                    raw_xy.push([qx, qy])
+                                }
+                            }
+                        }
+                    }
+                    // Deduplicate consecutive points
+                    let clean_xy: Vec<Vec<f64>> = []
+                    for pt in raw_xy {
+                        if clean_xy.is_empty()
+                            || std.f64.hypot(pt[0] - clean_xy[clean_xy.len() - 1u64][0], pt[1] - clean_xy[clean_xy.len() - 1u64][1]) > 1e-3
+                        {
+                            clean_xy.push([pt[0], pt[1]])
+                        }
+                    }
+                    let valid_xy = clean_xy.len()
+                    while valid_xy > 2u64
+                        && std.f64.hypot(clean_xy[valid_xy - 1u64][0] - clean_xy[0u64][0], clean_xy[valid_xy - 1u64][1] - clean_xy[0u64][1]) <= 1e-3
+                    {
+                        valid_xy -= 1u64
+                    }
+                    if valid_xy >= 4u64 {
+                        let trim_xy: Vec<Vec<f64>> = Vec.with_capacity(valid_xy)
+                        for ti_xy in 0..valid_xy {
+                            trim_xy.push([clean_xy[ti_xy][0], clean_xy[ti_xy][1]])
+                        }
+                        best_xy = trim_xy
+                        break
+                    }
+                }
+                if !best_xy.is_empty() { break }
+            }
+            if best_xy.len() >= 4u64 {
+                let lx0 = std.f64.INFINITY; let lx1 = std.f64.NEG_INFINITY
+                let ly0 = std.f64.INFINITY; let ly1 = std.f64.NEG_INFINITY
+                for pt in best_xy {
+                    if pt[0] < lx0 { lx0 = pt[0] }
+                    if pt[0] > lx1 { lx1 = pt[0] }
+                    if pt[1] < ly0 { ly0 = pt[1] }
+                    if pt[1] > ly1 { ly1 = pt[1] }
+                }
+                let min_sp = std.f64.min(lx1 - lx0, ly1 - ly0)
+                steps[si].operator_kind = "cavity_envelope_fill"
+                steps[si].required_operation_hint = "pocket_mill"
+                steps[si].geom.is_internal_axial_gear = true
+                steps[si].geom.internal_gear_tooth_count = 0u32
+                steps[si].geom.internal_gear_slot_width_mm = min_sp
+                steps[si].geom.axial_xy_contour = best_xy
+                steps[si].geom.axial_access_from_rear = false
+                steps[si].geom.open_z_max = true
+                steps[si].geom.open_z_min = steps[si].geom.is_through
+                steps[si].geom.start_angle_deg = 0.0
+            }
+        }
+
         let has_live_tool = false
         for st_c in steps {
             let hc = st_c.required_operation_hint

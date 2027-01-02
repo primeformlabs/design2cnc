@@ -1206,3 +1206,579 @@ pub fn render_mill_turn_clearnc(
     out.push("}\n")
     out
 }
+
+priv fn mt_render_poly_pts(pts: [d2cnc_brep_core.geom.Pt2]) -> str {
+    let out = "["
+    for i in 0..pts.len() {
+        if i > 0 { out.push(", ") }
+        out.push("(${fmt_num(pts[i].x)}mm, ${fmt_num(pts[i].y)}mm)")
+    }
+    out.push("]")
+    out
+}
+
+priv fn mt_contour_sig(c: d2cnc_milling_cam.types.Contour2D) -> str {
+    let sig = if c.closed { "C:" } else { "O:" }
+    for i in 0..c.points.len() {
+        if i > 0 { sig.push(";") }
+        sig.push("${fmt_num(c.points[i].x)},${fmt_num(c.points[i].y)}")
+    }
+    sig
+}
+
+/// Maps a `milling_cam` side-setup 2D contour `(sx, sy)` into ClearNC's `B=90°`
+/// `work_plane_basis_5x(0, 90, C)` local `(u, v)` coordinates:
+/// `u = (0, 0, -1)`, `v = (-sin C, cos C, 0)`, `w = (cos C, sin C, 0)`.
+priv fn mt_map_side_contour(
+    c: d2cnc_milling_cam.types.Contour2D,
+    ad: d2cnc_brep_core.geom.Vec3,
+    lathe_flip_z: bool,
+) -> d2cnc_milling_cam.types.Contour2D {
+    let is_pos_x = ad.x > 0.5
+    let is_neg_x = ad.x < -0.5
+    let is_pos_y = ad.y > 0.5
+    let pts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(c.points.len())
+    for p in c.points {
+        let (u, v): (f64, f64) = if is_pos_x {
+            (p.x, p.y)
+        } else if is_neg_x {
+            (-p.x, -p.y)
+        } else if is_pos_y {
+            (p.y, -p.x)
+        } else {
+            (-p.y, p.x)
+        }
+        if lathe_flip_z {
+            pts.push(d2cnc_brep_core.geom.Pt2.new(-u, -v))
+        } else {
+            pts.push(d2cnc_brep_core.geom.Pt2.new(u, v))
+        }
+    }
+    d2cnc_milling_cam.types.Contour2D { points: pts, closed: c.closed }
+}
+
+/// Renders a unified single-setup `mill_turn` (`integrex_mill_turn_bc`) ClearNC v1 program
+/// combining exact lathe OD/ID turning (`lathe_plan`) with blank-aware multi-sided milling
+/// (`mill_plan`: `B=0°` front axial pockets/shelves/boss-flats/holes, `B=90°` radial side
+/// cross-holes/counterbores, optional `B=180°` sub-spindle rear milling, and final `part_off`).
+pub fn render_hybrid_mill_turn_clearnc(
+    lathe_plan: d2cnc_lathe_cam.types.LathePlan,
+    mill_plan: d2cnc_milling_cam.types.MillingPlan,
+    model: d2cnc_mfg_model.model.MfgPartModel,
+    material_name: str,
+    controller_id: str,
+) -> str {
+    let _ = controller_id
+    let part_label = if !lathe_plan.part_name.trim().is_empty() {
+        lathe_plan.part_name.trim()
+    } else if !mill_plan.part_name.trim().is_empty() {
+        mill_plan.part_name.trim()
+    } else {
+        "part"
+    }
+    let mat_label = if material_name.trim().is_empty() { "6061-T6" } else { material_name.trim() }
+    let bbox = model.tier0.bbox
+    let ext = bbox.extents()
+    let cx = 0.5 * (bbox.min.x + bbox.max.x)
+    let cy = 0.5 * (bbox.min.y + bbox.max.y)
+    let cz = 0.5 * (bbox.min.z + bbox.max.z)
+    let part_len = std.f64.max(ext.z, 1.0)
+    let max_od = std.f64.max(std.f64.max(ext.x, ext.y), std.f64.max(lathe_plan.meridian.max_od_mm, 10.0))
+    let bar_dia = std.f64.max(lathe_plan.stock.bar_diameter_mm, max_od + 4.0)
+    let stickout = std.f64.max(lathe_plan.stock.stock_length_mm, part_len + 18.0)
+    let grip_len: f64 = 25.0
+    let jaw_face_z = -(part_len + 10.0)
+    let safe_dia = bar_dia + 60.0
+    let max_rpm_val: f64 = 3000.0
+    let lathe_flip_z = lathe_plan.meridian.front_axis_dir.z < -0.5
+
+    // Detect whether -Z rear axial milling ops exist (sub-spindle handoff)
+    let has_rear_mill = false
+    for st in mill_plan.setups {
+        if st.access_dir.z < -0.5 && !st.ops.is_empty() {
+            has_rear_mill = true
+            break
+        }
+    }
+
+    // 1. Collect milling tools (deduplicated) + contours (deduplicated)
+    let mill_tool_keys: Vec<str> = []
+    let mill_tool_names: Vec<str> = []
+    let mill_tool_decls: Vec<str> = []
+    let mill_tool_depths: Vec<f64> = []
+    let mill_tool_dias: Vec<f64> = []
+    let mill_tool_is_drill: Vec<bool> = []
+
+    let contour_sigs: Vec<str> = []
+    let contour_names: Vec<str> = []
+    let contour_decls: Vec<str> = []
+
+    for st in mill_plan.setups {
+        let is_ax_setup = st.access_dir.z.abs() > 0.5
+        for op in st.ops {
+            if op.kind == .FaceMill || op.kind == .SpotDrill || op.kind == .Chamfer {
+                continue
+            }
+            let is_dr = op.kind == .Drill || op.kind == .PeckDrill
+            let d = std.f64.max(op.tool_diameter_mm, 1.0)
+            let cut_d = if is_ax_setup {
+                std.f64.max((op.z_top_mm - op.z_bottom_mm).abs(), std.f64.max(-op.z_bottom_mm, 2.0))
+            } else {
+                std.f64.max((op.z_top_mm - op.z_bottom_mm).abs(), 2.0)
+            }
+            let tkey = "${if is_dr { "D" } else { "M" }}:${op.tool_id}:${fmt_num(d)}"
+            match find_str_index(mill_tool_keys.view_of(), tkey) {
+                .Some(ti) => {
+                    if cut_d > mill_tool_depths[ti] { mill_tool_depths[ti] = cut_d }
+                }
+                .None => {
+                    let idx_n = mill_tool_keys.len() + 1
+                    let tname = if is_dr { "mt_d${idx_n}" } else { "mt_em${idx_n}" }
+                    mill_tool_keys.push(tkey)
+                    mill_tool_names.push(tname)
+                    mill_tool_depths.push(cut_d)
+                    mill_tool_dias.push(d)
+                    mill_tool_is_drill.push(is_dr)
+                }
+            }
+            let needs_c = match op.kind {
+                .LevelRough | .PocketRough | .PocketFinish | .OuterProfile | .SlotMill => true
+                _ => false
+            }
+            if needs_c {
+                for ci in 0..op.contours.len() {
+                    let c = if is_ax_setup {
+                        op.contours[ci].clone()
+                    } else {
+                        mt_map_side_contour(op.contours[ci], st.access_dir, lathe_flip_z)
+                    }
+                    if c.points.len() < 3 { continue }
+                    let sig = mt_contour_sig(c)
+                    if find_str_index(contour_sigs.view_of(), sig).is_none() {
+                        let cname = "mc_${contour_sigs.len() + 1}"
+                        contour_sigs.push(sig)
+                        contour_names.push(cname.clone())
+                        contour_decls.push("contour ${cname} {\n  polygon points: ${mt_render_poly_pts(c.points.view_of())}\n}\n")
+                    }
+                }
+                for ii in 0..op.island_contours.len() {
+                    let ic = if is_ax_setup {
+                        op.island_contours[ii].clone()
+                    } else {
+                        mt_map_side_contour(op.island_contours[ii], st.access_dir, lathe_flip_z)
+                    }
+                    if ic.points.len() < 3 { continue }
+                    let sig = mt_contour_sig(ic)
+                    if find_str_index(contour_sigs.view_of(), sig).is_none() {
+                        let cname = "mc_${contour_sigs.len() + 1}"
+                        contour_sigs.push(sig)
+                        contour_names.push(cname.clone())
+                        contour_decls.push("contour ${cname} {\n  polygon points: ${mt_render_poly_pts(ic.points.view_of())}\n}\n")
+                    }
+                }
+            }
+            if op.kind == .HelicalBore || op.kind == .Counterbore {
+                let hdia = if op.kind == .Counterbore && op.hole_secondary_dia_mm > 0.5 {
+                    op.hole_secondary_dia_mm
+                } else {
+                    op.hole_diameter_mm
+                }
+                let csig = "CIR:${fmt_num(hdia)}"
+                if find_str_index(contour_sigs.view_of(), csig).is_none() {
+                    let cname = "mc_${contour_sigs.len() + 1}"
+                    contour_sigs.push(csig)
+                    contour_names.push(cname.clone())
+                    contour_decls.push("contour ${cname} {\n  circle center: (0mm, 0mm), dia: ${fmt_num(hdia)}mm\n}\n")
+                }
+            }
+        }
+    }
+
+    for ti in 0..mill_tool_keys.len() {
+        let tn = mill_tool_names[ti]
+        let d = mill_tool_dias[ti]
+        let dep = mill_tool_depths[ti]
+        let holder_d = std.f64.max(d + 12.0, 20.0)
+        if mill_tool_is_drill[ti] {
+            let md = std.f64.max(dep + 6.0, d * 3.0)
+            let fl = std.f64.max(md, d * 3.0)
+            let rc = std.f64.max(fl + 8.0, d * 4.0)
+            mill_tool_decls.push("  tool ${tn} { type: twist_drill, dia: ${fmt_num(d)}mm, flute_len: ${fmt_num(fl)}mm, reach: ${fmt_num(rc)}mm, max_depth: ${fmt_num(md)}mm, holder_dia: ${fmt_num(holder_d)}mm }\n")
+        } else {
+            let fl = std.f64.clamp(dep + 2.0, d * 2.0, d * 4.95)
+            let rc = std.f64.clamp(std.f64.max(fl + 2.0, dep + 3.0), fl + 1.0, d * 7.9)
+            mill_tool_decls.push("  tool ${tn} { type: flat_end_mill, dia: ${fmt_num(d)}mm, flute_len: ${fmt_num(fl)}mm, reach: ${fmt_num(rc)}mm, holder_dia: ${fmt_num(holder_d)}mm, gauge_len: 90mm }\n")
+        }
+    }
+
+    // 2. Build header, machine, stock, tools, turned profile, contours
+    let out = "clearnc v1\n"
+    out.push("// Generated by Design2CNC Hybrid Turn-Mill Engine (Lathe OD + Blank-Aware Multi-Sided Milling)\n\n")
+    out.push("program \"${escape_cnc_str(part_label)}_INTEGREX\" {\n")
+    out.push("  flavor:   mill_turn\n")
+    out.push("  material: \"${escape_cnc_str(mat_label)}\"\n")
+    out.push("}\n\n")
+
+    out.push("machine {\n")
+    out.push("  kinematics:           integrex_mill_turn_bc\n")
+    out.push("  b_limits:             -30deg..210deg\n")
+    out.push("  c_limits:             -360deg..360deg\n")
+    out.push("  has_sub_spindle:      ${if has_rear_mill { "true" } else { "false" }}\n")
+    out.push("  clearance_sphere_rad: 150mm\n")
+    out.push("}\n\n")
+
+    out.push("stock {\n")
+    out.push("  form:      round_bar\n")
+    out.push("  dia:       ${fmt_num(bar_dia)}mm\n")
+    out.push("  stick_out: ${fmt_num(stickout)}mm\n")
+    out.push("}\n\n")
+
+    out.push("tools {\n")
+    out.push("  tool od_rough { type: od_turn, insert: \"CNMG120408\", nose_rad: 0.8mm, hand: right }\n")
+    out.push("  tool od_finish { type: od_turn, insert: \"DNMG150404\", nose_rad: 0.4mm, hand: right }\n")
+    out.push("  tool cutoff { type: part_off, width: 3mm, max_dia: ${fmt_num(bar_dia + 12.0)}mm }\n")
+    for td in mill_tool_decls {
+        out.push(td)
+    }
+    out.push("}\n\n")
+
+    // Emit exact monotonic turned OD profile from lathe_plan
+    out.push(emit_monotonic_od_profile("part_od", lathe_plan.meridian.od_segments.view_of(), max_od, part_len))
+    for cd in contour_decls {
+        out.push("\n")
+        out.push(cd)
+    }
+
+    // 3. Emit Setup 1: Turning -> B=0° Front Milling -> B=90° Side Cross-Holes -> Part-Off / Sub-Spindle
+    let setup_lbl = if has_rear_mill {
+        "Hybrid Multi-Tasking (Op 1 Main + Op 2 Sub-Spindle)"
+    } else {
+        "Hybrid Multi-Tasking (Op 1 Main)"
+    }
+    out.push("\nsetup \"${setup_lbl}\" {\n")
+    out.push("  workholding {\n")
+    out.push("    main_chuck:     hard_3jaw\n")
+    out.push("    grip_len:       ${fmt_num(grip_len)}mm\n")
+    out.push("    jaw_face_z:     ${fmt_num(jaw_face_z)}mm\n")
+    if has_rear_mill {
+        out.push("    sub_spindle:    true\n")
+        out.push("    sub_jaw_face_z: ${fmt_num(part_len + 40.0)}mm\n")
+    }
+    out.push("  }\n\n")
+    out.push("  datum { work_offset: G54 }\n\n")
+    out.push("  safety {\n")
+    out.push("    safe_index:    (dia ${fmt_num(safe_dia)}mm, z 60mm)\n")
+    out.push("    clearance_rad: 2mm\n")
+    out.push("    clearance_z:   8mm\n")
+    out.push("    retract_z:     30mm\n")
+    out.push("    max_spindle:   ${fmt_int_num(max_rpm_val)} rpm\n")
+    out.push("    jaw_margin:    3mm\n")
+    out.push("    cut_direction: climb\n")
+    out.push("  }\n")
+
+    // Stage 1 Turning steps
+    out.push("\n  step \"Face Front Datum\" {\n")
+    out.push("    face {\n")
+    out.push("      tool:    od_rough\n")
+    out.push("      from_z:  1mm\n")
+    out.push("      to_z:    0mm\n")
+    out.push("    }\n")
+    out.push("  }\n")
+
+    out.push("\n  step \"Rough Turn Stepped OD Profile\" {\n")
+    out.push("    turn_rough {\n")
+    out.push("      tool:      od_rough\n")
+    out.push("      profile:   part_od\n")
+    out.push("      leave_dia: 0.5mm\n")
+    out.push("      leave_z:   0.15mm\n")
+    out.push("    }\n")
+    out.push("  }\n")
+
+    out.push("\n  step \"Finish Turn Stepped OD Profile\" {\n")
+    out.push("    turn_finish {\n")
+    out.push("      tool:    od_finish\n")
+    out.push("      profile: part_od\n")
+    out.push("    }\n")
+    out.push("  }\n")
+
+    // Stage 2 Front (+Z) and Side (+X/-X/+Y/-Y) Milling steps
+    let step_idx: u64 = 0
+    for st in mill_plan.setups {
+        let ad = st.access_dir
+        let is_pos_z = ad.z > 0.5
+        let is_neg_z = ad.z < -0.5
+        if is_neg_z { continue }
+        let is_pos_x = ad.x > 0.5
+        let is_neg_x = ad.x < -0.5
+        let is_pos_y = ad.y > 0.5
+        let is_neg_y = ad.y < -0.5
+        for op in st.ops {
+            if op.kind == .FaceMill || op.kind == .SpotDrill || op.kind == .Chamfer { continue }
+            let is_dr = op.kind == .Drill || op.kind == .PeckDrill
+            let d = std.f64.max(op.tool_diameter_mm, 1.0)
+            let tkey = "${if is_dr { "D" } else { "M" }}:${op.tool_id}:${fmt_num(d)}"
+            let t_name = match find_str_index(mill_tool_keys.view_of(), tkey) {
+                .Some(ti) => mill_tool_names[ti].clone()
+                .None => "mt_em1"
+            }
+            if is_pos_z {
+                step_idx += 1
+                let b_deg = if lathe_flip_z { "180deg" } else { "0deg" }
+                let orig_z = if lathe_flip_z { -part_len } else { 0.0 }
+                match op.kind {
+                    .LevelRough | .PocketRough | .SlotMill => {
+                        if op.contours.is_empty() { continue }
+                        let sig = mt_contour_sig(op.contours[0])
+                        let .Some(ci) = find_str_index(contour_sigs.view_of(), sig) else { continue }
+                        let cname = contour_names[ci].clone()
+                        let isl_names: Vec<str> = []
+                        for ic in op.island_contours {
+                            if find_str_index(contour_sigs.view_of(), mt_contour_sig(ic)) is .Some(ici) {
+                                isl_names.push(contour_names[ici].clone())
+                            }
+                        }
+                        out.push("\n  step \"Axial Mill ${escape_cnc_str(op.label)}\" {\n")
+                        out.push("    work_plane \"Ax_${step_idx}\" (tilt_b: ${b_deg}, rotate_c: 0deg, origin: (0mm, 0mm, ${fmt_num(orig_z)}mm)) {\n")
+                        out.push("      pocket {\n")
+                        out.push("        tool:      ${t_name}\n")
+                        out.push("        boundary:  ${cname}\n")
+                        if !isl_names.is_empty() {
+                            let isl_s = "["
+                            for k in 0..isl_names.len() {
+                                if k > 0 { isl_s.push(", ") }
+                                isl_s.push(isl_names[k])
+                            }
+                            isl_s.push("]")
+                            out.push("        islands:   ${isl_s}\n")
+                        }
+                        let eff_zb_ax = if op.z_bottom_mm <= -part_len + 0.05 {
+                            -part_len - 0.5
+                        } else {
+                            op.z_bottom_mm
+                        }
+                        out.push("        z_top:     ${fmt_num(op.z_top_mm)}mm\n")
+                        out.push("        z_bottom:  ${fmt_num(eff_zb_ax)}mm\n")
+                        out.push("        entry:     ramp\n")
+                        out.push("      }\n")
+                        out.push("    }\n")
+                        out.push("  }\n")
+                    }
+                    .PocketFinish => {
+                        if op.contours.is_empty() { continue }
+                        let sig = mt_contour_sig(op.contours[0])
+                        let .Some(ci) = find_str_index(contour_sigs.view_of(), sig) else { continue }
+                        let cname = contour_names[ci].clone()
+                        out.push("\n  step \"Axial Finish ${escape_cnc_str(op.label)}\" {\n")
+                        out.push("    work_plane \"Ax_${step_idx}\" (tilt_b: ${b_deg}, rotate_c: 0deg, origin: (0mm, 0mm, ${fmt_num(orig_z)}mm)) {\n")
+                        out.push("      profile_inside {\n")
+                        out.push("        tool:      ${t_name}\n")
+                        out.push("        contour:   ${cname}\n")
+                        let eff_zb_ax = if op.z_bottom_mm <= -part_len + 0.05 {
+                            -part_len - 0.5
+                        } else {
+                            op.z_bottom_mm
+                        }
+                        out.push("        z_top:     ${fmt_num(op.z_top_mm)}mm\n")
+                        out.push("        z_bottom:  ${fmt_num(eff_zb_ax)}mm\n")
+                        out.push("      }\n")
+                        out.push("    }\n")
+                        out.push("  }\n")
+                    }
+                    .OuterProfile => {
+                        if op.contours.is_empty() { continue }
+                        let sig = mt_contour_sig(op.contours[0])
+                        let .Some(ci) = find_str_index(contour_sigs.view_of(), sig) else { continue }
+                        let cname = contour_names[ci].clone()
+                        out.push("\n  step \"Axial Boss Flats ${escape_cnc_str(op.label)}\" {\n")
+                        out.push("    work_plane \"Ax_${step_idx}\" (tilt_b: ${b_deg}, rotate_c: 0deg, origin: (0mm, 0mm, ${fmt_num(orig_z)}mm)) {\n")
+                        out.push("      profile_outside {\n")
+                        out.push("        tool:      ${t_name}\n")
+                        out.push("        contour:   ${cname}\n")
+                        let eff_zb_ax = if op.z_bottom_mm <= -part_len + 0.05 {
+                            -part_len - 0.5
+                        } else {
+                            op.z_bottom_mm
+                        }
+                        out.push("        z_top:     ${fmt_num(op.z_top_mm)}mm\n")
+                        out.push("        z_bottom:  ${fmt_num(eff_zb_ax)}mm\n")
+                        out.push("      }\n")
+                        out.push("    }\n")
+                        out.push("  }\n")
+                    }
+                    .Drill | .PeckDrill => {
+                        if op.hole_centers.is_empty() { continue }
+                        let depth = std.f64.max((op.z_top_mm - op.z_bottom_mm).abs(), 1.0)
+                        out.push("\n  step \"Axial Drill ${escape_cnc_str(op.label)}\" {\n")
+                        out.push("    work_plane \"Ax_${step_idx}\" (tilt_b: ${b_deg}, rotate_c: 0deg, origin: (0mm, 0mm, ${fmt_num(orig_z + op.z_top_mm)}mm)) {\n")
+                        out.push("      drill {\n")
+                        out.push("        tool:    ${t_name}\n")
+                        out.push("        at:      ${mt_render_poly_pts(op.hole_centers.view_of())}\n")
+                        out.push("        z_top:   0mm\n")
+                        out.push("        depth:   ${fmt_num(depth)}mm\n")
+                        out.push("      }\n")
+                        out.push("    }\n")
+                        out.push("  }\n")
+                    }
+                    _ => {}
+                }
+            } else if is_pos_x || is_neg_x || is_pos_y || is_neg_y {
+                // Side radial milling contours (e.g. clevis-ear arches / side pockets) and
+                // radial cross-holes/counterbores mapped directly to exact B=90° machine origin.
+                let c_deg_val = if is_pos_x { 0.0 } else if is_pos_y { 90.0 } else if is_neg_x { 180.0 } else { 270.0 }
+                let eff_c = if lathe_flip_z { std.f64.rem_euclid(-c_deg_val, 360.0) } else { c_deg_val }
+                let depth = std.f64.max((op.z_top_mm - op.z_bottom_mm).abs(), 1.0)
+                if (op.kind == .LevelRough || op.kind == .PocketRough || op.kind == .SlotMill) && !op.contours.is_empty() {
+                    let mc = mt_map_side_contour(op.contours[0], st.access_dir, lathe_flip_z)
+                    if find_str_index(contour_sigs.view_of(), mt_contour_sig(mc)) is .Some(ci) {
+                        let cname = contour_names[ci].clone()
+                        step_idx += 1
+                        let (ox, oy, oz_raw): (f64, f64, f64) = if is_pos_x {
+                            (bbox.max.x - cx, 0.0, cz - bbox.max.z)
+                        } else if is_neg_x {
+                            (bbox.min.x - cx, 0.0, cz - bbox.max.z)
+                        } else if is_pos_y {
+                            (0.0, bbox.max.y - cy, cz - bbox.max.z)
+                        } else {
+                            (0.0, bbox.min.y - cy, cz - bbox.max.z)
+                        }
+                        let eff_oz = if lathe_flip_z { -part_len - oz_raw } else { oz_raw }
+                        let eff_oy = if lathe_flip_z { -oy } else { oy }
+                        out.push("\n  step \"B90 Radial Mill ${escape_cnc_str(op.label)}\" {\n")
+                        out.push("    work_plane \"Rad_${step_idx}\" (tilt_b: 90deg, rotate_c: ${fmt_num(eff_c)}deg, origin: (${fmt_num(ox)}mm, ${fmt_num(eff_oy)}mm, ${fmt_num(eff_oz)}mm)) {\n")
+                        out.push("      pocket {\n")
+                        out.push("        tool:      ${t_name}\n")
+                        out.push("        boundary:  ${cname}\n")
+                        out.push("        z_top:     ${fmt_num(op.z_top_mm)}mm\n")
+                        out.push("        z_bottom:  ${fmt_num(op.z_bottom_mm)}mm\n")
+                        out.push("        entry:     ramp\n")
+                        out.push("      }\n")
+                        out.push("    }\n")
+                        out.push("  }\n")
+                    }
+                    continue
+                }
+                for hc in op.hole_centers {
+                    step_idx += 1
+                    let (mx, my, mz): (f64, f64, f64) = if is_pos_x {
+                        ((bbox.max.x - cx) + op.z_top_mm, hc.y, (cz - bbox.max.z) - hc.x)
+                    } else if is_neg_x {
+                        ((bbox.min.x - cx) - op.z_top_mm, hc.y, (cz - bbox.max.z) + hc.x)
+                    } else if is_pos_y {
+                        (hc.x, (bbox.max.y - cy) + op.z_top_mm, (cz - bbox.max.z) - hc.y)
+                    } else {
+                        (hc.x, (bbox.min.y - cy) - op.z_top_mm, (cz - bbox.max.z) + hc.y)
+                    }
+                    let eff_mz = if lathe_flip_z { -part_len - mz } else { mz }
+                    let eff_my = if lathe_flip_z { -my } else { my }
+                    if op.kind == .Drill || op.kind == .PeckDrill {
+                        out.push("\n  step \"B90 Radial Drill ${escape_cnc_str(op.label)}\" {\n")
+                        out.push("    work_plane \"Rad_${step_idx}\" (tilt_b: 90deg, rotate_c: ${fmt_num(eff_c)}deg, origin: (${fmt_num(mx)}mm, ${fmt_num(eff_my)}mm, ${fmt_num(eff_mz)}mm)) {\n")
+                        out.push("      drill {\n")
+                        out.push("        tool:    ${t_name}\n")
+                        out.push("        at:      [(0mm, 0mm)]\n")
+                        out.push("        z_top:   0mm\n")
+                        out.push("        depth:   ${fmt_num(depth)}mm\n")
+                        out.push("      }\n")
+                        out.push("    }\n")
+                        out.push("  }\n")
+                    } else if op.kind == .HelicalBore || op.kind == .Counterbore {
+                        let hdia = if op.kind == .Counterbore && op.hole_secondary_dia_mm > 0.5 {
+                            op.hole_secondary_dia_mm
+                        } else {
+                            op.hole_diameter_mm
+                        }
+                        let csig = "CIR:${fmt_num(hdia)}"
+                        if find_str_index(contour_sigs.view_of(), csig) is .Some(ci) {
+                            let cname = contour_names[ci].clone()
+                            out.push("\n  step \"B90 Radial Bore ${escape_cnc_str(op.label)} (D${fmt_num(hdia)}mm)\" {\n")
+                            out.push("    work_plane \"Rad_${step_idx}\" (tilt_b: 90deg, rotate_c: ${fmt_num(eff_c)}deg, origin: (${fmt_num(mx)}mm, ${fmt_num(eff_my)}mm, ${fmt_num(eff_mz)}mm)) {\n")
+                            out.push("      pocket {\n")
+                            out.push("        tool:      ${t_name}\n")
+                            out.push("        boundary:  ${cname}\n")
+                            out.push("        z_top:     0mm\n")
+                            out.push("        z_bottom:  -${fmt_num(depth)}mm\n")
+                            out.push("        entry:     ramp\n")
+                            out.push("      }\n")
+                            out.push("    }\n")
+                            out.push("  }\n")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Final part-off or sub-spindle transfer + Op 2 rear milling
+    if has_rear_mill {
+        out.push("\n  step \"Automated Sub-Spindle Handoff & Part-Off\" {\n")
+        out.push("    part_transfer {\n")
+        out.push("      sub_grip_len:  15mm\n")
+        out.push("      sync_rpm:      600 rpm\n")
+        out.push("      part_off_tool: cutoff\n")
+        out.push("      at_z:          ${fmt_num(-(part_len + 1.5))}mm\n")
+        out.push("    }\n")
+        out.push("  }\n")
+        out.push("\n  step \"Op 2 Sub-Spindle Back-Face\" {\n")
+        out.push("    back_face {\n")
+        out.push("      tool:    od_finish\n")
+        out.push("      from_z:  ${fmt_num(-(part_len + 1.5))}mm\n")
+        out.push("      to_z:    ${fmt_num(-part_len)}mm\n")
+        out.push("    }\n")
+        out.push("  }\n")
+        for st in mill_plan.setups {
+            if st.access_dir.z >= -0.5 { continue }
+            for op in st.ops {
+                if op.kind == .FaceMill || op.kind == .SpotDrill || op.kind == .Chamfer { continue }
+                let is_dr = op.kind == .Drill || op.kind == .PeckDrill
+                let d = std.f64.max(op.tool_diameter_mm, 1.0)
+                let tkey = "${if is_dr { "D" } else { "M" }}:${op.tool_id}:${fmt_num(d)}"
+                let t_name = match find_str_index(mill_tool_keys.view_of(), tkey) {
+                    .Some(ti) => mill_tool_names[ti].clone()
+                    .None => "mt_em1"
+                }
+                if op.kind == .LevelRough || op.kind == .PocketRough || op.kind == .SlotMill {
+                    if op.contours.is_empty() { continue }
+                    let .Some(ci) = find_str_index(contour_sigs.view_of(), mt_contour_sig(op.contours[0])) else { continue }
+                    let cname = contour_names[ci].clone()
+                    let isl_names: Vec<str> = []
+                    for ic in op.island_contours {
+                        if find_str_index(contour_sigs.view_of(), mt_contour_sig(ic)) is .Some(ici) {
+                            isl_names.push(contour_names[ici].clone())
+                        }
+                    }
+                    step_idx += 1
+                    out.push("\n  step \"Op 2 Rear Mill ${escape_cnc_str(op.label)}\" {\n")
+                    out.push("    work_plane \"Rear_${step_idx}\" (tilt_b: 180deg, rotate_c: 0deg, origin: (0mm, 0mm, ${fmt_num(-part_len)}mm)) {\n")
+                    out.push("      pocket {\n")
+                    out.push("        tool:      ${t_name}\n")
+                    out.push("        boundary:  ${cname}\n")
+                    if !isl_names.is_empty() {
+                        let isl_s = "["
+                        for k in 0..isl_names.len() {
+                            if k > 0 { isl_s.push(", ") }
+                            isl_s.push(isl_names[k])
+                        }
+                        isl_s.push("]")
+                        out.push("        islands:   ${isl_s}\n")
+                    }
+                    out.push("        z_top:     ${fmt_num(op.z_top_mm)}mm\n")
+                    out.push("        z_bottom:  ${fmt_num(op.z_bottom_mm)}mm\n")
+                    out.push("        entry:     ramp\n")
+                    out.push("      }\n")
+                    out.push("    }\n")
+                    out.push("  }\n")
+                }
+            }
+        }
+    } else {
+        out.push("\n  step \"Part-Off Finished Part\" {\n")
+        out.push("    part_off {\n")
+        out.push("      tool:    cutoff\n")
+        out.push("      at_z:    ${fmt_num(-part_len)}mm\n")
+        out.push("    }\n")
+        out.push("  }\n")
+    }
+
+    out.push("}\n")
+    out
+}

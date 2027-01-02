@@ -1065,6 +1065,42 @@ priv fn hole_setup_z_span(
     (z_top, depth)
 }
 
+priv fn hole_overlaps_pocket_faces(
+    m: d2cnc_mfg_model.model.MfgPartModel,
+    h: d2cnc_mfg_model.features.HoleFeature,
+) -> bool {
+    let snap = m.tier0.brep.snap
+    for p in m.pockets {
+        // Only suppress holes that overlap non-circular or island-bearing pockets (e.g. annular
+        // hub face grooves or Double-D bores with planar flats), never pure round blind bores.
+        let has_planar_wall = false
+        for wf in p.wall_faces {
+            if wf.idx.to_u64() < m.tier0.faces.len() && m.tier0.faces[wf.idx.to_u64()].kind == .Plane {
+                has_planar_wall = true
+                break
+            }
+        }
+        let has_island_loop = match snap.get_face(p.floor_face.idx.to_u64()) {
+            .Some(fr) => fr.loop_count > 1u32
+            .None => false
+        }
+        if !has_planar_wall && !has_island_loop {
+            continue
+        }
+        for fid in h.face_ids {
+            if fid.idx == p.floor_face.idx {
+                return true
+            }
+            for wf in p.wall_faces {
+                if fid.idx == wf.idx {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
 priv fn group_holes_for_setup(
     m: d2cnc_mfg_model.model.MfgPartModel,
     dir: SetupDir,
@@ -1075,6 +1111,12 @@ priv fn group_holes_for_setup(
     let spots: Vec<SpotGroup> = []
     for h in m.holes {
         if !hole_belongs_to_dir(m, h, bbox, dir) {
+            continue
+        }
+        // Skip cylindrical walls already owned by a contoured pocket or annular face groove
+        // (e.g. outer wall of an annular hub groove or circular arcs of a Double-D bore),
+        // which would otherwise drill/circle-mill right through central hubs or bore flats!
+        if hole_overlaps_pocket_faces(m, h) {
             continue
         }
         let c2 = world_to_setup_pt2(h.entry_point, frame)
@@ -1286,6 +1328,185 @@ priv fn build_face_mill_op(
     })
 }
 
+priv fn face_outward_normal_at_point(
+    snap: d2cnc_brep_core.topo.BrepSnapshot,
+    face_id: u32,
+    p: d2cnc_brep_core.geom.Pt3,
+) -> Option<d2cnc_brep_core.geom.Vec3> {
+    let .Some(fr) = snap.get_face(face_id.to_u64()) else { return .None }
+    let sid = fr.surf_id.to_u64()
+    if sid >= snap.surfaces.len() { return .None }
+    let sign = if fr.forward { 1.0 } else { -1.0 }
+    match snap.surfaces[sid] {
+        .Plane { frame: pf } => {
+            let nl = pf.z_dir.norm()
+            if nl > 1e-9 { .Some(pf.z_dir.scale(sign / nl)) } else { .None }
+        }
+        .Cylinder { frame: cf, .. } => {
+            let rel = p.sub_pt(cf.origin)
+            let zc = rel.dot(cf.z_dir)
+            let rad = rel.sub(cf.z_dir.scale(zc))
+            let rl = rad.norm()
+            if rl > 1e-6 { .Some(rad.scale(sign / rl)) } else { .None }
+        }
+        .Cone { frame: cf, semi_angle_rad, .. } => {
+            let rel = p.sub_pt(cf.origin)
+            let zc = rel.dot(cf.z_dir)
+            let rad = rel.sub(cf.z_dir.scale(zc))
+            let rl = rad.norm()
+            if rl > 1e-6 {
+                let ru = rad.scale(1.0 / rl)
+                let nw = ru.scale(semi_angle_rad.cos()).sub(cf.z_dir.scale(semi_angle_rad.sin()))
+                let nl = nw.norm()
+                if nl > 1e-9 { .Some(nw.scale(sign / nl)) } else { .None }
+            } else {
+                .None
+            }
+        }
+        .Sphere { frame: sf, .. } => {
+            let rel = p.sub_pt(sf.origin)
+            let rl = rel.norm()
+            if rl > 1e-6 { .Some(rel.scale(sign / rl)) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+/// Exact 3D B-Rep edge classifier for planar shelf loops:
+/// - `1u8`: raised internal wall going UP (`+frame.z_dir`) — must stay pinned to exact CAD.
+/// - `2u8`: interior lower drop-off going DOWN into a deeper pocket (`w_hi <= shelf_z + 0.1`,
+///   concave or inward-facing) — open air above `shelf_z`, safe to bridge across if clear of raised walls.
+/// - `0u8`: exterior open drop-off facing outward into open air — expand radially past stock OD.
+priv fn classify_shelf_edge(
+    m: d2cnc_mfg_model.model.MfgPartModel,
+    face_id: u32,
+    edge_id: u32,
+    eu_forward: bool,
+    shelf_z: f64,
+    frame: d2cnc_brep_core.geom.Frame3,
+    loop_ccw: bool,
+) -> u8 {
+    let snap = m.tier0.brep.snap
+    let efaces = d2cnc_brep_core.adjacency.edge_faces(m.tier0.adj, edge_id)
+    let .Some(edge) = snap.get_edge(edge_id.to_u64()) else { return 0u8 }
+    let ci = edge.curve3_id.to_u64()
+    if ci >= snap.curves3.len() { return 0u8 }
+    let curve = snap.curves3[ci]
+    let (t0, t1) = if eu_forward { (edge.t_min, edge.t_max) } else { (edge.t_max, edge.t_min) }
+    let t_mid = 0.5 * (t0 + t1)
+    let dt = (t1 - t0) * 0.05
+    let (p_mid_opt, t_dir_opt): (Option<d2cnc_brep_core.geom.Pt3>, Option<d2cnc_brep_core.geom.Vec3>) =
+        if d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, t_mid) is .Ok(pm) {
+            if d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, t_mid - dt) is .Ok(pa) {
+                if d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, t_mid + dt) is .Ok(pb) {
+                    (.Some(pm), .Some(pb.sub_pt(pa)))
+                } else {
+                    (.Some(pm), .None)
+                }
+            } else {
+                (.Some(pm), .None)
+            }
+        } else {
+            (.None, .None)
+        }
+    let out_3d_opt: Option<d2cnc_brep_core.geom.Vec3> = match t_dir_opt {
+        .Some(td) => {
+            let t_pl = td.sub(frame.z_dir.scale(td.dot(frame.z_dir)))
+            let tl = t_pl.norm()
+            if tl > 1e-9 {
+                let tu = t_pl.scale(1.0 / tl)
+                let o3 = if loop_ccw { tu.cross(frame.z_dir) } else { frame.z_dir.cross(tu) }
+                let ol = o3.norm()
+                if ol > 1e-9 { .Some(o3.scale(1.0 / ol)) } else { .None }
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+    for ef in efaces {
+        if ef == face_id || ef.to_u64() >= m.tier0.faces.len() { continue }
+        let wf = m.tier0.faces[ef.to_u64()]
+        let (_, w_hi) = d2cnc_mfg_model.tier0.project_bbox_rel(wf.bbox, frame.origin, frame.z_dir)
+        if w_hi <= shelf_z + 0.1 {
+            if wf.is_concave {
+                return 2u8
+            }
+            if p_mid_opt is .Some(pm) {
+                if face_outward_normal_at_point(snap, ef, pm) is .Some(n_wf) {
+                    let rel_xy = pm.sub_pt(frame.origin)
+                    let rel_in_plane = rel_xy.sub(frame.z_dir.scale(rel_xy.dot(frame.z_dir)))
+                    if rel_in_plane.norm() > 2.0 && n_wf.dot(rel_in_plane) < -0.25 {
+                        return 2u8
+                    }
+                }
+            }
+            continue
+        }
+        if p_mid_opt is .Some(pm) {
+            if out_3d_opt is .Some(o3) {
+                if face_outward_normal_at_point(snap, ef, pm) is .Some(n_wf) {
+                    let d_out = n_wf.dot(o3)
+                    if d_out > 0.25 {
+                        if wf.is_concave {
+                            return 2u8
+                        }
+                        continue
+                    }
+                    if d_out < -0.25 {
+                        return 1u8
+                    }
+                }
+            }
+        }
+        return 1u8
+    }
+    0u8
+}
+
+priv fn edge_is_raised_wall(
+    m: d2cnc_mfg_model.model.MfgPartModel,
+    face_id: u32,
+    edge_id: u32,
+    eu_forward: bool,
+    shelf_z: f64,
+    frame: d2cnc_brep_core.geom.Frame3,
+    loop_ccw: bool,
+) -> bool {
+    classify_shelf_edge(m, face_id, edge_id, eu_forward, shelf_z, frame, loop_ccw) != 0u8
+}
+
+/// Returns `true` if segment `a -> b` stays strictly clear of all raised solid geometry
+/// above `shelf_z` (shrunk by 0.25 mm so touching wall endpoints `a, b` do not false-trigger).
+priv fn segment_clear_of_raised_geometry(
+    m: d2cnc_mfg_model.model.MfgPartModel,
+    shelf_z: f64,
+    frame: d2cnc_brep_core.geom.Frame3,
+    a: d2cnc_brep_core.geom.Pt2,
+    b: d2cnc_brep_core.geom.Pt2,
+) -> bool {
+    for fi in 0..m.tier0.faces.len() {
+        let f = m.tier0.faces[fi]
+        let (f_lo, f_hi) = d2cnc_mfg_model.tier0.project_bbox_rel(f.bbox, frame.origin, frame.z_dir)
+        if f_hi <= shelf_z + 0.25 { continue }
+        // Skip horizontal top faces or outer cylindrical faces whose interior is checked via vertical walls
+        if f.kind == .Plane && f.outward_normal.dot(frame.z_dir).abs() >= ALIGN_DOT { continue }
+        if f.kind == .Cylinder && !f.is_concave { continue }
+        let _ = f_lo
+        let (fx0, fx1) = d2cnc_mfg_model.tier0.project_bbox_rel(f.bbox, frame.origin, frame.x_dir)
+        let (fy0, fy1) = d2cnc_mfg_model.tier0.project_bbox_rel(f.bbox, frame.origin, frame.y_dir)
+        for s in 1..6 {
+            let t = s.to_f64() / 6.0
+            let px = a.x + (b.x - a.x) * t
+            let py = a.y + (b.y - a.y) * t
+            if px > fx0 + 0.25 && px < fx1 - 0.25 && py > fy0 + 0.25 && py < fy1 - 0.25 {
+                return false
+            }
+        }
+    }
+    true
+}
+
 priv fn loop_has_open_and_wall_edges(
     m: d2cnc_mfg_model.model.MfgPartModel,
     face_id: u32,
@@ -1297,6 +1518,10 @@ priv fn loop_has_open_and_wall_edges(
     if loop_idx >= snap.loops.len() {
         return false
     }
+    let loop_ccw = match extract_loop_contour_2d(snap, loop_idx, frame) {
+        .Some(c) => d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(c.points.view_of()) >= 0.0
+        .None => true
+    }
     let lp = snap.loops[loop_idx]
     let u0 = lp.use_start.to_u64()
     let uc = lp.use_count.to_u64()
@@ -1305,18 +1530,7 @@ priv fn loop_has_open_and_wall_edges(
     for k in 0..uc {
         if u0 + k >= snap.edge_uses.len() { continue }
         let eu = snap.edge_uses[u0 + k]
-        let efaces = d2cnc_brep_core.adjacency.edge_faces(m.tier0.adj, eu.edge_id)
-        let is_wall = false
-        for ef in efaces {
-            if ef == face_id || ef.to_u64() >= m.tier0.faces.len() { continue }
-            let wf = m.tier0.faces[ef.to_u64()]
-            let (_, w_hi) = d2cnc_mfg_model.tier0.project_bbox_rel(wf.bbox, frame.origin, frame.z_dir)
-            if w_hi > shelf_z + 0.1 {
-                is_wall = true
-                break
-            }
-        }
-        if is_wall {
+        if edge_is_raised_wall(m, face_id, eu.edge_id, eu.forward, shelf_z, frame, loop_ccw) {
             wall_cnt += 1
         } else {
             open_cnt += 1
@@ -1402,25 +1616,21 @@ priv fn extract_expanded_open_shelf_contour(
     if uc == 0 || u0 + uc > snap.edge_uses.len() {
         return .None
     }
+    let loop_ccw = match extract_loop_contour_2d(snap, loop_idx, frame) {
+        .Some(c) => d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(c.points.view_of()) >= 0.0
+        .None => true
+    }
     let raw_pts: Vec<d2cnc_brep_core.geom.Pt2> = []
     let raw_pin: Vec<bool> = []
+    let raw_kind: Vec<u8> = []
     for k in 0..uc {
         let eu = snap.edge_uses[u0 + k]
         let .Some(edge) = snap.get_edge(eu.edge_id.to_u64()) else { continue }
         let ci = edge.curve3_id.to_u64()
         if ci >= snap.curves3.len() { continue }
         let curve = snap.curves3[ci]
-        let efaces = d2cnc_brep_core.adjacency.edge_faces(m.tier0.adj, eu.edge_id)
-        let is_wall = false
-        for ef in efaces {
-            if ef == face_id || ef.to_u64() >= m.tier0.faces.len() { continue }
-            let wf = m.tier0.faces[ef.to_u64()]
-            let (_, w_hi) = d2cnc_mfg_model.tier0.project_bbox_rel(wf.bbox, frame.origin, frame.z_dir)
-            if w_hi > shelf_z + 0.1 {
-                is_wall = true
-                break
-            }
-        }
+        let ekind = classify_shelf_edge(m, face_id, eu.edge_id, eu.forward, shelf_z, frame, loop_ccw)
+        let is_wall = ekind != 0u8
         let is_line = curve is .Line { .. }
         let (t0, t1) = if eu.forward {
             (edge.t_min, edge.t_max)
@@ -1431,10 +1641,12 @@ priv fn extract_expanded_open_shelf_contour(
             if d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, t0) is .Ok(p0) {
                 raw_pts.push(world_to_setup_pt2(p0, frame))
                 raw_pin.push(is_wall)
+                raw_kind.push(ekind)
             }
             if d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, t1) is .Ok(p1) {
                 raw_pts.push(world_to_setup_pt2(p1, frame))
                 raw_pin.push(is_wall)
+                raw_kind.push(ekind)
             }
         } else {
             let (da, db) = if edge.t_min <= edge.t_max {
@@ -1450,29 +1662,35 @@ priv fn extract_expanded_open_shelf_contour(
                     for si in 0..ns {
                         raw_pts.push(world_to_setup_pt2(samples[si].point, frame))
                         raw_pin.push(is_wall)
+                        raw_kind.push(ekind)
                     }
                 } else {
                     for si in 0..ns {
                         raw_pts.push(world_to_setup_pt2(samples[ns - 1 - si].point, frame))
                         raw_pin.push(is_wall)
+                        raw_kind.push(ekind)
                     }
                 }
             } else {
                 if d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, t0) is .Ok(p0) {
                     raw_pts.push(world_to_setup_pt2(p0, frame))
                     raw_pin.push(is_wall)
+                    raw_kind.push(ekind)
                 }
                 if d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, t1) is .Ok(p1) {
                     raw_pts.push(world_to_setup_pt2(p1, frame))
                     raw_pin.push(is_wall)
+                    raw_kind.push(ekind)
                 }
             }
         }
     }
 
-    // Deduplicate adjacent vertices while preserving `pinned = true` if either incident edge is a wall.
+    // Deduplicate adjacent vertices while preserving highest constraint priority:
+    // raised wall (1u8) > interior lower-pocket drop (2u8) > exterior open rim (0u8).
     let pts: Vec<d2cnc_brep_core.geom.Pt2> = []
     let pin: Vec<bool> = []
+    let vkind: Vec<u8> = []
     for i in 0..raw_pts.len() {
         let p = raw_pts[i]
         if !p.is_finite() { continue }
@@ -1480,15 +1698,22 @@ priv fn extract_expanded_open_shelf_contour(
             if raw_pin[i] {
                 pin[pin.len() - 1] = true
             }
+            if raw_kind[i] == 1u8 || (raw_kind[i] == 2u8 && vkind[vkind.len() - 1] == 0u8) {
+                vkind[vkind.len() - 1] = raw_kind[i]
+            }
         } else {
             pts.push(p)
             pin.push(raw_pin[i])
+            vkind.push(raw_kind[i])
         }
     }
     let valid = pts.len()
     while valid > 1 && pts[valid - 1].distance(pts[0]) <= CONTOUR_DEDUP_TOL_MM {
         if pin[valid - 1] {
             pin[0] = true
+        }
+        if vkind[valid - 1] == 1u8 || (vkind[valid - 1] == 2u8 && vkind[0] == 0u8) {
+            vkind[0] = vkind[valid - 1]
         }
         valid -= 1
     }
@@ -1497,9 +1722,66 @@ priv fn extract_expanded_open_shelf_contour(
     }
     let clean_pts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(valid)
     let clean_pin: Vec<bool> = Vec.with_capacity(valid)
+    let clean_kind: Vec<u8> = Vec.with_capacity(valid)
     for i in 0..valid {
         clean_pts.push(pts[i])
         clean_pin.push(pin[i])
+        clean_kind.push(vkind[i])
+    }
+    // Bridge contiguous runs of interior lower-pocket drop vertices (`vkind == 2u8`, dropping into
+    // deeper air below `shelf_z`) straight between their bounding raised-wall corners when the
+    // bridging chord stays strictly clear of all raised geometry above `shelf_z`!
+    // Eliminates tall corner-fillet stalactite fins along shared open-shelf / deep-pocket seams.
+    let has_wall_v = false
+    let has_int_drop_v = false
+    for i in 0..clean_kind.len() {
+        if clean_kind[i] == 1u8 { has_wall_v = true }
+        if clean_kind[i] == 2u8 { has_int_drop_v = true }
+    }
+    if has_wall_v && has_int_drop_v {
+        let nv = clean_pts.len()
+        // Rotate starting index so index 0 is a raised wall (`1u8`)
+        let start_w: u64 = 0u64
+        for i in 0..nv {
+            if clean_kind[i] == 1u8 { start_w = i; break }
+        }
+        let br_pts: Vec<d2cnc_brep_core.geom.Pt2> = []
+        let br_pin: Vec<bool> = []
+        let k_off: u64 = 0u64
+        while k_off < nv {
+            let idx = (start_w + k_off) % nv
+            if clean_kind[idx] == 2u8 {
+                let run_start = k_off
+                while k_off < nv && clean_kind[(start_w + k_off) % nv] == 2u8 {
+                    k_off += 1u64
+                }
+                let prev_idx = (start_w + run_start + nv - 1u64) % nv
+                let next_idx = (start_w + k_off) % nv
+                let can_bridge = clean_kind[prev_idx] == 1u8
+                    && clean_kind[next_idx] == 1u8
+                    && segment_clear_of_raised_geometry(m, shelf_z, frame, clean_pts[prev_idx], clean_pts[next_idx])
+                if !can_bridge {
+                    let rj = run_start
+                    while rj < k_off {
+                        let ridx = (start_w + rj) % nv
+                        br_pts.push(clean_pts[ridx])
+                        br_pin.push(clean_pin[ridx])
+                        rj += 1u64
+                    }
+                }
+            } else {
+                br_pts.push(clean_pts[idx])
+                br_pin.push(clean_pin[idx])
+                k_off += 1u64
+            }
+        }
+        if br_pts.len() >= 3u64 {
+            let br_c = d2cnc_milling_cam.types.Contour2D { points: clone_pt2_vec(br_pts.view_of()), closed: true }
+            if !contour_self_intersects_2d(br_c) {
+                clean_pts = br_pts
+                clean_pin = br_pin
+            }
+        }
     }
     let orig = d2cnc_milling_cam.types.Contour2D {
         points: clone_pt2_vec(clean_pts.view_of()),
@@ -1608,57 +1890,125 @@ priv fn extract_expanded_open_shelf_contour(
     let signed_area = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(clean_pts.view_of())
     let ccw = signed_area >= 0.0
     let n = clean_pts.len()
-    let exp_pts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n)
+    let open_r_max: f64 = 0.0
     for i in 0..n {
-        if clean_pin[i] {
-            exp_pts.push(clean_pts[i])
-            continue
+        if !clean_pin[i] {
+            let ri = std.f64.hypot(clean_pts[i].x, clean_pts[i].y)
+            if ri > open_r_max { open_r_max = ri }
         }
-        let p_prev = clean_pts[(i + n - 1) % n]
-        let p_cur = clean_pts[i]
-        let p_next = clean_pts[(i + 1) % n]
-        let dx0 = p_cur.x - p_prev.x
-        let dy0 = p_cur.y - p_prev.y
-        let len0 = (dx0 * dx0 + dy0 * dy0).sqrt()
-        let dx1 = p_next.x - p_cur.x
-        let dy1 = p_next.y - p_cur.y
-        let len1 = (dx1 * dx1 + dy1 * dy1).sqrt()
-        let (nx0, ny0): (f64, f64) = if len0 > 1e-9 {
-            if ccw { (dy0 / len0, -dx0 / len0) } else { (-dy0 / len0, dx0 / len0) }
-        } else {
-            (0.0, 0.0)
-        }
-        let (nx1, ny1): (f64, f64) = if len1 > 1e-9 {
-            if ccw { (dy1 / len1, -dx1 / len1) } else { (-dy1 / len1, dx1 / len1) }
-        } else {
-            (0.0, 0.0)
-        }
-        let bx = nx0 + nx1
-        let by = ny0 + ny1
-        let blen = (bx * bx + by * by).sqrt()
-        let (ux, uy, sc): (f64, f64, f64) = if len0 <= 1e-9 && len1 <= 1e-9 {
-            (0.0, 0.0, 0.0)
-        } else if len0 <= 1e-9 {
-            (nx1, ny1, expand_mm)
-        } else if len1 <= 1e-9 || blen <= 1e-6 {
-            (nx0, ny0, expand_mm)
-        } else {
-            let ux_t = bx / blen
-            let uy_t = by / blen
-            let dot_n = ux_t * nx0 + uy_t * ny0
-            (ux_t, uy_t, std.f64.min(expand_mm / std.f64.max(dot_n, 0.65), expand_mm * 1.6))
-        }
-        exp_pts.push(d2cnc_brep_core.geom.Pt2.new(p_cur.x + ux * sc, p_cur.y + uy * sc))
     }
-    let expanded = d2cnc_milling_cam.types.Contour2D {
-        points: exp_pts,
-        closed: true,
+    // On turned blanks, unpin isolated tiny rim dimples (e.g. a 0.5 mm cross-hole notch at
+    // R = open_r_max - 0.5 flanked on both sides by open OD arc vertices) so open arcs expand cleanly.
+    if stock.is_turned_blank && open_r_max > 5.0 {
+        for i in 0..n {
+            if !clean_pin[i] { continue }
+            let ri = std.f64.hypot(clean_pts[i].x, clean_pts[i].y)
+            if ri < open_r_max - 1.5 { continue }
+            let p_l = (i + n - 1) % n
+            let p_r = (i + 1) % n
+            let p_l2 = (i + n - 2) % n
+            let p_r2 = (i + 2) % n
+            let open_left = !clean_pin[p_l] || (!clean_pin[p_l2] && clean_pts[i].distance(clean_pts[p_l]) < 2.0)
+            let open_right = !clean_pin[p_r] || (!clean_pin[p_r2] && clean_pts[i].distance(clean_pts[p_r]) < 2.0)
+            if open_left && open_right {
+                clean_pin[i] = false
+            }
+        }
     }
-    if !contour_self_intersects_2d(expanded) && contour_abs_area_mm2(expanded) > contour_abs_area_mm2(orig) {
-        .Some(expanded)
-    } else {
-        .Some(orig)
+    for pass in 0u64..2u64 {
+        let allow_pext = pass == 0u64
+        let exp_pts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(n + 8)
+        for i in 0..n {
+            let idx_prev = (i + n - 1) % n
+            let idx_next = (i + 1) % n
+            let p_prev = clean_pts[idx_prev]
+            let p_cur = clean_pts[i]
+            let p_next = clean_pts[idx_next]
+            if clean_pin[i] {
+                // Transition from open arc -> pinned wall: extend wall tangentially outward before corner
+                if allow_pext && !clean_pin[idx_prev] && clean_pin[idx_next] {
+                    let wx = p_cur.x - p_next.x
+                    let wy = p_cur.y - p_next.y
+                    let wl = std.f64.hypot(wx, wy)
+                    if wl >= 2.0 {
+                        exp_pts.push(d2cnc_brep_core.geom.Pt2.new(
+                            p_cur.x + (wx / wl) * expand_mm,
+                            p_cur.y + (wy / wl) * expand_mm,
+                        ))
+                    }
+                }
+                exp_pts.push(p_cur)
+                // Transition from pinned wall -> open arc: extend wall tangentially outward after corner
+                if allow_pext && clean_pin[idx_prev] && !clean_pin[idx_next] {
+                    let wx = p_cur.x - p_prev.x
+                    let wy = p_cur.y - p_prev.y
+                    let wl = std.f64.hypot(wx, wy)
+                    if wl >= 2.0 {
+                        exp_pts.push(d2cnc_brep_core.geom.Pt2.new(
+                            p_cur.x + (wx / wl) * expand_mm,
+                            p_cur.y + (wy / wl) * expand_mm,
+                        ))
+                    }
+                }
+                continue
+            }
+            // For turned blanks, push open outer-rim vertices cleanly along their radial ray past
+            // the turned OD (`open_r_max + expand_mm`) so small cross-hole notches on the rim never
+            // invert bisectors or leave boundary slivers.
+            if stock.is_turned_blank && open_r_max > 5.0 {
+                let r_cur = std.f64.hypot(p_cur.x, p_cur.y)
+                if r_cur > 1e-3 {
+                    let r_target = std.f64.max(open_r_max, r_cur) + expand_mm
+                    exp_pts.push(d2cnc_brep_core.geom.Pt2.new(
+                        (p_cur.x / r_cur) * r_target,
+                        (p_cur.y / r_cur) * r_target,
+                    ))
+                    continue
+                }
+            }
+            let dx0 = p_cur.x - p_prev.x
+            let dy0 = p_cur.y - p_prev.y
+            let len0 = (dx0 * dx0 + dy0 * dy0).sqrt()
+            let dx1 = p_next.x - p_cur.x
+            let dy1 = p_next.y - p_cur.y
+            let len1 = (dx1 * dx1 + dy1 * dy1).sqrt()
+            let (nx0, ny0): (f64, f64) = if len0 > 1e-9 {
+                if ccw { (dy0 / len0, -dx0 / len0) } else { (-dy0 / len0, dx0 / len0) }
+            } else {
+                (0.0, 0.0)
+            }
+            let (nx1, ny1): (f64, f64) = if len1 > 1e-9 {
+                if ccw { (dy1 / len1, -dx1 / len1) } else { (-dy1 / len1, dx1 / len1) }
+            } else {
+                (0.0, 0.0)
+            }
+            let bx = nx0 + nx1
+            let by = ny0 + ny1
+            let blen = (bx * bx + by * by).sqrt()
+            let (ux, uy, sc): (f64, f64, f64) = if len0 <= 1e-9 && len1 <= 1e-9 {
+                (0.0, 0.0, 0.0)
+            } else if len0 <= 1e-9 {
+                (nx1, ny1, expand_mm)
+            } else if len1 <= 1e-9 || blen <= 1e-6 {
+                (nx0, ny0, expand_mm)
+            } else {
+                let ux_t = bx / blen
+                let uy_t = by / blen
+                let dot_n = ux_t * nx0 + uy_t * ny0
+                (ux_t, uy_t, std.f64.min(expand_mm / std.f64.max(dot_n, 0.65), expand_mm * 1.6))
+            }
+            exp_pts.push(d2cnc_brep_core.geom.Pt2.new(p_cur.x + ux * sc, p_cur.y + uy * sc))
+        }
+        let clean_exp = dedup_closed_pts2(exp_pts.view_of(), CONTOUR_DEDUP_TOL_MM)
+        let expanded = d2cnc_milling_cam.types.Contour2D {
+            points: clean_exp,
+            closed: true,
+        }
+        if expanded.points.len() >= 3 && !contour_self_intersects_2d(expanded) && contour_abs_area_mm2(expanded) > contour_abs_area_mm2(orig) {
+            return .Some(expanded)
+        }
     }
+    .Some(orig)
 }
 
 priv fn build_single_shelf_level_rough_op(
@@ -1754,6 +2104,297 @@ priv fn build_single_shelf_level_rough_op(
         hole_diameter_mm: 0.0,
         estimated_seconds: cut_s + rapid_s,
     })
+}
+
+priv fn build_side_ear_arch_ops(
+    start_op_id: u32,
+    datum_code: str,
+    dir: SetupDir,
+    m: d2cnc_mfg_model.model.MfgPartModel,
+    bbox: d2cnc_brep_core.geom.BBox3,
+    frame: d2cnc_brep_core.geom.Frame3,
+    crib: d2cnc_toolcat.cribs.ShopCrib,
+    machine: d2cnc_milling_math.cutting_data.MachineSpec,
+    group: d2cnc_milling_math.cutting_data.CncGroup,
+    iso: d2cnc_toolcat.families.IsoMaterialGroup,
+    seed: d2cnc_milling_math.cutting_data.CuttingSeed,
+    ins: d2cnc_milling_math.cutting_data.InsertSeed,
+    mut warnings: Vec<str>,
+) -> Vec<d2cnc_milling_cam.types.MillingOp> {
+    let ops: Vec<d2cnc_milling_cam.types.MillingOp> = []
+    if !setup_dir_is_side(dir) {
+        return ops
+    }
+    let ext = bbox.extents()
+    let max_xy = std.f64.max(ext.x, ext.y)
+    let part_depth = if dir == .PosX || dir == .NegX { ext.x } else { ext.y }
+    if part_depth <= 2.0 || max_xy <= 4.0 {
+        return ops
+    }
+    let part_up = d2cnc_brep_core.geom.Vec3.unit_z()
+    let u_hx = part_up.dot(frame.x_dir)
+    let u_hy = part_up.dot(frame.y_dir)
+    let u_len = (u_hx * u_hx + u_hy * u_hy).sqrt()
+    if u_len < 0.5 {
+        return ops
+    }
+    let u_hat = d2cnc_brep_core.geom.Pt2.new(u_hx / u_len, u_hy / u_len)
+    let v_hat = d2cnc_brep_core.geom.Pt2.new(-u_hat.y, u_hat.x)
+    let v_dir3 = frame.x_dir.scale(v_hat.x).add(frame.y_dir.scale(v_hat.y))
+    let (_, u_part_hi) = d2cnc_mfg_model.tier0.project_bbox_rel(bbox, frame.origin, part_up)
+
+    let snap = m.tier0.brep.snap
+    let next_id = start_op_id
+    let arch_idx: u64 = 0
+    for fid in 0..m.tier0.faces.len() {
+        let f = m.tier0.faces[fid]
+        if f.kind != .Cylinder || f.is_concave {
+            continue
+        }
+        if f.axis_dir.dot(frame.z_dir).abs() < ALIGN_DOT {
+            continue
+        }
+        if f.radius_mm < 3.0 || f.radius_mm > 0.45 * max_xy {
+            continue
+        }
+        let (z_bot_ear, z_top_ear) = d2cnc_mfg_model.tier0.project_bbox_rel(f.bbox, frame.origin, frame.z_dir)
+        let ear_thick = z_top_ear - z_bot_ear
+        if ear_thick < 1.5 || z_top_ear < -0.45 * part_depth || z_bot_ear < -0.55 * part_depth {
+            continue
+        }
+        let cent_du = f.centroid_mm.sub_pt(f.axis_origin).dot(part_up)
+        if cent_du <= 0.2 * f.radius_mm {
+            continue
+        }
+        let c2d = world_to_setup_pt2(f.axis_origin, frame)
+        let cu = c2d.x * u_hat.x + c2d.y * u_hat.y
+        let cv = c2d.x * v_hat.x + c2d.y * v_hat.y
+        let rad = f.radius_mm
+
+        // Inspect adjacent extruded planar side walls (parallel to ear axis) to obtain exact
+        // tangent points on the arch and exact foot coordinates at the shelf level.
+        let has_w_neg = false
+        let has_w_pos = false
+        let w_neg_fid: u32 = 0u32
+        let w_pos_fid: u32 = 0u32
+        let u_tan_neg = cu
+        let v_tan_neg = cv - rad
+        let u_foot_neg = cu
+        let v_foot_neg = cv - rad
+        let u_tan_pos = cu
+        let v_tan_pos = cv + rad
+        let u_foot_pos = cu
+        let v_foot_pos = cv + rad
+
+        if snap.get_face(fid) is .Some(fr) {
+            let l0 = fr.loop_start.to_u64()
+            let lc = fr.loop_count.to_u64()
+            for li in l0..(l0 + lc) {
+                if li >= snap.loops.len() { continue }
+                let lp = snap.loops[li]
+                let u0 = lp.use_start.to_u64()
+                let uc = lp.use_count.to_u64()
+                for k in 0..uc {
+                    if u0 + k >= snap.edge_uses.len() { continue }
+                    let eu = snap.edge_uses[u0 + k]
+                    let efaces = d2cnc_brep_core.adjacency.edge_faces(m.tier0.adj, eu.edge_id)
+                    for ef in efaces {
+                        let efi = ef.to_u64()
+                        if efi == fid || efi >= m.tier0.faces.len() { continue }
+                        let wf = m.tier0.faces[efi]
+                        if wf.kind != .Plane { continue }
+                        if wf.outward_normal.dot(frame.z_dir).abs() >= 0.15 { continue }
+                        if wf.outward_normal.dot(part_up).abs() >= 0.85 { continue }
+                        let .Some(wfr) = snap.get_face(efi) else { continue }
+                        let .Some(wc) = extract_loop_contour_2d(snap, wfr.outer_loop.to_u64(), frame) else { continue }
+                        if wc.points.len() < 2 { continue }
+                        let max_u = std.f64.NEG_INFINITY
+                        let max_v = 0.0
+                        let min_u = std.f64.INFINITY
+                        let min_v = 0.0
+                        for wp in wc.points {
+                            let wu = wp.x * u_hat.x + wp.y * u_hat.y
+                            let wv = wp.x * v_hat.x + wp.y * v_hat.y
+                            if wu > max_u { max_u = wu; max_v = wv }
+                            if wu < min_u { min_u = wu; min_v = wv }
+                        }
+                        if max_u - min_u < 0.5 { continue }
+                        let mid_v = 0.5 * (max_v + min_v)
+                        if mid_v < cv - 0.5 {
+                            if !has_w_neg || min_u < u_foot_neg {
+                                has_w_neg = true
+                                w_neg_fid = ef
+                                u_tan_neg = max_u
+                                v_tan_neg = max_v
+                                u_foot_neg = min_u
+                                v_foot_neg = min_v
+                            }
+                        } else if mid_v > cv + 0.5 {
+                            if !has_w_pos || min_u < u_foot_pos {
+                                has_w_pos = true
+                                w_pos_fid = ef
+                                u_tan_pos = max_u
+                                v_tan_pos = max_v
+                                u_foot_pos = min_u
+                                v_foot_pos = min_v
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let u_shelf = if has_w_neg && has_w_pos {
+            std.f64.max(u_foot_neg, u_foot_pos)
+        } else if has_w_neg {
+            u_foot_neg
+        } else if has_w_pos {
+            u_foot_pos
+        } else {
+            cu
+        }
+        // Safety clamp: raise u_shelf above any unrelated solid face within this ear's Z-band
+        // that lies laterally outside the ear walls so the clearing pocket never gouges neighbors.
+        for gfi in 0..m.tier0.faces.len() {
+            if gfi == fid { continue }
+            if has_w_neg && gfi == w_neg_fid.to_u64() { continue }
+            if has_w_pos && gfi == w_pos_fid.to_u64() { continue }
+            let gf = m.tier0.faces[gfi]
+            let (gz_lo, gz_hi) = d2cnc_mfg_model.tier0.project_bbox_rel(gf.bbox, frame.origin, frame.z_dir)
+            if gz_hi <= z_bot_ear + 0.5 || gz_lo >= z_top_ear - 0.5 {
+                continue
+            }
+            let (_, gu_hi) = d2cnc_mfg_model.tier0.project_bbox_rel(gf.bbox, frame.origin, part_up)
+            let (gv_lo, gv_hi) = d2cnc_mfg_model.tier0.project_bbox_rel(gf.bbox, frame.origin, v_dir3)
+            let outside_ear = gv_lo < v_foot_neg - 0.3 || gv_hi > v_foot_pos + 0.3
+            if outside_ear && gu_hi > u_shelf + 0.2 && gu_hi < cu + rad - 1.0 {
+                u_shelf = gu_hi + 0.1
+            }
+        }
+        if u_shelf >= cu + rad - 1.0 {
+            continue
+        }
+
+        let cut_depth = std.f64.max(-z_bot_ear, 1.0)
+        let .Some(slot) = pick_best_end_mill(crib, 8.0, cut_depth, iso) else {
+            warnings.push("no end mill available for side ear arch on ${datum_code}")
+            continue
+        }
+        let tool_d = slot.spec.diameter_mm
+        let ext_mm = tool_d + 2.0
+
+        let th_pos = if has_w_pos {
+            std.f64.clamp((u_tan_pos - cu).atan2(v_tan_pos - cv), -0.45, 1.45)
+        } else {
+            0.0
+        }
+        let th_neg = if has_w_neg {
+            std.f64.clamp((u_tan_neg - cu).atan2(v_tan_neg - cv), 1.69, std.f64.PI + 0.45)
+        } else {
+            std.f64.PI
+        }
+        if th_neg <= th_pos + 0.3 {
+            continue
+        }
+
+        // Interpolate exact wall foot v at u_shelf when u_shelf was raised above the wall base.
+        let eff_v_neg = if has_w_neg && (u_tan_neg - u_foot_neg).abs() > 0.1 && u_shelf > u_foot_neg + 1e-3 {
+            let frac = std.f64.clamp((u_shelf - u_foot_neg) / (u_tan_neg - u_foot_neg), 0.0, 1.0)
+            v_foot_neg + frac * (v_tan_neg - v_foot_neg)
+        } else {
+            v_foot_neg
+        }
+        let eff_v_pos = if has_w_pos && (u_tan_pos - u_foot_pos).abs() > 0.1 && u_shelf > u_foot_pos + 1e-3 {
+            let frac = std.f64.clamp((u_shelf - u_foot_pos) / (u_tan_pos - u_foot_pos), 0.0, 1.0)
+            v_foot_pos + frac * (v_tan_pos - v_foot_pos)
+        } else {
+            v_foot_pos
+        }
+
+        let u_outer_hi = std.f64.max(u_part_hi, cu + rad) + ext_mm
+        let v_outer_pos = eff_v_pos + ext_mm
+        let v_outer_neg = eff_v_neg - ext_mm
+
+        let uv_pts: Vec<(f64, f64)> = []
+        uv_pts.push((u_shelf, v_outer_pos))
+        uv_pts.push((u_outer_hi, v_outer_pos))
+        uv_pts.push((u_outer_hi, v_outer_neg))
+        uv_pts.push((u_shelf, v_outer_neg))
+        uv_pts.push((u_shelf, eff_v_neg))
+        let n_arc: u64 = 24
+        for ai in 0..(n_arc + 1) {
+            let t = ai.to_f64() / n_arc.to_f64()
+            let th = th_neg + t * (th_pos - th_neg)
+            let au = cu + rad * th.sin()
+            let av = cv + rad * th.cos()
+            uv_pts.push((au, av))
+        }
+        uv_pts.push((u_shelf, eff_v_pos))
+
+        let raw_2d: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(uv_pts.len())
+        for uv in uv_pts {
+            let sx = uv.0 * u_hat.x + uv.1 * v_hat.x
+            let sy = uv.0 * u_hat.y + uv.1 * v_hat.y
+            raw_2d.push(d2cnc_brep_core.geom.Pt2.new(sx, sy))
+        }
+        let clean_2d = dedup_closed_pts2(raw_2d.view_of(), 0.02)
+        if clean_2d.len() < 6 {
+            continue
+        }
+        // Ensure CCW winding
+        let signed_a = d2cnc_brep_core.section_bool2d.polygon_signed_area_2d(clean_2d.view_of())
+        let final_pts: Vec<d2cnc_brep_core.geom.Pt2> = if signed_a < 0.0 {
+            let rev: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(clean_2d.len())
+            for ri in 0..clean_2d.len() {
+                rev.push(clean_2d[clean_2d.len() - 1 - ri])
+            }
+            rev
+        } else {
+            clean_2d
+        }
+        let arch_c = d2cnc_milling_cam.types.Contour2D {
+            points: final_pts,
+            closed: true,
+        }
+        if contour_self_intersects_2d(arch_c) {
+            continue
+        }
+        let sa = contour_abs_area_mm2(arch_c)
+        if sa < tool_d * tool_d * 0.5 {
+            continue
+        }
+
+        let m_tool = toolcat_to_math_tool(slot.spec)
+        let .Some(rp) = d2cnc_milling_math.roughing_time.plan_roughing_engagement(
+            m_tool, cut_depth, 0.5, 0.8, false, seed, ins, machine, group, 0.0,
+        ) else {
+            continue
+        }
+        let vol = sa * ear_thick
+        let cut_s = if rp.mrr_mm3_min > 1e-3 { vol / rp.mrr_mm3_min * 60.0 } else { 5.0 }
+        let rapid_s = (cut_depth + 50.0) * 2.0 / machine.rapid_rate_mm_min * 60.0
+        ops.push(d2cnc_milling_cam.types.MillingOp {
+            id: next_id,
+            kind: .LevelRough,
+            label: "ear_arch_${datum_code}_${arch_idx}",
+            tool_id: slot.spec.id.clone(),
+            tool_diameter_mm: tool_d,
+            rpm: rp.rpm,
+            feed_mm_min: rp.feed_mm_min,
+            plunge_mm_min: rp.feed_mm_min * 0.25,
+            stepdown_mm: rp.ap_mm,
+            stepover_mm: rp.ae_mm,
+            z_top_mm: 0.0,
+            z_bottom_mm: -cut_depth,
+            contours: [arch_c],
+            hole_centers: [],
+            hole_diameter_mm: 0.0,
+            estimated_seconds: cut_s + rapid_s,
+        })
+        next_id += 1u32
+        arch_idx += 1
+    }
+    ops
 }
 
 priv fn build_level_rough_op(
@@ -1984,6 +2625,195 @@ priv fn build_outer_profile_op(
     })
 }
 
+priv fn pocket_island_contours(
+    m: d2cnc_mfg_model.model.MfgPartModel,
+    pocket: d2cnc_mfg_model.features.PocketFeature,
+    frame: d2cnc_brep_core.geom.Frame3,
+) -> Vec<d2cnc_milling_cam.types.Contour2D> {
+    let islands: Vec<d2cnc_milling_cam.types.Contour2D> = []
+    if pocket.is_through_cutout {
+        return islands
+    }
+    let snap = m.tier0.brep.snap
+    let fi = pocket.floor_face.idx.to_u64()
+    let .Some(face_row) = snap.get_face(fi) else { return islands }
+    if fi >= m.tier0.faces.len() { return islands }
+    let floor_local = world_to_setup_pt3(m.tier0.faces[fi].centroid_mm, frame)
+    let l0 = face_row.loop_start.to_u64()
+    let lc = face_row.loop_count.to_u64()
+    for li in l0..(l0 + lc) {
+        if li == face_row.outer_loop.to_u64() || li >= snap.loops.len() {
+            continue
+        }
+        if loop_is_raised_boss(m, pocket.floor_face.idx, li, floor_local.z, frame) {
+            if extract_loop_contour_2d(snap, li, frame) is .Some(ic) {
+                if ic.points.len() >= 3 && contour_abs_area_mm2(ic) > 1.0 {
+                    islands.push(ic)
+                }
+            }
+        }
+    }
+    islands
+}
+
+/// Refines a raised-boss inner loop contour when machining Stage 2 on an already-turned blank:
+/// - Returns `.None` if the boss is a pure concentric turned cylinder (Stage 1 Lathe already turned it).
+/// - If the boss combines turned OD circular arcs with milled flats/steps, pushes ONLY the
+///   already-turned circular OD arcs outward by `0.8 mm` into air (and extends adjacent flat
+///   chords cleanly to that clearance circle) so `profile_outside` cuts ONLY the flats with zero
+///   coincident-radius whiskers or non-manifold CSG edges against the turned OD.
+priv fn refine_boss_contour_for_turned_blank(
+    m: d2cnc_mfg_model.model.MfgPartModel,
+    loop_idx: u64,
+    frame: d2cnc_brep_core.geom.Frame3,
+    raw_boss: d2cnc_milling_cam.types.Contour2D,
+) -> Option<d2cnc_milling_cam.types.Contour2D> {
+    let snap = m.tier0.brep.snap
+    if loop_idx >= snap.loops.len() {
+        return .Some(clone_contour(raw_boss))
+    }
+    let lp = snap.loops[loop_idx]
+    let u0 = lp.use_start.to_u64()
+    let uc = lp.use_count.to_u64()
+    if uc == 0 || u0 + uc > snap.edge_uses.len() {
+        return .Some(clone_contour(raw_boss))
+    }
+
+    // Measure max radius of curved edges centered near setup origin (the turned boss OD).
+    let r_boss_max: f64 = 0.0
+    let curved_cnt: u64 = 0
+    let flat_cnt: u64 = 0
+    for k in 0..uc {
+        let eu = snap.edge_uses[u0 + k]
+        let .Some(edge) = snap.get_edge(eu.edge_id.to_u64()) else { continue }
+        let ci = edge.curve3_id.to_u64()
+        if ci >= snap.curves3.len() { continue }
+        let curve = snap.curves3[ci]
+        if curve is .Line { .. } {
+            flat_cnt += 1
+        } else {
+            curved_cnt += 1
+            let t_mid = 0.5 * (edge.t_min + edge.t_max)
+            if d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, t_mid) is .Ok(pm) {
+                let p2 = world_to_setup_pt2(pm, frame)
+                let rm = std.f64.hypot(p2.x, p2.y)
+                if rm > r_boss_max { r_boss_max = rm }
+            }
+        }
+    }
+
+    // Pure concentric turned cylinder (no flats/chords): Stage 1 Lathe already turned this boss!
+    if flat_cnt == 0 && curved_cnt > 0 && r_boss_max > 2.0 {
+        let all_on_od = true
+        for p in raw_boss.points {
+            let rp = std.f64.hypot(p.x, p.y)
+            if (rp - r_boss_max).abs() > 0.25 {
+                all_on_od = false
+                break
+            }
+        }
+        if all_on_od {
+            return .None
+        }
+    }
+
+    // Mixed turned OD arcs + milled flats: push turned OD arc vertices outward by +0.8 mm into air
+    // and intersect each straight flat line cleanly with the R_clear = r_boss_max + 0.8 mm circle!
+    if flat_cnt > 0 && curved_cnt > 0 && r_boss_max > 5.0 {
+        let r_clear = r_boss_max + 0.8
+        let raw_pts: Vec<d2cnc_brep_core.geom.Pt2> = []
+        let raw_is_od_arc: Vec<bool> = []
+        for k in 0..uc {
+            let eu = snap.edge_uses[u0 + k]
+            let .Some(edge) = snap.get_edge(eu.edge_id.to_u64()) else { continue }
+            let ci = edge.curve3_id.to_u64()
+            if ci >= snap.curves3.len() { continue }
+            let curve = snap.curves3[ci]
+            let is_line = curve is .Line { .. }
+            let (t0, t1) = if eu.forward { (edge.t_min, edge.t_max) } else { (edge.t_max, edge.t_min) }
+            if is_line {
+                if d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, t0) is .Ok(p0) {
+                    if d2cnc_brep_core.curves_surfs.eval_curve3_point(curve, t1) is .Ok(p1) {
+                        let q0 = world_to_setup_pt2(p0, frame)
+                        let q1 = world_to_setup_pt2(p1, frame)
+                        // Extend straight flat endpoints along the exact flat line to R_clear if they end on R_boss!
+                        let dx = q1.x - q0.x
+                        let dy = q1.y - q0.y
+                        let seg_len = std.f64.hypot(dx, dy)
+                        let out_q0 = q0
+                        let out_q1 = q1
+                        if seg_len > 1e-3 {
+                            let ux = dx / seg_len
+                            let uy = dy / seg_len
+                            // Line-circle intersection: |q0 + t*u|^2 = r_clear^2
+                            let b = 2.0 * (q0.x * ux + q0.y * uy)
+                            let c_val = q0.x * q0.x + q0.y * q0.y - r_clear * r_clear
+                            let disc = b * b - 4.0 * c_val
+                            if disc > 0.0 {
+                                let sq = disc.sqrt()
+                                let t_lo = 0.5 * (-b - sq)
+                                let t_hi = 0.5 * (-b + sq)
+                                if (std.f64.hypot(q0.x, q0.y) - r_boss_max).abs() <= 0.25 && t_lo < 0.0 && t_lo > -10.0 {
+                                    out_q0 = d2cnc_brep_core.geom.Pt2.new(q0.x + ux * t_lo, q0.y + uy * t_lo)
+                                }
+                                if (std.f64.hypot(q1.x, q1.y) - r_boss_max).abs() <= 0.25 && t_hi > seg_len && t_hi < seg_len + 10.0 {
+                                    out_q1 = d2cnc_brep_core.geom.Pt2.new(q0.x + ux * t_hi, q0.y + uy * t_hi)
+                                }
+                            }
+                        }
+                        raw_pts.push(out_q0)
+                        raw_is_od_arc.push(false)
+                        raw_pts.push(out_q1)
+                        raw_is_od_arc.push(false)
+                    }
+                }
+            } else {
+                let (da, db) = if edge.t_min <= edge.t_max { (edge.t_min, edge.t_max) } else { (edge.t_max, edge.t_min) }
+                if d2cnc_brep_core.eval.discretize_curve_deflection(
+                    curve, da, db, CURVE_DEFLECTION_MM, CURVE_MAX_ANGLE_RAD,
+                ) is .Ok(samples) {
+                    let ns = samples.len()
+                    let is_od_arc = true
+                    for si in 0..ns {
+                        let p2 = world_to_setup_pt2(samples[si].point, frame)
+                        if (std.f64.hypot(p2.x, p2.y) - r_boss_max).abs() > 0.25 {
+                            is_od_arc = false
+                            break
+                        }
+                    }
+                    // Skip first & last sample on OD arcs that connect to extended flat endpoints to avoid backtracks
+                    let s_start: u64 = if is_od_arc && ns >= 4 { 1u64 } else { 0u64 }
+                    let s_end: u64 = if is_od_arc && ns >= 4 { ns - 1u64 } else { ns }
+                    for idx_k in s_start..s_end {
+                        let si = if eu.forward { idx_k } else { ns - 1u64 - idx_k }
+                        let p2 = world_to_setup_pt2(samples[si].point, frame)
+                        let rp = std.f64.hypot(p2.x, p2.y)
+                        if is_od_arc && rp > 1e-3 {
+                            raw_pts.push(d2cnc_brep_core.geom.Pt2.new((p2.x / rp) * r_clear, (p2.y / rp) * r_clear))
+                            raw_is_od_arc.push(true)
+                        } else {
+                            raw_pts.push(p2)
+                            raw_is_od_arc.push(false)
+                        }
+                    }
+                }
+            }
+        }
+        let clean = dedup_closed_pts2(raw_pts.view_of(), CONTOUR_DEDUP_TOL_MM)
+        let _ = raw_is_od_arc
+        if clean.len() >= 3 {
+            let refined = d2cnc_milling_cam.types.Contour2D {
+                points: clean,
+                closed: true,
+            }
+            if !contour_self_intersects_2d(refined) {
+                return .Some(refined)
+            }
+        }
+    }
+    .Some(clone_contour(raw_boss))
+}
+
 priv fn build_pocket_ops(
     next_id: u32,
     datum_code: str,
@@ -2005,6 +2835,7 @@ priv fn build_pocket_ops(
         return out
     }
     let contour_opt = pocket_floor_contour(m, pocket, frame, mut fuel)
+    let islands = pocket_island_contours(m, pocket, frame)
     let contours: Vec<d2cnc_milling_cam.types.Contour2D> = []
     let (pw, ph): (f64, f64) = (0.0, 0.0)
     let perim = 0.0
@@ -2016,6 +2847,20 @@ priv fn build_pocket_ops(
         ph = ch
         perim = contour_perimeter_mm(c)
         contour_min_w = contour_min_width_mm(c)
+        if !islands.is_empty() {
+            // For annular pockets / face grooves with a raised inner island, cap the effective
+            // channel width to the radial clearance between outer boundary and island.
+            let max_isl_span: f64 = 0.0
+            for ic in islands {
+                let (iw, ih) = contour_bbox_dims_2d(ic)
+                let ispan = std.f64.max(iw, ih)
+                if ispan > max_isl_span { max_isl_span = ispan }
+            }
+            let ann_gap = 0.5 * (std.f64.min(cw, ch) - max_isl_span)
+            if ann_gap > 0.5 && ann_gap < contour_min_w {
+                contour_min_w = ann_gap
+            }
+        }
         if area <= 1e-3 {
             area = contour_abs_area_mm2(c)
         }
@@ -2046,7 +2891,7 @@ priv fn build_pocket_ops(
         }
         contour_min_w = std.f64.min(std.f64.min(pw, ph), (4.0 * area) / perim)
     }
-    let narrow = std.f64.max(std.f64.min(pw, ph), 2.0)
+    let narrow = std.f64.max(std.f64.min(std.f64.min(pw, ph), contour_min_w), 2.0)
     let max_dia = 0.8 * narrow
     if pocket.min_corner_radius_mm is .Some(cr) {
         if cr > 0.25 {
@@ -2129,7 +2974,25 @@ priv fn build_pocket_ops(
     }
     let z_top = 0.0
     let z_bot = -depth
-    if !pocket.is_through_cutout {
+    if pocket.is_through_cutout {
+        // Through-cutouts starting below a taller boss/ear have `depth_mm < dz_part` —
+        // derive the true bottom Z from `pocket.wall_faces` so the cutout breaks completely through!
+        let min_wall_z = z_bot
+        for wf in pocket.wall_faces {
+            let wi = wf.idx.to_u64()
+            if wi < m.tier0.faces.len() {
+                let (w_lo, _) = d2cnc_mfg_model.tier0.project_bbox_rel(
+                    m.tier0.faces[wi].bbox,
+                    frame.origin,
+                    frame.z_dir,
+                )
+                if w_lo < min_wall_z {
+                    min_wall_z = w_lo
+                }
+            }
+        }
+        z_bot = min_wall_z
+    } else {
         let fi = pocket.floor_face.idx.to_u64()
         if fi < m.tier0.faces.len() {
             let local = world_to_setup_pt3(m.tier0.faces[fi].centroid_mm, frame)
@@ -2156,25 +3019,28 @@ priv fn build_pocket_ops(
         hole_centers: [],
         hole_diameter_mm: 0.0,
         estimated_seconds: rough_s,
+        island_contours: clone_contours(islands.view_of()),
     })
-    out.push(d2cnc_milling_cam.types.MillingOp {
-        id: next_id + 1u32,
-        kind: .PocketFinish,
-        label: "pocket_finish_${pocket.id}_${datum_code}",
-        tool_id: slot.spec.id.clone(),
-        tool_diameter_mm: slot.spec.diameter_mm,
-        rpm: f_rpm,
-        feed_mm_min: f_feed,
-        plunge_mm_min: f_feed * 0.25,
-        stepdown_mm: rough_ap,
-        stepover_mm: FINISH_WALL_ALLOWANCE_MM,
-        z_top_mm: z_top,
-        z_bottom_mm: z_bot,
-        contours,
-        hole_centers: [],
-        hole_diameter_mm: 0.0,
-        estimated_seconds: finish_s,
-    })
+    if islands.is_empty() {
+        out.push(d2cnc_milling_cam.types.MillingOp {
+            id: next_id + 1u32,
+            kind: .PocketFinish,
+            label: "pocket_finish_${pocket.id}_${datum_code}",
+            tool_id: slot.spec.id.clone(),
+            tool_diameter_mm: slot.spec.diameter_mm,
+            rpm: f_rpm,
+            feed_mm_min: f_feed,
+            plunge_mm_min: f_feed * 0.25,
+            stepdown_mm: rough_ap,
+            stepover_mm: FINISH_WALL_ALLOWANCE_MM,
+            z_top_mm: z_top,
+            z_bottom_mm: z_bot,
+            contours,
+            hole_centers: [],
+            hole_diameter_mm: 0.0,
+            estimated_seconds: finish_s,
+        })
+    }
     out
 }
 
@@ -2738,7 +3604,7 @@ pub fn plan_milling_from_model_with_crib(
         warnings.push("sharp internal corner(s) or deep narrow cavity require sinker EDM secondary op")
     }
 
-    let is_turn_mill = rep.family == .TurnMill
+    let is_turn_mill = cfg.from_turned_blank || rep.family == .TurnMill || rep.family == .CncTurning
     let raw_stock = d2cnc_milling_cam.workholding.size_milling_stock(bbox, cfg)
     // For Turn-Mill Stage 2 (milling after lathe turning), the turned blank is already faced
     // to exact finished length and OD-turned to the finished envelope — do not invent a raw
@@ -2755,6 +3621,7 @@ pub fn plan_milling_from_model_with_crib(
             top_allowance_mm: 0.0,
             side_allowance_mm: 0.0,
             bottom_grip_mm: 0.0,
+            is_turned_blank: true,
         }
     } else {
         raw_stock
@@ -2906,16 +3773,23 @@ pub fn plan_milling_from_model_with_crib(
                         }
                         if loop_is_raised_boss(m, fid, li, shelf_local.z, frame) {
                             has_boss = true
-                            if extract_loop_contour_2d(snap, li, frame) is .Some(boss_c) {
-                                let b_ops = build_boss_profile_ops(
-                                    next_op_id, datum_code, boss_count, shelf_local.z, boss_c,
-                                    stock, crib, machine, group, iso, seed, ins, mut warnings,
-                                )
-                                for k in 0..b_ops.len() {
-                                    next_op_id += 1u32
-                                    ops.push(b_ops[k].clone())
+                            if extract_loop_contour_2d(snap, li, frame) is .Some(raw_boss_c) {
+                                let eff_boss_opt: Option<d2cnc_milling_cam.types.Contour2D> = if stock.is_turned_blank {
+                                    refine_boss_contour_for_turned_blank(m, li, frame, raw_boss_c)
+                                } else {
+                                    .Some(raw_boss_c)
                                 }
-                                boss_count += 1
+                                if eff_boss_opt is .Some(boss_c) {
+                                    let b_ops = build_boss_profile_ops(
+                                        next_op_id, datum_code, boss_count, shelf_local.z, boss_c,
+                                        stock, crib, machine, group, iso, seed, ins, mut warnings,
+                                    )
+                                    for k in 0..b_ops.len() {
+                                        next_op_id += 1u32
+                                        ops.push(b_ops[k].clone())
+                                    }
+                                    boss_count += 1
+                                }
                             }
                         }
                     }
@@ -2958,6 +3832,16 @@ pub fn plan_milling_from_model_with_crib(
                 }
             }
             outer_opt = .Some(outer)
+        } else {
+            // Side convex ear/lug arch clearing (e.g. clevis ears on ±X/±Y setups).
+            let ear_ops = build_side_ear_arch_ops(
+                next_op_id, datum_code, dir, m, bbox, frame,
+                crib, machine, group, iso, seed, ins, mut warnings,
+            )
+            for k in 0..ear_ops.len() {
+                next_op_id += 1u32
+                ops.push(ear_ops[k].clone())
+            }
         }
 
         // 4. PocketRough + PocketFinish (skip faces already cleared by LevelRough)
@@ -2996,7 +3880,7 @@ pub fn plan_milling_from_model_with_crib(
             }
             for k in 0..p_ops.len() {
                 let op = p_ops[k].clone()
-                if dir == .PosZ && op.kind == .PocketRough {
+                if dir == .PosZ && !p.is_through_cutout && op.kind == .PocketRough {
                     op1_max_pocket_depth = std.f64.max(op1_max_pocket_depth, op.z_bottom_mm.abs())
                 }
                 if clamp_op2_bot is .Some(z_lim) {
@@ -3009,10 +3893,14 @@ pub fn plan_milling_from_model_with_crib(
             }
         }
 
-        // 5. SlotMill
+        // 5. SlotMill (skip faces already cleared by LevelRough or Pockets!)
+        let cleared_slot_floors: Vec<u32> = []
+        for cfid in closed_pocket_floors { cleared_slot_floors.push(cfid) }
+        for sfid in shelf_ids { cleared_slot_floors.push(sfid) }
+        for p_sf in m.pockets { cleared_slot_floors.push(p_sf.floor_face.idx) }
         let s_ops = build_slot_ops(
             next_op_id, datum_code, m, rep, frame, crib, machine, group, iso, seed, ins,
-            closed_pocket_floors.view_of(), mut warnings,
+            cleared_slot_floors.view_of(), mut warnings,
         )
         for k in 0..s_ops.len() {
             next_op_id += 1u32

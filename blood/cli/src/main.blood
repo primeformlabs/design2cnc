@@ -33,6 +33,16 @@ priv struct CliVersionJson {
 }
 
 @derive(Default, Eq, Show, std.Json)
+priv struct CliSharpCornerItem {
+    edge_id: u32 = 0
+    length_mm: f64 = 0.0
+    angle_deg: f64 = 180.0
+    is_through: bool = false
+    cyl_radius_1_mm: f64 = 0.0
+    cyl_radius_2_mm: f64 = 0.0
+}
+
+@derive(Default, Eq, Show, std.Json)
 priv struct CliSharpCornerSummary {
     count: u64 = 0
     max_depth_mm: f64 = 0.0
@@ -40,6 +50,8 @@ priv struct CliSharpCornerSummary {
     total_length_mm: f64 = 0.0
     face_ids: Vec<u32> = []
     edge_ids: Vec<u32> = []
+    all_through: bool = false
+    corners: Vec<CliSharpCornerItem> = []
 }
 
 @derive(Default, Eq, Show, std.Json)
@@ -205,7 +217,7 @@ Usage:
   d2cnc_cli export-stl <file.step> <out.stl> [--deflection <mm>]
   d2cnc_cli mesh <file.step> [--deflection <mm>]
   d2cnc_cli section <file.step> [--z <mm>] [--body-index <n>]
-  d2cnc_cli compile <file.step> [--material <aluminum|steel|...>] [--controller <id>] [--process <auto|lathe|mill_3axis>] [--body-index <n>] [--cnc-only]
+  d2cnc_cli compile <file.step> [--material <aluminum|steel|...>] [--controller <id>] [--process <auto|lathe|mill_3axis|turn_mill_stage2>] [--from-turned-blank] [--body-index <n>] [--cnc-only]
   d2cnc_cli defeature-plan <file.step> [--radial-allowance <mm>] [--axial-allowance <mm>]
   d2cnc_cli defeature-cam <file.step> [--material <mat>] [--machine <auto|mill_turn|mill_5axis|mill_3axis|lathe>] [--radial-allowance <mm>] [--axial-allowance <mm>] [--cnc-only]
   d2cnc_cli audit-request <file.step> [--machine <auto|mill_turn|...>] [--axial-allowance <mm>] [--mesh-cache <file>]
@@ -371,6 +383,8 @@ priv fn run_inspect(step_src: str, body_index_opt: Option<u64>) -> (u8, str) {
         let sc_total_len: f64 = 0.0
         let sc_face_ids: Vec<u32> = []
         let sc_edge_ids: Vec<u32> = []
+        let sc_corners: Vec<CliSharpCornerItem> = []
+        let sc_all_through = true
         let ext_flat_normals: Vec<Vec<f64>> = []
         let n_faces_b = body.brep.snap.face_count()
         if n_faces_b > 0u64 && n_faces_b <= 2500u64 {
@@ -411,8 +425,10 @@ priv fn run_inspect(step_src: str, body_index_opt: Option<u64>) -> (u8, str) {
                         let bis_raw = n1.add(n2)
                         let .Ok(bis) = bis_raw.normalize() else { continue }
                         let probe = dm.point.add_vec(bis.scale(0.15))
-                        let s1_planar = f1.surf_id.to_u64() < snap.surfaces.len() && (snap.surfaces[f1.surf_id.to_u64()] is .Plane { .. })
-                        let s2_planar = f2.surf_id.to_u64() < snap.surfaces.len() && (snap.surfaces[f2.surf_id.to_u64()] is .Plane { .. })
+                        let s1_idx = f1.surf_id.to_u64()
+                        let s2_idx = f2.surf_id.to_u64()
+                        let s1_planar = s1_idx < snap.surfaces.len() && (snap.surfaces[s1_idx] is .Plane { .. })
+                        let s2_planar = s2_idx < snap.surfaces.len() && (snap.surfaces[s2_idx] is .Plane { .. })
                         let open_1 = if s1_planar {
                             match d2cnc_tess_core.bvh.bvh_raycast(ibvh, imesh, probe, n1) {
                                 .Some(h) => h.t <= 0.02,
@@ -430,6 +446,59 @@ priv fn run_inspect(step_src: str, body_index_opt: Option<u64>) -> (u8, str) {
                             false
                         }
                         if !open_1 && !open_2 {
+                            // Determine if this linear internal corner passes completely through the part
+                            // (open to outside air beyond both endpoints along -edge_dir and +edge_dir).
+                            let is_through = match d1.point.sub_pt(d0.point).normalize() {
+                                .Ok(edge_dir) => {
+                                    // Inset 0.05 mm inside the edge span so a blind pocket floor at d0/d1
+                                    // is always hit at t ~= 0.05 > 0.02 instead of grazing at t = 0.0.
+                                    let p0 = d0.point.add_vec(bis.scale(0.15)).add_vec(edge_dir.scale(0.05))
+                                    let p1 = d1.point.add_vec(bis.scale(0.15)).add_vec(edge_dir.scale(-0.05))
+                                    let open_end0 = match d2cnc_tess_core.bvh.bvh_raycast(ibvh, imesh, p0, edge_dir.scale(-1.0)) {
+                                        .Some(h) => h.t <= 0.02,
+                                        .None => true,
+                                    }
+                                    let open_end1 = match d2cnc_tess_core.bvh.bvh_raycast(ibvh, imesh, p1, edge_dir) {
+                                        .Some(h) => h.t <= 0.02,
+                                        .None => true,
+                                    }
+                                    open_end0 && open_end1
+                                },
+                                .Err(_) => false,
+                            }
+                            let cyl_r1 = if s1_idx < snap.surfaces.len() {
+                                match snap.surfaces[s1_idx] {
+                                    .Cylinder { frame, radius } => {
+                                        if radius > 0.0 {
+                                            let v = dm.point.sub_pt(frame.origin)
+                                            let rad_out = v.sub(frame.z_dir.scale(v.dot(frame.z_dir)))
+                                            if n1.dot(rad_out) < 0.0 { radius } else { 0.0 }
+                                        } else {
+                                            0.0
+                                        }
+                                    },
+                                    _ => 0.0,
+                                }
+                            } else {
+                                0.0
+                            }
+                            let cyl_r2 = if s2_idx < snap.surfaces.len() {
+                                match snap.surfaces[s2_idx] {
+                                    .Cylinder { frame, radius } => {
+                                        if radius > 0.0 {
+                                            let v = dm.point.sub_pt(frame.origin)
+                                            let rad_out = v.sub(frame.z_dir.scale(v.dot(frame.z_dir)))
+                                            if n2.dot(rad_out) < 0.0 { radius } else { 0.0 }
+                                        } else {
+                                            0.0
+                                        }
+                                    },
+                                    _ => 0.0,
+                                }
+                            } else {
+                                0.0
+                            }
+                            if !is_through { sc_all_through = false }
                             sc_count += 1u64
                             sc_total_len += elen
                             if elen > sc_max_depth { sc_max_depth = elen }
@@ -443,6 +512,14 @@ priv fn run_inspect(step_src: str, body_index_opt: Option<u64>) -> (u8, str) {
                             if !has_f1 { sc_face_ids.push(f1_id) }
                             if !has_f2 { sc_face_ids.push(f2_id) }
                             sc_edge_ids.push(e_u32)
+                            sc_corners.push(CliSharpCornerItem {
+                                edge_id: e_u32,
+                                length_mm: elen,
+                                angle_deg: theta_deg,
+                                is_through,
+                                cyl_radius_1_mm: cyl_r1,
+                                cyl_radius_2_mm: cyl_r2,
+                            })
                         }
                     }
 
@@ -506,6 +583,8 @@ priv fn run_inspect(step_src: str, body_index_opt: Option<u64>) -> (u8, str) {
             total_length_mm: sc_total_len,
             face_ids: sc_face_ids,
             edge_ids: sc_edge_ids,
+            all_through: sc_count > 0u64 && sc_all_through,
+            corners: sc_corners,
         }
         let pp = d2cnc_brep_core.face_pair.extract_facing_plane_pairs(body.brep)
         let cp = d2cnc_brep_core.face_pair.extract_facing_cylinder_pairs(body.brep)
@@ -849,6 +928,7 @@ priv struct CompileOpts {
     process: str
     cnc_only: bool
     body_index: u64 = 0u64
+    from_turned_blank: bool = false
 }
 
 priv fn run_compile(opts: CompileOpts) -> (u8, str) {
@@ -862,6 +942,7 @@ priv fn run_compile(opts: CompileOpts) -> (u8, str) {
         include_cad_mesh: false,
         mesh_deflection_mm: 0.25,
         body_index: opts.body_index,
+        from_turned_blank: opts.from_turned_blank,
     }
     let req_json = std.json.encode(req)
     let resp_json = d2cnc_clearnc.pipeline.eval_step_to_nc_json(opts.step_src, req_json)
@@ -1667,6 +1748,44 @@ priv fn run_defeature_cam(opts: DefeatureCamCliOpts) -> (u8, str) {
     let cam_res = match d2cnc_defeature_cam.reverse_cam.synthesize_reverse_cam(plan, rev_opts) {
         .Ok(r) => move r,
         .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+    }
+    // When `mill_turn` on a cylindrical blank drops significant prismatic cavity volume
+    // (e.g. deep axial pockets, crescent reliefs, boss flats, and 4-sided cross-holes that
+    // reverse-order cylindrical unwrapping could not cover), synthesize a unified single-setup
+    // `integrex_mill_turn_bc` program combining exact Lathe OD turning with blank-aware Milling.
+    if (rev_opts.machine_flavor == "mill_turn" || cam_res.machine_flavor == "mill_turn")
+        && plan.stock.kind == "cylinder"
+    {
+        let target_rem = std.f64.max(plan.stock.stock_volume_mm3 - plan.stock.part_volume_mm3, 0.0)
+        let cav_plan_vol: f64 = 0.0
+        for st_p in plan.steps {
+            if st_p.operator_kind == "cavity_envelope_fill" {
+                cav_plan_vol += st_p.delta_volume_mm3
+            }
+        }
+        let cav_emit_vol: f64 = 0.0
+        for st_c in cam_res.cam_steps {
+            if st_c.operation_kind != "face"
+                && st_c.operation_kind != "turn_rough"
+                && st_c.operation_kind != "turn_finish"
+                && st_c.operation_kind != "part_off"
+                && st_c.operation_kind != "groove"
+            {
+                cav_emit_vol += st_c.volume_removed_mm3
+            }
+        }
+        if target_rem > 100.0 && cav_plan_vol >= 0.30 * target_rem && cav_emit_vol < 0.65 * cav_plan_vol {
+            if d2cnc_clearnc.pipeline.compile_hybrid_mill_turn_from_brep(
+                body.brep,
+                rev_opts.part_name.clone(),
+                rev_opts.material.clone(),
+                mut fuel,
+            ) is .Some(hybrid_cnc) {
+                cam_res.clearnc_source = hybrid_cnc
+                cam_res.machine_flavor = "mill_turn"
+                cam_res.kinematics = "integrex_mill_turn_bc"
+            }
+        }
     }
     if opts.cnc_only {
         return (0u8, "${cam_res.clearnc_source}")
@@ -5792,6 +5911,7 @@ pub fn dispatch_pure_with_cache(
             let process = "auto"
             let cnc_only = false
             let body_index: u64 = 0u64
+            let from_turned_blank = false
             let i: u64 = 2
             while i < args.len() {
                 match args[i] {
@@ -5830,6 +5950,10 @@ pub fn dispatch_pure_with_cache(
                         cnc_only = true
                         i += 1
                     }
+                    "--from-turned-blank" => {
+                        from_turned_blank = true
+                        i += 1
+                    }
                     other => {
                         return err_out(2u8, "unknown flag '${other}'")
                     }
@@ -5846,6 +5970,7 @@ pub fn dispatch_pure_with_cache(
                 process,
                 cnc_only,
                 body_index,
+                from_turned_blank,
             })
         }
         "defeature-plan" => {

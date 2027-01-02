@@ -838,33 +838,49 @@ pub fn build_display_mesh_glb_v4_from_step(
             }
         }
 
-        let eo_bytes = std.bytes.Bytes.with_capacity((m.edge_polylines.len() + 1u64) * 4u64)
+        // Preserve exact 1:1 B-rep edge_id indexing in `edgeOffsets` (`0..ne_snap`) so
+        // `highlightEdge(mesh, edgeId)` and `nearestEdge` align 1:1 with B-rep `edge_ids`
+        // from `design2cnc inspect`, milling review, and tolerances. Periodic seam edges
+        // and degenerate edges stay invisible via empty (0-length) offset spans.
+        let edge_poly_idx: Vec<i64> = Vec.with_capacity(ne_snap)
+        for _ in 0u64..ne_snap {
+            edge_poly_idx.push(-1i64)
+        }
+        for epi in 0u64..m.edge_polylines.len() {
+            let ei = m.edge_polylines[epi].edge_id.idx.to_u64()
+            if ei < ne_snap {
+                if edge_use_cnt[ei] == 2u32 && edge_face_a[ei] >= 0i64 && edge_face_a[ei] == edge_face_b[ei] {
+                    continue
+                }
+                edge_poly_idx[ei] = epi.to_i64()
+            }
+        }
+
+        let eo_bytes = std.bytes.Bytes.with_capacity((ne_snap + 1u64) * 4u64)
         let ep_indices: Vec<u32> = []
-        let kept_edges: u64 = 0u64
         push_u32_le(mut eo_bytes, 0u32)
-        for ep in m.edge_polylines {
-            let ei = ep.edge_id.idx.to_u64()
-            if ei < ne_snap && edge_use_cnt[ei] == 2u32 && edge_face_a[ei] >= 0i64 && edge_face_a[ei] == edge_face_b[ei] {
-                continue
-            }
-            let seg_pts: Vec<u32> = []
-            for vi in ep.vertex_indices {
-                let ovi = vi.to_u64()
-                if ovi < orig_vcount && orig_to_first_disp[ovi] >= 0i64 {
-                    seg_pts.push(orig_to_first_disp[ovi].to_u32())
+        for ei in 0u64..ne_snap {
+            let epi_i = edge_poly_idx[ei]
+            if epi_i >= 0i64 {
+                let ep = m.edge_polylines[epi_i.to_u64()]
+                let seg_pts: Vec<u32> = []
+                for vi in ep.vertex_indices {
+                    let ovi = vi.to_u64()
+                    if ovi < orig_vcount && orig_to_first_disp[ovi] >= 0i64 {
+                        seg_pts.push(orig_to_first_disp[ovi].to_u32())
+                    }
+                }
+                if seg_pts.len() >= 2u64 {
+                    for dvi in seg_pts {
+                        ep_indices.push(dvi)
+                    }
                 }
             }
-            if seg_pts.len() >= 2u64 {
-                for dvi in seg_pts {
-                    ep_indices.push(dvi)
-                }
-                push_u32_le(mut eo_bytes, ep_indices.len().to_u32())
-                kept_edges += 1u64
-            }
+            push_u32_le(mut eo_bytes, ep_indices.len().to_u32())
         }
         let bv_eo = push_view(mut bin, mut views, eo_bytes.view_of(), 0u32, 0u32)
         let acc_eo = accessors.len()
-        accessors.push("{\"bufferView\":$bv_eo,\"componentType\":$GLB_COMP_UINT,\"count\":${kept_edges + 1u64},\"type\":\"SCALAR\"}")
+        accessors.push("{\"bufferView\":$bv_eo,\"componentType\":$GLB_COMP_UINT,\"count\":${ne_snap + 1u64},\"type\":\"SCALAR\"}")
         feat_fields.push("\"edgeOffsets\":$acc_eo")
 
         let small_v = vcount < 65536u64
