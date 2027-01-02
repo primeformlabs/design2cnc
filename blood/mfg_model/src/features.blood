@@ -1260,6 +1260,8 @@ pub fn extract_pockets(t0: d2cnc_mfg_model.tier0.Tier0Model) -> Vec<PocketFeatur
             let walls: Vec<d2cnc_brep_core.topo.FaceId> = []
             let min_r: Option<f64> = .None
             let all_cyl = true
+            let has_planar_wall = false
+            let has_concave_cyl = false
             let total_cyl_span = 0.0
             let max_depth = 0.0
             let wall_union_bb = d2cnc_brep_core.geom.BBox3.empty()
@@ -1280,7 +1282,11 @@ pub fn extract_pockets(t0: d2cnc_mfg_model.tier0.Tier0Model) -> Vec<PocketFeatur
                         let (w_lo, w_hi) = d2cnc_mfg_model.tier0.project_bbox(wf.bbox, f.outward_normal)
                         let span = w_hi - w_lo
                         if span > max_depth { max_depth = span }
+                        if wf.kind == .Plane {
+                            has_planar_wall = true
+                        }
                         if wf.kind == .Cylinder && wf.is_concave {
+                            has_concave_cyl = true
                             total_cyl_span += wf.angular_span_deg
                             if min_r is .Some(prev) {
                                 if wf.radius_mm < prev { min_r = .Some(wf.radius_mm) }
@@ -1325,10 +1331,18 @@ pub fn extract_pockets(t0: d2cnc_mfg_model.tier0.Tier0Model) -> Vec<PocketFeatur
             if !recesses_in {
                 continue
             }
+            let (width_mm, length_mm) = loop_obb_spans_2d(snap, li, f.outward_normal, wall_union_bb)
+            // Skip circular coaxial threaded bores whose walls are concave cylinders + helical thread faces (zero planar walls).
+            if !has_planar_wall && has_concave_cyl {
+                let min_sp = std.f64.min(width_mm, length_mm)
+                let max_sp = std.f64.max(width_mm, length_mm)
+                if max_sp > 1e-6 && (min_sp / max_sp) >= 0.85 {
+                    continue
+                }
+            }
             for wf_id in walls {
                 seen_walls.push(wf_id.idx)
             }
-            let (width_mm, length_mm) = loop_obb_spans_2d(snap, li, f.outward_normal, wall_union_bb)
             pockets.push(PocketFeature {
                 id: next_id,
                 floor_face: f.face_id,
