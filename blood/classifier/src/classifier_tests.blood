@@ -360,3 +360,78 @@ test "synthetic_three_way_corner_step_not_enclosed_pocket" {
     assert !has_feature(report, .DeepNarrowCavity)
     assert report.edm.deep_narrow_cavity_count == 0u32
 }
+
+test "synthetic_sharp_crease_88deg_l_bracket_with_bend_seam_cutout_has_single_bend_and_no_pockets" {
+    // Regression test for d2o#2366 (C41_Inner_angle_plate_bent):
+    // 2 mm sheet L-bracket with a sharp zero-radius 88-deg bend (66 mm bend length),
+    // 77 mm and 59 mm legs, a 30 mm rectangular cutout terminating at the bend seam,
+    // and mounting holes. Must detect exactly 1 bend (~88 deg, ~66 mm) and 0 blind pockets.
+    let rad88 = 88.0 * std.f64.PI / 180.0
+    let c88 = std.f64.cos(rad88)
+    let s88 = std.f64.sin(rad88)
+    let t = 2.0
+    let l1 = 77.0
+    let l2 = 59.0
+    // Outer corner at (0, 0), leg 1 along +X, leg 2 at 88 deg from +X (inside angle 92 deg -> bend angle 88 deg).
+    // Wait: bend angle 88 deg means leg 2 normal is rotated 88 deg from leg 1 normal (interior angle 92 deg).
+    let leg2_dir_x = -c88
+    let leg2_dir_y = s88
+    // Inward normal of leg 2 (pointing toward +X side): (s88, c88)
+    let p_outer_0 = d2cnc_brep_core.geom.Pt2.new(0.0, 0.0)
+    let p_outer_1 = d2cnc_brep_core.geom.Pt2.new(l1, 0.0)
+    let p_inner_1 = d2cnc_brep_core.geom.Pt2.new(l1, t)
+    // Inner crease intersection of y = t and line offset +t from leg 2:
+    // x * s88 + y * c88 = t  =>  x = (t - t * c88) / s88
+    let ix = (t - t * c88) / s88
+    let p_inner_0 = d2cnc_brep_core.geom.Pt2.new(ix, t)
+    let p_inner_2 = d2cnc_brep_core.geom.Pt2.new(ix + leg2_dir_x * (l2 - t), t + leg2_dir_y * (l2 - t))
+    let p_outer_2 = d2cnc_brep_core.geom.Pt2.new(leg2_dir_x * l2, leg2_dir_y * l2)
+
+    let segs: Vec<d2cnc_brep_core.build.ProfileSeg2> = [
+        .LineSeg2 { p0: p_outer_0, p1: p_outer_1 },
+        .LineSeg2 { p0: p_outer_1, p1: p_inner_1 },
+        .LineSeg2 { p0: p_inner_1, p1: p_inner_0 },
+        .LineSeg2 { p0: p_inner_0, p1: p_inner_2 },
+        .LineSeg2 { p0: p_inner_2, p1: p_outer_2 },
+        .LineSeg2 { p0: p_outer_2, p1: p_outer_0 },
+    ]
+    let wire = d2cnc_brep_core.build.ProfileWire2 { segments: segs, closed: true }
+    let .Ok(plane) = d2cnc_brep_core.geom.Frame3.from_origin_z_x(
+        d2cnc_brep_core.geom.Pt3.origin(),
+        d2cnc_brep_core.geom.Vec3.neg(d2cnc_brep_core.geom.Vec3.unit_y()),
+        d2cnc_brep_core.geom.Vec3.unit_x(),
+    ) else {
+        assert false
+        return
+    }
+    let .Ok(raw_bracket) = d2cnc_brep_core.build.make_prism(
+        plane,
+        wire,
+        [],
+        d2cnc_brep_core.geom.Vec3.new(0.0, 66.0, 0.0),
+    ) else {
+        assert false
+        return
+    }
+    let bracket = validate_closed(move raw_bracket)
+    // Cut a 30 mm rectangular notch terminating at the bend seam (y in [18, 48], x in [0, 30], z in [-5, 10])
+    let seam_cutout = make_box_at(-2.0, 18.0, -5.0, 32.0, 30.0, 15.0)
+    bracket = bool_op(bracket, seam_cutout, .Cut)
+    // Add two mounting holes on leg 1
+    let h1 = make_cyl_z(55.0, 15.0, -2.0, 3.0, 6.0)
+    let h2 = make_cyl_z(55.0, 50.0, -2.0, 3.0, 6.0)
+    bracket = bool_op(bracket, h1, .Cut)
+    bracket = bool_op(bracket, h2, .Cut)
+
+    let report = classify_brep(bracket)
+    assert report.family == .SheetMetal
+    assert report.sheet_bend_count == 1u32
+    let .Some(t_det) = report.sheet_thickness_mm else {
+        assert false
+        return
+    }
+    assert approx(t_det, 2.0, 0.05)
+    assert !has_feature(report, .Pocket)
+    assert !has_feature(report, .OpenPocket)
+    assert has_feature(report, .SheetBend)
+}
