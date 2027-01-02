@@ -173,6 +173,128 @@ priv fn contour_signature(c: d2cnc_milling_cam.types.Contour2D) -> str {
     sig
 }
 
+priv fn dsl_flip_rot(flip_mode: str) -> [[i8; 3]; 3] {
+    match flip_mode {
+        "none" => [[1i8, 0i8, 0i8], [0i8, 1i8, 0i8], [0i8, 0i8, 1i8]]
+        "flip_front_to_back" => [[1i8, 0i8, 0i8], [0i8, -1i8, 0i8], [0i8, 0i8, -1i8]]
+        "flip_left_to_right" => [[-1i8, 0i8, 0i8], [0i8, 1i8, 0i8], [0i8, 0i8, -1i8]]
+        "stand_right_up" => [[0i8, 0i8, 1i8], [0i8, 1i8, 0i8], [-1i8, 0i8, 0i8]]
+        "stand_left_up" => [[0i8, 0i8, -1i8], [0i8, 1i8, 0i8], [1i8, 0i8, 0i8]]
+        "stand_front_up" => [[1i8, 0i8, 0i8], [0i8, 0i8, -1i8], [0i8, 1i8, 0i8]]
+        "stand_back_up" => [[1i8, 0i8, 0i8], [0i8, 0i8, 1i8], [0i8, -1i8, 0i8]]
+        "turn_90_cw" => [[0i8, -1i8, 0i8], [1i8, 0i8, 0i8], [0i8, 0i8, 1i8]]
+        "turn_90_ccw" => [[0i8, 1i8, 0i8], [-1i8, 0i8, 0i8], [0i8, 0i8, 1i8]]
+        "turn_180" => [[-1i8, 0i8, 0i8], [0i8, -1i8, 0i8], [0i8, 0i8, 1i8]]
+        _ => [[1i8, 0i8, 0i8], [0i8, 1i8, 0i8], [0i8, 0i8, 1i8]]
+    }
+}
+
+priv fn dsl_mat3_mul(a: [[i8; 3]; 3], b: [[i8; 3]; 3]) -> [[i8; 3]; 3] {
+    let out = [[0i8, 0i8, 0i8], [0i8, 0i8, 0i8], [0i8, 0i8, 0i8]]
+    for r in 0..3 {
+        for c in 0..3 {
+            out[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c]
+        }
+    }
+    out
+}
+
+priv fn dsl_mat3_eq(a: [[i8; 3]; 3], b: [[i8; 3]; 3]) -> bool {
+    for r in 0..3 {
+        for c in 0..3 {
+            if a[r][c] != b[r][c] { return false }
+        }
+    }
+    true
+}
+
+priv fn dsl_canonical_rot_for_axis(axis_tok: str) -> [[i8; 3]; 3] {
+    match axis_tok {
+        "-Z" => dsl_flip_rot("flip_front_to_back")
+        "+X" => dsl_flip_rot("stand_right_up")
+        "-X" => dsl_flip_rot("stand_left_up")
+        "+Y" => dsl_flip_rot("stand_back_up")
+        "-Y" => dsl_flip_rot("stand_front_up")
+        _ => dsl_flip_rot("none")
+    }
+}
+
+priv fn dsl_find_chained_flip(
+    prev_rot: [[i8; 3]; 3],
+    target_axis: str,
+) -> (str, [[i8; 3]; 3], [i8; 4]) {
+    let r_canon = dsl_canonical_rot_for_axis(target_axis)
+    let tgt_z: [i8; 3] = [r_canon[0][2], r_canon[1][2], r_canon[2][2]]
+    let modes: [str; 10] = [
+        "none",
+        "flip_front_to_back",
+        "flip_left_to_right",
+        "stand_right_up",
+        "stand_left_up",
+        "stand_front_up",
+        "stand_back_up",
+        "turn_90_cw",
+        "turn_90_ccw",
+        "turn_180",
+    ]
+    let chosen_flip = "none"
+    let chosen_rot = r_canon
+    let found_any = false
+    for m in modes {
+        let cand = dsl_mat3_mul(prev_rot, dsl_flip_rot(m))
+        if cand[0][2] == tgt_z[0] && cand[1][2] == tgt_z[1] && cand[2][2] == tgt_z[2] {
+            if dsl_mat3_eq(cand, r_canon) {
+                return (m.clone(), cand, [1i8, 0i8, 0i8, 1i8])
+            }
+            if !found_any {
+                chosen_flip = m.clone()
+                chosen_rot = cand
+                found_any = true
+            }
+        }
+    }
+    // M = chosen_rot^T * r_canon (upper-left 2x2 maps canonical (x,y) -> actual setup (x,y))
+    let m00 = chosen_rot[0][0] * r_canon[0][0] + chosen_rot[1][0] * r_canon[1][0] + chosen_rot[2][0] * r_canon[2][0]
+    let m01 = chosen_rot[0][0] * r_canon[0][1] + chosen_rot[1][0] * r_canon[1][1] + chosen_rot[2][0] * r_canon[2][1]
+    let m10 = chosen_rot[0][1] * r_canon[0][0] + chosen_rot[1][1] * r_canon[1][0] + chosen_rot[2][1] * r_canon[2][0]
+    let m11 = chosen_rot[0][1] * r_canon[0][1] + chosen_rot[1][1] * r_canon[1][1] + chosen_rot[2][1] * r_canon[2][1]
+    (chosen_flip, chosen_rot, [m00, m01, m10, m11])
+}
+
+priv fn dsl_apply_m2_pt(p: d2cnc_brep_core.geom.Pt2, m2: [i8; 4]) -> d2cnc_brep_core.geom.Pt2 {
+    d2cnc_brep_core.geom.Pt2.new(
+        m2[0].to_f64() * p.x + m2[1].to_f64() * p.y,
+        m2[2].to_f64() * p.x + m2[3].to_f64() * p.y,
+    )
+}
+
+priv fn dsl_apply_m2_contour(
+    c: d2cnc_milling_cam.types.Contour2D,
+    m2: [i8; 4],
+) -> d2cnc_milling_cam.types.Contour2D {
+    let pts: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(c.points.len())
+    for p in c.points {
+        pts.push(dsl_apply_m2_pt(p, m2))
+    }
+    d2cnc_milling_cam.types.Contour2D { points: pts, closed: c.closed }
+}
+
+priv fn dsl_setup_axis_tok(ad: d2cnc_brep_core.geom.Vec3, si: u64) -> str {
+    if ad.x > 0.5 {
+        "+X"
+    } else if ad.x < -0.5 {
+        "-X"
+    } else if ad.y > 0.5 {
+        "+Y"
+    } else if ad.y < -0.5 {
+        "-Y"
+    } else if ad.z < -0.5 || si > 0 {
+        "-Z"
+    } else {
+        "+Z"
+    }
+}
+
 priv fn render_polygon_points(pts: [d2cnc_brep_core.geom.Pt2]) -> str {
     let out = "["
     for i in 0..pts.len() {
@@ -298,24 +420,89 @@ pub fn render_milling_clearnc_with_crib(
     let stock_hx = std.f64.max(plan.stock.dx_mm * 0.5, 1.0)
     let stock_hy = std.f64.max(plan.stock.dy_mm * 0.5, 1.0)
 
-    for st in plan.setups {
+    // Pre-compute sequential setup carry-over (`from_setup: si`, exact canonical `flip`,
+    // and exact 2D in-plane rotation `M = R_actual^T * R_canon`) so ClearNC carries every
+    // setup's machined IPW strictly sequentially (`1 -> 2 -> 3 -> ...`) instead of dropping
+    // intermediate side setups.
+    let setup_from: Vec<u64> = []
+    let setup_flip: Vec<str> = []
+    let setup_m2: Vec<[i8; 4]> = []
+    let cur_rot = dsl_flip_rot("none")
+    for si in 0..plan.setups.len() {
+        let axis_tok_i = dsl_setup_axis_tok(plan.setups[si].access_dir, si)
+        if si == 0 {
+            cur_rot = dsl_canonical_rot_for_axis(axis_tok_i)
+            setup_from.push(0u64)
+            setup_flip.push("none")
+            setup_m2.push([1i8, 0i8, 0i8, 1i8])
+        } else {
+            let (fl, next_rot, m2) = dsl_find_chained_flip(cur_rot, axis_tok_i)
+            cur_rot = next_rot
+            setup_from.push(si)
+            setup_flip.push(fl)
+            setup_m2.push(m2)
+        }
+    }
+
+    for si in 0..plan.setups.len() {
+        let st = plan.setups[si]
+        let m2 = setup_m2[si]
         for op in st.ops {
             let needs_contour = match op.kind {
                 .LevelRough | .PocketRough | .PocketFinish | .OuterProfile | .SlotMill | .Chamfer => true
                 _ => false
             }
-            if !needs_contour { continue }
-            for ci in 0..op.contours.len() {
-                let c = op.contours[ci]
-                if c.points.len() < 3 { continue }
-                let sig = contour_signature(c)
-                if find_str_index(contour_sigs.view_of(), sig).is_none() {
-                    let c_name = "c_${contour_sigs.len() + 1}"
-                    contour_sigs.push(sig)
-                    contour_names.push(c_name.clone())
-                    contour_decls.push(
-                        "contour ${c_name} {\n  polygon points: ${render_polygon_points(c.points.view_of())}\n}\n"
-                    )
+            if needs_contour {
+                for ci in 0..op.contours.len() {
+                    let c = dsl_apply_m2_contour(op.contours[ci], m2)
+                    if c.points.len() < 3 { continue }
+                    let sig = contour_signature(c)
+                    if find_str_index(contour_sigs.view_of(), sig).is_none() {
+                        let c_name = "c_${contour_sigs.len() + 1}"
+                        contour_sigs.push(sig)
+                        contour_names.push(c_name.clone())
+                        contour_decls.push(
+                            "contour ${c_name} {\n  polygon points: ${render_polygon_points(c.points.view_of())}\n}\n"
+                        )
+                    }
+                }
+                for ii in 0..op.island_contours.len() {
+                    let ic = dsl_apply_m2_contour(op.island_contours[ii], m2)
+                    if ic.points.len() < 3 { continue }
+                    let sig = contour_signature(ic)
+                    if find_str_index(contour_sigs.view_of(), sig).is_none() {
+                        let c_name = "c_${contour_sigs.len() + 1}"
+                        contour_sigs.push(sig)
+                        contour_names.push(c_name.clone())
+                        contour_decls.push(
+                            "contour ${c_name} {\n  polygon points: ${render_polygon_points(ic.points.view_of())}\n}\n"
+                        )
+                    }
+                }
+            } else if op.kind == .HelicalBore || op.kind == .Counterbore {
+                let raw_dia = if op.kind == .Counterbore && op.hole_secondary_dia_mm > 0.0 {
+                    op.hole_secondary_dia_mm
+                } else {
+                    op.hole_diameter_mm
+                }
+                let circ_dia = std.f64.max(raw_dia, op.tool_diameter_mm + 0.5)
+                let hcs: Vec<d2cnc_brep_core.geom.Pt2> = if op.hole_centers.is_empty() {
+                    [d2cnc_brep_core.geom.Pt2.new(0.0, 0.0)]
+                } else {
+                    let tmp: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(op.hole_centers.len())
+                    for p in op.hole_centers { tmp.push(dsl_apply_m2_pt(p, m2)) }
+                    tmp
+                }
+                for hc in hcs {
+                    let sig = "CIR:${fmt_num(hc.x)},${fmt_num(hc.y)}:${fmt_num(circ_dia)}"
+                    if find_str_index(contour_sigs.view_of(), sig).is_none() {
+                        let c_name = "c_${contour_sigs.len() + 1}"
+                        contour_sigs.push(sig)
+                        contour_names.push(c_name.clone())
+                        contour_decls.push(
+                            "contour ${c_name} {\n  circle center: (${fmt_num(hc.x)}mm, ${fmt_num(hc.y)}mm), dia: ${fmt_num(circ_dia)}mm\n}\n"
+                        )
+                    }
                 }
             }
         }
@@ -411,17 +598,13 @@ pub fn render_milling_clearnc_with_crib(
         } else {
             "+Z"
         }
-        let flip_tok = if is_pos_x {
-            "stand_right_up"
-        } else if is_neg_x {
-            "stand_left_up"
-        } else if is_pos_y {
-            "stand_back_up"
-        } else if is_neg_y {
-            "stand_front_up"
-        } else {
+        let from_setup_num = setup_from[si]
+        let flip_tok = if is_neg_z && from_setup_num == 1 && setup_flip[si] == "flip_front_to_back" {
             "180deg_about_x"
+        } else {
+            setup_flip[si].clone()
         }
+        let m2 = setup_m2[si]
         let setup_title = if is_pos_x {
             "Op ${si + 1} - +X Side (${st.datum_code})"
         } else if is_neg_x {
@@ -484,6 +667,8 @@ pub fn render_milling_clearnc_with_crib(
         let grip_z = std.f64.max(st.workholding.grip_height_mm, 3.0)
         let thin_part = part_h < 5.0
         let max_jaw_top = -std.f64.min(std.f64.max(part_h * 0.35, 1.5), 4.0)
+        let is_turn_mill_blank = plan.stock.is_turned_blank
+            || (plan.stock.top_allowance_mm <= 0.01 && plan.stock.bottom_grip_mm <= 0.01)
         let jaw_top_z = if is_side {
             let safe_jaw_top = -(-min_cut_z + 2.5)
             let j = std.f64.min(max_jaw_top, safe_jaw_top)
@@ -496,6 +681,11 @@ pub fn render_milling_clearnc_with_crib(
             let min_jaw_top = -std.f64.max(part_h - 3.0, std.f64.min(part_h * 0.65, 2.0))
             let clamped = if j < min_jaw_top { min_jaw_top } else { j }
             std.f64.min(clamped, -1.0)
+        } else if is_turn_mill_blank {
+            let raw_j = -(std.f64.max(part_h - grip_z * 0.5, -min_cut_z + 2.2))
+            let deepest_allowed = -(part_h - 0.5)
+            let j = std.f64.max(raw_j, deepest_allowed)
+            std.f64.min(j, max_jaw_top)
         } else {
             let raw_j = -(std.f64.max(part_h - grip_z * 0.5, -min_cut_z + 1.5))
             let deepest_allowed = -(sz - plan.stock.top_allowance_mm - 3.0)
@@ -510,13 +700,12 @@ pub fn render_milling_clearnc_with_crib(
         let retract_z = std.f64.max(st.workholding.z_clearance_mm + 12.0, 25.0)
         let clearance_z = std.f64.max(std.f64.min(st.workholding.z_clearance_mm, 5.0), 2.0)
 
-        let is_turn_mill_blank = plan.stock.top_allowance_mm <= 0.01 && plan.stock.bottom_grip_mm <= 0.01
         let base_wh_type = if is_turn_mill_blank { "soft_jaws" } else { "vise" }
         out.push("\nsetup \"${setup_title}\" (axis: ${axis_tok}) {\n")
         out.push("  workholding {\n")
         if is_side {
             out.push("    type:       ${base_wh_type}\n")
-            out.push("    from_setup: 1\n")
+            out.push("    from_setup: ${from_setup_num}\n")
             out.push("    flip:       \"${flip_tok}\"\n")
             out.push("    grip_z:     ${fmt_num(eff_grip_z)}mm\n")
             out.push("    jaw_top_z:  ${fmt_num(jaw_top_z)}mm\n")
@@ -532,7 +721,7 @@ pub fn render_milling_clearnc_with_crib(
                 .SoftJaws => {
                     if is_neg_z {
                         out.push("    type:            ${base_wh_type}\n")
-                        out.push("    from_setup:      1\n")
+                        out.push("    from_setup:      ${from_setup_num}\n")
                         out.push("    flip:            \"${flip_tok}\"\n")
                         if !has_through_drill {
                             out.push("    parallels_top_z: ${fmt_num(-part_h)}mm\n")
@@ -548,7 +737,7 @@ pub fn render_milling_clearnc_with_crib(
                 .HardJaws => {
                     if is_neg_z {
                         out.push("    type:            ${base_wh_type}\n")
-                        out.push("    from_setup:      1\n")
+                        out.push("    from_setup:      ${from_setup_num}\n")
                         out.push("    flip:            \"${flip_tok}\"\n")
                         if !has_through_drill {
                             out.push("    parallels_top_z: ${fmt_num(-part_h)}mm\n")
@@ -598,10 +787,14 @@ pub fn render_milling_clearnc_with_crib(
 
             let primary_contour = fallback_contour_name.clone()
             if !op.contours.is_empty() && op.contours[0].points.len() >= 3 {
-                let sig = contour_signature(op.contours[0])
+                let sig = contour_signature(dsl_apply_m2_contour(op.contours[0], m2))
                 if find_str_index(contour_sigs.view_of(), sig) is .Some(cidx) {
                     primary_contour = contour_names[cidx].clone()
                 }
+            }
+            let xform_holes: Vec<d2cnc_brep_core.geom.Pt2> = Vec.with_capacity(op.hole_centers.len())
+            for hp in op.hole_centers {
+                xform_holes.push(dsl_apply_m2_pt(hp, m2))
             }
 
             if op.kind == .OuterProfile && jaw_top_z + 2.1 >= z_top - 0.1 {
@@ -641,9 +834,27 @@ pub fn render_milling_clearnc_with_crib(
                     if op.kind == .LevelRough && z_bot < cleared_z_min {
                         cleared_z_min = z_bot
                     }
+                    let isl_names: Vec<str> = []
+                    for ii in 0..op.island_contours.len() {
+                        let ic = dsl_apply_m2_contour(op.island_contours[ii], m2)
+                        if ic.points.len() < 3 { continue }
+                        let isig = contour_signature(ic)
+                        if find_str_index(contour_sigs.view_of(), isig) is .Some(icidx) {
+                            isl_names.push(contour_names[icidx].clone())
+                        }
+                    }
                     out.push("    pocket {\n")
                     out.push("      tool:      ${t_name}\n")
                     out.push("      boundary:  ${primary_contour}\n")
+                    if !isl_names.is_empty() {
+                        let isl_list = "["
+                        for ini in 0..isl_names.len() {
+                            if ini > 0 { isl_list.push(", ") }
+                            isl_list.push(isl_names[ini])
+                        }
+                        isl_list.push("]")
+                        out.push("      islands:   ${isl_list}\n")
+                    }
                     out.push("      z_top:     ${fmt_num(eff_z_top)}mm\n")
                     out.push("      z_bottom:  ${fmt_num(z_bot)}mm\n")
                     out.push("      step_down: ${fmt_num(eff_sd)}mm\n")
@@ -672,7 +883,11 @@ pub fn render_milling_clearnc_with_crib(
                     out.push("    }\n")
                 }
                 .OuterProfile => {
-                    let safe_prof_bot = std.f64.max(z_bot, jaw_top_z + 2.1)
+                    let safe_prof_bot = if is_turn_mill_blank {
+                        std.f64.max(z_bot, jaw_top_z + 0.5)
+                    } else {
+                        std.f64.max(z_bot, jaw_top_z + 2.1)
+                    }
                     let eff_bot = if safe_prof_bot < z_top - 0.05 { safe_prof_bot } else { z_top - 0.1 }
                     let eff_sd = std.f64.clamp(sd, 0.1, std.f64.max(z_top - eff_bot, 0.1))
                     out.push("    profile_outside {\n")
@@ -688,10 +903,10 @@ pub fn render_milling_clearnc_with_crib(
                     out.push("    }\n")
                 }
                 .SpotDrill => {
-                    let pts_s = if op.hole_centers.is_empty() {
+                    let pts_s = if xform_holes.is_empty() {
                         "[(0mm, 0mm)]"
                     } else {
-                        render_polygon_points(op.hole_centers.view_of())
+                        render_polygon_points(xform_holes.view_of())
                     }
                     let spot_depth = if min_drill_dia < 500.0 {
                         std.f64.min(depth, std.f64.max(min_drill_dia * 0.35, 0.4))
@@ -709,10 +924,10 @@ pub fn render_milling_clearnc_with_crib(
                     out.push("    }\n")
                 }
                 .Drill => {
-                    let pts_s = if op.hole_centers.is_empty() {
+                    let pts_s = if xform_holes.is_empty() {
                         "[(0mm, 0mm)]"
                     } else {
-                        render_polygon_points(op.hole_centers.view_of())
+                        render_polygon_points(xform_holes.view_of())
                     }
                     let eff_z_top = if is_side && z_top < -0.5 { 0.0 } else { z_top }
                     let eff_depth = if is_side && z_top < -0.5 { depth + (-z_top) } else { depth }
@@ -727,10 +942,10 @@ pub fn render_milling_clearnc_with_crib(
                     out.push("    }\n")
                 }
                 .PeckDrill => {
-                    let pts_s = if op.hole_centers.is_empty() {
+                    let pts_s = if xform_holes.is_empty() {
                         "[(0mm, 0mm)]"
                     } else {
-                        render_polygon_points(op.hole_centers.view_of())
+                        render_polygon_points(xform_holes.view_of())
                     }
                     let eff_z_top = if is_side && z_top < -0.5 { 0.0 } else { z_top }
                     let eff_depth = if is_side && z_top < -0.5 { depth + (-z_top) } else { depth }
@@ -747,25 +962,32 @@ pub fn render_milling_clearnc_with_crib(
                     out.push("    }\n")
                 }
                 .HelicalBore => {
-                    let pts_s = if op.hole_centers.is_empty() {
-                        "[(0mm, 0mm)]"
-                    } else {
-                        render_polygon_points(op.hole_centers.view_of())
-                    }
                     let target_dia = std.f64.max(op.hole_diameter_mm, op.tool_diameter_mm + 0.5)
                     let step_d = std.f64.clamp(op.stepdown_mm, 0.25, std.f64.max(op.tool_diameter_mm * 0.5, 0.5))
-                    out.push("    circle_mill {\n")
-                    out.push("      tool:      ${t_name}\n")
-                    out.push("      at:        ${pts_s}\n")
-                    out.push("      dia:       ${fmt_num(target_dia)}mm\n")
-                    out.push("      z_top:     ${fmt_num(z_top)}mm\n")
-                    out.push("      depth:     ${fmt_num(depth)}mm\n")
-                    out.push("      step_down: ${fmt_num(step_d)}mm\n")
-                    out.push("      comp_mode: cam\n")
-                    out.push("      speed:     ${rpm_s} rpm\n")
-                    out.push("      feed:      ${feed_s} mm/min\n")
-                    out.push("      coolant:   flood\n")
-                    out.push("    }\n")
+                    let hcs: Vec<d2cnc_brep_core.geom.Pt2> = if xform_holes.is_empty() {
+                        [d2cnc_brep_core.geom.Pt2.new(0.0, 0.0)]
+                    } else {
+                        xform_holes.clone()
+                    }
+                    for hci in 0..hcs.len() {
+                        let hc = hcs[hci]
+                        let csig = "CIR:${fmt_num(hc.x)},${fmt_num(hc.y)}:${fmt_num(target_dia)}"
+                        let cname = match find_str_index(contour_sigs.view_of(), csig) {
+                            .Some(ci) => contour_names[ci].clone()
+                            .None => primary_contour.clone()
+                        }
+                        out.push("    pocket {\n")
+                        out.push("      tool:      ${t_name}\n")
+                        out.push("      boundary:  ${cname}\n")
+                        out.push("      z_top:     ${fmt_num(z_top)}mm\n")
+                        out.push("      z_bottom:  ${fmt_num(z_bot)}mm\n")
+                        out.push("      step_down: ${fmt_num(step_d)}mm\n")
+                        out.push("      step_over: 45%\n")
+                        out.push("      speed:     ${rpm_s} rpm\n")
+                        out.push("      feed:      ${feed_s} mm/min\n")
+                        out.push("      coolant:   flood\n")
+                        out.push("    }\n")
+                    }
                 }
                 .Chamfer => {
                     out.push("    edge_break {\n")
@@ -780,10 +1002,10 @@ pub fn render_milling_clearnc_with_crib(
                     out.push("    }\n")
                 }
                 .Countersink => {
-                    let pts_s = if op.hole_centers.is_empty() {
+                    let pts_s = if xform_holes.is_empty() {
                         "[(0mm, 0mm)]"
                     } else {
-                        render_polygon_points(op.hole_centers.view_of())
+                        render_polygon_points(xform_holes.view_of())
                     }
                     let h_dia = std.f64.max(op.hole_diameter_mm, 0.5)
                     let cs_dia = if op.hole_secondary_dia_mm > h_dia + 0.3 {
@@ -803,34 +1025,41 @@ pub fn render_milling_clearnc_with_crib(
                     out.push("    }\n")
                 }
                 .Counterbore => {
-                    let pts_s = if op.hole_centers.is_empty() {
-                        "[(0mm, 0mm)]"
-                    } else {
-                        render_polygon_points(op.hole_centers.view_of())
-                    }
                     let cb_dia = std.f64.max(
                         if op.hole_secondary_dia_mm > 0.0 { op.hole_secondary_dia_mm } else { op.hole_diameter_mm },
                         op.tool_diameter_mm + 0.5,
                     )
                     let step_d = std.f64.clamp(op.stepdown_mm, 0.25, std.f64.max(op.tool_diameter_mm * 0.5, 0.5))
-                    out.push("    circle_mill {\n")
-                    out.push("      tool:      ${t_name}\n")
-                    out.push("      at:        ${pts_s}\n")
-                    out.push("      dia:       ${fmt_num(cb_dia)}mm\n")
-                    out.push("      z_top:     ${fmt_num(z_top)}mm\n")
-                    out.push("      depth:     ${fmt_num(depth)}mm\n")
-                    out.push("      step_down: ${fmt_num(step_d)}mm\n")
-                    out.push("      comp_mode: cam\n")
-                    out.push("      speed:     ${rpm_s} rpm\n")
-                    out.push("      feed:      ${feed_s} mm/min\n")
-                    out.push("      coolant:   flood\n")
-                    out.push("    }\n")
+                    let hcs: Vec<d2cnc_brep_core.geom.Pt2> = if xform_holes.is_empty() {
+                        [d2cnc_brep_core.geom.Pt2.new(0.0, 0.0)]
+                    } else {
+                        xform_holes.clone()
+                    }
+                    for hci in 0..hcs.len() {
+                        let hc = hcs[hci]
+                        let csig = "CIR:${fmt_num(hc.x)},${fmt_num(hc.y)}:${fmt_num(cb_dia)}"
+                        let cname = match find_str_index(contour_sigs.view_of(), csig) {
+                            .Some(ci) => contour_names[ci].clone()
+                            .None => primary_contour.clone()
+                        }
+                        out.push("    pocket {\n")
+                        out.push("      tool:      ${t_name}\n")
+                        out.push("      boundary:  ${cname}\n")
+                        out.push("      z_top:     ${fmt_num(z_top)}mm\n")
+                        out.push("      z_bottom:  ${fmt_num(z_bot)}mm\n")
+                        out.push("      step_down: ${fmt_num(step_d)}mm\n")
+                        out.push("      step_over: 45%\n")
+                        out.push("      speed:     ${rpm_s} rpm\n")
+                        out.push("      feed:      ${feed_s} mm/min\n")
+                        out.push("      coolant:   flood\n")
+                        out.push("    }\n")
+                    }
                 }
                 .Tap => {
-                    let pts_s = if op.hole_centers.is_empty() {
+                    let pts_s = if xform_holes.is_empty() {
                         "[(0mm, 0mm)]"
                     } else {
-                        render_polygon_points(op.hole_centers.view_of())
+                        render_polygon_points(xform_holes.view_of())
                     }
                     out.push("    tap {\n")
                     out.push("      tool:    ${t_name}\n")

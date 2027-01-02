@@ -217,7 +217,7 @@ Usage:
   d2cnc_cli export-stl <file.step> <out.stl> [--deflection <mm>]
   d2cnc_cli mesh <file.step> [--deflection <mm>]
   d2cnc_cli section <file.step> [--z <mm>] [--body-index <n>]
-  d2cnc_cli compile <file.step> [--material <aluminum|steel|...>] [--controller <id>] [--process <auto|lathe|mill_3axis>] [--body-index <n>] [--cnc-only]
+  d2cnc_cli compile <file.step> [--material <aluminum|steel|...>] [--controller <id>] [--process <auto|lathe|mill_3axis|turn_mill_stage2>] [--from-turned-blank] [--body-index <n>] [--cnc-only]
   d2cnc_cli defeature-plan <file.step> [--radial-allowance <mm>] [--axial-allowance <mm>]
   d2cnc_cli defeature-cam <file.step> [--material <mat>] [--machine <auto|mill_turn|mill_5axis|mill_3axis|lathe>] [--radial-allowance <mm>] [--axial-allowance <mm>] [--cnc-only]
   d2cnc_cli audit-request <file.step> [--machine <auto|mill_turn|...>] [--axial-allowance <mm>] [--mesh-cache <file>]
@@ -928,6 +928,7 @@ priv struct CompileOpts {
     process: str
     cnc_only: bool
     body_index: u64 = 0u64
+    from_turned_blank: bool = false
 }
 
 priv fn run_compile(opts: CompileOpts) -> (u8, str) {
@@ -941,6 +942,7 @@ priv fn run_compile(opts: CompileOpts) -> (u8, str) {
         include_cad_mesh: false,
         mesh_deflection_mm: 0.25,
         body_index: opts.body_index,
+        from_turned_blank: opts.from_turned_blank,
     }
     let req_json = std.json.encode(req)
     let resp_json = d2cnc_clearnc.pipeline.eval_step_to_nc_json(opts.step_src, req_json)
@@ -1746,6 +1748,44 @@ priv fn run_defeature_cam(opts: DefeatureCamCliOpts) -> (u8, str) {
     let cam_res = match d2cnc_defeature_cam.reverse_cam.synthesize_reverse_cam(plan, rev_opts) {
         .Ok(r) => move r,
         .Err(err) => { return err_out(1u8, format_cad_error(err)) },
+    }
+    // When `mill_turn` on a cylindrical blank drops significant prismatic cavity volume
+    // (e.g. deep axial pockets, crescent reliefs, boss flats, and 4-sided cross-holes that
+    // reverse-order cylindrical unwrapping could not cover), synthesize a unified single-setup
+    // `integrex_mill_turn_bc` program combining exact Lathe OD turning with blank-aware Milling.
+    if (rev_opts.machine_flavor == "mill_turn" || cam_res.machine_flavor == "mill_turn")
+        && plan.stock.kind == "cylinder"
+    {
+        let target_rem = std.f64.max(plan.stock.stock_volume_mm3 - plan.stock.part_volume_mm3, 0.0)
+        let cav_plan_vol: f64 = 0.0
+        for st_p in plan.steps {
+            if st_p.operator_kind == "cavity_envelope_fill" {
+                cav_plan_vol += st_p.delta_volume_mm3
+            }
+        }
+        let cav_emit_vol: f64 = 0.0
+        for st_c in cam_res.cam_steps {
+            if st_c.operation_kind != "face"
+                && st_c.operation_kind != "turn_rough"
+                && st_c.operation_kind != "turn_finish"
+                && st_c.operation_kind != "part_off"
+                && st_c.operation_kind != "groove"
+            {
+                cav_emit_vol += st_c.volume_removed_mm3
+            }
+        }
+        if target_rem > 100.0 && cav_plan_vol >= 0.30 * target_rem && cav_emit_vol < 0.65 * cav_plan_vol {
+            if d2cnc_clearnc.pipeline.compile_hybrid_mill_turn_from_brep(
+                body.brep,
+                rev_opts.part_name.clone(),
+                rev_opts.material.clone(),
+                mut fuel,
+            ) is .Some(hybrid_cnc) {
+                cam_res.clearnc_source = hybrid_cnc
+                cam_res.machine_flavor = "mill_turn"
+                cam_res.kinematics = "integrex_mill_turn_bc"
+            }
+        }
     }
     if opts.cnc_only {
         return (0u8, "${cam_res.clearnc_source}")
@@ -5871,6 +5911,7 @@ pub fn dispatch_pure_with_cache(
             let process = "auto"
             let cnc_only = false
             let body_index: u64 = 0u64
+            let from_turned_blank = false
             let i: u64 = 2
             while i < args.len() {
                 match args[i] {
@@ -5909,6 +5950,10 @@ pub fn dispatch_pure_with_cache(
                         cnc_only = true
                         i += 1
                     }
+                    "--from-turned-blank" => {
+                        from_turned_blank = true
+                        i += 1
+                    }
                     other => {
                         return err_out(2u8, "unknown flag '${other}'")
                     }
@@ -5925,6 +5970,7 @@ pub fn dispatch_pure_with_cache(
                 process,
                 cnc_only,
                 body_index,
+                from_turned_blank,
             })
         }
         "defeature-plan" => {

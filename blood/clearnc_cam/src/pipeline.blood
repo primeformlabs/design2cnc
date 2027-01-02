@@ -83,6 +83,7 @@ pub struct StepToNcRequest {
     pub auto_tap: bool = false
     pub thread_specs: Vec<str> = []
     pub body_index: u64 = 0u64
+    pub from_turned_blank: bool = false
 }
 
 /// Compact classification summary matching ClearNC Studio's `classification_summary` object.
@@ -781,7 +782,7 @@ priv fn select_target_process(
     if raw == "lathe" || raw == "turning" || raw == "cnc_turning" {
         return "lathe"
     }
-    if raw == "mill_3axis" || raw == "mill3axis" || raw == "milling" || raw == "cnc_milling" {
+    if raw == "mill_3axis" || raw == "mill3axis" || raw == "milling" || raw == "cnc_milling" || raw == "turn_mill_stage2" {
         return "mill_3axis"
     }
 
@@ -1425,6 +1426,11 @@ pub fn eval_step_to_nc_json(step_src: str, req_json: str) -> str {
                 force_clamps = true
             }
         }
+        let raw_proc = if !req.process_override.trim().is_empty() {
+            ascii_lower(req.process_override.trim())
+        } else {
+            ascii_lower(req.process.trim())
+        }
         let m_cfg = d2cnc_milling_cam.types.MillingPlanConfig {
             material: mat_family,
             use_m80_crib: req.use_m80_crib,
@@ -1438,6 +1444,7 @@ pub fn eval_step_to_nc_json(step_src: str, req_json: str) -> str {
             override_jaw_grip_mm: ov_jaw_grip,
             override_clamp_clearance_mm: ov_clamp_clr,
             force_strap_clamps: force_clamps,
+            from_turned_blank: req.from_turned_blank || raw_proc == "turn_mill_stage2",
         }
         let m_plan_res = if has_custom_tools {
             let base_m_crib = if req.use_m80_crib {
@@ -1530,4 +1537,59 @@ pub fn eval_step_to_nc_json(step_src: str, req_json: str) -> str {
             })
         }
     }
+}
+
+/// Synthesizes a unified single-setup `flavor: mill_turn` (`integrex_mill_turn_bc`) ClearNC v1
+/// program directly from a validated B-Rep by combining exact lathe OD turning (`lathe_cam`)
+/// with blank-aware multi-sided milling (`milling_cam`, `from_turned_blank: true`).
+pub fn compile_hybrid_mill_turn_from_brep(
+    brep: d2cnc_brep_core.validate.ValidatedBrep,
+    part_name: str,
+    material_raw: str,
+    mut fuel: d2cnc_brep_core.error.CancelToken,
+) -> Option<str> {
+    let model = match d2cnc_mfg_model.model.build_mfg_part_model(brep, mut fuel) {
+        .Ok(m) => move m
+        .Err(_) => return .None
+    }
+    let rep = d2cnc_classifier.classify.classify_mfg_model(model)
+    let (mat_fam, mat_lbl) = resolve_material(material_raw, "", true)
+    let l_cfg = d2cnc_lathe_cam.types.LathePlanConfig {
+        material: mat_fam,
+        radial_allowance_mm: 1.0,
+        face_allowance_mm: 1.0,
+        max_spindle_rpm: 3000.0,
+        tailstock_ld_threshold: 2.5,
+        override_bar_dia_mm: 0.0,
+        override_stickout_mm: 0.0,
+        override_grip_len_mm: 0.0,
+    }
+    let l_plan = match d2cnc_lathe_cam.planner.plan_lathe_from_model(part_name, model, rep, l_cfg, mut fuel) {
+        .Ok(p) => move p
+        .Err(_) => return .None
+    }
+    let m_cfg = d2cnc_milling_cam.types.MillingPlanConfig {
+        material: mat_fam,
+        use_m80_crib: false,
+        vise_jaw_width_mm: 150.0,
+        vise_max_opening_mm: 200.0,
+        top_allowance_mm: 0.0,
+        side_allowance_mm: 0.0,
+        from_turned_blank: true,
+    }
+    let m_plan = match d2cnc_milling_cam.planner.plan_milling_from_model(part_name, model, rep, m_cfg, mut fuel) {
+        .Ok(p) => move p
+        .Err(_) => return .None
+    }
+    if m_plan.verdict == .Blocked {
+        return .None
+    }
+    let cnc = d2cnc_clearnc.mill_turn_dsl.render_hybrid_mill_turn_clearnc(
+        l_plan,
+        m_plan,
+        model,
+        mat_lbl,
+        "integrex_mill_turn_bc",
+    )
+    if cnc.is_empty() { .None } else { .Some(cnc) }
 }
